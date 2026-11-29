@@ -302,7 +302,7 @@ jobs:
     name: Code Coverage
     runs-on: ubuntu-26.04
     needs: [unit-tests-default, unit-tests-all-features]
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
