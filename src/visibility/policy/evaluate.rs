@@ -106,8 +106,8 @@ where
                 Local::Deny
             }
         }
-        RowDecision::RequestGated { shapes, gate, .. } => {
-            request_gated::<R, DB, S>(shapes, gate, row, db, watcher, values)
+        RowDecision::RequestGated { shapes, gates, .. } => {
+            request_gated::<R, DB, S>(shapes, gates, row, db, watcher, values)
         }
         RowDecision::Everyone { shapes, .. } => everyone::<R, DB, S>(shapes, row, db, watcher),
         RowDecision::Request {
@@ -217,16 +217,18 @@ fn named_by_type<S: Subject + ?Sized>(watcher: &S, subject_type: &str) -> bool {
     })
 }
 
-/// Whether the caller's own value completes the comparison this row's side
+/// Whether the caller's own values complete every comparison this row's side
 /// half-settles.
 ///
 /// The records here grant the wildcard of their subject type, so taking their
-/// subject at face value grants every watcher of that type. The row's side is
-/// in the record's condition context, under the gate's context key, and only
-/// the caller's value decides it.
+/// subject at face value grants every watcher of that type. The row's side of
+/// each gate is in the record's condition context, under that gate's context
+/// key, and only the caller's values decide it. One record has to satisfy
+/// every gate, as one tuple's condition does on the service, so two records
+/// each passing a different gate grant nothing.
 fn request_gated<R, DB, S>(
     shapes: &[RecordDescription],
-    gate: &CallerGate,
+    gates: &[CallerGate],
     row: &R,
     db: &DB,
     watcher: &S,
@@ -237,14 +239,8 @@ where
     DB: DatabaseLike,
     S: Subject + ?Sized,
 {
-    values.reset();
-    if !watcher.request_value(&gate.request_parameter, values) {
-        // The watcher cannot say what it sent, so nothing completes the
-        // comparison here. It loses speed and never correctness.
-        return Local::Unresolved;
-    }
-
-    let mut granted = false;
+    // Each record's context, beside whether every gate read so far grants it.
+    let mut candidates = Vec::new();
     for shape in shapes {
         let Ok(records) = records_from_row_view::<R, DB>(shape, row, db) else {
             return Local::Unresolved;
@@ -256,27 +252,43 @@ where
             let Some((subject_type, "*")) = record.subject.split_once(':') else {
                 return Local::Unresolved;
             };
-            let Some(context) = record.context.as_ref() else {
+            let admitted = named_by_type(watcher, subject_type);
+            let Some(context) = record.context else {
                 // A record with no context cannot be the row's side of a
                 // comparison, and its subject is the wildcard, so reading it
                 // as a grant would grant everyone.
                 return Local::Unresolved;
             };
-            // A parameter this comparison does not read is a condition half
-            // nothing here evaluates, the clock being the live case, so a
-            // context carrying more than the one compared key delegates.
-            if context.values.len() != 1 {
+            // A parameter no gate reads is a condition half nothing here
+            // evaluates, the clock being the live case, so a context carrying
+            // one delegates.
+            if !context
+                .values
+                .keys()
+                .all(|key| gates.iter().any(|gate| gate.context_key == *key))
+            {
                 return Local::Unresolved;
             }
-            let Some(value) = context.values.get(&gate.context_key) else {
-                return Local::Unresolved;
-            };
-            granted |=
-                named_by_type(watcher, subject_type) && compares(gate.comparison, values, value);
+            candidates.push((context.values, admitted));
         }
     }
 
-    if granted {
+    for gate in gates {
+        values.reset();
+        if !watcher.request_value(&gate.request_parameter, values) {
+            // The watcher cannot say what it sent, so nothing completes the
+            // comparison here. It loses speed and never correctness.
+            return Local::Unresolved;
+        }
+        for (context, granted) in &mut candidates {
+            let Some(value) = context.get(&gate.context_key) else {
+                return Local::Unresolved;
+            };
+            *granted &= compares(gate.comparison, values, value);
+        }
+    }
+
+    if candidates.iter().any(|(_, granted)| *granted) {
         Local::Allow
     } else {
         Local::Deny
