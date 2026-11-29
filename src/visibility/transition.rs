@@ -23,14 +23,30 @@
 //! build a subset with. That costs extra questions inside one call, never
 //! extra calls.
 //!
+//! # Keeping a row and gaining it
+//!
+//! [`Transition::Deliver`] gives one answer to a watcher who saw the row
+//! before and to one who did not, which is what lets the previous version
+//! go unasked. A caller that sends each watcher only the columns it may
+//! read needs the difference. An update to columns a watcher cannot read
+//! changes nothing the watcher holds, unless that update brought the row
+//! into its reach, which a row-level policy can do because it reads every
+//! column. Such a caller builds its buffer as
+//! `Transitions::<Entry>::default()` and receives [`Entry::Keep`] or
+//! [`Entry::Enter`] where [`Transition`] says `Deliver`. The previous
+//! version of an update is then always asked, so an update costs two
+//! calls and an insert still one.
+//!
 //! # Withdrawing is the safe direction
 //!
-//! Every call pre-fills [`Transition::Withdraw`], and the
-//! combination only ever upgrades out of it. So a call that fails partway
-//! leaves every watcher it did not reach withdrawing, and a caller that
-//! ignores the error cannot leak a row. A client that receives a removal
-//! for a row it never held applies a no-op, while the opposite assumption
-//! leaves it holding a row it may no longer see.
+//! Every call pre-fills `Withdraw`, and the combination only ever upgrades
+//! out of it. So a call that fails partway leaves every watcher it did not
+//! reach withdrawing, and a caller that ignores the error cannot leak a
+//! row. [`Entry`] answers nobody before both versions are judged, so a
+//! failure on the previous version leaves every watcher withdrawing and
+//! none keeping. A client that receives a removal for a row it never held
+//! applies a no-op, while the opposite assumption leaves it holding a row
+//! it may no longer see.
 //!
 //! # What this cannot see
 //!
@@ -66,6 +82,85 @@ pub enum Transition {
     Withdraw,
 }
 
+/// What one watcher must be told about one changed row, telling a row it
+/// keeps from one it gains.
+///
+/// [`Transition`] with [`Deliver`](Transition::Deliver) split by whether
+/// the watcher could see the row before. A buffer built as
+/// `Transitions::<Entry>::default()` answers in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Entry {
+    /// The watcher could not see the row before and cannot see it now.
+    /// Telling it anything would disclose that the row exists.
+    Nothing,
+    /// The watcher could not see the row before, or the row did not
+    /// exist, and may see it now. It holds nothing of the row.
+    Enter,
+    /// The watcher could see the row before and may see it now. It holds
+    /// the row already, so only what changed of what it may read is news.
+    Keep,
+    /// The watcher could see the row and cannot any more, so its copy has
+    /// to be taken back. The default, so an unanswered question never
+    /// keeps a row.
+    #[default]
+    Withdraw,
+}
+
+/// The vocabulary [`transitions`] answers in, named by the buffer's type.
+///
+/// [`Transition`] answers a watcher who sees the current version without
+/// asking about the previous one, and [`Entry`] asks about the previous
+/// version of every update to tell [`Entry::Keep`] from [`Entry::Enter`].
+/// Sealed, because the fail-closed default rests on what each vocabulary
+/// pre-fills and when it answers.
+pub trait Answer: sealed::Sealed {}
+
+impl Answer for Transition {}
+impl Answer for Entry {}
+
+mod sealed {
+    /// What [`transitions`](super::transitions) needs of a vocabulary.
+    /// Its `Default` is the pre-filled answer, which has to withdraw.
+    pub trait Sealed: Copy + Default {
+        /// The answer for a watcher who may see the current version, when
+        /// the vocabulary gives it without asking about the previous one.
+        fn seen_now() -> Option<Self>;
+
+        /// The answer once both versions are judged, a version the event
+        /// does not carry counting as denied.
+        fn judged(now: bool, before: bool) -> Self;
+    }
+}
+
+impl sealed::Sealed for Transition {
+    fn seen_now() -> Option<Self> {
+        Some(Self::Deliver)
+    }
+
+    fn judged(now: bool, before: bool) -> Self {
+        match (now, before) {
+            (true, _) => Self::Deliver,
+            (false, true) => Self::Withdraw,
+            (false, false) => Self::Nothing,
+        }
+    }
+}
+
+impl sealed::Sealed for Entry {
+    fn seen_now() -> Option<Self> {
+        None
+    }
+
+    fn judged(now: bool, before: bool) -> Self {
+        match (now, before) {
+            (true, true) => Self::Keep,
+            (true, false) => Self::Enter,
+            (false, true) => Self::Withdraw,
+            (false, false) => Self::Nothing,
+        }
+    }
+}
+
 /// Why a transition could not be computed.
 ///
 /// Distinct from a policy that answered "denied": each of these means the
@@ -96,15 +191,19 @@ pub enum TransitionError<E> {
 }
 
 /// Scratch for [`transitions`], kept across events so no event allocates.
+///
+/// `A` is the [`Answer`] vocabulary, [`Transition`] unless the caller
+/// asks for [`Entry`].
 #[derive(Clone, Debug, Default)]
-pub struct Transitions {
+pub struct Transitions<A = Transition> {
     current: Vec<Verdict>,
     previous: Vec<Verdict>,
-    out: Vec<Transition>,
+    out: Vec<A>,
 }
 
 impl Transitions {
-    /// An empty buffer, ready to be handed to [`transitions`].
+    /// An empty buffer answering in [`Transition`], ready to be handed to
+    /// [`transitions`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -113,12 +212,14 @@ impl Transitions {
             out: Vec::new(),
         }
     }
+}
 
+impl<A: Answer> Transitions<A> {
     /// Prepare to answer `watchers` questions, fail-closed.
     ///
     /// Sizes every buffer to exactly `watchers` entries, pre-fills the
-    /// verdicts with [`Verdict::Deny`] and the transitions with
-    /// [`Transition::Withdraw`]. A stale answer never survives.
+    /// verdicts with [`Verdict::Deny`] and the answers with `Withdraw`. A
+    /// stale answer never survives.
     ///
     /// Private because [`transitions`] does this itself on every call. A
     /// caller who could skip it would read a previous event's answers,
@@ -128,41 +229,45 @@ impl Transitions {
         Verdict::reset(&mut self.current, watchers);
         Verdict::reset(&mut self.previous, watchers);
         self.out.clear();
-        self.out.resize(watchers, Transition::Withdraw);
+        self.out.resize(watchers, A::default());
     }
 
-    /// One transition per watcher, positionally.
+    /// One answer per watcher, positionally.
     #[must_use]
-    pub fn get(&self) -> &[Transition] {
+    pub fn get(&self) -> &[A] {
         &self.out
     }
 }
 
 /// Decide, for each watcher, what `event` does to its copy of the row.
 ///
-/// Writes one [`Transition`] per watcher into `buffers`, positionally,
-/// sizing and pre-filling it first so a previous event's answers cannot
-/// survive into this one. `buffers` is scratch kept across events purely
-/// so no event allocates, never state the caller maintains.
+/// Writes one answer per watcher into `buffers`, positionally, in the
+/// [`Answer`] vocabulary the buffer names, sizing and pre-filling it first
+/// so a previous event's answers cannot survive into this one. `buffers`
+/// is scratch kept across events purely so no event allocates, never
+/// state the caller maintains.
 ///
 /// # Errors
 ///
 /// [`TransitionError::NotARowEvent`] for a truncate,
 /// [`TransitionError::UnknownTable`] when the catalog does not know the
-/// event's table, and [`TransitionError::Policy`] when the policy could
-/// not answer. In every case the buffer keeps whatever it had reached,
-/// with the rest still withdrawing.
-pub async fn transitions<P, E, DB>(
+/// event's table, [`TransitionError::IncompletePreviousImage`] when the
+/// previous version has to be asked about and carries only its key, and
+/// [`TransitionError::Policy`] when the policy could not answer. In every
+/// case the buffer keeps whatever it had reached, with the rest still
+/// withdrawing.
+pub async fn transitions<P, E, DB, A>(
     policy: &P,
     event: &E,
     db: &DB,
     watchers: &[P::Watcher],
-    buffers: &mut Transitions,
+    buffers: &mut Transitions<A>,
 ) -> Result<(), TransitionError<P::Error>>
 where
     P: VisibilityPolicy,
     E: CdcEvent<Backend = P::Backend> + Sync,
     DB: DatabaseLike,
+    A: Answer,
 {
     buffers.reset(watchers.len());
     if event.kind() == EventKind::Truncate {
@@ -182,13 +287,18 @@ where
             .await
             .map_err(TransitionError::Policy)?;
     }
-    for (verdict, out) in buffers.current.iter().zip(buffers.out.iter_mut()) {
-        if verdict.allowed() {
-            *out = Transition::Deliver;
+    // A vocabulary that answers a watcher who sees the current version
+    // from that version alone writes the answer now, and stops when
+    // everybody has one.
+    if let Some(seen) = A::seen_now() {
+        for (verdict, out) in buffers.current.iter().zip(buffers.out.iter_mut()) {
+            if verdict.allowed() {
+                *out = seen;
+            }
         }
-    }
-    if buffers.current.iter().all(|v| v.allowed()) {
-        return Ok(());
+        if buffers.current.iter().all(|v| v.allowed()) {
+            return Ok(());
+        }
     }
 
     // An insert has no previous version because the row did not
@@ -209,9 +319,7 @@ where
         .zip(buffers.previous.iter())
         .zip(buffers.out.iter_mut())
     {
-        if !current.allowed() && !previous.allowed() {
-            *out = Transition::Nothing;
-        }
+        *out = A::judged(current.allowed(), previous.allowed());
     }
     Ok(())
 }
@@ -272,7 +380,7 @@ mod tests {
 
     use sqlparser::dialect::PostgreSqlDialect;
 
-    use super::{transitions, Transition, TransitionError, Transitions};
+    use super::{transitions, Answer, Entry, Transition, TransitionError, Transitions};
     use crate::backend::{Postgres, Value};
     use crate::testing::{block_on, TestEvent, YieldOnce};
     use crate::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
@@ -283,11 +391,12 @@ mod tests {
 
     /// Grants the row to the watcher its `owner` column names, and counts
     /// how many times it was asked, which is how the tests prove the
-    /// previous image is consulted only when it has to be.
+    /// previous image is consulted only when it has to be. Every call from
+    /// the zero-based `fails_from` on fails.
     #[derive(Default)]
     struct OwnerPolicy {
         calls: AtomicUsize,
-        fail: bool,
+        fails_from: Option<usize>,
     }
 
     impl OwnerPolicy {
@@ -317,9 +426,9 @@ mod tests {
         where
             R: RowView<Backend = Postgres> + Sync + ?Sized,
         {
-            self.calls.fetch_add(1, Ordering::Relaxed);
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
             let owner = owner_of(row);
-            let fail = self.fail;
+            let fail = self.fails_from.is_some_and(|from| call >= from);
             async move {
                 YieldOnce(false).await;
                 if fail {
@@ -372,7 +481,18 @@ mod tests {
         db: &ParserDB,
         watchers: &[i64],
     ) -> Result<Vec<Transition>, TransitionError<Unreachable>> {
-        let mut buffers = Transitions::new();
+        answers(policy, event, db, watchers)
+    }
+
+    /// Run one event past `watchers` and read the answers back in the
+    /// vocabulary `A`.
+    fn answers<A: Answer>(
+        policy: &OwnerPolicy,
+        event: &TestEvent<Postgres>,
+        db: &ParserDB,
+        watchers: &[i64],
+    ) -> Result<Vec<A>, TransitionError<Unreachable>> {
+        let mut buffers = Transitions::<A>::default();
         block_on(transitions(policy, event, db, watchers, &mut buffers))?;
         Ok(buffers.get().to_vec())
     }
@@ -524,7 +644,7 @@ mod tests {
         let event: TestEvent<_> =
             TestEvent::update(docs, row(1, 7), row(1, 7)).with_pk_columns([0u16]);
         let policy = OwnerPolicy {
-            fail: true,
+            fails_from: Some(0),
             ..OwnerPolicy::default()
         };
         let watchers = [7i64, 9];
@@ -652,6 +772,105 @@ mod tests {
             [Transition::Deliver]
         );
         assert_eq!(policy.calls(), 1);
+    }
+
+    // Telling a kept row from a gained one
+
+    /// A watcher who could see the row before and still can keeps it, and
+    /// one who could not and now can gains it. `Transition` answers
+    /// `Deliver` to both after one call, so telling them apart costs the
+    /// second.
+    #[test]
+    fn keeping_the_row_is_told_apart_from_gaining_it() {
+        let (db, docs) = catalog();
+        let kept = TestEvent::update(docs, row(1, 5), row(1, 5)).with_pk_columns([0u16]);
+        let policy = OwnerPolicy::default();
+        assert_eq!(
+            answers::<Entry>(&policy, &kept, &db, &[5]).unwrap(),
+            [Entry::Keep]
+        );
+        assert_eq!(policy.calls(), 2, "the previous image decides keeping");
+
+        let gained = TestEvent::update(docs, row(1, 6), row(1, 5)).with_pk_columns([0u16]);
+        let policy = OwnerPolicy::default();
+        assert_eq!(
+            answers::<Entry>(&policy, &gained, &db, &[5]).unwrap(),
+            [Entry::Enter]
+        );
+        assert_eq!(policy.calls(), 2, "the previous image decides gaining");
+
+        let policy = OwnerPolicy::default();
+        assert_eq!(
+            run(&policy, &gained, &db, &[5]).unwrap(),
+            [Transition::Deliver]
+        );
+        assert_eq!(policy.calls(), 1, "only `Entry` pays the second call");
+    }
+
+    /// A row that did not exist before is gained by whoever may see it,
+    /// and there is no previous image to ask about.
+    #[test]
+    fn an_insert_enters_without_asking_about_before() {
+        let (db, docs) = catalog();
+        let event = TestEvent::insert(docs, row(1, 7)).with_pk_columns([0u16]);
+        let policy = OwnerPolicy::default();
+        assert_eq!(
+            answers::<Entry>(&policy, &event, &db, &[7, 42]).unwrap(),
+            [Entry::Enter, Entry::Nothing]
+        );
+        assert_eq!(policy.calls(), 1);
+    }
+
+    /// One audience holding all four answers, each from the same two
+    /// calls.
+    #[test]
+    fn every_entry_answer_from_one_update() {
+        let (db, docs) = catalog();
+        let event = TestEvent::update(docs, row(1, 7), row(1, 9)).with_pk_columns([0u16]);
+        let policy = OwnerPolicy::default();
+        assert_eq!(
+            answers::<Entry>(&policy, &event, &db, &[7, 9, 42]).unwrap(),
+            [Entry::Withdraw, Entry::Enter, Entry::Nothing]
+        );
+        let delete = TestEvent::delete(docs, row(1, 7)).with_pk_columns([0u16]);
+        assert_eq!(
+            answers::<Entry>(&policy, &delete, &db, &[7, 42]).unwrap(),
+            [Entry::Withdraw, Entry::Nothing]
+        );
+    }
+
+    /// A previous image the policy could not judge leaves a watcher who
+    /// sees the current row withdrawing, never keeping. A caller that
+    /// ignored the error and read `Keep` would skip an update the
+    /// watcher may have needed whole.
+    #[test]
+    fn a_failure_on_the_previous_image_leaves_entry_withdrawing() {
+        let (db, docs) = catalog();
+        let event: TestEvent<_> =
+            TestEvent::update(docs, row(1, 7), row(1, 7)).with_pk_columns([0u16]);
+        let policy = OwnerPolicy {
+            fails_from: Some(1),
+            ..OwnerPolicy::default()
+        };
+        let mut buffers = Transitions::<Entry>::default();
+        let outcome = block_on(transitions(&policy, &event, &db, &[7], &mut buffers));
+        assert_eq!(outcome, Err(TransitionError::Policy(Unreachable)));
+        assert_eq!(buffers.get(), [Entry::Withdraw]);
+    }
+
+    /// Whether a watcher who sees the row now saw it before is exactly
+    /// what a key-only old image cannot say, so `Entry` refuses where
+    /// `Transition` answers from the current image alone.
+    #[test]
+    fn a_key_only_old_image_refuses_entry_even_when_everybody_sees_now() {
+        let (db, docs) = catalog();
+        let key_only = vec![Value::Int(1), Value::Missing];
+        let event = TestEvent::update(docs, key_only, row(1, 9)).with_pk_columns([0u16]);
+        let policy = OwnerPolicy::default();
+        assert_eq!(
+            answers::<Entry>(&policy, &event, &db, &[9]),
+            Err(TransitionError::IncompletePreviousImage)
+        );
     }
 
     /// A single unchanged large column is absent from an otherwise
