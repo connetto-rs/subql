@@ -395,7 +395,7 @@ dependencies = [
 [[package]]
 name = "diesel-sqlite-session"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/diesel-sqlite-session#56a21d9a9a8c744b84769c3d9752b6c55dff9d77"
+source = "git+https://github.com/connetto-rs/diesel-sqlite-session#7bcab459474831e7588806145723e795a018a02b"
 dependencies = [
  "diesel",
  "libsqlite3-sys",
@@ -1021,7 +1021,7 @@ dependencies = [
 [[package]]
 name = "pg_walstream"
 version = "0.10.0"
-source = "git+https://github.com/isdaniel/pg-walstream?branch=main#8099d664c1c3d96167875739a7cd6c80afde95a2"
+source = "git+https://github.com/isdaniel/pg-walstream?branch=main#9b048ee92a4ae8908d47eb402b64d67b17ce2c54"
 dependencies = [
  "bytes",
  "chrono",
@@ -1449,8 +1449,8 @@ dependencies = [
 
 [[package]]
 name = "sqlite-diff-rs"
-version = "0.20.0"
-source = "git+https://github.com/connetto-rs/sqlite-diff-rs?branch=main#1d704201ff7df2e1fa7c385e0d6e2b43e875d30f"
+version = "0.20.1"
+source = "git+https://github.com/connetto-rs/sqlite-diff-rs?branch=main#7bab3dd9b1aa5344fd47409db1e7c9919e1acad5"
 dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
