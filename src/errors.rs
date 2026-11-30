@@ -199,6 +199,12 @@ pub enum RegisterError {
     #[error("Unknown column '{column}' in table {table_id}")]
     UnknownColumn { table_id: TableId, column: String },
 
+    /// [`SubscriptionRequest::tracked_columns`](crate::SubscriptionRequest::tracked_columns) on a subscription answered as a value, which has no row to report.
+    #[error(
+        "tracked columns report updated rows, and this subscription delivers an aggregate value"
+    )]
+    TrackedColumnsWithoutRows,
+
     /// Type mismatch in expression
     #[error("Type error: {0}")]
     TypeError(String),

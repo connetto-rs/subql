@@ -503,3 +503,37 @@ fn a_column_subset_comes_back_answering_as_it_did() {
         .expect("dispatch");
     assert_eq!(inserted.inserted(), [1u64]);
 }
+
+/// A column subset comes back from its shard still tracking its columns, and
+/// registering the same request again finds the restored subscription.
+#[test]
+fn a_column_subset_comes_back_tracking_its_columns() {
+    let store = TempStore::new();
+    let mut engine = store.open(catalog());
+    let request = || {
+        SubscriptionRequest::new(1u64, "SELECT id, status FROM orders").tracked_columns(["price"])
+    };
+    let registered = engine.register(request()).expect("the subset registers");
+    engine.snapshot_table(table("orders")).expect("snapshot");
+    drop(engine);
+
+    let mut restored = store.open(catalog());
+    let row = |price: f64| {
+        vec![
+            subql::backend::Value::Int(1),
+            subql::backend::Value::Float(price),
+            subql::backend::Value::String("paid".into()),
+        ]
+    };
+    let repriced = restored
+        .consumers(&TestEvent::update(table("orders"), row(1.0), row(2.0)))
+        .expect("dispatch");
+    assert_eq!(repriced.updated(), [1u64], "the price is tracked");
+    assert_eq!(
+        restored
+            .register(request())
+            .expect("registers again")
+            .subscription_id,
+        registered.subscription_id
+    );
+}

@@ -80,6 +80,8 @@ pub struct SubscriptionRequest<I: IdTypes, B: Backend = crate::backend::Postgres
     /// row adds it, and a row the subscriber does not match keeps admitting rows
     /// to it, with no row to withdraw values whose membership never existed.
     pub(crate) term_values: StatedTermValues<B>,
+    /// Columns whose UPDATE a column subset reports although no projected cell moved.
+    pub(crate) tracked_columns: alloc::vec::Vec<String>,
 }
 
 impl<I: IdTypes, B: Backend> Clone for SubscriptionRequest<I, B> {
@@ -95,6 +97,7 @@ impl<I: IdTypes, B: Backend> Clone for SubscriptionRequest<I, B> {
             acting_role: self.acting_role.clone(),
             request_values: self.request_values.clone(),
             term_values: self.term_values.clone(),
+            tracked_columns: self.tracked_columns.clone(),
         }
     }
 }
@@ -122,6 +125,7 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
             acting_role: None,
             request_values: alloc::vec::Vec::new(),
             term_values: alloc::vec::Vec::new(),
+            tracked_columns: alloc::vec::Vec::new(),
         }
     }
 
@@ -262,6 +266,44 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
     ) -> Self {
         self.term_values
             .push((columns.into_iter().map(Into::into).collect(), rows));
+        self
+    }
+
+    /// Report an UPDATE of any of these columns, named as the database stores them, as a change
+    /// of a column subset whose projected cells did not move (default: none).
+    ///
+    /// ```
+    /// use sql_traits::structs::ParserDB;
+    /// use sqlparser::dialect::PostgreSqlDialect;
+    /// use subql::backend::{Postgres, Value};
+    /// use subql::testing::TestEvent;
+    /// use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
+    ///
+    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    ///     "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
+    /// )
+    /// .expect("the schema parses");
+    /// let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders");
+    /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
+    ///     SubscriptionEngine::new(database, PostgreSqlDialect {});
+    /// engine
+    ///     .register(
+    ///         SubscriptionRequest::new(1u64, "SELECT id, status FROM orders")
+    ///             .tracked_columns(["quantity"]),
+    ///     )
+    ///     .expect("registers");
+    ///
+    /// let row = |quantity| vec![Value::Int(2), Value::Int(quantity), Value::String("open".into())];
+    /// let event = TestEvent::update(orders, row(2), row(0));
+    /// assert_eq!(engine.consumers(&event).expect("dispatches").updated(), [1]);
+    /// ```
+    #[must_use]
+    pub fn tracked_columns<C: Into<String>>(
+        mut self,
+        columns: impl IntoIterator<Item = C>,
+    ) -> Self {
+        self.tracked_columns
+            .extend(columns.into_iter().map(Into::into));
         self
     }
 

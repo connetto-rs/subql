@@ -835,6 +835,22 @@ fn resolve_where_placeholders<B: Backend>(
 /// aggregate grouped differently, since one maintains a value per group and
 /// the other one value in total.
 pub(crate) fn projection_hash_input(normalized: &str, projection: &QueryProjection) -> String {
+    let mut out = statement_hash_input(normalized, projection);
+    // Each tracked set reports updates of its own columns, so it is its own predicate.
+    if let QueryProjection::Columns { tracked, .. } = projection {
+        if !tracked.is_empty() {
+            out.push_str("\x00TRACKED");
+            for column in tracked {
+                out.push('\x00');
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{column}"));
+            }
+        }
+    }
+    out
+}
+
+/// The hash input of what the statement alone says, without the tracked columns only a request states.
+pub(crate) fn statement_hash_input(normalized: &str, projection: &QueryProjection) -> String {
     match projection {
         QueryProjection::Rows => normalized.to_owned(),
         // Two subsets over one filter report different changes, and so do
