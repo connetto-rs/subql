@@ -632,6 +632,7 @@ where
     fn compile_and_plan_terms(
         &self,
         spec: &SubscriptionRequest<I, E::Backend>,
+        tracked_columns: &[String],
         database_reads_per_consumer: bool,
     ) -> Result<
         (
@@ -648,6 +649,10 @@ where
             &spec.binds,
             self.division_increment,
         )?;
+        // Ahead of every refusal routing to a read, so a value is refused on every tier alike.
+        if !tracked_columns.is_empty() && !compiled.projection.delivers_rows() {
+            return Err(RegisterError::TrackedColumnsWithoutRows);
+        }
 
         // Registration policy: under RLS, viewers observe different rows,
         // so a single in-process aggregate state cannot be shared across
@@ -759,7 +764,8 @@ where
         &self,
         spec: &SubscriptionRequest<I, E::Backend>,
     ) -> Result<Vec<TermDescription>, RegisterError> {
-        let (compiled, plans, _) = self.compile_and_plan_terms(spec, false)?;
+        let (compiled, plans, _) =
+            self.compile_and_plan_terms(spec, &spec.tracked_columns, false)?;
         plans
             .iter()
             .zip(&compiled.terms)
@@ -775,13 +781,15 @@ where
             .collect()
     }
 
+    /// Compile `spec` for in-process service, its tracked columns passed apart so a read fallback keeps them.
     fn compile_spec(
         &self,
         spec: SubscriptionRequest<I, E::Backend>,
+        tracked_columns: &[String],
         database_reads_per_consumer: bool,
     ) -> Result<CompiledSpec<I, E::Backend>, RegisterError> {
         let (compiled, term_plans, folded_rule) =
-            self.compile_and_plan_terms(&spec, database_reads_per_consumer)?;
+            self.compile_and_plan_terms(&spec, tracked_columns, database_reads_per_consumer)?;
         let CompiledQuery {
             table_id,
             program: bytecode,
@@ -792,6 +800,25 @@ where
             columns_read,
             storage_layout,
         } = compiled;
+        let projection = match projection {
+            QueryProjection::Columns {
+                columns,
+                carries_key,
+                ..
+            } => {
+                let mut tracked = self.tracked_column_ids(table_id, tracked_columns)?;
+                tracked.retain(|column| !columns.contains(column));
+                QueryProjection::Columns {
+                    columns,
+                    carries_key,
+                    tracked,
+                }
+            }
+            projection => {
+                self.tracked_column_ids(table_id, tracked_columns)?;
+                projection
+            }
+        };
 
         // A mean is a quotient, so an aggregate that computes one needs the
         // same declared setting the `/` operator needs. Refused here
@@ -836,6 +863,82 @@ where
             columns_read,
             storage_layout,
         })
+    }
+
+    /// The columns of `table_id` that `names` name as the database stores them, ascending and deduplicated.
+    fn tracked_column_ids(
+        &self,
+        table_id: TableId,
+        names: &[String],
+    ) -> Result<Vec<ColumnId>, RegisterError> {
+        let mut columns = names
+            .iter()
+            .map(|name| {
+                catalog_helpers::column_id_for_name::<E::Backend, _>(
+                    &self.database,
+                    table_id,
+                    name,
+                    true,
+                )
+                .ok_or_else(|| RegisterError::UnknownColumn {
+                    table_id,
+                    column: name.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        columns.sort_unstable();
+        columns.dedup();
+        Ok(columns)
+    }
+
+    /// Refuse tracked columns on a read answered as a value or naming a column no table it reads carries.
+    fn check_reread_tracking(
+        &self,
+        planned: &crate::reexec::plan::QueryPlan<E::Backend>,
+        tracked_columns: &[String],
+    ) -> Result<(), RegisterError> {
+        use crate::reexec::plan::QueryPlan;
+
+        let tables = match planned {
+            _ if tracked_columns.is_empty() => return Ok(()),
+            QueryPlan::GroupedPartial(_) | QueryPlan::Partial(_) => {
+                return Err(RegisterError::TrackedColumnsWithoutRows)
+            }
+            QueryPlan::Keyed(plan) => core::slice::from_ref(&plan.table),
+            QueryPlan::Total(plan) => plan.tables.as_slice(),
+        };
+        self.check_tracked_in(tables, tracked_columns)
+    }
+
+    /// Refuse a tracked column that none of `tables` carries.
+    fn check_tracked_in(
+        &self,
+        tables: &[TableId],
+        tracked_columns: &[String],
+    ) -> Result<(), RegisterError> {
+        let Some(&first) = tables.first() else {
+            return Ok(());
+        };
+        let carried = |name: &str| {
+            tables.iter().any(|&table| {
+                catalog_helpers::column_id_for_name::<E::Backend, _>(
+                    &self.database,
+                    table,
+                    name,
+                    true,
+                )
+                .is_some()
+            })
+        };
+        tracked_columns
+            .iter()
+            .find(|name| !carried(name))
+            .map_or(Ok(()), |name| {
+                Err(RegisterError::UnknownColumn {
+                    table_id: first,
+                    column: name.clone(),
+                })
+            })
     }
 
     /// Settle every membership term the filter names, or refuse the
@@ -1734,10 +1837,11 @@ where
     #[allow(clippy::too_many_lines)]
     pub(crate) fn register_request(
         &mut self,
-        spec: SubscriptionRequest<I, E::Backend>,
+        mut spec: SubscriptionRequest<I, E::Backend>,
         database_reads_per_consumer: bool,
     ) -> Result<Registered<E::Backend>, RegisterError> {
         let source_query = crate::reexec::BoundQuery::new(spec.sql.clone(), spec.binds.clone());
+        let tracked_columns = core::mem::take(&mut spec.tracked_columns);
         // 1. Parse, compile, and canonicalize in one pass. A statement this
         // engine cannot serve is planned as a re-read rather than refused:
         // needing a database read is not grounds to turn a query away.
@@ -1746,12 +1850,14 @@ where
             SubscriptionScope::Session(s) => Some(*s),
             SubscriptionScope::Durable => None,
         };
-        let compiled = match self.compile_spec(spec, database_reads_per_consumer) {
+        let compiled = match self.compile_spec(spec, &tracked_columns, database_reads_per_consumer)
+        {
             Ok(compiled) => compiled,
             Err(RegisterError::UnsupportedSql(prose)) => {
                 return self.plan_reread(
                     &source_query,
                     Refusal::Unsupported(prose),
+                    &tracked_columns,
                     consumer_id,
                     session,
                     database_reads_per_consumer,
@@ -1761,6 +1867,7 @@ where
                 return self.plan_reread(
                     &source_query,
                     refusal,
+                    &tracked_columns,
                     consumer_id,
                     session,
                     database_reads_per_consumer,
@@ -1916,6 +2023,7 @@ where
         &mut self,
         source_query: &crate::reexec::BoundQuery<E::Backend>,
         refusal: Refusal,
+        tracked_columns: &[String],
         consumer_id: I::ConsumerId,
         session: Option<I::SessionId>,
         database_reads_per_consumer: bool,
@@ -1924,7 +2032,13 @@ where
         if database_reads_per_consumer
             && matches!(refusal, Refusal::RowSecurityNeedsPerConsumerRead { .. })
         {
-            return self.plan_whole_reread(source_query, refusal, consumer_id, session);
+            return self.plan_whole_reread(
+                source_query,
+                refusal,
+                tracked_columns,
+                consumer_id,
+                session,
+            );
         }
         let planned = crate::reexec::plan::build_plan::<E::Backend, DB>(
             source_query,
@@ -1941,6 +2055,7 @@ where
         match planned {
             Ok(planned) => {
                 self.registration_rls_refusal(&planned, database_reads_per_consumer)?;
+                self.check_reread_tracking(&planned, tracked_columns)?;
                 let subscription_id = self.allocate_subscription_id();
                 let tier = match planned {
                     crate::reexec::plan::QueryPlan::GroupedPartial(plan) => {
@@ -2098,6 +2213,7 @@ where
         &mut self,
         source_query: &crate::reexec::BoundQuery<E::Backend>,
         refusal: Refusal,
+        tracked_columns: &[String],
         consumer_id: I::ConsumerId,
         session: Option<I::SessionId>,
     ) -> Result<Registered<E::Backend>, RegisterError> {
@@ -2106,6 +2222,7 @@ where
             self.dialect(),
             &self.database,
         )?;
+        self.check_tracked_in(&plan.tables, tracked_columns)?;
         let subscription_id = self.allocate_subscription_id();
         let registration = RereadRegistration {
             consumer: consumer_id,
@@ -3161,7 +3278,7 @@ where
             .scope(entry.scope);
             // Planning again reopens the aggregate the shards still route events to.
             let mut compiled = self
-                .compile_spec(spec, entry.database_reads_per_consumer)
+                .compile_spec(spec, &[], entry.database_reads_per_consumer)
                 .ok();
             let aggregate_bootstrap = compiled
                 .as_mut()
@@ -3577,8 +3694,9 @@ where
         // after Phase 2.
         let mut deferred_dup_copies: Vec<(usize, usize)> = Vec::new();
 
-        for spec in specs {
-            match self.compile_spec(spec, false) {
+        for mut spec in specs {
+            let tracked_columns = core::mem::take(&mut spec.tracked_columns);
+            match self.compile_spec(spec, &tracked_columns, false) {
                 Ok(mut compiled_spec) => {
                     // Check dedup index for idempotent re-registration.
                     let natural_key = (
@@ -4987,15 +5105,10 @@ where
         }
     }
 
-    /// The predicates `sql` folds to under each rule `consumer_id`'s
+    /// The hashes `sql` folds to under each rule `consumer_id`'s
     /// registrations on `table_id` were folded with, each rule folded once.
     #[cfg(all(feature = "membership-term", not(feature = "std")))]
-    fn folded_predicates(
-        &self,
-        table_id: TableId,
-        consumer_id: I::ConsumerId,
-        sql: &str,
-    ) -> Vec<PredicateId> {
+    fn folded_hashes(&self, table_id: TableId, consumer_id: I::ConsumerId, sql: &str) -> Vec<u128> {
         let Some(partition) = self.partitions.get(&table_id) else {
             return Vec::new();
         };
@@ -5024,7 +5137,7 @@ where
                     rule,
                 )
                 .ok()
-                .and_then(|(_, folded_hash)| snapshot.predicates.find_by_hash(folded_hash))
+                .map(|(_, folded_hash)| folded_hash)
             })
             .collect()
     }
@@ -5050,9 +5163,10 @@ where
         };
 
         let snapshot = partition.load_snapshot();
-        let pred_id = snapshot.predicates.find_by_hash(hash);
         #[cfg(all(feature = "membership-term", not(feature = "std")))]
-        let folded_ids = self.folded_predicates(table_id, consumer_id, sql);
+        let folded = self.folded_hashes(table_id, consumer_id, sql);
+        #[cfg(not(all(feature = "membership-term", not(feature = "std"))))]
+        let folded: Vec<u128> = Vec::new();
         let to_remove: Vec<SubscriptionId> = snapshot
             .predicates
             .bindings
@@ -5061,11 +5175,14 @@ where
                 if binding.consumer_id != consumer_id {
                     return false;
                 }
-                let matches_compiled = Some(binding.predicate_id) == pred_id;
-                #[cfg(all(feature = "membership-term", not(feature = "std")))]
-                let matches_folded = folded_ids.contains(&binding.predicate_id);
-                #[cfg(not(all(feature = "membership-term", not(feature = "std"))))]
-                let matches_folded = false;
+                // A predicate tracking columns answers the statement it was registered with.
+                let matches_statement = snapshot
+                    .predicates
+                    .get_predicate(binding.predicate_id)
+                    .is_some_and(|predicate| {
+                        let statement = predicate.statement_hash();
+                        statement == hash || folded.contains(&statement)
+                    });
                 #[cfg(feature = "std")]
                 let matches_source = self
                     .in_process_sources
@@ -5084,7 +5201,7 @@ where
                     });
                 #[cfg(not(feature = "std"))]
                 let matches_source = false;
-                matches_compiled || matches_folded || matches_source
+                matches_statement || matches_source
             })
             .map(|binding| binding.subscription_id)
             .collect();

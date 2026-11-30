@@ -514,6 +514,8 @@ mod engine_model;
 
 mod column_subset;
 
+mod tracked_columns;
+
 mod semantics_float_width;
 
 // Docker-free coverage for the connector session-setup seam (U8) over in-memory

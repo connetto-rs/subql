@@ -1083,7 +1083,7 @@ where
         &self,
         spec: &SubscriptionRequest<I, E::Backend>,
     ) -> Result<ResolvedPlan<E::Backend>, ReplayError> {
-        match self.compile_spec(spec.clone(), false) {
+        match self.compile_spec(spec.clone(), &spec.tracked_columns, false) {
             Ok(compiled) => self.resolve_compiled(compiled),
             Err(RegisterError::UnsupportedSql(_) | RegisterError::NotServedInProcess(_)) => {
                 self.resolve_reread(spec)

@@ -66,7 +66,8 @@ pub enum QueryProjection {
     },
     /// `SELECT c1, ..., cn` naming a subset of the table's columns, in the
     /// order written: deliver row events, except an UPDATE that changes none
-    /// of these columns, which changes nothing the result holds.
+    /// of these columns and none of the `tracked` ones, which changes nothing
+    /// the result holds or the caller judges it by.
     ///
     /// The consumer trims each event to these columns. A subset carrying the
     /// primary key is applied by key, so an old image lacking a projected
@@ -83,6 +84,8 @@ pub enum QueryProjection {
         /// Whether the table has a primary key and every key column is
         /// projected, resolved once at registration.
         carries_key: bool,
+        /// Unprojected columns, ascending, whose UPDATE is reported as [`SubscriptionRequest::tracked_columns`](crate::SubscriptionRequest::tracked_columns) states them.
+        tracked: Vec<crate::ColumnId>,
     },
 }
 
@@ -608,6 +611,7 @@ pub(super) fn extract_projection<B: crate::backend::Backend, DB: DatabaseLike>(
         return Ok(QueryProjection::Columns {
             columns,
             carries_key,
+            tracked: Vec::new(),
         });
     }
 

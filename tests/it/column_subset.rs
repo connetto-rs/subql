@@ -91,7 +91,8 @@ fn a_column_subset_is_served_naming_its_columns() {
             projection_of(sql),
             Ok(QueryProjection::Columns {
                 columns,
-                carries_key
+                carries_key,
+                tracked: vec![],
             }),
             "{sql}"
         );

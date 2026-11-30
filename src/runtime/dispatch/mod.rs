@@ -652,6 +652,7 @@ fn projected_change<E: CdcEvent, DB: DatabaseLike>(
     let QueryProjection::Columns {
         columns,
         carries_key,
+        tracked,
     } = projection
     else {
         return Ok(None);
@@ -678,6 +679,15 @@ fn projected_change<E: CdcEvent, DB: DatabaseLike>(
             // `Missing` equals no carried value, so an absent new cell is a change.
             if *new != *old {
                 change = ProjectedChange::Changed;
+            }
+        }
+    }
+    if matches!(change, ProjectedChange::Unchanged) && event.kind() == EventKind::Update {
+        for &column in tracked {
+            // An old image lacking the cell cannot show it unchanged, and a bag removes by projected values alone.
+            let old = cell(RowKind::Old, column)?;
+            if old.is_missing() || *cell(RowKind::New, column)? != *old {
+                return Ok(Some(ProjectedChange::Changed));
             }
         }
     }

@@ -89,6 +89,24 @@ impl<B: Backend> core::fmt::Debug for Predicate<B> {
     }
 }
 
+impl<B: Backend> Predicate<B> {
+    /// The hash the statement alone gives this predicate, which differs from [`Self::hash`] only when it tracks columns.
+    #[must_use]
+    pub(crate) fn statement_hash(&self) -> PredicateHash {
+        match &self.projection {
+            QueryProjection::Columns { tracked, .. } if !tracked.is_empty() => {
+                crate::compiler::canonicalize::hash_sql(
+                    &crate::compiler::parser::statement_hash_input(
+                        &self.normalized_sql,
+                        &self.projection,
+                    ),
+                )
+            }
+            _ => self.hash,
+        }
+    }
+}
+
 /// Subscription binding (consumer -> predicate -> subscription)
 #[derive(Debug)]
 pub struct SubscriptionBinding<I: IdTypes> {
