@@ -910,35 +910,36 @@ where
         self.check_tracked_in(tables, tracked_columns)
     }
 
-    /// Refuse a tracked column that none of `tables` carries.
+    /// Refuse a tracked column that none of `tables` carries, naming the last table searched.
     fn check_tracked_in(
         &self,
         tables: &[TableId],
         tracked_columns: &[String],
     ) -> Result<(), RegisterError> {
-        let Some(&first) = tables.first() else {
-            return Ok(());
-        };
-        let carried = |name: &str| {
-            tables.iter().any(|&table| {
-                catalog_helpers::column_id_for_name::<E::Backend, _>(
+        for name in tracked_columns {
+            let mut lacking = None;
+            for &table in tables {
+                if catalog_helpers::column_id_for_name::<E::Backend, _>(
                     &self.database,
                     table,
                     name,
                     true,
                 )
                 .is_some()
-            })
-        };
-        tracked_columns
-            .iter()
-            .find(|name| !carried(name))
-            .map_or(Ok(()), |name| {
-                Err(RegisterError::UnknownColumn {
-                    table_id: first,
+                {
+                    lacking = None;
+                    break;
+                }
+                lacking = Some(table);
+            }
+            if let Some(table_id) = lacking {
+                return Err(RegisterError::UnknownColumn {
+                    table_id,
                     column: name.clone(),
-                })
-            })
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Settle every membership term the filter names, or refuse the

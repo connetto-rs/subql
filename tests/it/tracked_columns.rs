@@ -3,12 +3,14 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Postgres, RowKind, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{
-    catalog_helpers, DefaultIds, QueryProjection, RegisterError, SubscriptionEngine,
-    SubscriptionRequest, Tier,
+    catalog_helpers, DefaultIds, DispatchError, QueryProjection, RegisterError,
+    StoppedSubscription, SubscriptionEngine, SubscriptionRequest, Tier, ValueError,
 };
+
+use crate::common::altered_cell::AlteredCell;
 
 const DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT); \
@@ -128,6 +130,43 @@ fn an_old_image_lacking_a_tracked_cell_reports_the_update() {
         [] as [u16; 0]
     );
     assert_eq!(notifications.updated(), [1]);
+}
+
+/// A tracked cell that no longer decodes stops the subscription, in either image.
+#[test]
+fn an_undecodable_tracked_cell_stops_the_subscription() {
+    for image in [RowKind::Old, RowKind::New] {
+        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
+        let mut engine: SubscriptionEngine<AlteredCell<TestEvent<Postgres>>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database, PostgreSqlDialect {});
+        engine
+            .register(
+                SubscriptionRequest::new(1u64, "SELECT id, status FROM orders")
+                    .tracked_columns(["quantity"]),
+            )
+            .unwrap();
+        let event = AlteredCell::new(
+            TestEvent::update(table, row(1.0, 2, "open"), row(1.0, 0, "open")),
+            image,
+            2,
+            ScalarFamily::Int,
+            true,
+        );
+        let notifications = engine.consumers(&event).unwrap();
+        assert_eq!(notifications.updated(), [] as [u64; 0], "{image:?}");
+        assert!(
+            matches!(
+                notifications.stopped(),
+                [StoppedSubscription {
+                    consumer_id: 1,
+                    error: DispatchError::Value(ValueError::Builtin { column: 2, .. }),
+                    ..
+                }]
+            ),
+            "{image:?}"
+        );
+    }
 }
 
 #[test]
