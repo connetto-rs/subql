@@ -656,7 +656,7 @@ ALTER TABLE ledger ENABLE ROW LEVEL SECURITY;
             shapes: Vec::new(),
             decision: Some(RowDecision::All(Vec::new())),
             grants_nobody: false,
-            caller_gate: None,
+            caller_gates: Vec::new(),
         }];
         let event = insert(docs, docs_row(text("alice"), Value::Null));
         let policy = RowPolicy::new(shared(db, &relations), Delegate::granting("user:alice"));
@@ -2249,16 +2249,16 @@ CREATE POLICY unset_read ON unset_notes FOR SELECT
             decision: Some(RowDecision::RequestGated {
                 relation: test_names::relation("owner"),
                 shapes: vec![shape_on("docs", "owner_id")],
-                gate: CallerGate {
+                gates: vec![CallerGate {
                     context_key: "row_department".to_string(),
                     // A parameter the watcher below does answer, so evaluation
                     // reaches the records rather than stopping at the watcher.
                     request_parameter: "app_subjects".to_string(),
                     comparison: RequestComparison::CallerValueEquals,
-                },
+                }],
             }),
             grants_nobody: false,
-            caller_gate: None,
+            caller_gates: Vec::new(),
         }];
         let event = insert(docs, docs_row(text("alice"), Value::Null));
         let policy = RowPolicy::new(
@@ -2289,14 +2289,14 @@ CREATE POLICY unset_read ON unset_notes FOR SELECT
             decision: Some(RowDecision::RequestGated {
                 relation: test_names::relation("owner"),
                 shapes: vec![gated_shape_on("docs", "row_owner", "owner_id")],
-                gate: CallerGate {
+                gates: vec![CallerGate {
                     context_key: "row_owner".to_string(),
                     request_parameter: "app_subjects".to_string(),
                     comparison: RequestComparison::CallerSetHolds,
-                },
+                }],
             }),
             grants_nobody: false,
-            caller_gate: None,
+            caller_gates: Vec::new(),
         }];
         let event = insert(docs, docs_row(text("alice"), Value::Null));
         let policy = RowPolicy::new(shared(db, &relations), Named::<Principal>::default());
@@ -2330,14 +2330,14 @@ CREATE POLICY unset_read ON unset_notes FOR SELECT
             decision: Some(RowDecision::RequestGated {
                 relation: test_names::relation("owner"),
                 shapes: vec![gated_shape_on("docs", "row_owner", "owner_id")],
-                gate: CallerGate {
+                gates: vec![CallerGate {
                     context_key: "row_owner".to_string(),
                     request_parameter: "app_subjects".to_string(),
                     comparison: RequestComparison::CallerSetHolds,
-                },
+                }],
             }),
             grants_nobody: false,
-            caller_gate: None,
+            caller_gates: Vec::new(),
         }];
         let event = insert(docs, docs_row(text("alice"), Value::Null));
         let policy = RowPolicy::new(shared(db, &relations), Named::<Principal>::default());
@@ -2373,14 +2373,14 @@ CREATE POLICY unset_read ON unset_notes FOR SELECT
             decision: Some(RowDecision::RequestGated {
                 relation: test_names::relation("owner"),
                 shapes: vec![gated_shape_on("docs", "row_editor", "owner_id")],
-                gate: CallerGate {
+                gates: vec![CallerGate {
                     context_key: "row_owner".to_string(),
                     request_parameter: "app_subjects".to_string(),
                     comparison: RequestComparison::CallerSetHolds,
-                },
+                }],
             }),
             grants_nobody: false,
-            caller_gate: None,
+            caller_gates: Vec::new(),
         }];
         let event = insert(docs, docs_row(text("alice"), Value::Null));
         let policy = RowPolicy::new(
@@ -2395,6 +2395,141 @@ CREATE POLICY unset_read ON unset_notes FOR SELECT
 
         assert_eq!(verdicts, [Verdict::Allow], "the backend answered");
         assert_eq!(policy.inner().calls(), 1);
+    }
+
+    /// A gate comparing the caller's single value under `request_parameter`
+    /// with the row's side under `context_key`.
+    fn equals_gate(context_key: &str, request_parameter: &str) -> CallerGate {
+        CallerGate {
+            context_key: context_key.to_string(),
+            request_parameter: request_parameter.to_string(),
+            comparison: RequestComparison::CallerValueEquals,
+        }
+    }
+
+    /// A record two gates read grants only a watcher whose values pass both,
+    /// each against the row's side under that gate's own key.
+    ///
+    /// Passing one gate and failing the other is refused, and so is sending
+    /// the right values under each other's parameters. A watcher that cannot
+    /// state its value for one gate is the backend's, whatever the other says.
+    #[test]
+    fn a_record_grants_only_where_every_gate_holds() {
+        let (db, _) = translated(OWNERSHIP);
+        let docs = docs_id(&db);
+        let relations = can_select(RowDecision::RequestGated {
+            relation: test_names::relation("owner"),
+            shapes: vec![gated_shape_reading(
+                "docs",
+                &[
+                    ("row_namespace", "owner_id"),
+                    ("row_installation", "editor_id"),
+                ],
+            )],
+            gates: vec![
+                equals_gate("row_namespace", "app_namespace"),
+                equals_gate("row_installation", "app_installation"),
+            ],
+        });
+        let event = insert(docs, docs_row(text("acme"), text("one")));
+        let policy = RowPolicy::new(
+            shared(db, &relations),
+            Granting::<Principal>::to("user:five"),
+        );
+        let view = EventRow::current(&event, policy.catalog()).unwrap();
+
+        let watchers = [
+            Principal::identity("user:both")
+                .answering("app_namespace", &["acme"])
+                .answering("app_installation", &["one"]),
+            Principal::identity("user:namespace")
+                .answering("app_namespace", &["acme"])
+                .answering("app_installation", &["two"]),
+            Principal::identity("user:installation")
+                .answering("app_namespace", &["other"])
+                .answering("app_installation", &["one"]),
+            Principal::identity("user:swapped")
+                .answering("app_namespace", &["one"])
+                .answering("app_installation", &["acme"]),
+            Principal::identity("user:five").answering("app_namespace", &["acme"]),
+        ];
+        let mut verdicts = vec![Verdict::Deny; watchers.len()];
+        block_on(policy.may_see(&view, &watchers, &mut verdicts)).unwrap();
+
+        assert_eq!(
+            verdicts,
+            [
+                Verdict::Allow,
+                Verdict::Deny,
+                Verdict::Deny,
+                Verdict::Deny,
+                Verdict::Allow,
+            ],
+            "only both values matching admit, and the one missing a value is \
+             the backend's"
+        );
+        assert_eq!(policy.inner().calls(), 1);
+        assert_eq!(
+            policy.inner().seen(),
+            1,
+            "only the watcher that cannot state every value is delegated"
+        );
+    }
+
+    /// Two records of one row, each passing a different gate, grant nothing.
+    ///
+    /// The service checks every gate against one tuple's context, so a row
+    /// whose records hold the two halves of a match separately is refused
+    /// there as well.
+    #[test]
+    fn records_each_passing_one_gate_grant_nothing() {
+        let (db, _) = translated(OWNERSHIP);
+        let docs = docs_id(&db);
+        let relations = can_select(RowDecision::RequestGated {
+            relation: test_names::relation("owner"),
+            shapes: vec![
+                gated_shape_reading(
+                    "docs",
+                    &[
+                        ("row_namespace", "owner_id"),
+                        ("row_installation", "owner_id"),
+                    ],
+                ),
+                gated_shape_reading(
+                    "docs",
+                    &[
+                        ("row_namespace", "editor_id"),
+                        ("row_installation", "editor_id"),
+                    ],
+                ),
+            ],
+            gates: vec![
+                equals_gate("row_namespace", "app_namespace"),
+                equals_gate("row_installation", "app_installation"),
+            ],
+        });
+        let event = insert(docs, docs_row(text("acme"), text("one")));
+        let policy = RowPolicy::new(shared(db, &relations), Named::<Principal>::default());
+        let view = EventRow::current(&event, policy.catalog()).unwrap();
+
+        let watchers = [
+            Principal::identity("user:split")
+                .answering("app_namespace", &["acme"])
+                .answering("app_installation", &["one"]),
+            Principal::identity("user:owner")
+                .answering("app_namespace", &["acme"])
+                .answering("app_installation", &["acme"]),
+        ];
+        let mut verdicts = vec![Verdict::Deny; watchers.len()];
+        block_on(policy.may_see(&view, &watchers, &mut verdicts)).unwrap();
+
+        assert_eq!(
+            verdicts,
+            [Verdict::Deny, Verdict::Allow],
+            "the halves sit on different records, and one record passing both \
+             admits"
+        );
+        assert_eq!(policy.inner().calls(), 0);
     }
 
     /// One test of `app_subjects` against `value`.
@@ -2501,11 +2636,11 @@ CREATE POLICY unset_read ON unset_notes FOR SELECT
         let relations = can_select(RowDecision::RequestGated {
             relation: test_names::relation("owner"),
             shapes: vec![gated_shape_on("docs", "row_owner", "owner_id")],
-            gate: CallerGate {
+            gates: vec![CallerGate {
                 context_key: "row_owner".to_string(),
                 request_parameter: "app_department".to_string(),
                 comparison: RequestComparison::CallerValueUnequals,
-            },
+            }],
         });
         let event = insert(docs, docs_row(text("alice"), Value::Null));
         let policy = RowPolicy::new(
@@ -2554,11 +2689,11 @@ CREATE POLICY unset_read ON unset_notes FOR SELECT
         let relations = can_select(RowDecision::RequestGated {
             relation: test_names::relation("owner"),
             shapes: vec![gated_shape_on("docs", "row_owner", "owner_id")],
-            gate: CallerGate {
+            gates: vec![CallerGate {
                 context_key: "row_owner".to_string(),
                 request_parameter: "app_department".to_string(),
                 comparison: RequestComparison::CallerValueUnequals,
-            },
+            }],
         });
         let event = insert(docs, docs_row(Value::Null, Value::Null));
         let policy = RowPolicy::new(shared(db, &relations), Named::<Principal>::default());
@@ -2712,6 +2847,13 @@ CREATE POLICY notes_p ON notes USING (
     /// Its subject is the wildcard, exactly as rls2fga emits for this variant,
     /// so nothing but the context can decide it.
     fn gated_shape_on(table: &str, key: &str, column: &str) -> RecordDescription {
+        gated_shape_reading(table, &[(key, column)])
+    }
+
+    /// One request-gated shape reading `table`, carrying each column's value
+    /// under the key paired with it, one condition reading them all.
+    fn gated_shape_reading(table: &str, entries: &[(&str, &str)]) -> RecordDescription {
+        let keys: Vec<&str> = entries.iter().map(|(key, _)| *key).collect();
         RecordDescription {
             tables: vec![test_names::table(table)],
             derivation: RecordDerivation::FromRow {
@@ -2723,12 +2865,15 @@ CREATE POLICY notes_p ON notes USING (
                     subject_type: TypeName::canonicalized("user"),
                     subject_key: SubjectKey::wildcard(),
                     context: Some(RecordContext {
-                        condition: ConditionName::canonicalized(format!("when_{key}")),
-                        entries: vec![RecordContextEntry {
-                            key: key.to_string(),
-                            value: ValueSource::column(column),
-                            rendering: ContextRendering::SqlText,
-                        }],
+                        condition: ConditionName::canonicalized(format!("when_{}", keys.join("_"))),
+                        entries: entries
+                            .iter()
+                            .map(|&(key, column)| RecordContextEntry {
+                                key: key.to_string(),
+                                value: ValueSource::column(column),
+                                rendering: ContextRendering::SqlText,
+                            })
+                            .collect(),
                     }),
                 }),
                 guards: Vec::new(),
@@ -2771,7 +2916,7 @@ CREATE POLICY notes_p ON notes USING (
             shapes: Vec::new(),
             decision: Some(decision),
             grants_nobody: false,
-            caller_gate: None,
+            caller_gates: Vec::new(),
         }]
     }
 

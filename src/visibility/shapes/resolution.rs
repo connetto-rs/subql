@@ -1918,7 +1918,7 @@ mod tests {
             from_one_row: false,
             decision: None,
             grants_nobody: false,
-            caller_gate: None,
+            caller_gates: Vec::new(),
             shapes: alloc::vec![RecordDescription {
                 tables: Vec::new(),
                 derivation: RecordDerivation::Joined {
