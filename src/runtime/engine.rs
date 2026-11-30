@@ -2033,13 +2033,7 @@ where
         if database_reads_per_consumer
             && matches!(refusal, Refusal::RowSecurityNeedsPerConsumerRead { .. })
         {
-            return self.plan_whole_reread(
-                source_query,
-                refusal,
-                tracked_columns,
-                consumer_id,
-                session,
-            );
+            return self.plan_whole_reread(source_query, refusal, consumer_id, session);
         }
         let planned = crate::reexec::plan::build_plan::<E::Backend, DB>(
             source_query,
@@ -2214,7 +2208,6 @@ where
         &mut self,
         source_query: &crate::reexec::BoundQuery<E::Backend>,
         refusal: Refusal,
-        tracked_columns: &[String],
         consumer_id: I::ConsumerId,
         session: Option<I::SessionId>,
     ) -> Result<Registered<E::Backend>, RegisterError> {
@@ -2223,7 +2216,6 @@ where
             self.dialect(),
             &self.database,
         )?;
-        self.check_tracked_in(&plan.tables, tracked_columns)?;
         let subscription_id = self.allocate_subscription_id();
         let registration = RereadRegistration {
             consumer: consumer_id,
