@@ -214,6 +214,39 @@ fn a_subscription_answered_as_a_value_refuses_tracked_columns() {
     }
 }
 
+/// An aggregate on a row-security table read per consumer is still a value.
+#[test]
+fn a_value_read_per_consumer_refuses_tracked_columns() {
+    let database = ParserDB::parse::<PostgreSqlDialect>(
+        "CREATE TABLE notes (id INT PRIMARY KEY, status TEXT); \
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;",
+    )
+    .unwrap();
+    let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
+    for sql in [
+        "SELECT COUNT(*) FROM notes",
+        "SELECT status, COUNT(*) FROM notes GROUP BY status",
+    ] {
+        assert!(
+            engine
+                .register(SubscriptionRequest::new(1u64, sql).database_reads_per_consumer())
+                .is_ok(),
+            "{sql}"
+        );
+        assert!(
+            matches!(
+                engine.register(
+                    SubscriptionRequest::new(2u64, sql)
+                        .tracked_columns(["status"])
+                        .database_reads_per_consumer()
+                ),
+                Err(RegisterError::TrackedColumnsWithoutRows)
+            ),
+            "{sql}"
+        );
+    }
+}
+
 /// `SELECT *` and the keyed and whole re-reads report an UPDATE of any column
 /// already, so a tracked column there is checked and changes nothing.
 #[test]
