@@ -907,7 +907,7 @@ CREATE POLICY docs_owner ON docs USING (\"Owner\" = current_setting('app.user_id
 
     #[test]
     fn a_timestamp_context_keeps_serving() {
-        use rls2fga_types::{ConditionName, RecordContext, RecordContextEntry};
+        use rls2fga_types::{ConditionName, ContextSource, RecordContext, RecordContextEntry};
 
         let db = catalog();
         let mut d = description(ValueSource::column("owner"), vec![]);
@@ -918,8 +918,10 @@ CREATE POLICY docs_owner ON docs USING (\"Owner\" = current_setting('app.user_id
             condition: ConditionName::canonicalized("when_docs"),
             entries: vec![RecordContextEntry {
                 key: "at".into(),
-                value: ValueSource::typed_column(name("at"), ColumnKind::TimestampTz),
-                rendering: ContextRendering::Json,
+                value: ContextSource::Cell {
+                    value: ValueSource::typed_column(name("at"), ColumnKind::TimestampTz),
+                    rendering: ContextRendering::Json,
+                },
             }],
         });
         assert!(is_evaluable::<Postgres, _>(&d, &db));
@@ -935,6 +937,48 @@ CREATE POLICY docs_owner ON docs USING (\"Owner\" = current_setting('app.user_id
             context.values.get("at").map(alloc::string::String::as_str),
             Some("2026-01-01T00:00:00+00:00")
         );
+    }
+
+    /// A key context joins the text of every part it names, and a part no
+    /// event can read refuses the whole description at setup.
+    #[test]
+    fn a_key_context_joins_every_part_and_refuses_an_unreadable_one() {
+        use rls2fga_types::identity::encode_identity;
+        use rls2fga_types::{ConditionName, ContextSource, RecordContext, RecordContextEntry};
+
+        let db = catalog();
+        let keyed = |parts: Vec<ValueSource>| {
+            let mut d = description(ValueSource::column("owner"), vec![]);
+            let RecordDerivation::FromRow { template, .. } = &mut d.derivation else {
+                unreachable!("the ownership description reads the row");
+            };
+            template.context = Some(RecordContext {
+                condition: ConditionName::canonicalized("when_presented"),
+                entries: vec![RecordContextEntry {
+                    key: "id_owner".into(),
+                    value: ContextSource::Key(parts),
+                }],
+            });
+            d
+        };
+
+        let readable = keyed(vec![
+            ValueSource::typed_column(name("id"), ColumnKind::Integer),
+            ValueSource::column("owner"),
+        ]);
+        assert!(is_evaluable::<Postgres, _>(&readable, &db));
+        let got = records(&readable, row_of(Value::String("alice".into()))).unwrap();
+        let context = got[0].context.as_ref().expect("the record carries it");
+        assert_eq!(
+            context.values.get("id_owner"),
+            Some(&encode_identity(["4", "alice"]))
+        );
+
+        let unreadable = keyed(vec![
+            ValueSource::column("owner"),
+            ValueSource::typed_column(name("score"), ColumnKind::Unsupported),
+        ]);
+        assert!(!is_evaluable::<Postgres, _>(&unreadable, &db));
     }
 
     #[test]

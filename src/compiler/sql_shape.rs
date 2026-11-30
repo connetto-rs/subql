@@ -2307,8 +2307,8 @@ fn contains_matching(expr: &Expr, matches: fn(&Expr) -> bool) -> bool {
     match expr {
         Expr::Nested(inner)
         | Expr::UnaryOp { expr: inner, .. }
-        | Expr::IsNull(inner)
-        | Expr::IsNotNull(inner)
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::IsNotNull { expr: inner, .. }
         | Expr::IsTrue(inner)
         | Expr::IsNotTrue(inner)
         | Expr::IsFalse(inner)

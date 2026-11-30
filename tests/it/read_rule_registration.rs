@@ -1926,74 +1926,83 @@ fn an_abac_rule_below_the_threshold_keeps_query_only_matching() {
     );
 }
 
+/// The guard folds whichever pattern operator it is spelled with, since the
+/// translator hands each over with its pattern cast to the column's type.
+/// The `ILIKE` guard reads a byte-ordered column, since folding case under any
+/// other collation is the locale's and never folds in.
 #[test]
 fn a_partial_grade_abac_rule_folds_when_the_floor_allows_it() {
-    let db = parse(ABAC_DDL);
-    let docs = table_id(&db, "docs");
-    let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
-        .with_translator(translator_at(ConfidenceLevel::C));
+    let byte_ordered_ilike = ABAC_DDL
+        .replace(" LIKE ", " ILIKE ")
+        .replace("status TEXT", "status TEXT COLLATE \"C\"");
+    for ddl in [ABAC_DDL.to_string(), byte_ordered_ilike] {
+        let db = parse(&ddl);
+        let docs = table_id(&db, "docs");
+        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+            .with_translator(translator_at(ConfidenceLevel::C));
 
-    let described = engine
-        .describe_terms(
-            &SubscriptionRequest::new(1u64, MEMBERS_QUERY)
-                .subscriber(Value::String("alice".into())),
-        )
-        .expect("the plain query describes the rule's term");
-    let [TermDescription::Membership(membership)] = described.as_slice() else {
-        panic!("one membership seed read, got {described:?}")
-    };
-    assert_eq!(membership.pairs[0].column, "team_id");
-    assert_eq!(membership.member_table.name, "team_members");
-    assert_eq!(membership.member_subject, "user_id");
-    assert_eq!(membership.caller, TermCaller::Identity);
+        let described = engine
+            .describe_terms(
+                &SubscriptionRequest::new(1u64, MEMBERS_QUERY)
+                    .subscriber(Value::String("alice".into())),
+            )
+            .expect("the plain query describes the rule's term");
+        let [TermDescription::Membership(membership)] = described.as_slice() else {
+            panic!("one membership seed read under {ddl}, got {described:?}")
+        };
+        assert_eq!(membership.pairs[0].column, "team_id");
+        assert_eq!(membership.member_table.name, "team_members");
+        assert_eq!(membership.member_subject, "user_id");
+        assert_eq!(membership.caller, TermCaller::Identity);
 
-    let registered = engine
-        .register(
-            SubscriptionRequest::new(1u64, MEMBERS_QUERY)
-                .subscriber(Value::String("alice".into()))
-                .term_values(vec!["team_id"], rows_of("alice", vec![Value::Int(7)])),
-        )
-        .expect("the seeded registration");
-    assert!(
-        registered
-            .served()
-            .expect("an in-process answer")
-            .read_rule_folded,
-        "a rule whose relationship half clears the floor folds in"
-    );
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1u64, MEMBERS_QUERY)
+                    .subscriber(Value::String("alice".into()))
+                    .term_values(vec!["team_id"], rows_of("alice", vec![Value::Int(7)])),
+            )
+            .expect("the seeded registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "a rule whose relationship half clears the floor folds in under {ddl}"
+        );
 
-    let doc = |id: i64, team: i64, status: &str| {
-        vec![
-            Value::Int(id),
-            Value::Int(team),
-            Value::String(status.into()),
-        ]
-    };
+        let doc = |id: i64, team: i64, status: &str| {
+            vec![
+                Value::Int(id),
+                Value::Int(team),
+                Value::String(status.into()),
+            ]
+        };
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(docs, doc(1, 7, "active")))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1],
-        "the membership and the guard both hold"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(docs, doc(1, 7, "active")))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the membership and the guard both hold under {ddl}"
+        );
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(docs, doc(2, 7, "archived")))
-        .expect("dispatch runs");
-    assert!(
-        notifs.inserted().is_empty(),
-        "the attribute guard keeps its hold through the fold"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(docs, doc(2, 7, "archived")))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the attribute guard keeps its hold through the fold under {ddl}"
+        );
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(docs, doc(3, 9, "active")))
-        .expect("dispatch runs");
-    assert!(
-        notifs.inserted().is_empty(),
-        "the relationship half keeps its hold through the fold"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(docs, doc(3, 9, "active")))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the relationship half keeps its hold through the fold under {ddl}"
+        );
+    }
 }
 
 #[test]

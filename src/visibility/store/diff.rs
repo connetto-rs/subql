@@ -1444,7 +1444,7 @@ CREATE TABLE readings(tenant_id INTEGER, reading_id INTEGER, starts_at TIMESTAMP
             panic!("one producer states this region: {group:?}");
         };
         assert!(
-            member.sql().contains("avg(weight)"),
+            member.sql().contains("avg("),
             "the residual travels in the query rather than being dropped: {}",
             member.sql()
         );

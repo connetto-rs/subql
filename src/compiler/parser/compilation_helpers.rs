@@ -1016,11 +1016,11 @@ where
         }
 
         // NULL Checks
-        Expr::IsNull(inner) => {
+        Expr::IsNull { expr: inner, .. } => {
             compile_null_test::<B, DB>(inner, false, table_id, database, out, depth)?;
         }
 
-        Expr::IsNotNull(inner) => {
+        Expr::IsNotNull { expr: inner, .. } => {
             compile_null_test::<B, DB>(inner, true, table_id, database, out, depth)?;
         }
 
@@ -1632,8 +1632,8 @@ fn refuse_condition_operand(operand: &Expr) -> Result<(), RegisterError> {
         Expr::UnaryOp { op, .. } => matches!(op, UnaryOperator::Not),
         _ => matches!(
             bare,
-            Expr::IsNull(_)
-                | Expr::IsNotNull(_)
+            Expr::IsNull { .. }
+                | Expr::IsNotNull { .. }
                 | Expr::IsTrue(_)
                 | Expr::IsNotTrue(_)
                 | Expr::IsFalse(_)

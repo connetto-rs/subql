@@ -273,6 +273,7 @@ impl<DB: DatabaseLike> Shapes<DB> {
                     parameter,
                     setting_key,
                     is_list,
+                    row_fields,
                     normalization,
                     // The separator spells the Postgres join and the deployment owns it,
                     // so the index leaves it to the deployment and names the list by the
@@ -282,6 +283,7 @@ impl<DB: DatabaseLike> Shapes<DB> {
                     parameter: parameter.clone(),
                     setting_key: setting_key.clone(),
                     list: *is_list,
+                    row_fields: row_fields.clone(),
                     normalization: *normalization,
                 }),
                 _ => None,
@@ -1150,7 +1152,7 @@ mod tests {
         RecordDerivation, RecordDescription, RelationName, RelationShapes, RequestNormalization,
         RequestPredicate, RowDecision,
     };
-    use sql_traits::structs::{Deployment, SessionSetting, SetPacking, SettingValue};
+    use sql_traits::structs::{Deployment, RowField, SessionSetting, SetPacking, SettingValue};
     use sqlparser::ast::DataType;
 
     use super::{Enumeration, Materialisation, Region, RequiredParameter, Shapes};
@@ -1523,6 +1525,7 @@ mod tests {
                 parameter: "app_installation".to_string(),
                 setting_key: Some("app.installation".to_string()),
                 list: false,
+                row_fields: Vec::new(),
                 normalization: None,
             }]
         );
@@ -1540,6 +1543,7 @@ mod tests {
                 parameter: "app_verified_email_lower".to_string(),
                 setting_key: Some("app.verified_email".to_string()),
                 list: false,
+                row_fields: Vec::new(),
                 normalization: Some(RequestNormalization::Lower),
             }]
         );
@@ -1649,6 +1653,7 @@ mod tests {
                     separator,
                     is_list,
                     normalization: _,
+                    row_fields: _,
                 } => Some((parameter, setting_key, separator, *is_list)),
                 _ => None,
             })
@@ -1670,6 +1675,70 @@ mod tests {
         assert!(
             parameter.list,
             "the index names the list by the report, and the separator is none"
+        );
+    }
+
+    /// A set of rows the request carries travels as a list of row keys, and the
+    /// index names the fields each key joins, in order, so a watcher knows what
+    /// to send for each row.
+    #[test]
+    fn a_row_set_setting_names_the_fields_each_listed_key_joins() {
+        let link_rows = SessionSetting::value(
+            "app.link_rows",
+            SettingValue::RowSet {
+                fields: ["namespace_id", "id"]
+                    .into_iter()
+                    .map(|name| RowField {
+                        name: name.to_string(),
+                        data_type: DataType::Text,
+                    })
+                    .collect(),
+            },
+        )
+        .expect("a row set declaration");
+        let db = deployment::db(
+            "CREATE ROLE authz_owner NOLOGIN BYPASSRLS;
+             CREATE SCHEMA authz;
+             GRANT USAGE ON SCHEMA authz TO authz_owner;
+             CREATE TABLE share_links (namespace_id TEXT NOT NULL, id TEXT PRIMARY KEY,
+               revoked BOOLEAN NOT NULL DEFAULT FALSE);
+             GRANT SELECT ON share_links TO authz_owner;
+             CREATE FUNCTION authz.presented_links() RETURNS SETOF TEXT
+             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+               SELECT link.id FROM public.share_links link
+               WHERE (link.namespace_id, link.id) IN (SELECT * FROM
+                 jsonb_to_recordset(NULLIF(current_setting('app.link_rows', true), '')::jsonb)
+                 AS presented(namespace_id text, id text))
+                 AND link.revoked = FALSE
+             $$;
+             ALTER FUNCTION authz.presented_links() OWNER TO authz_owner;
+             CREATE TABLE docs (id TEXT PRIMARY KEY, link_id TEXT NOT NULL REFERENCES share_links (id));
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY docs_by_link ON docs FOR SELECT
+               USING (link_id = ANY (ARRAY(SELECT authz.presented_links())));",
+        );
+        let outputs = TranslatorBuilder::new(deployment::with_settings([link_rows]))
+            .with_min_confidence(ConfidenceLevel::A)
+            .with_declared_helpers(["authz.presented_links"])
+            .build()
+            .translate(&db)
+            .unwrap()
+            .outputs_accepting_gaps();
+        let shapes = Shapes::new::<Postgres>(
+            db,
+            outputs.translation().relations(),
+            &enumerations(&outputs),
+        )
+        .with_required_parameters(outputs.translation().notes());
+        assert_eq!(
+            shapes.required_parameters(),
+            [RequiredParameter {
+                parameter: "app_link_rows".to_string(),
+                setting_key: Some("app.link_rows".to_string()),
+                list: true,
+                row_fields: vec!["namespace_id".to_string(), "id".to_string()],
+                normalization: None,
+            }]
         );
     }
 

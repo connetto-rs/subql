@@ -2180,6 +2180,7 @@ mod tests {
             parameter: "app_subjects".to_string(),
             setting_key: Some("app.subjects".to_string()),
             list,
+            row_fields: Vec::new(),
             normalization: None,
         }]
     }
@@ -2283,6 +2284,7 @@ mod tests {
                 parameter: "request_time".to_string(),
                 setting_key: None,
                 list: false,
+                row_fields: Vec::new(),
                 normalization: None,
             }],
             &Eager,

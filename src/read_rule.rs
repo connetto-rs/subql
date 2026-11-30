@@ -457,6 +457,43 @@ fn without_conversions(comparison: &Expr) -> Option<Expr> {
             },
             |elements| in_list(left, elements),
         ),
+        Expr::In {
+            expr,
+            target: InTarget::List(elements),
+            negated,
+            global,
+        } => Expr::In {
+            expr: Box::new(bare(expr)),
+            target: InTarget::List(elements.iter().map(bare).collect()),
+            negated: *negated,
+            global: *global,
+        },
+        Expr::Like {
+            negated,
+            any,
+            expr,
+            pattern,
+            escape_char,
+        } => Expr::Like {
+            negated: *negated,
+            any: *any,
+            expr: Box::new(bare(expr)),
+            pattern: Box::new(bare(pattern)),
+            escape_char: escape_char.clone(),
+        },
+        Expr::ILike {
+            negated,
+            any,
+            expr,
+            pattern,
+            escape_char,
+        } => Expr::ILike {
+            negated: *negated,
+            any: *any,
+            expr: Box::new(bare(expr)),
+            pattern: Box::new(bare(pattern)),
+            escape_char: escape_char.clone(),
+        },
         _ => return None,
     };
     (respelled != *comparison).then_some(respelled)
