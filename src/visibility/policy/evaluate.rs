@@ -30,6 +30,46 @@ enum Local {
     Unresolved,
 }
 
+/// What the changed row settles about one watcher's whole statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    /// The row's answer is the statement's, or the row leaves it all to the
+    /// service.
+    Row(Local),
+    /// The row grants, and the columns the statement touches are left, which
+    /// only the service holds.
+    Columns,
+}
+
+/// Watchers handed to the delegate, beside where each one's answer goes.
+struct Delegated<W> {
+    watchers: Vec<W>,
+    places: Vec<usize>,
+}
+
+impl<W> Delegated<W> {
+    const fn new() -> Self {
+        Self {
+            watchers: Vec::new(),
+            places: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, place: usize, watcher: W) {
+        self.watchers.push(watcher);
+        self.places.push(place);
+    }
+
+    /// Write `answers`, one per delegated watcher, back where each came from.
+    fn land(&self, answers: &[Verdict], verdicts: &mut [Verdict]) {
+        for (place, answer) in self.places.iter().zip(answers) {
+            if let Some(verdict) = verdicts.get_mut(*place) {
+                *verdict = *answer;
+            }
+        }
+    }
+}
+
 /// What the model says answering one statement on one table takes.
 ///
 /// States rather than a list of judgements, because two of them are not
@@ -440,12 +480,13 @@ where
     {
         // Reading the row happens here rather than in the block, so an event
         // answered for every watcher never suspends.
-        let mut leftover: Vec<Self::Watcher> = Vec::new();
-        let mut places: Vec<usize> = Vec::new();
+        let mut whole = Delegated::new();
+        let mut columns = Delegated::new();
         match self.requirement(row.table_id(), ActionStatement::Select) {
             None => {
-                leftover.extend_from_slice(watchers);
-                places.extend(0..watchers.len());
+                for (place, watcher) in watchers.iter().enumerate() {
+                    whole.push(place, watcher.clone());
+                }
             }
             Some(required) => {
                 let mut values = RequestValues::new();
@@ -454,33 +495,38 @@ where
                 {
                     // A read judges the row as it is, so every judgement reads
                     // the one image a read has.
-                    match self.judge(required, |_| Some(row), watcher, &mut values) {
-                        Local::Allow => *verdict = Verdict::Allow,
+                    match self.settle(required, |_| Some(row), watcher, &mut values) {
+                        Settled::Row(Local::Allow) => *verdict = Verdict::Allow,
                         // The caller pre-filled a denial, so a local refusal is
                         // already written.
-                        Local::Deny => {}
-                        Local::Unresolved => {
-                            leftover.push(watcher.clone());
-                            places.push(place);
-                        }
+                        Settled::Row(Local::Deny) => {}
+                        Settled::Row(Local::Unresolved) => whole.push(place, watcher.clone()),
+                        Settled::Columns => columns.push(place, watcher.clone()),
                     }
                 }
             }
         }
 
         async move {
-            if leftover.is_empty() {
-                return Ok(());
-            }
+            let mut answers = Vec::new();
             // Only the watchers the row left unresolved are asked about, and
             // their answers land back where they came from.
-            let mut answers = Vec::new();
-            Verdict::reset(&mut answers, leftover.len());
-            self.inner().may_see(row, &leftover, &mut answers).await?;
-            for (place, answer) in places.into_iter().zip(answers) {
-                if let Some(verdict) = verdicts.get_mut(place) {
-                    *verdict = answer;
-                }
+            if !whole.watchers.is_empty() {
+                Verdict::reset(&mut answers, whole.watchers.len());
+                self.inner()
+                    .may_see(row, &whole.watchers, &mut answers)
+                    .await?;
+                whole.land(&answers, verdicts);
+            }
+            // The row is settled for these, so asking the delegate about it
+            // again would judge whatever version the delegate holds, which for
+            // the previous version of an update is the wrong one.
+            if !columns.watchers.is_empty() {
+                Verdict::reset(&mut answers, columns.watchers.len());
+                self.inner()
+                    .may_see_columns(row, &columns.watchers, &mut answers)
+                    .await?;
+                columns.land(&answers, verdicts);
             }
             Ok(())
         }
@@ -527,16 +573,18 @@ where
     {
         let required = self.requirement(table_of(&write), statement_of(&write))?;
         let mut values = RequestValues::new();
-        let local = self.judge(
+        let local = self.settle(
             required,
             |version| image_of(&write, version),
             watcher,
             &mut values,
         );
         match local {
-            Local::Allow => Some(Verdict::Allow),
-            Local::Deny => Some(Verdict::Deny),
-            Local::Unresolved => None,
+            Settled::Row(Local::Allow) => Some(Verdict::Allow),
+            Settled::Row(Local::Deny) => Some(Verdict::Deny),
+            // A write's stored version is the row as it stands, which the
+            // delegate judges, so it is asked the whole write.
+            Settled::Row(Local::Unresolved) | Settled::Columns => None,
         }
     }
 
@@ -546,14 +594,34 @@ where
         Requirement::of(self.shapes().answer(table, statement)?)
     }
 
-    /// Read `required` against the row versions `image` hands out.
+    /// What the row settles of `required` for `watcher`, telling rows that
+    /// grant with columns still to ask from an answer the row gives alone.
+    fn settle<'a, R, F>(
+        &self,
+        required: Requirement<'_>,
+        image: F,
+        watcher: &P::Watcher,
+        values: &mut RequestValues,
+    ) -> Settled
+    where
+        R: RowView + ?Sized + 'a,
+        F: Fn(RowVersion) -> Option<&'a R>,
+    {
+        match (self.judge(required, image, watcher, values), required) {
+            (Local::Allow, Requirement::ByColumn(_)) => Settled::Columns,
+            (local, _) => Settled::Row(local),
+        }
+    }
+
+    /// Read the rows `required` asks about against the row versions `image`
+    /// hands out.
     ///
     /// The two states that are not lists answer without reading anything: one
     /// grants because there is no rule, the other refuses because no rule can
     /// ever grant. A refusal on any judgement is definite whatever the others
     /// say, so it answers rather than delegating, and an unreadable one is not
-    /// an answer. Rows that pass where the columns are asked as well are not an
-    /// answer either, since only the service holds the caller's columns.
+    /// an answer. Where the columns are asked as well, this answers the rows
+    /// alone, since only the service holds the caller's columns.
     fn judge<'a, R, F>(
         &self,
         required: Requirement<'_>,
@@ -565,15 +633,15 @@ where
         R: RowView + ?Sized + 'a,
         F: Fn(RowVersion) -> Option<&'a R>,
     {
-        let (judges, columns_asked) = match required {
+        let judges = match required {
             Requirement::Granted => return Local::Allow,
             Requirement::Refused => return Local::Deny,
-            Requirement::Judged(judges) => (judges, false),
+            Requirement::Judged(judges) => judges,
             Requirement::ByColumn(rows) => match Requirement::of(rows) {
-                Some(Requirement::Judged(judges)) => (judges, true),
+                Some(Requirement::Judged(judges)) => judges,
+                Some(Requirement::Granted) => return Local::Allow,
                 Some(Requirement::Refused) => return Local::Deny,
-                // Rows nothing restricts leave only the columns, and rls2fga
-                // nests no `ByColumn` in another.
+                // rls2fga nests no `ByColumn` in another.
                 _ => return Local::Unresolved,
             },
         };
@@ -590,10 +658,6 @@ where
                 Local::Allow => {}
             }
         }
-        if columns_asked {
-            Local::Unresolved
-        } else {
-            Local::Allow
-        }
+        Local::Allow
     }
 }

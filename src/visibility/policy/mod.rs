@@ -19,7 +19,10 @@
 //! event is one call to the backend however large the audience, and a
 //! counter on the delegate reads the round trips rather than the questions.
 //! A counter on [`RowPolicy`] itself would read one per event from the day
-//! it landed and prove nothing.
+//! it landed and prove nothing. Watchers whose row the row settles while
+//! columns are asked go through
+//! [`crate::visibility::VisibilityPolicy::may_see_columns`] instead, so an
+//! event mixing them with watchers the row leaves unresolved costs two.
 //!
 //! # Refusing is delegating, never answering empty
 //!
@@ -63,7 +66,7 @@ mod tests {
         SubjectKey, ValueSource,
     };
     use rls2fga_types::{RelationShapes, RowDecision};
-    use sql_traits::structs::Deployment;
+    use sql_traits::structs::{Deployment, SessionSetting};
 
     use super::{image_of, RequestValues, RowPolicy, Subject};
     use crate::backend::{Postgres, Value};
@@ -71,7 +74,7 @@ mod tests {
     use crate::visibility::shapes::{Shapes, SharedShapes};
     use crate::visibility::{EventRow, RowView, RowWrite, Verdict, VisibilityPolicy};
     use crate::{catalog_helpers, ColumnId, ParserDB, TableId, ValueError};
-    use rls2fga_types::{ActionStatement, RowVersion};
+    use rls2fga_types::{ActionAnswer, ActionStatement, RowVersion};
     use rls2fga_types::{CallerGate, RequestAtom, RequestComparison, RequestPredicate};
 
     #[derive(Debug, PartialEq, Eq)]
@@ -944,6 +947,63 @@ CREATE POLICY p ON notes FOR SELECT USING (current_setting('app.user_id', true) 
         block_on(policy.may_see(&event_view(&policy, &event), &audience, &mut verdicts)).unwrap();
 
         assert_eq!(verdicts, [Verdict::Deny]);
+    }
+
+    /// A table the model gives no answer for is delegated whole, and a buffer
+    /// shorter than the watcher list keeps the answers it has room for.
+    #[test]
+    fn a_table_without_an_answer_is_delegated_into_a_short_buffer() {
+        let (db, relations) = translated(OWNERSHIP);
+        let docs = docs_id(&db);
+        let shapes: SharedShapes<ParserDB> = Arc::new(Shapes::new::<Postgres>(db, &relations, &[]));
+        let event = insert(docs, docs_row(text("alice"), Value::Null));
+        let policy = RowPolicy::new(shapes, Delegate::granting("user:alice"));
+        let audience = watchers(&["user:alice", "user:bob"]);
+        let mut verdicts = vec![Verdict::Deny];
+
+        block_on(policy.may_see(&event_view(&policy, &event), &audience, &mut verdicts)).unwrap();
+
+        assert_eq!(verdicts, [Verdict::Allow]);
+        assert_eq!(policy.inner().see_calls(), 1);
+    }
+
+    const COLUMN_READ: &str = "
+CREATE ROLE reader NOLOGIN;
+CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, owner_id TEXT);
+GRANT SELECT (title) ON docs TO reader;
+";
+
+    /// A delegate keeping `may_see_columns` as it comes is asked the whole
+    /// read where only the columns are left, and its failure is the call's.
+    #[test]
+    fn columns_reach_a_delegate_without_a_column_answer_through_may_see() {
+        let deployment = || {
+            Deployment::new(
+                deployments::ROLE,
+                [deployments::ROLE, "reader"],
+                Vec::<SessionSetting>::new(),
+            )
+            .unwrap()
+        };
+        let (db, relations) = translated_for(COLUMN_READ, deployment());
+        let docs = docs_id(&db);
+        let shapes = shared_for(db, &relations, deployment());
+        assert!(matches!(
+            shapes.answer(docs, ActionStatement::Select),
+            Some(ActionAnswer::ByColumn(_))
+        ));
+        let event = insert(docs, vec![Value::Int(4), text("t"), text("alice")]);
+        let audience = watchers(&["user:alice", "user:bob"]);
+
+        let granting = RowPolicy::new(Arc::clone(&shapes), Delegate::granting("user:alice"));
+        let failing = RowPolicy::new(shapes, Delegate::failing());
+
+        assert_eq!(
+            see(&granting, &event, &audience).unwrap(),
+            [Verdict::Allow, Verdict::Deny]
+        );
+        assert_eq!(granting.inner().see_calls(), 1);
+        assert_eq!(see(&failing, &event, &audience), Err(Unreachable));
     }
 
     // The write path

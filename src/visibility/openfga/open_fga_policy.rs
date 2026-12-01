@@ -377,6 +377,18 @@ struct ReadPlan<'s> {
     columns: Option<&'s ColumnAnswer>,
 }
 
+impl ReadPlan<'_> {
+    /// This plan without the row's relation where columns are asked beside it,
+    /// for a read whose row is already settled. A plan asking no columns stays
+    /// whole, since asking it nothing would refuse a read the model may grant.
+    const fn columns_only(self) -> Self {
+        match self.columns {
+            Some(_) => Self { rows: None, ..self },
+            None => self,
+        }
+    }
+}
+
 /// What answering a statement takes, where the model states a refusal instead of
 /// naming anything to ask.
 ///
@@ -652,6 +664,25 @@ where
             )?);
         }
         Some(relations)
+    }
+
+    /// Every question a read of `row` raises for `watchers`, under the plan
+    /// the model gives its table as `narrow` leaves it.
+    fn read_asked<'s, R>(
+        &'s self,
+        row: &R,
+        watchers: &[W],
+        narrow: impl FnOnce(ReadPlan<'s>) -> ReadPlan<'s>,
+    ) -> Result<Vec<Question>, OpenFgaError>
+    where
+        R: RowView + ?Sized,
+    {
+        match self.read_plan(row.table_id())? {
+            // Nobody is granted, and the caller pre-filled a denial for every
+            // watcher, so there is nothing to ask and nothing to write.
+            Asked::Refused => Ok(Vec::new()),
+            Asked::Ask(plan) => self.read_questions(row, &narrow(plan), watchers),
+        }
     }
 
     /// Every question a read of `row` raises for `watchers` under `plan`.
@@ -1838,13 +1869,25 @@ where
     where
         R: RowView<Backend = Self::Backend> + Sync + ?Sized,
     {
-        let questions = match self.read_plan(row.table_id()) {
-            // Nobody is granted, and the caller pre-filled a denial for every
-            // watcher, so there is nothing to ask and nothing to write.
-            Ok(Asked::Refused) => Ok(Vec::new()),
-            Ok(Asked::Ask(plan)) => self.read_questions(row, &plan, watchers),
-            Err(err) => Err(err),
-        };
+        let questions = self.read_asked(row, watchers, |plan| plan);
+        let consistency = consistency_for(ActionStatement::Select, self.read_consistency);
+        async move { self.ask(questions?, verdicts, consistency).await }
+    }
+
+    /// Asks only the column relations, where the model asks any. The row's
+    /// relation is asked on the row's stored object, which holds the row as
+    /// it stands now, so asked about the previous version of an update it
+    /// would judge the current one.
+    fn may_see_columns<R>(
+        &self,
+        row: &R,
+        watchers: &[Self::Watcher],
+        verdicts: &mut [Verdict],
+    ) -> impl core::future::Future<Output = Result<(), Self::Error>> + Send
+    where
+        R: RowView<Backend = Self::Backend> + Sync + ?Sized,
+    {
+        let questions = self.read_asked(row, watchers, ReadPlan::columns_only);
         let consistency = consistency_for(ActionStatement::Select, self.read_consistency);
         async move { self.ask(questions?, verdicts, consistency).await }
     }
@@ -1908,6 +1951,7 @@ mod tests {
     use crate::visibility::policy::RowPolicy;
     use crate::visibility::shapes::Shapes;
     use crate::visibility::store::{Enumeration, Replay, Replayer, Requeries, Requery, StoreDiff};
+    use crate::visibility::transition::{transitions, Entry, Transitions};
     use crate::visibility::{test_names, test_pooling, EventRow, Verdict, VisibilityPolicy};
     use crate::{catalog_helpers, ParserDB, TableId};
     use alloc::string::String;
@@ -2935,21 +2979,27 @@ CREATE POLICY notes_p ON notes USING (
         where
             M: Message + Default + Send + 'static,
         {
-            let mut codec = ProstCodec::<M, M>::default();
-            let body = EncodeBody::new_server(
-                codec.encoder(),
-                futures_util::stream::once(async move { Ok::<_, Status>(message) }),
-                None,
-                SingleMessageCompressionOverride::default(),
-                None,
-            );
-            Self::Response(
-                Response::builder()
-                    .header("content-type", "application/grpc")
-                    .body(Body::new(body))
-                    .unwrap(),
-            )
+            Self::Response(grpc_response(message))
         }
+    }
+
+    /// `message` framed as the service's successful reply.
+    fn grpc_response<M>(message: M) -> Response<Body>
+    where
+        M: Message + Default + Send + 'static,
+    {
+        let mut codec = ProstCodec::<M, M>::default();
+        let body = EncodeBody::new_server(
+            codec.encoder(),
+            futures_util::stream::once(async move { Ok::<_, Status>(message) }),
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        );
+        Response::builder()
+            .header("content-type", "application/grpc")
+            .body(Body::new(body))
+            .unwrap()
     }
 
     #[derive(Clone)]
@@ -3576,6 +3626,140 @@ GRANT DELETE ON docs TO writer;";
         assert_eq!(verdicts, [Verdict::Deny], "bob does not own the row");
     }
 
+    /// A store granting every check on `gate` and refusing every other, as one
+    /// holding a row that has left the watcher answers the row's relation,
+    /// and keeping each check it was asked.
+    #[derive(Clone)]
+    struct GateOnly {
+        gate: String,
+        asked: Arc<Mutex<Vec<CheckRequestTupleKey>>>,
+    }
+
+    impl GateOnly {
+        fn new(gate: String) -> Self {
+            Self {
+                gate,
+                asked: Arc::default(),
+            }
+        }
+
+        fn asked(&self) -> Vec<CheckRequestTupleKey> {
+            self.asked.lock().clone()
+        }
+    }
+
+    impl GrpcService<Body> for GateOnly {
+        type ResponseBody = Body;
+        type Error = Status;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Response<Body>, Status>> + Send + 'static>>;
+
+        fn poll_ready(&mut self, _: &mut CoreContext<'_>) -> Poll<Result<(), Status>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: Request<Body>) -> Self::Future {
+            let store = self.clone();
+            Box::pin(async move {
+                let body = collect_body(request.into_body())
+                    .await
+                    .expect("the request body reads");
+                let request: BatchCheckRequest = decode_request(&RecordedCall {
+                    path: String::new(),
+                    body,
+                });
+                let mut answers = Vec::new();
+                for check in request.checks {
+                    let key = check.tuple_key.expect("every check names its tuple");
+                    answers.push((check.correlation_id, key.object == store.gate));
+                    store.asked.lock().push(key);
+                }
+                Ok(grpc_response(batch_response(answers)))
+            })
+        }
+    }
+
+    /// Each version of an update a column reader watches is judged on its own
+    /// image where the row rule is settled locally, so a row leaving the
+    /// reader's view is withdrawn though the store refuses it as it stands
+    /// now, and only the columns are asked of the store.
+    #[test]
+    fn a_column_reader_judges_each_version_of_an_update_on_its_image() {
+        let (named, docs) = column_policy::<NeverAsked, Reads>(NeverAsked);
+        let gate = by_column(&named, docs, ActionStatement::Select)
+            .gate
+            .clone();
+        let doc = |title: &str, owner: &str| {
+            vec![
+                Value::Int(4),
+                Value::String(title.into()),
+                Value::String(owner.into()),
+            ]
+        };
+        let reader = Reads {
+            names: &["user:alice"],
+            role: "reader",
+            read: Some(&[0, 1]),
+        };
+        let watch = |before: &str, after: &str| {
+            let transport = GateOnly::new(gate.clone());
+            let (backend, docs) = column_policy::<GateOnly, Reads>(transport.clone());
+            let policy = RowPolicy::new(Arc::clone(backend.shapes()), backend);
+            let event = TestEvent::<Postgres>::update(docs, doc("t", before), doc("u", after))
+                .with_pk_columns([0u16]);
+            let mut buffers = Transitions::<Entry>::default();
+            block_on(transitions(
+                &policy,
+                &event,
+                policy.catalog(),
+                core::slice::from_ref(&reader),
+                &mut buffers,
+            ))
+            .unwrap();
+            (buffers.get()[0], transport.asked())
+        };
+
+        let (left, asked) = watch("alice", "bob");
+        assert_eq!(left, Entry::Withdraw, "alice owned the row before bob");
+        assert!(!asked.is_empty(), "the columns are asked");
+        assert!(
+            asked.iter().all(|key| key.object == gate),
+            "only the gate is asked: {asked:?}"
+        );
+
+        let (kept, _) = watch("alice", "alice");
+        assert_eq!(kept, Entry::Keep, "alice owns both versions");
+    }
+
+    /// Asked the columns of a read the model asks no columns of, the policy
+    /// asks the row's relation, since asking nothing would refuse the read.
+    #[test]
+    fn a_column_question_on_a_read_without_columns_asks_the_row() {
+        let transport = Scripted::new([ScriptedReply::message(batch_response([(
+            "w0r0n0".to_string(),
+            true,
+        )]))]);
+        let policy = scripted_policy_over(OWNED, transport.clone());
+        let docs =
+            catalog_helpers::table_id::<Postgres, _>(policy.shapes().catalog(), "docs").unwrap();
+        let event =
+            TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::String("alice".into())])
+                .with_pk_columns([0u16]);
+        let row = EventRow::current(&event, policy.shapes().catalog()).unwrap();
+        let mut verdicts = vec![Verdict::Deny];
+
+        block_on(policy.may_see_columns(&row, &["user:alice".to_string()], &mut verdicts)).unwrap();
+
+        assert_eq!(verdicts, [Verdict::Allow]);
+        let request: BatchCheckRequest = decode_request(&transport.calls()[0]);
+        let objects: Vec<_> = request
+            .checks
+            .iter()
+            .map(|check| check.tuple_key.as_ref().map(|key| key.object.clone()))
+            .collect();
+        assert_eq!(objects, [Some(policy.object_of(&row).unwrap())]);
+    }
+
     /// A column the table lacks names no relation, so the question is not put
     /// rather than asked about some other column.
     #[test]
@@ -4014,8 +4198,10 @@ CREATE POLICY p ON docs FOR SELECT USING (
         let mut verdicts = [Verdict::Deny];
 
         let got = block_on(policy.may_see(&row, &watchers, &mut verdicts));
+        let columns = block_on(policy.may_see_columns(&row, &watchers, &mut verdicts));
 
         assert!(matches!(got, Err(OpenFgaError::RowCannotBeNamed)));
+        assert!(matches!(columns, Err(OpenFgaError::RowCannotBeNamed)));
         assert_eq!(verdicts, [Verdict::Deny]);
         assert!(transport.calls().is_empty());
     }
