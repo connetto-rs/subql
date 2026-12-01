@@ -25,7 +25,7 @@ use sql_traits::traits::{
 };
 use sqlparser::ast::Expr;
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser_canonicalize::Canonicalizer;
+use sqlparser_canonicalize::{Canonicalizer, Site};
 
 use super::verdict::{collation_reason, CollationPathStep, Incompatibility};
 use crate::backend::{Backend, CheckTexts, TypeNames};
@@ -534,10 +534,11 @@ fn check_text<'db, B: Backend, DB: DatabaseLike>(
             let scope = ExpressionScope::Table(table);
             SemanticProofs::for_expression(expression, &scope, database, IdentifierCase::Folded)
                 .ok()
-                .and_then(|proofs| {
+                .and_then(|mut proofs| {
                     Canonicalizer::new(&PostgreSqlDialect {})
-                        .normalize_with_context(&proofs.view())
+                        .normalize_with_context(expression, &mut proofs.view(), Site::Check)
                         .ok()
+                        .map(|canonical| canonical.to_string())
                 })
                 .unwrap_or_else(|| expression.to_string())
         }

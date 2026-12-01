@@ -358,15 +358,12 @@ impl PgSqliteEmuSource {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn execute_sql(&mut self, sql: &str) -> Result<usize, PgSqliteEmuError> {
-        let script = Pg2Sqlite::default()
+        let translator = Pg2Sqlite::default()
             .sql(sql)
-            .and_then(|translator| {
-                translator.translate_to_sql_with_schema(
-                    &self.translation_schema,
-                    &self.translation_options,
-                )
-            })
-            .map_err(|e| PgSqliteEmuError::Translate(alloc::format!("{e:?}")))?;
+            .map_err(|error| PgSqliteEmuError::Translate(alloc::format!("{error:?}")))?;
+        let script = translator
+            .translate_to_sql_with_schema(&self.translation_schema, &self.translation_options)
+            .map_err(|error| PgSqliteEmuError::Translate(alloc::format!("{error:?}")))?;
         // The translated statements are SQLite text, which the typed DSL cannot run.
         let mut affected = 0;
         for statement in script.files.iter() {
