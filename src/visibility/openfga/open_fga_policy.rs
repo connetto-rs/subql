@@ -3755,9 +3755,9 @@ GRANT DELETE ON docs TO writer;";
         let objects: Vec<_> = request
             .checks
             .iter()
-            .filter_map(|check| Some(check.tuple_key.as_ref()?.object.clone()))
+            .map(|check| check.tuple_key.as_ref().map(|key| key.object.clone()))
             .collect();
-        assert_eq!(objects, [policy.object_of(&row).unwrap()]);
+        assert_eq!(objects, [Some(policy.object_of(&row).unwrap())]);
     }
 
     /// A column the table lacks names no relation, so the question is not put
