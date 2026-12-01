@@ -944,23 +944,35 @@ CREATE POLICY docs_owner ON docs USING (\"Owner\" = current_setting('app.user_id
     #[test]
     fn a_key_context_joins_every_part_and_refuses_an_unreadable_one() {
         use rls2fga_types::identity::encode_identity;
-        use rls2fga_types::{ConditionName, ContextSource, RecordContext, RecordContextEntry};
+        use rls2fga_types::{
+            ConditionName, ContextSource, ObjectKey, RecordContext, RecordContextEntry,
+            RecordTemplate, TypeName,
+        };
 
         let db = catalog();
-        let keyed = |parts: Vec<ValueSource>| {
-            let mut d = description(ValueSource::column("owner"), vec![]);
-            // The ownership description reads the row, and both halves below
-            // fail if the context were not set.
-            if let RecordDerivation::FromRow { template, .. } = &mut d.derivation {
-                template.context = Some(RecordContext {
-                    condition: ConditionName::canonicalized("when_presented"),
-                    entries: vec![RecordContextEntry {
-                        key: "id_owner".into(),
-                        value: ContextSource::Key(parts),
-                    }],
-                });
-            }
-            d
+        let keyed = |parts: Vec<ValueSource>| RecordDescription {
+            tables: vec![test_names::table("docs")],
+            derivation: RecordDerivation::FromRow {
+                table: test_names::table("docs"),
+                template: Box::new(RecordTemplate {
+                    object_type: TypeName::canonicalized("docs"),
+                    object_key: ObjectKey::new(vec![ValueSource::typed_column(
+                        name("id"),
+                        ColumnKind::Integer,
+                    )]),
+                    relation: test_names::relation("owner"),
+                    subject_type: TypeName::canonicalized("user"),
+                    subject_key: SubjectKey::new(ValueSource::column("owner")),
+                    context: Some(RecordContext {
+                        condition: ConditionName::canonicalized("when_presented"),
+                        entries: vec![RecordContextEntry {
+                            key: "id_owner".into(),
+                            value: ContextSource::Key(parts),
+                        }],
+                    }),
+                }),
+                guards: Vec::new(),
+            },
         };
 
         let readable = keyed(vec![
