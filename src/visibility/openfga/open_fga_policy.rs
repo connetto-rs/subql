@@ -2979,21 +2979,27 @@ CREATE POLICY notes_p ON notes USING (
         where
             M: Message + Default + Send + 'static,
         {
-            let mut codec = ProstCodec::<M, M>::default();
-            let body = EncodeBody::new_server(
-                codec.encoder(),
-                futures_util::stream::once(async move { Ok::<_, Status>(message) }),
-                None,
-                SingleMessageCompressionOverride::default(),
-                None,
-            );
-            Self::Response(
-                Response::builder()
-                    .header("content-type", "application/grpc")
-                    .body(Body::new(body))
-                    .unwrap(),
-            )
+            Self::Response(grpc_response(message))
         }
+    }
+
+    /// `message` framed as the service's successful reply.
+    fn grpc_response<M>(message: M) -> Response<Body>
+    where
+        M: Message + Default + Send + 'static,
+    {
+        let mut codec = ProstCodec::<M, M>::default();
+        let body = EncodeBody::new_server(
+            codec.encoder(),
+            futures_util::stream::once(async move { Ok::<_, Status>(message) }),
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        );
+        Response::builder()
+            .header("content-type", "application/grpc")
+            .body(Body::new(body))
+            .unwrap()
     }
 
     #[derive(Clone)]
@@ -3620,47 +3626,19 @@ GRANT DELETE ON docs TO writer;";
         assert_eq!(verdicts, [Verdict::Deny], "bob does not own the row");
     }
 
-    /// A watcher acting as `reader` that sends its own id as the caller, which
-    /// settles the read's row rule locally, and reads `id` and `title`.
+    /// A store granting every check on `gate` and refusing every other, as one
+    /// holding a row that has left the watcher answers the row's relation,
+    /// and keeping each check it was asked.
     #[derive(Clone)]
-    struct ColumnReader(&'static str);
-
-    impl Subject for ColumnReader {
-        fn subjects(&self) -> impl Iterator<Item = Cow<'_, str>> {
-            core::iter::once(Cow::Owned(alloc::format!("user:{}", self.0)))
-        }
-
-        fn acting_role(&self) -> Option<&str> {
-            Some("reader")
-        }
-
-        fn columns_read(&self, _table: TableId) -> Option<&[u16]> {
-            Some(&[0, 1])
-        }
-
-        fn request_value(&self, parameter: &str, out: &mut RequestValues) -> bool {
-            if parameter != "app_user_id" {
-                return false;
-            }
-            out.push(self.0);
-            true
-        }
-    }
-
-    /// A store granting every check on `gate` and answering every other with
-    /// `row_granted`, keeping each check it was asked.
-    #[derive(Clone)]
-    struct Answering {
+    struct GateOnly {
         gate: String,
-        row_granted: bool,
         asked: Arc<Mutex<Vec<CheckRequestTupleKey>>>,
     }
 
-    impl Answering {
-        fn new(gate: String, row_granted: bool) -> Self {
+    impl GateOnly {
+        fn new(gate: String) -> Self {
             Self {
                 gate,
-                row_granted,
                 asked: Arc::default(),
             }
         }
@@ -3670,7 +3648,7 @@ GRANT DELETE ON docs TO writer;";
         }
     }
 
-    impl GrpcService<Body> for Answering {
+    impl GrpcService<Body> for GateOnly {
         type ResponseBody = Body;
         type Error = Status;
         type Future =
@@ -3683,7 +3661,9 @@ GRANT DELETE ON docs TO writer;";
         fn call(&mut self, request: Request<Body>) -> Self::Future {
             let store = self.clone();
             Box::pin(async move {
-                let body = collect_body(request.into_body()).await?;
+                let body = collect_body(request.into_body())
+                    .await
+                    .expect("the request body reads");
                 let request: BatchCheckRequest = decode_request(&RecordedCall {
                     path: String::new(),
                     body,
@@ -3691,27 +3671,21 @@ GRANT DELETE ON docs TO writer;";
                 let mut answers = Vec::new();
                 for check in request.checks {
                     let key = check.tuple_key.expect("every check names its tuple");
-                    answers.push((
-                        check.correlation_id,
-                        key.object == store.gate || store.row_granted,
-                    ));
+                    answers.push((check.correlation_id, key.object == store.gate));
                     store.asked.lock().push(key);
                 }
-                match ScriptedReply::message(batch_response(answers)) {
-                    ScriptedReply::Response(response) => Ok(response),
-                    ScriptedReply::Status(status) => Err(status),
-                }
+                Ok(grpc_response(batch_response(answers)))
             })
         }
     }
 
     /// Each version of an update a column reader watches is judged on its own
     /// image where the row rule is settled locally, so a row leaving the
-    /// reader's view is withdrawn though the store holds it as it stands now,
-    /// and only the columns are asked of the store.
+    /// reader's view is withdrawn though the store refuses it as it stands
+    /// now, and only the columns are asked of the store.
     #[test]
     fn a_column_reader_judges_each_version_of_an_update_on_its_image() {
-        let (named, docs) = column_policy::<NeverAsked, ColumnReader>(NeverAsked);
+        let (named, docs) = column_policy::<NeverAsked, Reads>(NeverAsked);
         let gate = by_column(&named, docs, ActionStatement::Select)
             .gate
             .clone();
@@ -3722,9 +3696,14 @@ GRANT DELETE ON docs TO writer;";
                 Value::String(owner.into()),
             ]
         };
-        let watch = |before: &str, after: &str, row_granted: bool| {
-            let transport = Answering::new(gate.clone(), row_granted);
-            let (backend, docs) = column_policy::<Answering, ColumnReader>(transport.clone());
+        let reader = Reads {
+            names: &["user:alice"],
+            role: "reader",
+            read: Some(&[0, 1]),
+        };
+        let watch = |before: &str, after: &str| {
+            let transport = GateOnly::new(gate.clone());
+            let (backend, docs) = column_policy::<GateOnly, Reads>(transport.clone());
             let policy = RowPolicy::new(Arc::clone(backend.shapes()), backend);
             let event = TestEvent::<Postgres>::update(docs, doc("t", before), doc("u", after))
                 .with_pk_columns([0u16]);
@@ -3733,14 +3712,14 @@ GRANT DELETE ON docs TO writer;";
                 &policy,
                 &event,
                 policy.catalog(),
-                &[ColumnReader("alice")],
+                core::slice::from_ref(&reader),
                 &mut buffers,
             ))
             .unwrap();
             (buffers.get()[0], transport.asked())
         };
 
-        let (left, asked) = watch("alice", "bob", false);
+        let (left, asked) = watch("alice", "bob");
         assert_eq!(left, Entry::Withdraw, "alice owned the row before bob");
         assert!(!asked.is_empty(), "the columns are asked");
         assert!(
@@ -3748,8 +3727,37 @@ GRANT DELETE ON docs TO writer;";
             "only the gate is asked: {asked:?}"
         );
 
-        let (kept, _) = watch("alice", "alice", true);
+        let (kept, _) = watch("alice", "alice");
         assert_eq!(kept, Entry::Keep, "alice owns both versions");
+    }
+
+    /// Asked the columns of a read the model asks no columns of, the policy
+    /// asks the row's relation, since asking nothing would refuse the read.
+    #[test]
+    fn a_column_question_on_a_read_without_columns_asks_the_row() {
+        let transport = Scripted::new([ScriptedReply::message(batch_response([(
+            "w0r0n0".to_string(),
+            true,
+        )]))]);
+        let policy = scripted_policy_over(OWNED, transport.clone());
+        let docs =
+            catalog_helpers::table_id::<Postgres, _>(policy.shapes().catalog(), "docs").unwrap();
+        let event =
+            TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::String("alice".into())])
+                .with_pk_columns([0u16]);
+        let row = EventRow::current(&event, policy.shapes().catalog()).unwrap();
+        let mut verdicts = vec![Verdict::Deny];
+
+        block_on(policy.may_see_columns(&row, &["user:alice".to_string()], &mut verdicts)).unwrap();
+
+        assert_eq!(verdicts, [Verdict::Allow]);
+        let request: BatchCheckRequest = decode_request(&transport.calls()[0]);
+        let objects: Vec<_> = request
+            .checks
+            .iter()
+            .filter_map(|check| Some(check.tuple_key.as_ref()?.object.clone()))
+            .collect();
+        assert_eq!(objects, [policy.object_of(&row).unwrap()]);
     }
 
     /// A column the table lacks names no relation, so the question is not put
@@ -4190,8 +4198,10 @@ CREATE POLICY p ON docs FOR SELECT USING (
         let mut verdicts = [Verdict::Deny];
 
         let got = block_on(policy.may_see(&row, &watchers, &mut verdicts));
+        let columns = block_on(policy.may_see_columns(&row, &watchers, &mut verdicts));
 
         assert!(matches!(got, Err(OpenFgaError::RowCannotBeNamed)));
+        assert!(matches!(columns, Err(OpenFgaError::RowCannotBeNamed)));
         assert_eq!(verdicts, [Verdict::Deny]);
         assert!(transport.calls().is_empty());
     }

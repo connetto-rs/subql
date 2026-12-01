@@ -495,7 +495,7 @@ where
                 {
                     // A read judges the row as it is, so every judgement reads
                     // the one image a read has.
-                    match self.judge(required, |_| Some(row), watcher, &mut values) {
+                    match self.settle(required, |_| Some(row), watcher, &mut values) {
                         Settled::Row(Local::Allow) => *verdict = Verdict::Allow,
                         // The caller pre-filled a denial, so a local refusal is
                         // already written.
@@ -573,7 +573,7 @@ where
     {
         let required = self.requirement(table_of(&write), statement_of(&write))?;
         let mut values = RequestValues::new();
-        let local = self.judge(
+        let local = self.settle(
             required,
             |version| image_of(&write, version),
             watcher,
@@ -594,15 +594,9 @@ where
         Requirement::of(self.shapes().answer(table, statement)?)
     }
 
-    /// Read `required` against the row versions `image` hands out.
-    ///
-    /// The two states that are not lists answer without reading anything: one
-    /// grants because there is no rule, the other refuses because no rule can
-    /// ever grant. A refusal on any judgement is definite whatever the others
-    /// say, so it answers rather than delegating, and an unreadable one is not
-    /// an answer. Rows that pass where the columns are asked as well leave the
-    /// columns, since only the service holds the caller's.
-    fn judge<'a, R, F>(
+    /// What the row settles of `required` for `watcher`, telling rows that
+    /// grant with columns still to ask from an answer the row gives alone.
+    fn settle<'a, R, F>(
         &self,
         required: Requirement<'_>,
         image: F,
@@ -613,35 +607,57 @@ where
         R: RowView + ?Sized + 'a,
         F: Fn(RowVersion) -> Option<&'a R>,
     {
-        let (judges, columns_asked) = match required {
-            Requirement::Granted => return Settled::Row(Local::Allow),
-            Requirement::Refused => return Settled::Row(Local::Deny),
-            Requirement::Judged(judges) => (judges, false),
+        match (self.judge(required, image, watcher, values), required) {
+            (Local::Allow, Requirement::ByColumn(_)) => Settled::Columns,
+            (local, _) => Settled::Row(local),
+        }
+    }
+
+    /// Read the rows `required` asks about against the row versions `image`
+    /// hands out.
+    ///
+    /// The two states that are not lists answer without reading anything: one
+    /// grants because there is no rule, the other refuses because no rule can
+    /// ever grant. A refusal on any judgement is definite whatever the others
+    /// say, so it answers rather than delegating, and an unreadable one is not
+    /// an answer. Where the columns are asked as well, this answers the rows
+    /// alone, since only the service holds the caller's columns.
+    fn judge<'a, R, F>(
+        &self,
+        required: Requirement<'_>,
+        image: F,
+        watcher: &P::Watcher,
+        values: &mut RequestValues,
+    ) -> Local
+    where
+        R: RowView + ?Sized + 'a,
+        F: Fn(RowVersion) -> Option<&'a R>,
+    {
+        let judges = match required {
+            Requirement::Granted => return Local::Allow,
+            Requirement::Refused => return Local::Deny,
+            Requirement::Judged(judges) => judges,
             Requirement::ByColumn(rows) => match Requirement::of(rows) {
-                Some(Requirement::Judged(judges)) => (judges, true),
-                Some(Requirement::Granted) => return Settled::Columns,
-                Some(Requirement::Refused) => return Settled::Row(Local::Deny),
+                Some(Requirement::Judged(judges)) => judges,
+                Some(Requirement::Granted) => return Local::Allow,
+                Some(Requirement::Refused) => return Local::Deny,
                 // rls2fga nests no `ByColumn` in another.
-                _ => return Settled::Row(Local::Unresolved),
+                _ => return Local::Unresolved,
             },
         };
         for judge in judges {
             let Some(row) = image(judge.version) else {
-                return Settled::Row(Local::Unresolved);
+                return Local::Unresolved;
             };
             let Some(decision) = self.shapes().recipe(row.table_id(), judge) else {
-                return Settled::Row(Local::Unresolved);
+                return Local::Unresolved;
             };
             match evaluate::<R, _, _>(decision, row, self.shapes().catalog(), watcher, values) {
-                Local::Deny => return Settled::Row(Local::Deny),
-                Local::Unresolved => return Settled::Row(Local::Unresolved),
+                Local::Deny => return Local::Deny,
+                Local::Unresolved => return Local::Unresolved,
                 Local::Allow => {}
             }
         }
-        if columns_asked {
-            Settled::Columns
-        } else {
-            Settled::Row(Local::Allow)
-        }
+        Local::Allow
     }
 }
