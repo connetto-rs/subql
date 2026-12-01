@@ -949,16 +949,17 @@ CREATE POLICY docs_owner ON docs USING (\"Owner\" = current_setting('app.user_id
         let db = catalog();
         let keyed = |parts: Vec<ValueSource>| {
             let mut d = description(ValueSource::column("owner"), vec![]);
-            let RecordDerivation::FromRow { template, .. } = &mut d.derivation else {
-                unreachable!("the ownership description reads the row");
-            };
-            template.context = Some(RecordContext {
-                condition: ConditionName::canonicalized("when_presented"),
-                entries: vec![RecordContextEntry {
-                    key: "id_owner".into(),
-                    value: ContextSource::Key(parts),
-                }],
-            });
+            // The ownership description reads the row, and both halves below
+            // fail if the context were not set.
+            if let RecordDerivation::FromRow { template, .. } = &mut d.derivation {
+                template.context = Some(RecordContext {
+                    condition: ConditionName::canonicalized("when_presented"),
+                    entries: vec![RecordContextEntry {
+                        key: "id_owner".into(),
+                        value: ContextSource::Key(parts),
+                    }],
+                });
+            }
             d
         };
 
