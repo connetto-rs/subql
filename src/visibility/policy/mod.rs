@@ -58,9 +58,9 @@ mod tests {
     use rls2fga_types::ConfidenceLevel;
     use rls2fga_types::TypeName;
     use rls2fga_types::{
-        ColumnKind, ConditionName, ContextRendering, Guard, ObjectKey, RecordContext,
-        RecordContextEntry, RecordDerivation, RecordDescription, RecordTemplate, SubjectKey,
-        ValueSource,
+        ColumnKind, ConditionName, ContextRendering, ContextSource, Guard, ObjectKey,
+        RecordContext, RecordContextEntry, RecordDerivation, RecordDescription, RecordTemplate,
+        SubjectKey, ValueSource,
     };
     use rls2fga_types::{RelationShapes, RowDecision};
     use sql_traits::structs::Deployment;
@@ -2870,8 +2870,10 @@ CREATE POLICY notes_p ON notes USING (
                             .iter()
                             .map(|&(key, column)| RecordContextEntry {
                                 key: key.to_string(),
-                                value: ValueSource::column(column),
-                                rendering: ContextRendering::SqlText,
+                                value: ContextSource::Cell {
+                                    value: ValueSource::column(column),
+                                    rendering: ContextRendering::SqlText,
+                                },
                             })
                             .collect(),
                     }),

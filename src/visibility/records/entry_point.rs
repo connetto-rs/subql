@@ -4,8 +4,8 @@ use core::cell::Cell;
 #[cfg(feature = "visibility-openfga")]
 use rls2fga_types::ResultingRow;
 use rls2fga_types::{
-    records_from_row, ColumnKind, ColumnRead, Guard, Record, RecordDerivation, RecordDescription,
-    RecordError, TypeName, ValueSource,
+    records_from_row, ColumnKind, ColumnRead, ContextSource, Guard, Record, RecordDerivation,
+    RecordDescription, RecordError, TypeName, ValueSource,
 };
 use rls2fga_types::{AttributeLiteral, AttributeOperator, AttributePredicate, AttributeTest};
 use sql_traits::prelude::DatabaseLike;
@@ -157,9 +157,22 @@ fn unsupported_description<B: crate::backend::Backend, DB: DatabaseLike>(
                 context
                     .entries
                     .iter()
-                    .find_map(|entry| unsupported_value::<B, DB>(&entry.value, db, table))
+                    .find_map(|entry| unsupported_context::<B, DB>(&entry.value, db, table))
             })
         })
+}
+
+fn unsupported_context<B: crate::backend::Backend, DB: DatabaseLike>(
+    source: &ContextSource,
+    db: &DB,
+    table: TableId,
+) -> Option<RowRecordError> {
+    match source {
+        ContextSource::Cell { value, .. } => unsupported_value::<B, DB>(value, db, table),
+        ContextSource::Key(parts) => parts
+            .iter()
+            .find_map(|part| unsupported_value::<B, DB>(part, db, table)),
+    }
 }
 
 fn unsupported_value<B: crate::backend::Backend, DB: DatabaseLike>(

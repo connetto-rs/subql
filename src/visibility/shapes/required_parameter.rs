@@ -20,6 +20,12 @@ pub struct RequiredParameter {
     /// Whether it holds a set rather than one value, read off the note's own
     /// list report, since a JSON-array set names no separator to read it off.
     pub list: bool,
+    /// The fields of a set of rows, in the order each element of the list
+    /// joins their text by
+    /// [`encode_identity`](rls2fga_types::identity::encode_identity), empty for
+    /// any other parameter. A watcher sends one element per row whose fields
+    /// all hold a value.
+    pub row_fields: Vec<String>,
     /// The function the policy applies to the setting's value. A watcher
     /// sends that function's result under [`parameter`](Self::parameter), as
     /// the database the policies run in computes it, since the result follows

@@ -533,7 +533,7 @@ pub fn render_grouped_scalar_read<B: Backend>(
     plan: &GroupedMinMaxPlan<B>,
     group_values: &[Value<B>],
 ) -> Result<crate::reexec::BoundQuery<B>, RegisterError> {
-    use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, Value as SqlValue};
+    use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, IsNullSyntax, Value as SqlValue};
 
     if group_values.len() != plan.group_idents.len() {
         return Err(RegisterError::UnsupportedSql(
@@ -562,7 +562,10 @@ pub fn render_grouped_scalar_read<B: Backend>(
     let mut scoped = None;
     for (ident, value) in plan.group_idents.iter().zip(group_values) {
         let predicate = if value.is_null() {
-            Expr::IsNull(alloc::boxed::Box::new(Expr::Identifier(ident.clone())))
+            Expr::IsNull {
+                expr: alloc::boxed::Box::new(Expr::Identifier(ident.clone())),
+                syntax: IsNullSyntax::IsNull,
+            }
         } else {
             let placeholder = match plan.bind_placeholder {
                 crate::compiler::BindPlaceholder::Numbered => {

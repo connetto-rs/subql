@@ -247,8 +247,10 @@ fn analyze_expr<B: SqlLiteralParse, DB: DatabaseLike>(
             database,
         ),
 
-        Expr::IsNull(expr) => analyze_null_check::<B, DB>(expr, true ^ negated, table_id, database),
-        Expr::IsNotNull(expr) => {
+        Expr::IsNull { expr, .. } => {
+            analyze_null_check::<B, DB>(expr, true ^ negated, table_id, database)
+        }
+        Expr::IsNotNull { expr, .. } => {
             analyze_null_check::<B, DB>(expr, false ^ negated, table_id, database)
         }
 
