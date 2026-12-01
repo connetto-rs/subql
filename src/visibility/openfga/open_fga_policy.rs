@@ -377,6 +377,18 @@ struct ReadPlan<'s> {
     columns: Option<&'s ColumnAnswer>,
 }
 
+impl ReadPlan<'_> {
+    /// This plan without the row's relation where columns are asked beside it,
+    /// for a read whose row is already settled. A plan asking no columns stays
+    /// whole, since asking it nothing would refuse a read the model may grant.
+    const fn columns_only(self) -> Self {
+        match self.columns {
+            Some(_) => Self { rows: None, ..self },
+            None => self,
+        }
+    }
+}
+
 /// What answering a statement takes, where the model states a refusal instead of
 /// naming anything to ask.
 ///
@@ -652,6 +664,25 @@ where
             )?);
         }
         Some(relations)
+    }
+
+    /// Every question a read of `row` raises for `watchers`, under the plan
+    /// the model gives its table as `narrow` leaves it.
+    fn read_asked<'s, R>(
+        &'s self,
+        row: &R,
+        watchers: &[W],
+        narrow: impl FnOnce(ReadPlan<'s>) -> ReadPlan<'s>,
+    ) -> Result<Vec<Question>, OpenFgaError>
+    where
+        R: RowView + ?Sized,
+    {
+        match self.read_plan(row.table_id())? {
+            // Nobody is granted, and the caller pre-filled a denial for every
+            // watcher, so there is nothing to ask and nothing to write.
+            Asked::Refused => Ok(Vec::new()),
+            Asked::Ask(plan) => self.read_questions(row, &narrow(plan), watchers),
+        }
     }
 
     /// Every question a read of `row` raises for `watchers` under `plan`.
@@ -1838,13 +1869,25 @@ where
     where
         R: RowView<Backend = Self::Backend> + Sync + ?Sized,
     {
-        let questions = match self.read_plan(row.table_id()) {
-            // Nobody is granted, and the caller pre-filled a denial for every
-            // watcher, so there is nothing to ask and nothing to write.
-            Ok(Asked::Refused) => Ok(Vec::new()),
-            Ok(Asked::Ask(plan)) => self.read_questions(row, &plan, watchers),
-            Err(err) => Err(err),
-        };
+        let questions = self.read_asked(row, watchers, |plan| plan);
+        let consistency = consistency_for(ActionStatement::Select, self.read_consistency);
+        async move { self.ask(questions?, verdicts, consistency).await }
+    }
+
+    /// Asks only the column relations, where the model asks any. The row's
+    /// relation is asked on the row's stored object, which holds the row as
+    /// it stands now, so asked about the previous version of an update it
+    /// would judge the current one.
+    fn may_see_columns<R>(
+        &self,
+        row: &R,
+        watchers: &[Self::Watcher],
+        verdicts: &mut [Verdict],
+    ) -> impl core::future::Future<Output = Result<(), Self::Error>> + Send
+    where
+        R: RowView<Backend = Self::Backend> + Sync + ?Sized,
+    {
+        let questions = self.read_asked(row, watchers, ReadPlan::columns_only);
         let consistency = consistency_for(ActionStatement::Select, self.read_consistency);
         async move { self.ask(questions?, verdicts, consistency).await }
     }
@@ -1908,6 +1951,7 @@ mod tests {
     use crate::visibility::policy::RowPolicy;
     use crate::visibility::shapes::Shapes;
     use crate::visibility::store::{Enumeration, Replay, Replayer, Requeries, Requery, StoreDiff};
+    use crate::visibility::transition::{transitions, Entry, Transitions};
     use crate::visibility::{test_names, test_pooling, EventRow, Verdict, VisibilityPolicy};
     use crate::{catalog_helpers, ParserDB, TableId};
     use alloc::string::String;
@@ -3574,6 +3618,138 @@ GRANT DELETE ON docs TO writer;";
         block_on(policy.may_see(&row, &watchers, &mut verdicts)).unwrap();
 
         assert_eq!(verdicts, [Verdict::Deny], "bob does not own the row");
+    }
+
+    /// A watcher acting as `reader` that sends its own id as the caller, which
+    /// settles the read's row rule locally, and reads `id` and `title`.
+    #[derive(Clone)]
+    struct ColumnReader(&'static str);
+
+    impl Subject for ColumnReader {
+        fn subjects(&self) -> impl Iterator<Item = Cow<'_, str>> {
+            core::iter::once(Cow::Owned(alloc::format!("user:{}", self.0)))
+        }
+
+        fn acting_role(&self) -> Option<&str> {
+            Some("reader")
+        }
+
+        fn columns_read(&self, _table: TableId) -> Option<&[u16]> {
+            Some(&[0, 1])
+        }
+
+        fn request_value(&self, parameter: &str, out: &mut RequestValues) -> bool {
+            if parameter != "app_user_id" {
+                return false;
+            }
+            out.push(self.0);
+            true
+        }
+    }
+
+    /// A store granting every check on `gate` and answering every other with
+    /// `row_granted`, keeping each check it was asked.
+    #[derive(Clone)]
+    struct Answering {
+        gate: String,
+        row_granted: bool,
+        asked: Arc<Mutex<Vec<CheckRequestTupleKey>>>,
+    }
+
+    impl Answering {
+        fn new(gate: String, row_granted: bool) -> Self {
+            Self {
+                gate,
+                row_granted,
+                asked: Arc::default(),
+            }
+        }
+
+        fn asked(&self) -> Vec<CheckRequestTupleKey> {
+            self.asked.lock().clone()
+        }
+    }
+
+    impl GrpcService<Body> for Answering {
+        type ResponseBody = Body;
+        type Error = Status;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Response<Body>, Status>> + Send + 'static>>;
+
+        fn poll_ready(&mut self, _: &mut CoreContext<'_>) -> Poll<Result<(), Status>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: Request<Body>) -> Self::Future {
+            let store = self.clone();
+            Box::pin(async move {
+                let body = collect_body(request.into_body()).await?;
+                let request: BatchCheckRequest = decode_request(&RecordedCall {
+                    path: String::new(),
+                    body,
+                });
+                let mut answers = Vec::new();
+                for check in request.checks {
+                    let key = check.tuple_key.expect("every check names its tuple");
+                    answers.push((
+                        check.correlation_id,
+                        key.object == store.gate || store.row_granted,
+                    ));
+                    store.asked.lock().push(key);
+                }
+                match ScriptedReply::message(batch_response(answers)) {
+                    ScriptedReply::Response(response) => Ok(response),
+                    ScriptedReply::Status(status) => Err(status),
+                }
+            })
+        }
+    }
+
+    /// Each version of an update a column reader watches is judged on its own
+    /// image where the row rule is settled locally, so a row leaving the
+    /// reader's view is withdrawn though the store holds it as it stands now,
+    /// and only the columns are asked of the store.
+    #[test]
+    fn a_column_reader_judges_each_version_of_an_update_on_its_image() {
+        let (named, docs) = column_policy::<NeverAsked, ColumnReader>(NeverAsked);
+        let gate = by_column(&named, docs, ActionStatement::Select)
+            .gate
+            .clone();
+        let doc = |title: &str, owner: &str| {
+            vec![
+                Value::Int(4),
+                Value::String(title.into()),
+                Value::String(owner.into()),
+            ]
+        };
+        let watch = |before: &str, after: &str, row_granted: bool| {
+            let transport = Answering::new(gate.clone(), row_granted);
+            let (backend, docs) = column_policy::<Answering, ColumnReader>(transport.clone());
+            let policy = RowPolicy::new(Arc::clone(backend.shapes()), backend);
+            let event = TestEvent::<Postgres>::update(docs, doc("t", before), doc("u", after))
+                .with_pk_columns([0u16]);
+            let mut buffers = Transitions::<Entry>::default();
+            block_on(transitions(
+                &policy,
+                &event,
+                policy.catalog(),
+                &[ColumnReader("alice")],
+                &mut buffers,
+            ))
+            .unwrap();
+            (buffers.get()[0], transport.asked())
+        };
+
+        let (left, asked) = watch("alice", "bob", false);
+        assert_eq!(left, Entry::Withdraw, "alice owned the row before bob");
+        assert!(!asked.is_empty(), "the columns are asked");
+        assert!(
+            asked.iter().all(|key| key.object == gate),
+            "only the gate is asked: {asked:?}"
+        );
+
+        let (kept, _) = watch("alice", "alice", true);
+        assert_eq!(kept, Entry::Keep, "alice owns both versions");
     }
 
     /// A column the table lacks names no relation, so the question is not put

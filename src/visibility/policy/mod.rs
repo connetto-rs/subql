@@ -19,7 +19,10 @@
 //! event is one call to the backend however large the audience, and a
 //! counter on the delegate reads the round trips rather than the questions.
 //! A counter on [`RowPolicy`] itself would read one per event from the day
-//! it landed and prove nothing.
+//! it landed and prove nothing. Watchers whose row the row settles while
+//! columns are asked go through
+//! [`crate::visibility::VisibilityPolicy::may_see_columns`] instead, so an
+//! event mixing them with watchers the row leaves unresolved costs two.
 //!
 //! # Refusing is delegating, never answering empty
 //!

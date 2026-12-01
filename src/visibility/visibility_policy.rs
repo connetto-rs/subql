@@ -176,6 +176,30 @@ pub trait VisibilityPolicy: Send + Sync {
     where
         R: RowView<Backend = Self::Backend> + Sync + ?Sized;
 
+    /// Decide, for each watcher, whether it may read the columns it reads of
+    /// `row`, where the row itself is already known to be visible to it.
+    ///
+    /// `RowPolicy` asks this once it has judged the row from its image and
+    /// only the columns are left, which the row's values never decide. Buffer
+    /// and errors are as in [`may_see`](Self::may_see).
+    ///
+    /// The default asks [`may_see`](Self::may_see), which judges the row as
+    /// well and so never grants more. A policy judging `row` from anything
+    /// but `row`, such as a store holding the row as it stands now, overrides
+    /// it, because asked about the previous version of an update it would
+    /// judge the current one.
+    fn may_see_columns<R>(
+        &self,
+        row: &R,
+        watchers: &[Self::Watcher],
+        verdicts: &mut [Verdict],
+    ) -> impl core::future::Future<Output = Result<(), Self::Error>> + Send
+    where
+        R: RowView<Backend = Self::Backend> + Sync + ?Sized,
+    {
+        self.may_see(row, watchers, verdicts)
+    }
+
     /// Decide whether `watcher` may perform `write`.
     ///
     /// One watcher, one write, one verdict. `Err` here is unambiguous:
