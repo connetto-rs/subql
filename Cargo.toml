@@ -160,7 +160,7 @@ arbitrary = { version = "1", features = ["derive"], optional = true }
 tempfile = { version = "3", optional = true }
 
 # Default features off keep the `--no-default-features` build `no_std + alloc` without `tokio`.
-pg_walstream = { version = "0.10", default-features = false }
+pg_walstream = { version = "0.11", default-features = false }
 
 # Optional diesel-backed Connector for the auto-resolving re-execution
 # engine. Off by default - the lib's no_std + alloc / wasm32 surface stays
