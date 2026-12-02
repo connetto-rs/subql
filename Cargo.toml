@@ -649,6 +649,13 @@ opt-level = 1
 [profile.ci.package."*"]
 opt-level = 3
 
+# Optimized at 1 or above, pg2sqlite alone needs about 16 GiB to compile, a hosted runner's whole memory. Only the pg-sqlite-emu tests run it.
+[profile.ci.package.pg2sqlite]
+opt-level = 0
+
+[profile.ci.package.pg2sqlite-runtime]
+opt-level = 0
+
 # Local iteration profile: `cargo +1.95 nextest run --cargo-profile testfast`.
 # Workspace code at opt-level 1 cuts the touch rebuild by 13 to 19 percent
 # with no change to the run phase, dependencies stay at 3.
