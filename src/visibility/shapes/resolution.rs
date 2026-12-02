@@ -1506,6 +1506,31 @@ mod tests {
         assert!(!parameter.list, "one value, not a set");
     }
 
+    #[test]
+    fn row_set_parameters_preserve_the_ordered_key_fields() {
+        let shapes =
+            shapes("CREATE TABLE docs(id INTEGER PRIMARY KEY);").with_required_parameters(&[
+                TranslationNote::CallerSuppliesConditionParameter {
+                    parameter: "app_rows".to_string(),
+                    setting_key: Some("app.rows".to_string()),
+                    separator: None,
+                    is_list: true,
+                    row_fields: vec!["tenant".to_string(), "id".to_string()],
+                    normalization: None,
+                },
+            ]);
+        assert_eq!(
+            shapes.required_parameters(),
+            [RequiredParameter {
+                parameter: "app_rows".to_string(),
+                setting_key: Some("app.rows".to_string()),
+                list: true,
+                row_fields: vec!["tenant".to_string(), "id".to_string()],
+                normalization: None,
+            }]
+        );
+    }
+
     /// A gate on whether the request carries a may-be-unset value asks the
     /// caller for that value, and a lowered read names the function the value
     /// the caller sends has been through.
@@ -1652,9 +1677,9 @@ mod tests {
                     setting_key,
                     separator,
                     is_list,
+                    row_fields,
                     normalization: _,
-                    row_fields: _,
-                } => Some((parameter, setting_key, separator, *is_list)),
+                } => Some((parameter, setting_key, separator, *is_list, row_fields)),
                 _ => None,
             })
             .expect("the set is a caller contract");
@@ -1662,6 +1687,7 @@ mod tests {
         assert_eq!(note.1.as_deref(), Some("app.subjects"));
         assert!(note.2.is_none(), "the array names no separator: {note:?}");
         assert!(note.3, "the note still reports the list");
+        assert_eq!(note.4.as_slice(), &[] as &[String]);
 
         let shapes = Shapes::new::<Postgres>(
             db,

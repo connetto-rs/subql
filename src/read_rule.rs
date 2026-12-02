@@ -19,11 +19,13 @@ use rls2fga_types::{ConfidenceLevel, PolicyCommand, RequestPredicate};
 use sql_traits::prelude::{DatabaseLike, ExpressionScope, PolicyLike, SemanticProofs, TableLike};
 use sql_traits::structs::IdentifierCase;
 use sqlparser::ast::{
-    BinaryOperator, CastKind, Expr, Function, FunctionArguments, InTarget, ObjectNamePart,
-    Value as SqlValue,
+    BinaryOperator, CastKind, DataType, Expr, Function, FunctionArguments, InTarget,
+    ObjectNamePart, UnaryOperator, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser_canonicalize::Canonicalizer;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Token;
+use sqlparser_canonicalize::{Canonicalizer, Site};
 
 use crate::catalog_helpers::{contract_table_id, lookup_table, rls_of, table_has_rls};
 use crate::visibility::policy::evaluate::request_holds;
@@ -479,7 +481,7 @@ fn without_conversions(comparison: &Expr) -> Option<Expr> {
             any: *any,
             expr: Box::new(bare(expr)),
             pattern: Box::new(bare(pattern)),
-            escape_char: escape_char.clone(),
+            escape_char: escape_char.as_ref().map(|escape| Box::new(bare(escape))),
         },
         Expr::ILike {
             negated,
@@ -492,7 +494,7 @@ fn without_conversions(comparison: &Expr) -> Option<Expr> {
             any: *any,
             expr: Box::new(bare(expr)),
             pattern: Box::new(bare(pattern)),
-            escape_char: escape_char.clone(),
+            escape_char: escape_char.as_ref().map(|escape| Box::new(bare(escape))),
         },
         _ => return None,
     };
@@ -527,6 +529,7 @@ fn array_elements(expr: &Expr) -> Option<&[Expr]> {
 /// `operand` without the casts and the parentheses around a constant or a column.
 fn bare(operand: &Expr) -> Expr {
     let mut inner = operand;
+    let mut numeric = false;
     while let Expr::Nested(expr)
     | Expr::Cast {
         kind: CastKind::Cast | CastKind::DoubleColon,
@@ -535,12 +538,45 @@ fn bare(operand: &Expr) -> Expr {
         ..
     } = inner
     {
+        if let Expr::Cast { data_type, .. } = inner {
+            numeric = matches!(
+                data_type,
+                DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_)
+            );
+        }
         inner = expr;
+    }
+    if numeric {
+        if let Expr::Value(value) = inner {
+            if let SqlValue::SingleQuotedString(digits) = &value.value {
+                if let Some(number) = number_literal(digits) {
+                    return number;
+                }
+            }
+        }
     }
     match inner {
         Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_) => inner.clone(),
         _ => operand.clone(),
     }
+}
+
+/// Parses one signed or unsigned number without accepting trailing SQL.
+fn number_literal(digits: &str) -> Option<Expr> {
+    let mut parser = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(digits)
+        .ok()?;
+    let expression = parser.parse_expr().ok()?;
+    let unsigned = match &expression {
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus | UnaryOperator::Minus,
+            expr,
+        } => expr.as_ref(),
+        other => other,
+    };
+    (matches!(unsigned, Expr::Value(value) if matches!(value.value, SqlValue::Number(..)))
+        && parser.peek_token().token == Token::EOF)
+        .then_some(expression)
 }
 
 /// Whether `respelled` and `deparsed` canonicalize alike over `table`.
@@ -554,9 +590,9 @@ fn canonically_alike<DB: DatabaseLike>(
         let scope = ExpressionScope::Table(table);
         SemanticProofs::for_expression(expr, &scope, database, IdentifierCase::Folded)
             .ok()
-            .and_then(|proofs| {
+            .and_then(|mut proofs| {
                 Canonicalizer::new(&PostgreSqlDialect {})
-                    .normalize_with_context(&proofs.view())
+                    .normalize_with_context(expr, &mut proofs.view(), Site::Value)
                     .ok()
             })
     };
