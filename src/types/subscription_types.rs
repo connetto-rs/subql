@@ -974,7 +974,7 @@ pub struct Registered<B: Backend = crate::backend::Postgres> {
     pub not_served_because: Option<NotServed<B>>,
     /// The columns of each table the statement references, whichever tier
     /// maintains it. A caller whose readers hold column privileges answers
-    /// `Subject::columns_read` from it.
+    /// `Reader::columns_read` from it.
     pub columns_read: crate::ColumnsRead,
     /// Where the statement's outputs sit in its select list and the type the
     /// replica stores each as, which lays a delivered aggregate value and
