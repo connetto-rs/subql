@@ -231,7 +231,21 @@ fn analyze_expr<B: SqlLiteralParse, DB: DatabaseLike>(
             target: InTarget::List(list),
             negated: list_negated,
             global: false,
-        } => analyze_in_list::<B, DB>(expr, list, *list_negated ^ negated, table_id, database),
+        } => match expr.as_ref() {
+            Expr::Tuple(fields) => super::sql_shape::row_value_in_disjunction(fields, list)
+                .map_or_else(
+                    |_| Analysis::unknown(),
+                    |disjunction| {
+                        analyze_expr::<B, DB>(
+                            &disjunction,
+                            table_id,
+                            database,
+                            *list_negated ^ negated,
+                        )
+                    },
+                ),
+            _ => analyze_in_list::<B, DB>(expr, list, *list_negated ^ negated, table_id, database),
+        },
 
         Expr::Between {
             expr,
@@ -697,5 +711,53 @@ mod tests {
             );
             assert!(plan.trigger_atoms.is_empty(), "{predicate} files no atom");
         }
+    }
+
+    /// A row-value `IN` list files the atoms of the equalities it means, in
+    /// both polarities, so dispatch reaches it through the index.
+    #[test]
+    fn a_row_value_list_plans_as_its_disjunction() {
+        use sql_traits::structs::ParserDB;
+        use sqlparser::dialect::PostgreSqlDialect;
+
+        let db = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
+        )
+        .unwrap();
+        let table = catalog_helpers::table_id::<Postgres, _>(&db, "orders").unwrap();
+        let dialect = PostgreSqlDialect {};
+        let plan = |sql: &str| {
+            let predicate = sqlparser::parser::Parser::new(&dialect)
+                .try_with_sql(sql)
+                .unwrap()
+                .parse_expr()
+                .unwrap();
+            let plan = build_prefilter_plan::<Postgres, _>(Some(&predicate), table, &db);
+            (plan.trigger_atoms.to_vec(), plan.scan_required)
+        };
+        for (rows, disjunction) in [
+            (
+                "(quantity, status) IN ((3, 'seed'), (7, 'live'), (9, 'gone'))",
+                "(quantity = 3 AND status = 'seed') OR (quantity = 7 AND status = 'live') \
+                 OR (quantity = 9 AND status = 'gone')",
+            ),
+            (
+                "(quantity, status) NOT IN ((3, 'seed'), (7, 'live'))",
+                "NOT ((quantity = 3 AND status = 'seed') OR (quantity = 7 AND status = 'live'))",
+            ),
+        ] {
+            assert_eq!(plan(rows), plan(disjunction), "{rows}");
+        }
+        assert!(
+            !plan("(quantity, status) IN ((3, 'seed'), (7, 'live'))")
+                .0
+                .is_empty(),
+            "a row-value list files atoms"
+        );
+        assert_eq!(
+            plan("(quantity, status) IN ((3, 'seed', 1))"),
+            (Vec::new(), true),
+            "a row wider than the tested row files no atom of its first fields"
+        );
     }
 }

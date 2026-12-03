@@ -436,6 +436,8 @@ mod round_trip_pg_pk_change_changeset_e2e;
 ))]
 mod round_trip_pg_wal2json_e2e;
 
+mod row_value_in_list;
+
 mod served_statement_shape;
 
 mod stopped_subscription_reads;
