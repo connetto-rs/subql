@@ -9,6 +9,7 @@ use rlsish::{Answer, Image, Request, Statement};
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::Deployment;
 
+use super::reach::Reach;
 use super::{row_image, Reader, RowView, RowWrite, Verdict};
 use crate::backend::{PgVersion, Postgres};
 use crate::{catalog_helpers, CatalogError, ColumnId, TableId, ValueError};
@@ -65,18 +66,91 @@ impl Question {
     }
 }
 
-/// The schema and deployment the policies judge rows by.
+/// The schema and deployment the policies judge rows by, with what their
+/// read answers depend on.
 pub struct Rules<DB> {
     database: Arc<DB>,
     deployment: Deployment,
+    reach: Reach,
 }
 
 impl<DB: DatabaseLike> Rules<DB> {
-    pub(crate) const fn new(database: Arc<DB>, deployment: Deployment) -> Self {
-        Self {
+    /// The rules of `database` under `deployment`, its policies walked once.
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies.
+    pub(crate) fn new(database: Arc<DB>, deployment: Deployment) -> Result<Self, JudgeError> {
+        let reach = Reach::new(&*database, &deployment)?;
+        Ok(Self {
             database,
             deployment,
+            reach,
+        })
+    }
+
+    /// What the read answers depend on.
+    pub(crate) const fn reach(&self) -> &Reach {
+        &self.reach
+    }
+
+    /// Marks in `concerned` each watcher of `reached` whose read answers the
+    /// change of a row from `previous` to `resulting` may move.
+    ///
+    /// A watcher is concerned when a read the policies of `reached` make
+    /// under its role concerns either version under its request. A role the
+    /// index never walked, a version whose cells do not decode, and a read
+    /// `rlsish` cannot evaluate each count as concerning.
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError::Catalog`] when the catalog does not know the changed
+    /// row's table.
+    pub(crate) fn concerned<R, V, W>(
+        &self,
+        previous: Option<&R>,
+        resulting: Option<&R>,
+        reached: TableId,
+        watchers: &[W],
+        concerned: &mut [bool],
+    ) -> Result<(), JudgeError>
+    where
+        R: RowView<Backend = Postgres<V>> + ?Sized,
+        V: PgVersion + 'static,
+        W: Reader,
+    {
+        let Some(changed) = previous.or(resulting).map(RowView::table_id) else {
+            return Ok(());
+        };
+        if self.reach.readings(changed, reached).next().is_none() {
+            return Ok(());
         }
+        let table = self.table(changed)?;
+        let images: Vec<Option<Image>> = previous
+            .into_iter()
+            .chain(resulting)
+            .map(|row| self.image(changed, table, row).ok())
+            .collect();
+        for (watcher, flag) in watchers.iter().zip(concerned.iter_mut()) {
+            let request = watcher.request();
+            *flag = *flag
+                || !self.reach.walked(&request.role)
+                || self
+                    .reach
+                    .readings(changed, reached)
+                    .filter(|reading| reading.role == request.role)
+                    .any(|reading| {
+                        images.iter().any(|image| {
+                            image.as_ref().is_none_or(|image| {
+                                reading
+                                    .read
+                                    .concerns(&*self.database, &self.deployment, request, image)
+                                    .unwrap_or(true)
+                            })
+                        })
+                    });
+        }
+        Ok(())
     }
 
     /// The catalog table `table_id` names.

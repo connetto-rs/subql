@@ -209,9 +209,10 @@ fn both_policies_answer_as_postgres_reads() {
     common::multi_thread_rt().block_on(async {
         let pool = pool(&server.url()).await;
         let looped: PostgresPolicy<ParserDB, Request> =
-            PostgresPolicy::new(Arc::clone(&database), deployment(&role), pool);
+            PostgresPolicy::new(Arc::clone(&database), deployment(&role), pool)
+                .expect("the policies walk");
         let local: LocalPolicy<ParserDB, Request> =
-            LocalPolicy::new(Arc::clone(&database), deployment(&role));
+            LocalPolicy::new(Arc::clone(&database), deployment(&role)).expect("the policies walk");
 
         assert_eq!(
             granted(&looped, &database, table("docs"), &doc_rows, &watchers).await,
