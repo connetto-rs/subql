@@ -240,6 +240,25 @@ impl<DB: DatabaseLike> Rules<DB> {
         )
     }
 
+    /// The policies `question` on `table` runs when `role` acts, as
+    /// statements PostgreSQL answers for many watchers of `role` at once.
+    #[cfg(feature = "visibility-postgres")]
+    pub(crate) fn set_residual(
+        &self,
+        table: &DB::Table,
+        question: &Question,
+        role: &str,
+    ) -> Result<rlsish::SetResidual, rlsish::Error> {
+        let reads: Vec<&str> = question.reads.iter().map(String::as_str).collect();
+        let sets: Vec<&str> = question.sets.iter().map(String::as_str).collect();
+        rlsish::set_residual(
+            &*self.database,
+            table,
+            question.statement(&reads, &sets),
+            role,
+        )
+    }
+
     /// `image` as a residual gate binds it to `$1`.
     #[cfg(feature = "visibility-postgres")]
     pub(crate) fn row_literal(

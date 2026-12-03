@@ -237,3 +237,76 @@ fn both_policies_answer_as_postgres_reads() {
         );
     });
 }
+
+/// `cards_squad` casts `app.squad` to an integer, so a watcher stating a
+/// non-number fails the statement its whole group shares.
+fn squad_schema(role: &str) -> String {
+    format!(
+        "CREATE ROLE {role};
+         CREATE TABLE squads(squad_id INT, user_id TEXT, PRIMARY KEY (squad_id, user_id));
+         CREATE TABLE cards(id INT PRIMARY KEY, squad_id INT NOT NULL);
+         GRANT SELECT ON squads, cards TO {role};
+         ALTER TABLE cards ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY cards_squad ON cards FOR SELECT
+           USING (EXISTS (SELECT 1 FROM squads s
+                          WHERE s.squad_id = cards.squad_id
+                            AND s.squad_id = current_setting('app.squad', true)::int
+                            AND s.user_id = current_setting('app.user_id', true)));"
+    )
+}
+
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
+    common::assert_docker_available();
+    let server = common::stock_pg_database(18);
+    let role = format!("squad_{}", server.name());
+    let ddl = squad_schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&format!(
+        "{ddl} INSERT INTO squads VALUES (1, 'alice'), (2, 'carol');
+         INSERT INTO cards VALUES (1, 1), (2, 2);"
+    ))
+    .expect("the schema and rows load");
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let cards = catalog_helpers::table_id::<Postgres, _>(&*database, "cards").expect("cards");
+    let squad = SessionSetting::value("app.squad", SettingValue::Scalar(DataType::Text))
+        .expect("a scalar setting");
+    let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+        .expect("a caller setting");
+    let deployment = Deployment::new(&role, [&role], vec![caller, squad]).expect("a deployment");
+    let watchers: Vec<Request> = [("alice", "1"), ("bob", "x"), ("carol", "2")]
+        .into_iter()
+        .map(|(user, squad)| Request {
+            role: role.clone(),
+            settings: BTreeMap::from([
+                ("app.user_id".into(), user.into()),
+                ("app.squad".into(), squad.into()),
+            ]),
+        })
+        .collect();
+    let rows: Rows = [(1, 1), (2, 2)]
+        .into_iter()
+        .map(|(id, squad)| (id, vec![Value::Int(id.into()), Value::Int(squad.into())]))
+        .collect();
+
+    common::multi_thread_rt().block_on(async {
+        let pool = Pool::builder()
+            .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+                server.url(),
+            ))
+            .await
+            .expect("the pool builds");
+        let looped: PostgresPolicy<ParserDB, Request> =
+            PostgresPolicy::new(Arc::clone(&database), deployment, pool);
+        assert_eq!(
+            granted(&looped, &database, cards, &rows, &watchers).await,
+            BTreeMap::from([
+                ("alice", BTreeSet::from([1])),
+                ("bob", BTreeSet::new()),
+                ("carol", BTreeSet::from([2])),
+            ]),
+            "bob's cast fails his own read only, as PostgreSQL raises it for him alone"
+        );
+    });
+}
