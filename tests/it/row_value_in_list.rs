@@ -1,11 +1,14 @@
-//! A row-value `IN` over a list of bound rows is matched in process.
+//! A row-value `IN` over a list of rows is matched in process when every
+//! row is as wide as the tested row and holds literals or binds.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
 use subql::backend::{Backend, Postgres, SQLite, Value};
 use subql::compiler::SqlLiteralParse;
 use subql::testing::TestEvent;
-use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, Tier};
+use subql::{
+    catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, Tier,
+};
 
 /// Register `sql` with two `(quantity, status)` rows bound, then insert one
 /// row per pairing of their fields and report which rows matched.
@@ -109,5 +112,47 @@ fn a_list_past_the_depth_limit_matches_in_process() {
     assert!(
         !matches(&mut engine, "s151"),
         "a row pairing two of its fields does not"
+    );
+}
+
+/// Whether `sql` registers, as a statement subql routes to a database read.
+fn routed<B>(ddl: &str, sql: &str) -> bool
+where
+    B: Backend + SqlLiteralParse + 'static,
+    B::Dialect: sqlparser::dialect::Dialect + Default,
+{
+    let database = ParserDB::parse::<B::Dialect>(ddl).unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database, B::Dialect::default());
+    match engine.register(SubscriptionRequest::new(1u64, sql)) {
+        Ok(registered) => {
+            !matches!(registered.tier, Tier::InProcess(_))
+                || registered.not_served_because.is_some()
+        }
+        Err(RegisterError::NotServedInProcess(_)) => true,
+        Err(other) => panic!("`{sql}` failed to register: {other}"),
+    }
+}
+
+/// A list whose rows do not spell per-field equalities of literals is left
+/// to a database read rather than matched on some of its fields.
+#[test]
+fn a_list_without_literal_rows_of_its_width_is_routed() {
+    let ddl = "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);";
+    for predicate in [
+        "(quantity, status) IN ((3, 'seed', 1))",
+        "(quantity, status) IN ((3))",
+        "(quantity, status) IN ((3, 'seed'), 4)",
+        "(quantity, status) IN ((id, 'seed'))",
+        "(quantity, status) IN ((interval '1 hour', 'seed'))",
+    ] {
+        assert!(
+            routed::<Postgres>(ddl, &format!("SELECT * FROM orders WHERE {predicate}")),
+            "{predicate}"
+        );
+    }
+    assert!(
+        routed::<SQLite>(ddl, "SELECT * FROM orders WHERE (quantity, status) IN ()"),
+        "an empty list"
     );
 }

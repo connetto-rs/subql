@@ -2342,15 +2342,22 @@ pub(super) fn row_value_in_disjunction(
 
 /// `operands` joined by `op` as a balanced tree, or `None` when empty.
 fn balanced(op: &BinaryOperator, mut operands: Vec<Expr>) -> Option<Expr> {
-    if operands.len() < 2 {
-        return operands.pop();
+    while operands.len() > 1 {
+        let mut pairs = Vec::with_capacity(operands.len().div_ceil(2));
+        let mut remaining = operands.into_iter();
+        while let Some(left) = remaining.next() {
+            pairs.push(match remaining.next() {
+                Some(right) => Expr::BinaryOp {
+                    left: alloc::boxed::Box::new(left),
+                    op: op.clone(),
+                    right: alloc::boxed::Box::new(right),
+                },
+                None => left,
+            });
+        }
+        operands = pairs;
     }
-    let right = operands.split_off(operands.len() / 2);
-    Some(Expr::BinaryOp {
-        left: alloc::boxed::Box::new(balanced(op, operands)?),
-        op: op.clone(),
-        right: alloc::boxed::Box::new(balanced(op, right)?),
-    })
+    operands.pop()
 }
 
 /// Does any expression under `expr` satisfy `matches`?

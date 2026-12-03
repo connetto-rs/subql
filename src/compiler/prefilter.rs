@@ -754,5 +754,10 @@ mod tests {
                 .is_empty(),
             "a row-value list files atoms"
         );
+        assert_eq!(
+            plan("(quantity, status) IN ((3, 'seed', 1))"),
+            (Vec::new(), true),
+            "a row wider than the tested row files no atom of its first fields"
+        );
     }
 }
