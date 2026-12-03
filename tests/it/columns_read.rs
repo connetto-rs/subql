@@ -1,8 +1,6 @@
 //! The columns of each table a registered statement references, checked
 //! against what PostgreSQL holds a reader with column grants to.
 
-use rls2fga::translator::TranslatorBuilder;
-use rls2fga::types::ConfidenceLevel;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
@@ -103,11 +101,8 @@ fn table(db: &ParserDB, name: &str) -> TableId {
 }
 
 fn engine(db: ParserDB) -> Engine {
-    SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(
-        TranslatorBuilder::new(deployment::with_settings([deployment::set("app.subjects")]))
-            .with_min_confidence(ConfidenceLevel::B)
-            .build(),
-    )
+    SubscriptionEngine::new(db, PostgreSqlDialect {})
+        .with_deployment(deployment::with_settings([deployment::set("app.subjects")]))
 }
 
 /// What registering `case` for alice on `engine` reports it reads.
@@ -175,7 +170,8 @@ fn a_column_only_the_read_rule_reads_is_not_reported() {
     let registration = engine
         .register(
             SubscriptionRequest::new(1, "SELECT id, title FROM docs")
-                .subscriber(Value::String("alice".into())),
+                .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &[])),
         )
         .expect("the statement registers");
     assert!(

@@ -67,8 +67,8 @@ impl CompiledTerm {
 ///
 /// The compiler knows which columns the filter compares. Whether the
 /// relationship can be served, which table's rows move it, and which of the
-/// caller's values it matches, is what `rls2fga` answers, and this is that
-/// answer resolved to subql's own ids.
+/// caller's values it matches, is what `rlsish` and the deployment answer, and
+/// this is that answer resolved to subql's own ids.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TermPlan {
     /// The slot this plan belongs to.

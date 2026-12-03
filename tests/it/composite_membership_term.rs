@@ -4,8 +4,6 @@
 //! membership rows move the pair set.
 #![allow(clippy::unwrap_used)]
 
-use rls2fga::translator::{Translator, TranslatorBuilder};
-use rls2fga::types::ConfidenceLevel;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, ScalarFamily, Value};
@@ -30,19 +28,14 @@ const TERM: &str = "SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM shares s \
 
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
-fn translator() -> Translator {
-    TranslatorBuilder::new(deployment::with_settings([deployment::set("app.subjects")]))
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-}
-
 fn engine() -> (Engine, TableId, TableId) {
     let db = deployment::db(DDL);
     let docs =
         catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
     let shares =
         catalog_helpers::table_id::<Postgres, _>(&db, "shares").expect("shares is in the catalog");
-    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+        .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, docs, shares)
 }
 
@@ -645,8 +638,7 @@ mod refusals {
     }
 
     /// The filter may write its pairs in any order. The membership row is read by
-    /// the written pairing, not by the key order `rls2fga` reports, which sorts a
-    /// composite key by the object it names.
+    /// the written pairing, whatever order the member table declares its key in.
     #[test]
     fn a_reversed_pair_order_still_pairs_by_name() {
         const REVERSED: &str = "SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM shares s \

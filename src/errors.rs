@@ -283,15 +283,15 @@ pub enum RegisterError {
 
     /// A membership subquery inside the bounded form was recognised as a term
     /// and still cannot be served, so it is refused at registration rather than
-    /// served by the snapshot alone. The message says why: either this build was
-    /// compiled without the `membership-term` feature, or `rls2fga` declined to
-    /// compile the filter and this carries its wording for that refusal.
+    /// served by the snapshot alone. The message says why, either this build
+    /// was compiled without the `membership-term` feature, or `rlsish` and the
+    /// deployment do not describe the filter in full.
     #[error("Membership term refused: {0}")]
     MembershipTermRefused(String),
 
-    /// A value the request states under a request parameter holds the separator its policy splits that setting on.
-    #[error("Request value refused: {0}")]
-    RequestValueRefused(String),
+    /// `rlsish` could not compose or settle the read rule for the request, such as for a role the schema never declares.
+    #[error("Read rule refused: {0}")]
+    ReadRuleRefused(String),
 }
 
 /// Error decoding a carried CDC cell into its typed [`crate::backend::Value`].

@@ -145,35 +145,58 @@ pub(crate) fn table_id_in_schema<B: crate::backend::Backend, DB: DatabaseLike>(
     table_id_for_parts(database, schema, table_name, B::WIRE_TABLE_NAME_CASE)
 }
 
-/// Resolve the table identity a visibility contract carries, the schema and
-/// name PostgreSQL stores, which an unquoted catalog name matches folded and
-/// a quoted one as written.
-#[cfg(feature = "visibility-records")]
-pub(crate) fn contract_table_id<DB: DatabaseLike>(
-    database: &DB,
-    table: &rls2fga_types::TableId,
-) -> Option<TableId> {
-    table_id_for_parts(
-        database,
-        table.schema(),
-        table.name(),
-        sql_traits::structs::IdentifierCase::AsWritten,
-    )
-}
-
-/// Resolve a column a visibility contract names, by the spelling the
-/// database stores, which is what a quoted identifier names.
-///
-/// rls2fga carries a column's stored spelling, so on PostgreSQL a quoted
-/// `"Owner"` arrives as `Owner` and an unquoted `Owner` as `owner`. Read as
-/// SQL text, `Owner` folds and reaches the `owner` column instead.
-#[cfg(feature = "visibility-records")]
-pub(crate) fn contract_column_id<B: crate::backend::Backend, DB: DatabaseLike>(
+/// Resolve a column by the spelling the database stores, which is what a
+/// quoted identifier names, so on PostgreSQL a stored `Owner` reaches the
+/// quoted `"Owner"` and never folds to `owner`.
+#[cfg(feature = "membership-term")]
+pub(crate) fn stored_column_id<B: crate::backend::Backend, DB: DatabaseLike>(
     database: &DB,
     table: TableId,
     column: &str,
 ) -> Option<ColumnId> {
     column_id_for_name::<B, DB>(database, table, column, true)
+}
+
+/// `columns` of `table` as the quoted stored names `rlsish` looks them up by,
+/// every column for [`None`].
+pub(crate) fn quoted_column_names<DB: DatabaseLike>(
+    database: &DB,
+    table_id: TableId,
+    table: &DB::Table,
+    columns: Option<&[ColumnId]>,
+) -> Result<Vec<String>, crate::CatalogError> {
+    let lookup = |error| crate::CatalogError::Lookup {
+        table_id,
+        error: Box::new(error),
+    };
+    match columns {
+        None => Ok(table
+            .columns(database)
+            .map_err(lookup)?
+            .map(quoted_name)
+            .collect()),
+        Some(columns) => columns
+            .iter()
+            .map(|&column| {
+                table
+                    .column_by_id(usize::from(column), database)
+                    .map_err(lookup)?
+                    .map(quoted_name)
+                    .ok_or_else(|| crate::CatalogError::UnknownColumn {
+                        table_id,
+                        ordinal: usize::from(column),
+                    })
+            })
+            .collect(),
+    }
+}
+
+/// `column`'s stored name as a quoted identifier, which reaches it whatever
+/// case it was declared in.
+fn quoted_name<C: ColumnLike>(column: &C) -> String {
+    let stored = sql_traits::structs::IdentifierCase::AsWritten
+        .compared_form(column.column_name(), column.column_name_is_quoted());
+    alloc::format!("\"{}\"", stored.replace('"', "\"\""))
 }
 
 /// The name the database stores for `table_id`, unqualified, or [`None`]
@@ -219,13 +242,6 @@ impl StoredTableName<'_> {
             schema: self.schema.map(|schema| Cow::Owned(schema.into_owned())),
             name: Cow::Owned(self.name.into_owned()),
         }
-    }
-
-    /// The table with both parts quoted, so reading it back under any
-    /// engine's comparison reaches the stored names exactly.
-    #[cfg(feature = "membership-term")]
-    pub(crate) fn target(&self) -> TargetName<'_> {
-        parts_target(self.schema.as_deref(), &self.name)
     }
 }
 
@@ -1383,57 +1399,6 @@ mod tests {
             .expect("west orders exists");
 
         assert_ne!(east, west);
-    }
-
-    #[cfg(feature = "visibility-records")]
-    #[test]
-    fn contract_names_match_a_stored_mixed_case_name_exactly() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
-            r#"CREATE SCHEMA app;
-               CREATE SCHEMA "App";
-               CREATE TABLE app.docs (id INT);
-               CREATE TABLE "App"."Docs" (id INT);"#,
-        )
-        .expect("DDL parses");
-        let contract = rls2fga_types::TableId::from_stored(
-            Some(alloc::string::String::from("App")),
-            alloc::string::String::from("Docs"),
-        );
-        let expected =
-            table_id::<Postgres, _>(&db, r#""App"."Docs""#).expect("the mixed-case table exists");
-        let folded = table_id::<Postgres, _>(&db, "app.docs").expect("the folded table exists");
-
-        assert_ne!(expected, folded);
-        assert_eq!(contract_table_id(&db, &contract), Some(expected));
-    }
-
-    /// rls2fga names a table by the schema and name PostgreSQL stores, so a
-    /// contract reaches a table the catalog wrote unquoted in mixed case by
-    /// its folded spelling.
-    #[cfg(feature = "visibility-records")]
-    #[test]
-    fn contract_names_reach_an_unquoted_table_by_its_stored_spelling() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
-            "CREATE SCHEMA App;
-             CREATE TABLE App.Docs (id INT);
-             CREATE TABLE Ledger (id INT);",
-        )
-        .expect("DDL parses");
-        let contract = |schema: Option<&str>, name: &str| {
-            rls2fga_types::TableId::from_stored(schema.map(Into::into), name.into())
-        };
-        let docs = table_id::<Postgres, _>(&db, "app.docs").expect("docs exists");
-        let ledger = table_id::<Postgres, _>(&db, "ledger").expect("ledger exists");
-
-        assert_eq!(
-            contract_table_id(&db, &contract(Some("app"), "docs")),
-            Some(docs)
-        );
-        assert_eq!(
-            contract_table_id(&db, &contract(None, "ledger")),
-            Some(ledger)
-        );
-        assert_eq!(contract_table_id(&db, &contract(Some("App"), "Docs")), None);
     }
 
     #[test]

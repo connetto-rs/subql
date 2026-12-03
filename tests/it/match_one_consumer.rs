@@ -416,8 +416,6 @@ fn positioned_events_keep_the_checkpoint_for_matched_and_absent_consumers() {
 #[cfg(feature = "membership-term")]
 mod membership {
     use super::*;
-    use rls2fga::translator::TranslatorBuilder;
-    use rls2fga::types::ConfidenceLevel;
     use subql::testing::deployment;
     const DDL: &str = "CREATE TABLE projects(id INTEGER PRIMARY KEY); CREATE TABLE project_members(project_id INTEGER REFERENCES projects(id), user_id TEXT, PRIMARY KEY(project_id, user_id)); CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER, qty BIGINT);";
     const TERM: &str = "SELECT * FROM docs WHERE project_id IN (SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true))";
@@ -426,11 +424,8 @@ mod membership {
         let db = deployment::db(DDL);
         let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
         let membership = catalog_helpers::table_id::<Postgres, _>(&db, "project_members").unwrap();
-        let mut engine = Engine::new(db, PostgreSqlDialect {}).with_translator(
-            TranslatorBuilder::new(deployment::callers())
-                .with_min_confidence(ConfidenceLevel::B)
-                .build(),
-        );
+        let mut engine =
+            Engine::new(db, PostgreSqlDialect {}).with_deployment(deployment::callers());
         let mut ids = Vec::new();
         for (consumer, user, project) in [(1, "alice", 7), (2, "bob", 9)] {
             ids.push(
@@ -562,8 +557,6 @@ mod membership {
 #[cfg(feature = "membership-term")]
 mod read_rule {
     use super::*;
-    use rls2fga::translator::TranslatorBuilder;
-    use rls2fga::types::ConfidenceLevel;
     use subql::testing::deployment;
 
     const OWNER_DDL: &str =
@@ -583,11 +576,8 @@ mod read_rule {
 
     fn folding(ddl: &str) -> Engine {
         let db = deployment::db(ddl);
-        Engine::new(db, PostgreSqlDialect {}).with_translator(
-            TranslatorBuilder::new(deployment::with_settings([deployment::set("app.subjects")]))
-                .with_min_confidence(ConfidenceLevel::B)
-                .build(),
-        )
+        Engine::new(db, PostgreSqlDialect {})
+            .with_deployment(deployment::with_settings([deployment::set("app.subjects")]))
     }
 
     fn register_folded(engine: &mut Engine, request: SubscriptionRequest<DefaultIds, Postgres>) {
@@ -614,6 +604,7 @@ mod read_rule {
                 &mut engine,
                 SubscriptionRequest::new(consumer, "SELECT * FROM items")
                     .subscriber(Value::String(user.into()))
+                    .request(deployment::reading(user, &subjects))
                     .subjects(
                         subjects
                             .into_iter()
@@ -665,6 +656,7 @@ mod read_rule {
             &mut engine,
             SubscriptionRequest::new(1, "SELECT * FROM docs")
                 .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &[]))
                 .term_values(
                     vec!["team_id"],
                     vec![(Value::String("alice".into()), vec![Value::Int(7)])],

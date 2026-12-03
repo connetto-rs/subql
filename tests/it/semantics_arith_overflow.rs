@@ -350,8 +350,6 @@ fn an_update_refused_on_one_version_reports_no_transition() {
 #[cfg(feature = "membership-term")]
 #[test]
 fn a_term_that_short_circuits_the_overflow_keeps_its_subscriber_answered() {
-    use rls2fga::translator::TranslatorBuilder;
-    use rls2fga::types::ConfidenceLevel;
     use subql::testing::deployment;
 
     const DDL_TERM: &str = "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
@@ -367,11 +365,7 @@ fn a_term_that_short_circuits_the_overflow_keeps_its_subscriber_answered() {
     let docs = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "docs")
         .expect("docs is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(
-            TranslatorBuilder::new(deployment::callers())
-                .with_min_confidence(ConfidenceLevel::B)
-                .build(),
-        );
+        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment::callers());
 
     let subscribe = |consumer: u64, projects: &[i64]| {
         SubscriptionRequest::new(consumer, PREDICATE)

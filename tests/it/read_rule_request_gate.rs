@@ -1,15 +1,14 @@
 //! A read rule carrying a clause that reads only the request, settled from the
-//! values the registration states.
+//! settings the registration's request states.
 
-use rls2fga::translator::TranslatorBuilder;
-use rls2fga::types::ConfidenceLevel;
+use std::collections::BTreeMap;
+
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
+use subql::rlsish::Request;
 use subql::testing::{deployment, TestEvent};
-use subql::{
-    catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, TableId,
-};
+use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
 const CAPPED: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT);
      ALTER TABLE items ENABLE ROW LEVEL SECURITY;
@@ -31,22 +30,35 @@ type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 fn engine_with(ddl: &str) -> (Engine, TableId) {
     let db = deployment::db(ddl);
     let items = catalog_helpers::table_id::<Postgres, _>(&db, "items").expect("items exists");
-    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(
-        TranslatorBuilder::new(deployment::with_settings([
+    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(
+        deployment::with_settings([
             deployment::set("app.subjects"),
             deployment::set("app.bot_list"),
             deployment::scalar("app.mode"),
-        ]))
-        .with_min_confidence(ConfidenceLevel::B)
-        .build(),
+        ]),
     );
     (engine, items)
 }
 
-fn alice(consumer: u64) -> SubscriptionRequest<DefaultIds, Postgres> {
+/// The fixture role reading with `settings` set.
+fn reading(settings: &[(&str, &str)]) -> Request {
+    Request {
+        role: deployment::ROLE.into(),
+        settings: settings
+            .iter()
+            .map(|&(name, value)| (name.into(), value.into()))
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+/// Alice, in team `a`, reading with `settings` set beside her identity.
+fn alice(consumer: u64, settings: &[(&str, &str)]) -> SubscriptionRequest<DefaultIds, Postgres> {
+    let mut stated = vec![("app.user_id", "alice"), ("app.subjects", "team:a")];
+    stated.extend_from_slice(settings);
     SubscriptionRequest::new(consumer, "SELECT * FROM items")
         .subscriber(Value::String("alice".into()))
         .subjects([Value::String("team:a".into())])
+        .request(reading(&stated))
 }
 
 /// Register `request` and answer whether its read rule folded.
@@ -71,24 +83,22 @@ fn reached(engine: &mut Engine, items: TableId, id: i64, owner: &str) -> Vec<u64
         .to_vec()
 }
 
-/// PostgreSQL reads an unset or empty `app.bot_list` as no element, which the
-/// cap's `= ANY` admits nothing over.
+/// PostgreSQL reads an empty `app.bot_list` as no element, which the cap's
+/// `= ANY` admits nothing over, and splits a listed value on its commas.
 #[test]
 fn a_stated_bot_list_settles_the_cap_as_postgres_reads_it() {
-    let cases: [(&[&str], &[u64]); 4] = [
-        (&["*"], &[1]),
-        (&["items:read"], &[1]),
-        (&["notes:read"], &[]),
-        (&[], &[]),
+    let cases: [(&str, &[u64]); 5] = [
+        ("*", &[1]),
+        ("items:read", &[1]),
+        ("notes:read,items:read", &[1]),
+        ("notes:read", &[]),
+        ("", &[]),
     ];
     for (bot_list, admitted) in cases {
         let (mut engine, items) = engine_with(CAPPED);
         assert!(
-            folded(
-                &mut engine,
-                alice(1).request_value("app_bot_list", bot_list.iter().copied())
-            ),
-            "a stated bot list {bot_list:?} settles the cap"
+            folded(&mut engine, alice(1, &[("app.bot_list", bot_list)])),
+            "a bot list {bot_list:?} settles the cap"
         );
         assert_eq!(
             reached(&mut engine, items, 1, "alice"),
@@ -110,15 +120,15 @@ fn a_stated_bot_list_settles_the_cap_as_postgres_reads_it() {
 #[test]
 fn callers_the_cap_settles_apart_keep_apart_predicates() {
     let (mut engine, items) = engine_with(CAPPED);
-    assert!(folded(
-        &mut engine,
-        alice(1).request_value("app_bot_list", ["*"])
-    ));
+    assert!(folded(&mut engine, alice(1, &[("app.bot_list", "*")])));
     assert!(folded(
         &mut engine,
         SubscriptionRequest::new(2, "SELECT * FROM items")
             .subscriber(Value::String("bob".into()))
-            .request_value("app_bot_list", ["notes:read"])
+            .request(reading(&[
+                ("app.user_id", "bob"),
+                ("app.bot_list", "notes:read")
+            ]))
     ));
 
     assert_eq!(reached(&mut engine, items, 1, "alice"), [1]);
@@ -129,23 +139,15 @@ fn callers_the_cap_settles_apart_keep_apart_predicates() {
 }
 
 #[test]
-fn an_unstated_bot_list_keeps_query_only_matching() {
+fn a_registration_stating_no_request_keeps_query_only_matching() {
     let (mut engine, _) = engine_with(CAPPED);
     assert!(
-        !folded(&mut engine, alice(1)),
-        "the request says nothing the cap reads, so the rule stays out"
-    );
-}
-
-#[test]
-fn a_stated_value_holding_the_separator_is_refused() {
-    let (mut engine, _) = engine_with(CAPPED);
-    let refused = engine
-        .register(alice(1).request_value("app_bot_list", ["items:read,notes:read"]))
-        .expect_err("PostgreSQL would read that value as two elements");
-    assert!(
-        matches!(refused, RegisterError::RequestValueRefused(_)),
-        "{refused:?}"
+        !folded(
+            &mut engine,
+            SubscriptionRequest::new(1, "SELECT * FROM items")
+                .subscriber(Value::String("alice".into()))
+        ),
+        "no role says whose rule applies, so the rule stays out"
     );
 }
 
@@ -154,7 +156,7 @@ fn a_request_scalar_inside_a_permissive_arm_settles_too() {
     for (mode, admitted) in [("main", &[1u64][..]), ("draft", &[])] {
         let (mut engine, items) = engine_with(MODED);
         assert!(
-            folded(&mut engine, alice(1).request_value("app_mode", [mode])),
+            folded(&mut engine, alice(1, &[("app.mode", mode)])),
             "a stated mode {mode} settles the arm"
         );
         assert_eq!(reached(&mut engine, items, 1, "alice"), [1], "{mode}");
@@ -162,9 +164,8 @@ fn a_request_scalar_inside_a_permissive_arm_settles_too() {
     }
 }
 
-/// A clause the classifier rates below the threshold on its own, such as a
-/// blocklist only a restrictive policy reads, is no request test, so the cap
-/// beside it settles as it does alone.
+/// A restrictive policy reading another table leaves a clause subql cannot
+/// compile, so the rule stays out with or without the cap beside it.
 #[test]
 fn a_blocklist_beside_the_cap_is_judged_as_without_it() {
     const BLOCKS: &str = "CREATE TABLE blocks(item_id INTEGER, user_id TEXT, PRIMARY KEY (item_id, user_id));
@@ -180,8 +181,8 @@ fn a_blocklist_beside_the_cap_is_judged_as_without_it() {
     ));
     let (mut capped, capped_items) = engine_with(&format!("{CAPPED} {BLOCKS}"));
     assert_eq!(
-        folded(&mut capped, alice(1).request_value("app_bot_list", ["*"])),
-        folded(&mut uncapped, alice(1)),
+        folded(&mut capped, alice(1, &[("app.bot_list", "*")])),
+        folded(&mut uncapped, alice(1, &[])),
     );
     assert_eq!(reached(&mut capped, capped_items, 1, "alice"), [1]);
     assert_eq!(reached(&mut uncapped, uncapped_items, 1, "alice"), [1]);
@@ -197,7 +198,7 @@ fn a_cap_two_policies_repeat_settles_as_one() {
     ));
     assert!(folded(
         &mut engine,
-        alice(1).request_value("app_bot_list", ["items:read"])
+        alice(1, &[("app.bot_list", "items:read")])
     ));
     assert_eq!(reached(&mut engine, items, 1, "alice"), [1]);
     assert_eq!(reached(&mut engine, items, 2, "carol"), [0u64; 0]);

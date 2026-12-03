@@ -209,19 +209,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The three filters partition the ignored set rather than enumerating it:
-        # the last one is the complement of the other two, so a Docker-backed
-        # test added tomorrow lands in a group by construction and cannot go
-        # unrun. Filters match the test path (module plus function name), since
-        # the merged `it` target replaced the per-file binaries these groups
-        # used to select on.
+        # The second filter is the complement of the first, so a new Docker-backed test always lands in a group.
         group:
           - name: mysql
             filter: test(~mysql)
-          - name: openfga
-            filter: test(~openfga)
           - name: postgres and the rest
-            filter: not (test(~mysql) or test(~openfga))
+            filter: not test(~mysql)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The tests read the fixture Dockerfile from the working tree and link

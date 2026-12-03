@@ -15,7 +15,7 @@ sqlstate = { git = "https://github.com/LucaCappelletti94/diesel", branch = "futu
 # Followed at main, whose version the `sqlparser` requirement must match for the patch to apply.
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
-# rls2fga's `PgBpchar` equality requires the unreleased implementation.
+# pg2sqlite requires sql-values from crates.io, which this unifies with the main every other dependency follows.
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 # Followed at main, whose version the `sqlite-diff-rs` requirement must match for the patch to apply.
 sqlite-diff-rs = { git = "https://github.com/connetto-rs/sqlite-diff-rs", branch = "main" }
@@ -221,21 +221,9 @@ diesel-dynamic-schema = { version = "0.3", default-features = false, optional = 
 # deps so the emulator stays a pure-Rust addition.
 pg2sqlite = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main", default-features = false, optional = true }
 
-# Output contracts and row evaluation for `visibility-records`.
-rls2fga-types = { git = "https://github.com/connetto-rs/rls2fga", branch = "main", default-features = false, optional = true }
-
-# Full translation for `membership-term`.
-rls2fga = { git = "https://github.com/connetto-rs/rls2fga", branch = "main", default-features = false, optional = true }
-
-# OpenFGA gRPC client, behind `visibility-openfga`. The only maintained Rust
-# client for it: OpenFGA publishes no official Rust SDK and never has. No
-# default features, so TLS and bearer auth stay the caller's choice on its
-# own dependency, which is where a transport belongs.
-#
-# It re-exports `tonic` and `prost_wkt_types`, and subql reads both through
-# it rather than depending on them directly, so the protobuf types it hands
-# back and the ones subql builds cannot come from two versions.
-openfga-client = { version = "0.6.1", default-features = false, optional = true }
+# Row-level security judged per row, as the visibility policies, read rules
+# and membership terms read it.
+rlsish = { git = "https://github.com/connetto-rs/rlsish", branch = "main", default-features = false }
 
 # Future-combinator helpers (FuturesUnordered + StreamExt) used by the
 # async auto-resolving engine to dispatch deduplicated triggers
@@ -317,15 +305,6 @@ diesel-async = { version = "0.10", default-features = false, features = ["postgr
 # Property-based testing
 proptest = "1"
 
-# The differential test in `tests/visibility_records_parity.rs` needs the
-# translator, not just the record types, so it plans a schema and runs the
-# tuple SQL rls2fga emits for it. An integration test sees only subql's
-# dev-dependencies, so the library's optional `rls2fga` is not enough.
-# Default features on, since the translator is `std`-only, plus `client` so
-# `tests/visibility_openfga_e2e.rs` writes the emitted model to the server
-# through rls2fga rather than converting it here.
-rls2fga = { git = "https://github.com/connetto-rs/rls2fga", branch = "main", features = ["client"] }
-
 # Multi-task async runtime for tests that need real concurrency (e.g.
 # `tests/reexec_throttle.rs`, which observes peak in-flight connector
 # calls during a batch). Just enough features to spawn tasks and sleep.
@@ -334,9 +313,6 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", 
 # Non-poisoning locks in test fixtures. Matches the workspace rs-parking-lot
 # rule that bans `std::sync::Mutex/RwLock` where the guard is unwrapped.
 parking_lot = "0.12"
-
-# Generated responses for the private OpenFGA transport tests.
-tonic-prost = "0.14"
 
 [features]
 default = ["std"]
@@ -356,8 +332,7 @@ std = [
     "pg_walstream/std",
     "dep:lz4",
     "dep:toml",
-    "rls2fga-types?/std",
-    "rls2fga?/std",
+    "rlsish/std",
 ]
 # `std` because the harnesses replay persisted shards, which is std-only I/O.
 testing = ["std", "dep:arbitrary", "dep:tempfile"]
@@ -606,24 +581,12 @@ pg-sqlite-emu = [
 # Folds pgoutput `ChangeEvent`s through sqlite-diff-rs's digest surface.
 pgoutput-emit = ["sqlite-diff-rs/pg-walstream"]
 
-# Evaluate visibility records without the translator.
-visibility-records = ["dep:rls2fga-types"]
+# Serve membership subqueries and caller comparisons as terms.
+membership-term = []
 
-# Compile membership subqueries through the full translator.
-membership-term = ["visibility-records", "dep:rls2fga"]
-
-# Opt-in and off by default: answer the questions the row does not settle by
-# asking an OpenFGA server, which completes the composition
-# `visibility-records` ships the local half of. Implies `std`, because the
-# gRPC client and its runtime are std-only, so `--no-default-features`
-# stays severable and the embedded build is untouched.
-#
-# The weight was measured rather than asserted: 63 added packages against a
-# 241-package graph that already carries `tokio` directly and `rustls`
-# through `pg_walstream`, and a third of the addition compiles rather than
-# ships. `openfga-client` needs no `protoc` on the host: it vendors
-# pre-generated code and takes `prost-wkt-types` with `vendored-protox`.
-visibility-openfga = ["std", "visibility-records", "dep:openfga-client"]
+# Opt-in: answer the rows the row-level security judgement leaves undecided
+# by running the policies on PostgreSQL, through the async PostgreSQL pool.
+visibility-postgres = ["executor-diesel-async-postgres"]
 
 # Memory profiling with dhat (std-only).
 dhat-heap = ["std", "dep:dhat", "testing"]

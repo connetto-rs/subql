@@ -13,10 +13,6 @@ use crate::common;
 use diesel::dsl::{count, count_star, max, min, sum};
 use diesel::prelude::*;
 use diesel::sql_query;
-#[cfg(feature = "membership-term")]
-use rls2fga::translator::TranslatorBuilder;
-#[cfg(feature = "membership-term")]
-use rls2fga::types::ConfidenceLevel;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{CdcEvent, Postgres, Value};
@@ -409,11 +405,7 @@ fn compiler() -> Compiler {
 
 #[cfg(feature = "membership-term")]
 fn membership_compiler() -> Compiler {
-    compiler().with_translator(
-        TranslatorBuilder::new(deployment::callers())
-            .with_min_confidence(ConfidenceLevel::B)
-            .build(),
-    )
+    compiler().with_deployment(deployment::callers())
 }
 
 fn durable_engine(bootstrap: C) -> Engine {

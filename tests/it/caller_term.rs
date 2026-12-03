@@ -10,8 +10,6 @@
 //! nothing ever moves the set, because an identity does not change.
 #![allow(clippy::unwrap_used)]
 
-use rls2fga::translator::{Translator, TranslatorBuilder};
-use rls2fga::types::ConfidenceLevel;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
@@ -45,17 +43,12 @@ const SET_CALLER: &str = "SELECT * FROM notes \
 
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
-fn translator() -> Translator {
-    TranslatorBuilder::new(deployment::with_settings([deployment::set("app.subjects")]))
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-}
-
 fn engine() -> (Engine, TableId) {
     let db = deployment::db(DDL);
     let notes = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "notes")
         .expect("notes is in the catalog");
-    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+        .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, notes)
 }
 
@@ -483,7 +476,10 @@ mod refusals {
             )
             .subscriber(Value::String("alice".into())),
         );
-        assert!(!reason.is_empty(), "the refusal carries rls2fga's reason");
+        assert!(
+            !reason.is_empty(),
+            "the refusal says why the setting is no caller"
+        );
     }
 
     /// A subscriber of another kind than the compared column would match no row,
@@ -663,15 +659,15 @@ mod refusals {
         );
     }
 
-    /// Without translation settings the engine cannot tell whether the comparison
+    /// Without a deployment the engine cannot tell whether the comparison
     /// names the caller, and says so.
     #[test]
-    fn a_caller_comparison_is_refused_without_a_translator() {
+    fn a_caller_comparison_is_refused_without_a_deployment() {
         let db = deployment::db(DDL);
         let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
         let reason = refusal(&mut engine, subscribe(1, "alice"));
         assert!(
-            reason.contains("translator") || reason.contains("translation"),
+            reason.contains("with_deployment"),
             "the refusal names what is missing: {reason}"
         );
     }

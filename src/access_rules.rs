@@ -13,15 +13,15 @@ use sql_traits::prelude::DatabaseLike;
 use crate::{catalog_helpers, CatalogError, TableId};
 
 #[cfg(feature = "membership-term")]
-use crate::read_rule::ReadRule;
+use crate::term_compile::TermShape;
 #[cfg(feature = "membership-term")]
-use rls2fga::classifier::function_registry::FunctionRegistry;
+use crate::RegisterError;
 #[cfg(feature = "membership-term")]
-use rls2fga::term::{TermRefusal, TermShapes};
+use alloc::string::ToString;
 #[cfg(feature = "membership-term")]
-use rls2fga::translator::Translator;
+use rlsish::Request;
 #[cfg(feature = "membership-term")]
-use rls2fga_types::ConfidenceLevel;
+use sql_traits::structs::Deployment;
 #[cfg(feature = "membership-term")]
 use sqlparser::ast::Expr;
 
@@ -33,26 +33,27 @@ pub trait FollowedRules: Send + Sync {
     /// Whether `table` has row-level security under these rules.
     fn table_has_rls(&self, table: TableId) -> Result<bool, CatalogError>;
 
-    /// Each served table's complete public read rule, and the registry the
-    /// rules' functions enrich.
+    /// [`crate::read_rule::read_rule`] for the served `table`, [`None`] for a
+    /// table these rules lack.
     #[cfg(feature = "membership-term")]
-    fn read_rules(&self, translator: &Translator)
-        -> (HashMap<TableId, ReadRule>, FunctionRegistry);
-
-    /// [`rls2fga::term::describe_membership_term`] over these rules.
-    #[cfg(feature = "membership-term")]
-    fn describe_membership_term(
+    fn read_rule(
         &self,
-        expr: &Expr,
-        registry: &FunctionRegistry,
-        guarded_table: &str,
-        min_confidence: ConfidenceLevel,
-        acting_role: Option<&str>,
-    ) -> Result<TermShapes, TermRefusal>;
+        deployment: &Deployment,
+        table: TableId,
+        columns: &[&str],
+        request: &Request,
+    ) -> Result<Option<Expr>, RegisterError>;
 
-    /// The served id of the table a visibility contract names.
+    /// [`crate::term_compile::describe`] for the served `table`, its member
+    /// table named by the served id.
     #[cfg(feature = "membership-term")]
-    fn served_table(&self, table: &rls2fga_types::TableId) -> Option<TableId>;
+    fn describe_term(
+        &self,
+        deployment: &Deployment,
+        table: TableId,
+        expr: &Expr,
+        request: Option<&Request>,
+    ) -> Result<TermShape, RegisterError>;
 }
 
 /// The rules of `database`, its tables matched to the served catalog's.
@@ -100,51 +101,72 @@ impl<R: DatabaseLike> Followed<R> {
             served_ids,
         }
     }
+
+    /// The table of these rules the served `table` was matched to.
+    fn rules_table(&self, table: TableId) -> Option<&R::Table> {
+        let rules_id = *self.rules_ids.get(&table)?;
+        self.database.table_by_id(usize::try_from(rules_id).ok()?)
+    }
 }
 
 impl<R: DatabaseLike> FollowedRules for Followed<R> {
     fn table_has_rls(&self, table: TableId) -> Result<bool, CatalogError> {
         let rules_table = self
-            .rules_ids
-            .get(&table)
-            .and_then(|&rules_id| self.database.table_by_id(usize::try_from(rules_id).ok()?))
+            .rules_table(table)
             .ok_or(CatalogError::UnknownTable(table))?;
         catalog_helpers::rls_of(&*self.database, rules_table, table)
     }
 
     #[cfg(feature = "membership-term")]
-    fn read_rules(
+    fn read_rule(
         &self,
-        translator: &Translator,
-    ) -> (HashMap<TableId, ReadRule>, FunctionRegistry) {
-        crate::read_rule::read_rules(&*self.database, translator, |table| {
-            self.served_ids.get(&table).copied()
-        })
+        deployment: &Deployment,
+        table: TableId,
+        columns: &[&str],
+        request: &Request,
+    ) -> Result<Option<Expr>, RegisterError> {
+        let Some(rules_table) = self.rules_table(table) else {
+            return Ok(None);
+        };
+        crate::read_rule::read_rule(&*self.database, deployment, rules_table, columns, request)
     }
 
     #[cfg(feature = "membership-term")]
-    fn describe_membership_term(
+    fn describe_term(
         &self,
+        deployment: &Deployment,
+        table: TableId,
         expr: &Expr,
-        registry: &FunctionRegistry,
-        guarded_table: &str,
-        min_confidence: ConfidenceLevel,
-        acting_role: Option<&str>,
-    ) -> Result<TermShapes, TermRefusal> {
-        rls2fga::term::describe_membership_term(
-            expr,
+        request: Option<&Request>,
+    ) -> Result<TermShape, RegisterError> {
+        let rules_table = self
+            .rules_table(table)
+            .ok_or(CatalogError::UnknownTable(table))?;
+        match crate::term_compile::describe(
             &*self.database,
-            registry,
-            guarded_table,
-            min_confidence,
-            acting_role,
-        )
-    }
-
-    #[cfg(feature = "membership-term")]
-    fn served_table(&self, table: &rls2fga_types::TableId) -> Option<TableId> {
-        let rules_id = catalog_helpers::contract_table_id(&*self.database, table)?;
-        self.served_ids.get(&rules_id).copied()
+            deployment,
+            rules_table,
+            expr,
+            request,
+        )? {
+            TermShape::Membership {
+                member_table,
+                pairs,
+                subject,
+                caller,
+            } => Ok(TermShape::Membership {
+                member_table: *self.served_ids.get(&member_table).ok_or_else(|| {
+                    RegisterError::MembershipTermRefused(
+                        "the membership subquery reads a table the served catalog does not hold"
+                            .to_string(),
+                    )
+                })?,
+                pairs,
+                subject,
+                caller,
+            }),
+            caller @ TermShape::Caller { .. } => Ok(caller),
+        }
     }
 }
 
@@ -170,78 +192,58 @@ impl<DB: DatabaseLike> AccessRules<'_, DB> {
         }
     }
 
-    /// Each table's complete public read rule under the served catalog's ids,
-    /// and the registry the rules' functions enrich.
+    /// The condition `request` reads `columns` of the served `table` under,
+    /// settled from its settings, or [`None`] when nothing narrows the read.
+    ///
+    /// # Errors
+    ///
+    /// [`RegisterError::Catalog`] for a table the served catalog lacks, and
+    /// [`RegisterError::ReadRuleRefused`] when `rlsish` cannot answer.
     #[cfg(feature = "membership-term")]
-    pub fn read_rules(
+    pub fn read_rule(
         &self,
-        translator: &Translator,
-    ) -> (HashMap<TableId, ReadRule>, FunctionRegistry) {
+        deployment: &Deployment,
+        table: TableId,
+        columns: &[&str],
+        request: &Request,
+    ) -> Result<Option<Expr>, RegisterError> {
         match *self {
-            Self::Served(database) => crate::read_rule::read_rules(database, translator, Some),
-            Self::Followed(rules) => rules.read_rules(translator),
-        }
-    }
-
-    /// [`rls2fga::term::describe_membership_term`] over these rules.
-    #[cfg(feature = "membership-term")]
-    pub fn describe_membership_term(
-        &self,
-        expr: &Expr,
-        registry: &FunctionRegistry,
-        guarded_table: &str,
-        min_confidence: ConfidenceLevel,
-        acting_role: Option<&str>,
-    ) -> Result<TermShapes, TermRefusal> {
-        match *self {
-            Self::Served(database) => rls2fga::term::describe_membership_term(
-                expr,
+            Self::Served(database) => crate::read_rule::read_rule(
                 database,
-                registry,
-                guarded_table,
-                min_confidence,
-                acting_role,
+                deployment,
+                catalog_helpers::lookup_table(database, table)?,
+                columns,
+                request,
             ),
-            Self::Followed(rules) => rules.describe_membership_term(
-                expr,
-                registry,
-                guarded_table,
-                min_confidence,
-                acting_role,
-            ),
+            Self::Followed(rules) => rules.read_rule(deployment, table, columns, request),
         }
     }
 
-    /// The served id of the table a visibility contract names.
+    /// [`crate::term_compile::describe`] for the served `table`, its member
+    /// table named by the served id.
+    ///
+    /// # Errors
+    ///
+    /// [`RegisterError::Catalog`] for a table the rules lack, and
+    /// [`RegisterError::MembershipTermRefused`] when they do not describe the
+    /// term.
     #[cfg(feature = "membership-term")]
-    pub fn served_table(&self, table: &rls2fga_types::TableId) -> Option<TableId> {
+    pub fn describe_term(
+        &self,
+        deployment: &Deployment,
+        table: TableId,
+        expr: &Expr,
+        request: Option<&Request>,
+    ) -> Result<TermShape, RegisterError> {
         match *self {
-            Self::Served(database) => catalog_helpers::contract_table_id(database, table),
-            Self::Followed(rules) => rules.served_table(table),
-        }
-    }
-}
-
-/// The translator a membership term and a read rule are judged by, with
-/// what it derives from the rules the engine follows.
-#[cfg(feature = "membership-term")]
-pub struct Translation {
-    pub translator: Translator,
-    /// Each table's complete public read rule, under the served catalog's ids.
-    pub read_rules: HashMap<TableId, ReadRule>,
-    /// The translator's registry enriched with the functions the rules define.
-    pub registry: FunctionRegistry,
-}
-
-#[cfg(feature = "membership-term")]
-impl Translation {
-    /// Derive `translator`'s read rules and registry from `rules`.
-    pub fn new<DB: DatabaseLike>(translator: Translator, rules: &AccessRules<'_, DB>) -> Self {
-        let (read_rules, registry) = rules.read_rules(&translator);
-        Self {
-            translator,
-            read_rules,
-            registry,
+            Self::Served(database) => crate::term_compile::describe(
+                database,
+                deployment,
+                catalog_helpers::lookup_table(database, table)?,
+                expr,
+                request,
+            ),
+            Self::Followed(rules) => rules.describe_term(deployment, table, expr, request),
         }
     }
 }

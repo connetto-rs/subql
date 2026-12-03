@@ -373,18 +373,11 @@ where
     /// The access rules a consumer handed the engine to follow in place of
     /// the served catalog's, `None` until one does.
     followed_rules: Option<Box<dyn crate::access_rules::FollowedRules>>,
-    /// The caller's own translation settings, which registration needs to ask
-    /// whether a membership subquery can be served at all, with the read rules
-    /// and registry they derive from the followed rules.
-    ///
-    /// The whole [`Translator`](rls2fga::translator::Translator) rather than the
-    /// two values read off it, so the filter and the caller's real read rules are
-    /// judged by the same table and the same bar, and so the registry enriched
-    /// from the schema is reachable. `None` refuses every term naming the
-    /// missing configuration: the session setting that identifies the caller is
-    /// deployment-specific, and defaulting it fails silently when wrong.
+    /// The deployment read rules and membership terms are judged by. `None`
+    /// folds no read rule and refuses every term, since the setting that
+    /// identifies the caller is deployment-specific.
     #[cfg(feature = "membership-term")]
-    translation: Option<crate::access_rules::Translation>,
+    deployment: Option<sql_traits::structs::Deployment>,
     /// The read rule each folded subscription was registered with, which
     /// [`Self::unregister_query`] folds the caller's SQL with again.
     #[cfg(all(feature = "membership-term", not(feature = "std")))]
@@ -682,28 +675,35 @@ where
             });
         }
 
-        let acting_role = spec.acting_role.as_deref();
         let plans = self.check_membership_terms(
             &compiled.terms,
             compiled.table_id,
             &compiled.projection,
-            acting_role,
+            spec.request.as_ref(),
         )?;
         #[cfg(feature = "membership-term")]
-        if (spec.subscriber.is_some() || !spec.subjects.is_empty())
+        if row_security
+            && (spec.subscriber.is_some() || !spec.subjects.is_empty())
             && matches!(
                 compiled.projection,
                 QueryProjection::Rows | QueryProjection::Columns { .. }
             )
         {
-            if let Some(rule) = self
-                .translation
-                .as_ref()
-                .and_then(|translation| translation.read_rules.get(&compiled.table_id))
-            {
-                // A rule whose request-only clauses the request leaves
-                // unsettled is not folded, and the query alone answers.
-                if let Some(rule) = rule.settle(&spec.request_values)? {
+            if let (Some(request), Some(deployment)) = (&spec.request, &self.deployment) {
+                let table = catalog_helpers::lookup_table(&self.database, compiled.table_id)?;
+                let names = catalog_helpers::quoted_column_names(
+                    &self.database,
+                    compiled.table_id,
+                    table,
+                    compiled.columns_read.get(compiled.table_id),
+                )?;
+                let columns: Vec<&str> = names.iter().map(String::as_str).collect();
+                if let Some(rule) = self.access_rules().read_rule(
+                    deployment,
+                    compiled.table_id,
+                    &columns,
+                    request,
+                )? {
                     if let Ok(folded) =
                         crate::compiler::parser::parse_compile_normalize_and_prefilter_with_read_rule::<
                             E::Backend,
@@ -721,12 +721,12 @@ where
                             &folded.terms,
                             folded.table_id,
                             &folded.projection,
-                            acting_role,
+                            Some(request),
                         ) {
                             if plans.iter().all(|plan| {
                                 plan.caller != TermCaller::Identity || spec.subscriber.is_some()
                             }) {
-                                return Ok((folded, plans, Some(rule)));
+                                return Ok((folded, plans, Some(Arc::new(rule))));
                             }
                         }
                     }
@@ -747,7 +747,7 @@ where
     /// values each term's [`TermCaller`] names through
     /// [`SubscriptionRequest::subscriber`] or [`SubscriptionRequest::subjects`],
     /// then register that same request. A request reading as a role states it
-    /// through [`SubscriptionRequest::acting_role`] before describing, since the
+    /// through [`SubscriptionRequest::request`] before describing, since the
     /// terms are planned for that role.
     ///
     /// Empty for a filter naming no membership subquery, which is every filter
@@ -954,7 +954,7 @@ where
         terms: &[CompiledTerm],
         table_id: TableId,
         projection: &QueryProjection,
-        acting_role: Option<&str>,
+        request: Option<&rlsish::Request>,
     ) -> Result<Vec<TermPlan>, RegisterError> {
         if terms.is_empty() {
             return Ok(Vec::new());
@@ -1023,7 +1023,7 @@ where
             }
         }
 
-        self.plan_membership_terms(terms, table_id, acting_role)
+        self.plan_membership_terms(terms, table_id, request)
     }
 
     /// Turn what the subscription stated into the keys the term lookup stores,
@@ -1230,42 +1230,34 @@ where
         }
     }
 
-    /// Ask `rls2fga` whether each term's relationship can be served for a
-    /// subscriber reading as `acting_role`, and resolve the answer to subql's
-    /// ids.
+    /// Ask the access rules whether each term can be served for a subscriber
+    /// reading under `request`, or as the deployment's login role without
+    /// one, and resolve the answer to subql's ids.
     #[cfg(feature = "membership-term")]
     fn plan_membership_terms(
         &self,
         terms: &[CompiledTerm],
         table_id: TableId,
-        acting_role: Option<&str>,
+        request: Option<&rlsish::Request>,
     ) -> Result<Vec<TermPlan>, RegisterError> {
-        let translation = self.translation.as_ref().ok_or_else(|| {
+        let deployment = self.deployment.as_ref().ok_or_else(|| {
             RegisterError::MembershipTermRefused(
-                "this engine was built without translation settings, so SubQL cannot tell \
-                 whether the relationship a membership subquery names can be served. Pass the \
-                 caller's own translator through with_translator."
+                "this engine was built without a deployment, so SubQL cannot tell which \
+                 session setting identifies the caller of a membership subquery. Pass the \
+                 deployment through with_deployment."
                     .to_string(),
             )
         })?;
-        // rls2fga reads the table as SQL text, so both parts go quoted and
-        // reach the stored names rather than folding a written one.
-        let guarded_table =
-            catalog_helpers::stored_table_name::<E::Backend, DB>(&self.database, table_id)?
-                .target()
-                .to_string();
-
         terms
             .iter()
             .map(|term| {
                 crate::term_compile::plan_term::<E::Backend, _>(
                     term,
                     table_id,
-                    &guarded_table,
                     &self.database,
                     &self.access_rules(),
-                    translation,
-                    acting_role,
+                    deployment,
+                    request,
                 )
             })
             .collect()
@@ -1282,7 +1274,7 @@ where
         &self,
         _terms: &[CompiledTerm],
         _table_id: TableId,
-        _acting_role: Option<&str>,
+        _request: Option<&rlsish::Request>,
     ) -> Result<Vec<TermPlan>, RegisterError> {
         Err(RegisterError::MembershipTermRefused(
             "this build was compiled without the membership-term feature, which is what serves \
@@ -1496,7 +1488,7 @@ where
             aggregate_registrations: HashMap::new(),
             followed_rules: None,
             #[cfg(feature = "membership-term")]
-            translation: None,
+            deployment: None,
             #[cfg(all(feature = "membership-term", not(feature = "std")))]
             folded_rules: HashMap::new(),
             division_increment: None,
@@ -1540,22 +1532,16 @@ where
         self
     }
 
-    /// Supply the translation settings a membership subquery is judged by.
+    /// Supply the deployment read rules and membership subqueries are judged
+    /// by.
     ///
-    /// Without this, a filter naming a membership subquery is refused: deciding
-    /// whether one can be served needs to know which session setting identifies
-    /// the caller and how confident a classification has to be, and both are the
-    /// caller's to state. Passing the whole
-    /// [`Translator`](rls2fga::translator::Translator) rather than those two
-    /// values is what keeps the filter and the caller's real read rules judged by
-    /// the same table and the same bar.
+    /// Without it no read rule is folded and a filter naming a membership
+    /// subquery is refused, since which session setting identifies the caller
+    /// is the deployment's to state.
     #[cfg(feature = "membership-term")]
     #[must_use]
-    pub fn with_translator(mut self, translator: rls2fga::translator::Translator) -> Self {
-        self.translation = Some(crate::access_rules::Translation::new(
-            translator,
-            &self.access_rules(),
-        ));
+    pub fn with_deployment(mut self, deployment: sql_traits::structs::Deployment) -> Self {
+        self.deployment = Some(deployment);
         self
     }
 
@@ -1599,13 +1585,6 @@ where
         self.followed_rules = Some(Box::new(
             crate::access_rules::Followed::new::<E::Backend, DB>(&self.database, rules),
         ));
-        #[cfg(feature = "membership-term")]
-        if let Some(translation) = self.translation.take() {
-            self.translation = Some(crate::access_rules::Translation::new(
-                translation.translator,
-                &self.access_rules(),
-            ));
-        }
     }
 
     /// The access rules the engine judges reads by.
@@ -4638,9 +4617,9 @@ where
     /// Move who each term admits, for a change on a table carrying memberships,
     /// and report every subscription whose answer that changed.
     ///
-    /// Reads the two columns `rls2fga` named on the shape that states who a row
-    /// admits: one carries the value the term compares, the other names the
-    /// subscriber. Neither is guessed from the filter text.
+    /// Reads the two columns the membership subquery names on the member row.
+    /// One carries the value the term compares, the other names the
+    /// subscriber, and neither is guessed from the filter text.
     fn move_watched_terms(
         &mut self,
         event: &crate::backend::ResolvedEvent<'_, E>,
@@ -7148,24 +7127,19 @@ mod tests {
     fn one_membership_event_publishes_one_partition_snapshot() {
         use crate::backend::Value;
         use crate::testing::deployment;
-        use rls2fga::translator::TranslatorBuilder;
-        use rls2fga::types::ConfidenceLevel;
 
-        let ddl = "CREATE ROLE app_user LOGIN;
-             CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
+        let db = deployment::db(
+            "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
              CREATE TABLE project_members(project_id INTEGER REFERENCES projects(id), user_id TEXT, PRIMARY KEY(project_id, user_id));
-             CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER, title TEXT);";
-        let db = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("DDL parses");
+             CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER, title TEXT);",
+        );
         let docs = crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "docs")
             .expect("docs");
         let members =
             crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "project_members")
                 .expect("members");
-        let translator = TranslatorBuilder::new(deployment::callers())
-            .with_min_confidence(ConfidenceLevel::B)
-            .build();
-        let mut engine: Engine =
-            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator);
+        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+            .with_deployment(deployment::callers());
         engine
             .register(
                 SubscriptionRequest::new(

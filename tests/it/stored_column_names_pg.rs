@@ -178,8 +178,6 @@ mod membership {
     use crate::common;
 
     use diesel::{sql_query, RunQueryDsl};
-    use rls2fga::translator::TranslatorBuilder;
-    use rls2fga::types::ConfidenceLevel;
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
     use subql::backend::{Postgres, Value};
@@ -217,11 +215,7 @@ mod membership {
             deployment::db(SCHEMA),
             PostgreSqlDialect {},
         )
-        .with_translator(
-            TranslatorBuilder::new(deployment::callers())
-                .with_min_confidence(ConfidenceLevel::B)
-                .build(),
-        );
+        .with_deployment(deployment::callers());
         let request =
             SubscriptionRequest::new(1u64, TERM).subscriber(Value::String("alice".into()));
         let TermDescription::Membership(description) =

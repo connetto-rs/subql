@@ -1,7 +1,6 @@
 //! Caller-bound query interest intersected with the table's read rule.
 
-use rls2fga::translator::{Translator, TranslatorBuilder};
-use rls2fga::types::ConfidenceLevel;
+use sql_traits::structs::Deployment;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use std::sync::Arc;
@@ -22,14 +21,6 @@ const DDL: &str =
      CREATE POLICY items_p ON items FOR ALL USING (
        owner = current_setting('app.user_id', true)
        OR owner = ANY(string_to_array(current_setting('app.subjects', true), ',')));";
-
-/// An owner check beside a literal check on a column no deployment confirms as
-/// an attribute, which rls2fga grades B.
-const GRADE_B_DDL: &str =
-    "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
-     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
-     CREATE POLICY items_p ON items FOR ALL USING (
-       owner = current_setting('app.user_id', true) OR title = 'public');";
 
 const UNION_DDL: &str =
     "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
@@ -204,14 +195,8 @@ const MEMBERS_QUERY: &str = "SELECT * FROM docs";
 
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
-fn translator_at(min: ConfidenceLevel) -> Translator {
-    TranslatorBuilder::new(deployment::with_settings([deployment::set("app.subjects")]))
-        .with_min_confidence(min)
-        .build()
-}
-
-fn translator() -> Translator {
-    translator_at(ConfidenceLevel::B)
+fn deployment() -> Deployment {
+    deployment::with_settings([deployment::set("app.subjects")])
 }
 
 fn parse(ddl: &str) -> ParserDB {
@@ -225,7 +210,7 @@ fn table_id(db: &ParserDB, name: &str) -> TableId {
 fn engine_with(ddl: &str) -> (Engine, TableId) {
     let db = parse(ddl);
     let items = table_id(&db, "items");
-    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
     (engine, items)
 }
 
@@ -234,7 +219,7 @@ fn stored_with(path: std::path::PathBuf, db: ParserDB) -> Engine {
         .expect("the store opens")
         .into_parts()
         .0
-        .with_translator(translator())
+        .with_deployment(deployment())
 }
 
 fn for_user(
@@ -249,6 +234,7 @@ fn for_user(
                 .iter()
                 .map(|subject| Value::String((*subject).into())),
         )
+        .request(deployment::reading(user, subjects))
 }
 
 fn rows_of(
@@ -357,6 +343,7 @@ fn the_subject_only_interest_keeps_the_identity_out() {
         .register(
             SubscriptionRequest::new(1u64, SUBJECT_ONLY)
                 .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &["bob"]))
                 .subjects([Value::String("bob".into())]),
         )
         .expect("the interest registers");
@@ -371,6 +358,7 @@ fn the_subject_only_interest_keeps_the_identity_out() {
         .register(
             SubscriptionRequest::new(2u64, SUBJECT_ONLY)
                 .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &["alice"]))
                 .subjects([Value::String("alice".into())]),
         )
         .expect("the second caller registers");
@@ -490,7 +478,8 @@ fn a_bound_scalar_interest_intersects_the_rule() {
         .register(
             SubscriptionRequest::new(1u64, BOUND)
                 .binds(vec![Value::String("keep".into())])
-                .subscriber(Value::String("alice".into())),
+                .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &[])),
         )
         .expect("the bound interest registers");
     let served = registered.served().expect("an in-process answer");
@@ -665,17 +654,17 @@ fn an_unclassifiable_rule_keeps_query_only_matching() {
 }
 
 #[test]
-fn a_role_scoped_rule_keeps_query_only_matching() {
+fn a_rule_granted_only_to_another_role_folds_as_no_row() {
     let (mut engine, items) = engine_with(ROLE_DDL);
     let registered = engine
         .register(for_user(1, "alice", &[]))
-        .expect("the registration falls back to the query");
+        .expect("the rule folds into the registration");
     assert!(
-        !registered
+        registered
             .served()
             .expect("an in-process answer")
             .read_rule_folded,
-        "a rule no public caller may read is not folded in"
+        "no policy grants the acting role, so PostgreSQL shows it no row"
     );
     engine
         .register(for_user(2, "bob", &[]))
@@ -684,25 +673,24 @@ fn a_role_scoped_rule_keeps_query_only_matching() {
     let notifs = engine
         .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
         .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1, 2],
-        "the query-only predicate admits the row to every caller"
+    assert!(
+        notifs.inserted().is_empty(),
+        "the auditor's policy grants neither caller"
     );
 }
 
 #[test]
-fn a_public_and_a_role_scoped_rule_keep_query_only_matching() {
+fn a_rule_granted_to_another_role_leaves_the_public_fold() {
     let (mut engine, items) = engine_with(PUBLIC_PLUS_ROLE_DDL);
     let registered = engine
         .register(for_user(1, "alice", &[]))
-        .expect("the registration falls back to the query");
+        .expect("the rule folds into the registration");
     assert!(
-        !registered
+        registered
             .served()
             .expect("an in-process answer")
             .read_rule_folded,
-        "the role-limited arm keeps the whole table out of the fold"
+        "the auditor's arm does not apply to the acting role"
     );
     engine
         .register(for_user(2, "bob", &[]))
@@ -711,11 +699,7 @@ fn a_public_and_a_role_scoped_rule_keep_query_only_matching() {
     let notifs = engine
         .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
         .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1, 2],
-        "the query-only predicate admits the row to every caller"
-    );
+    assert_eq!(notifs.inserted(), &[1], "the row names alice's identity");
 }
 
 #[test]
@@ -750,29 +734,12 @@ fn a_rule_written_to_public_folds_its_public_rule() {
 }
 
 #[test]
-fn a_ddl_time_role_rule_keeps_query_only_matching() {
-    let (mut engine, items) = engine_with(DDL_TIME_ROLE_DDL);
-    let registered = engine
-        .register(for_user(1, "alice", &[]))
-        .expect("the registration falls back to the query");
+fn a_ddl_time_role_rule_refuses_the_registration() {
+    let (mut engine, _) = engine_with(DDL_TIME_ROLE_DDL);
+    let refused = engine.register(for_user(1, "alice", &[]));
     assert!(
-        !registered
-            .served()
-            .expect("an in-process answer")
-            .read_rule_folded,
-        "a role the DDL runs cannot name is not folded in"
-    );
-    engine
-        .register(for_user(2, "bob", &[]))
-        .expect("the second caller registers");
-
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1, 2],
-        "the query-only predicate admits the row to every caller"
+        matches!(refused, Err(subql::RegisterError::ReadRuleRefused(_))),
+        "a role the DDL runs as is unknown, so the rule is unknown: {refused:?}"
     );
 }
 
@@ -827,7 +794,7 @@ fn a_public_rule_reading_the_acting_role_keeps_query_only_matching() {
 }
 
 #[test]
-fn public_role_keywords_never_fold_a_same_named_column() {
+fn role_keywords_read_the_acting_role_not_a_same_named_column() {
     for keyword in [
         "current_role",
         "CURRENT_ROLE",
@@ -835,10 +802,16 @@ fn public_role_keywords_never_fold_a_same_named_column() {
         "user",
         "session_user",
     ] {
-        for clause in [
-            format!("{keyword} = 'app_user'"),
-            format!("owner = current_setting('app.user_id', true) AND ({keyword} = 'app_user')"),
-        ] {
+        let cases: [(String, &[u64]); 2] = [
+            (format!("{keyword} = 'app_user'"), &[1, 2]),
+            (
+                format!(
+                    "owner = current_setting('app.user_id', true) AND ({keyword} = 'app_user')"
+                ),
+                &[1],
+            ),
+        ];
+        for (clause, admitted) in cases {
             let ddl = format!(
                 "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, \"{}\" TEXT);
                  ALTER TABLE items ENABLE ROW LEVEL SECURITY;
@@ -849,9 +822,9 @@ fn public_role_keywords_never_fold_a_same_named_column() {
             for (consumer, user) in [(1, "alice"), (2, "bob")] {
                 let registered = engine
                     .register(for_user(consumer, user, &[]))
-                    .expect("the registration falls back to the query");
+                    .expect("the rule folds into the registration");
                 assert!(
-                    !registered
+                    registered
                         .served()
                         .expect("an in-process answer")
                         .read_rule_folded,
@@ -862,7 +835,7 @@ fn public_role_keywords_never_fold_a_same_named_column() {
             let notifs = engine
                 .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
                 .expect("dispatch runs");
-            assert_eq!(notifs.inserted(), &[1, 2], "{clause}");
+            assert_eq!(notifs.inserted(), admitted, "{clause}");
         }
     }
 }
@@ -901,36 +874,6 @@ fn quoted_role_keyword_columns_fold_their_public_read_rule() {
             .expect("dispatch runs");
         assert_eq!(notifs.inserted(), &[1, 2], "{keyword}");
     }
-}
-
-#[test]
-fn a_below_threshold_rule_keeps_query_only_matching() {
-    let db = parse(GRADE_B_DDL);
-    let items = table_id(&db, "items");
-    let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
-        .with_translator(translator_at(ConfidenceLevel::A));
-    let registered = engine
-        .register(for_user(1, "alice", &[]))
-        .expect("the registration falls back to the query");
-    assert!(
-        !registered
-            .served()
-            .expect("an in-process answer")
-            .read_rule_folded,
-        "a rule below the threshold is not folded in"
-    );
-    engine
-        .register(for_user(2, "bob", &[]))
-        .expect("the second caller registers");
-
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1, 2],
-        "the query-only predicate admits the row to every caller"
-    );
 }
 
 #[test]
@@ -1044,12 +987,13 @@ fn a_membership_rule_describes_its_seed_and_moves_its_admissions() {
     let docs = table_id(&db, "docs");
     let members = table_id(&db, "team_members");
     let engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
 
     let described = engine
         .describe_terms(
             &SubscriptionRequest::new(1u64, MEMBERS_QUERY)
-                .subscriber(Value::String("alice".into())),
+                .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &[])),
         )
         .expect("the plain query describes the rule's term");
     let [TermDescription::Membership(membership)] = described.as_slice() else {
@@ -1066,6 +1010,7 @@ fn a_membership_rule_describes_its_seed_and_moves_its_admissions() {
         .register(
             SubscriptionRequest::new(1u64, MEMBERS_QUERY)
                 .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &[]))
                 .term_values(vec!["team_id"], rows_of("alice", vec![Value::Int(7)])),
         )
         .expect("the seeded registration");
@@ -1144,18 +1089,21 @@ fn followed_rules_judge_a_replacement_while_the_earlier_registration_keeps_its_f
     let db = parse(MEMBERSHIP_DDL);
     let docs = table_id(&db, "docs");
     let mut engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
     engine
         .register(
             SubscriptionRequest::new(1u64, MEMBERS_QUERY)
                 .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &[]))
                 .term_values(vec!["team_id"], rows_of("alice", vec![Value::Int(7)])),
         )
         .expect("alice registers under the membership rule");
 
     engine.follow_access_rules(Arc::new(parse(OPEN_MEMBERSHIP_DDL)));
 
-    let bob = SubscriptionRequest::new(2u64, MEMBERS_QUERY).subscriber(Value::String("bob".into()));
+    let bob = SubscriptionRequest::new(2u64, MEMBERS_QUERY)
+        .subscriber(Value::String("bob".into()))
+        .request(deployment::reading("bob", &[]));
     assert!(
         engine
             .describe_terms(&bob)
@@ -1518,6 +1466,7 @@ fn restored_membership_watches_keep_current_grants_and_empty_claims() {
         .register(
             SubscriptionRequest::new(1u64, MEMBERS_QUERY)
                 .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &[]))
                 .term_values(
                     vec!["team_id"],
                     rows_of("alice", vec![Value::Int(7), Value::Int(9)]),
@@ -1641,17 +1590,17 @@ fn a_rule_requiring_an_unstated_identity_keeps_query_interest() {
 }
 
 #[test]
-fn a_policy_without_a_using_clause_keeps_query_only_matching() {
+fn a_policy_without_a_using_clause_folds_as_no_row() {
     let (mut engine, items) = engine_with(NO_USING_DDL);
     let registered = engine
         .register(for_user(1, "alice", &[]))
-        .expect("the registration falls back to the query");
+        .expect("the rule folds into the registration");
     assert!(
-        !registered
+        registered
             .served()
             .expect("an in-process answer")
             .read_rule_folded,
-        "a clause with no classification is not folded in"
+        "a policy without a USING clause grants PostgreSQL no row to read"
     );
     engine
         .register(for_user(2, "bob", &[]))
@@ -1660,41 +1609,7 @@ fn a_policy_without_a_using_clause_keeps_query_only_matching() {
     let notifs = engine
         .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
         .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1, 2],
-        "the database grants the row to every caller and the interest names it"
-    );
-}
-
-#[test]
-fn an_unclassifiable_rule_refuses_even_at_the_lowest_confidence() {
-    let db = parse(UNSUPPORTED_DDL);
-    let items = table_id(&db, "items");
-    let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
-        .with_translator(translator_at(ConfidenceLevel::D));
-    let registered = engine
-        .register(for_user(1, "alice", &[]))
-        .expect("the registration falls back to the query");
-    assert!(
-        !registered
-            .served()
-            .expect("an in-process answer")
-            .read_rule_folded,
-        "an unclassifiable rule is never folded in, even at the floor"
-    );
-    engine
-        .register(for_user(2, "bob", &[]))
-        .expect("the second caller registers");
-
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1, 2],
-        "the query-only predicate admits the row to every caller"
-    );
+    assert!(notifs.inserted().is_empty(), "no caller reads the row");
 }
 
 #[test]
@@ -1703,12 +1618,13 @@ fn a_parent_inheritance_rule_folds_its_parent_gate() {
     let docs = table_id(&db, "docs");
     let projects = table_id(&db, "projects");
     let engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
 
     let described = engine
         .describe_terms(
             &SubscriptionRequest::new(1u64, MEMBERS_QUERY)
-                .subscriber(Value::String("alice".into())),
+                .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &[])),
         )
         .expect("the plain query describes the rule's term");
     let [TermDescription::Membership(membership)] = described.as_slice() else {
@@ -1734,6 +1650,7 @@ fn a_parent_inheritance_rule_folds_its_parent_gate() {
         .register(
             SubscriptionRequest::new(1u64, MEMBERS_QUERY)
                 .subscriber(Value::String("alice".into()))
+                .request(deployment::reading("alice", &[]))
                 .term_values(vec!["project_id"], rows_of("alice", vec![Value::Int(7)])),
         )
         .expect("the seeded registration");
@@ -1803,7 +1720,7 @@ fn a_row_secured_parent_keeps_the_child_query_only() {
     ));
     let docs = table_id(&db, "docs");
     let mut engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
     for (consumer, owner) in [(1u64, "alice"), (2, "bob")] {
         let registered = engine
             .register(
@@ -1885,47 +1802,6 @@ fn a_function_rule_the_compiler_cannot_serve_keeps_query_only_matching() {
     );
 }
 
-#[test]
-fn an_abac_rule_below_the_threshold_keeps_query_only_matching() {
-    let db = parse(ABAC_DDL);
-    let docs = table_id(&db, "docs");
-    let mut engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
-    let registered = engine
-        .register(
-            SubscriptionRequest::new(1u64, MEMBERS_QUERY).subscriber(Value::String("alice".into())),
-        )
-        .expect("the registration falls back to the query");
-    assert!(
-        !registered
-            .served()
-            .expect("an in-process answer")
-            .read_rule_folded,
-        "a partial-grade rule is not folded in at the threshold"
-    );
-    engine
-        .register(
-            SubscriptionRequest::new(2u64, MEMBERS_QUERY).subscriber(Value::String("bob".into())),
-        )
-        .expect("the second caller registers");
-
-    let doc = |id: i64, team: i64, status: &str| {
-        vec![
-            Value::Int(id),
-            Value::Int(team),
-            Value::String(status.into()),
-        ]
-    };
-    let notifs = engine
-        .consumers(&TestEvent::insert(docs, doc(1, 7, "archived")))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1, 2],
-        "the refused rule guards nothing and the interest names the row"
-    );
-}
-
 /// The guard folds whichever pattern operator it is spelled with, since the
 /// translator hands each over with its pattern cast to the column's type.
 /// The `ILIKE` guard reads a byte-ordered column, since folding case under any
@@ -1938,13 +1814,14 @@ fn a_partial_grade_abac_rule_folds_when_the_floor_allows_it() {
     for ddl in [ABAC_DDL.to_string(), byte_ordered_ilike] {
         let db = parse(&ddl);
         let docs = table_id(&db, "docs");
-        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
-            .with_translator(translator_at(ConfidenceLevel::C));
+        let mut engine: Engine =
+            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
 
         let described = engine
             .describe_terms(
                 &SubscriptionRequest::new(1u64, MEMBERS_QUERY)
-                    .subscriber(Value::String("alice".into())),
+                    .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &[])),
             )
             .expect("the plain query describes the rule's term");
         let [TermDescription::Membership(membership)] = described.as_slice() else {
@@ -1959,6 +1836,7 @@ fn a_partial_grade_abac_rule_folds_when_the_floor_allows_it() {
             .register(
                 SubscriptionRequest::new(1u64, MEMBERS_QUERY)
                     .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &[]))
                     .term_values(vec!["team_id"], rows_of("alice", vec![Value::Int(7)])),
             )
             .expect("the seeded registration");
@@ -2010,12 +1888,8 @@ fn a_rule_over_a_column_the_planner_cannot_key_keeps_query_only_matching() {
     const INTEREST: &str = "SELECT * FROM items WHERE id = $1";
     let db = parse(FLOAT_RULE_DDL);
     let items = table_id(&db, "items");
-    let translator =
-        TranslatorBuilder::new(deployment::with_settings([deployment::scalar("app.score")]))
-            .with_min_confidence(ConfidenceLevel::B)
-            .build();
-    let mut engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator);
+    let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+        .with_deployment(deployment::with_settings([deployment::scalar("app.score")]));
     let registered = engine
         .register(
             SubscriptionRequest::new(1u64, INTEREST)
@@ -2167,11 +2041,12 @@ fn a_deparsed_membership_rule_moves_the_admissions_its_written_form_moves() {
         let db = parse(ddl);
         let docs = table_id(&db, "docs");
         let mut engine: Engine =
-            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
         let registered = engine
             .register(
                 SubscriptionRequest::new(1u64, MEMBERS_QUERY)
                     .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &[]))
                     .term_values(vec!["team_id"], rows_of("alice", vec![Value::Int(7)])),
             )
             .expect("the seeded registration");
