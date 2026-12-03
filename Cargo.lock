@@ -3045,7 +3045,7 @@ dependencies = [
 [[package]]
 name = "rlsish"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/rlsish?branch=main#602d2b992d6f68fd001471123e64e88240a804e6"
+source = "git+https://github.com/connetto-rs/rlsish?branch=main#2cb2272d65d075102f6f359f10f2659c40d75105"
 dependencies = [
  "sql-traits",
  "sqlparser",
