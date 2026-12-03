@@ -13,8 +13,8 @@ use super::RowView;
 use crate::backend::{ArrayCell, JsonDocument, PgVersion, Postgres, ScalarText, Value};
 use crate::{CatalogError, ColumnId, TableId};
 
-/// `row` of `table` as an [`Image`], keyed by the names `table` gives its
-/// columns.
+/// `row` of `table` as an [`Image`], keyed by the names PostgreSQL stores for
+/// its columns.
 ///
 /// A column whose cell has no spelling PostgreSQL reads back as the same value
 /// is left out, as is a cell the view did not carry, and `rlsish` reads a column
@@ -52,7 +52,7 @@ where
             scalar_cell(&row.value_at(id)?)
         };
         if let Some(cell) = cell {
-            cells.push((column.column_name().to_string(), cell.text()));
+            cells.push((column.stored_column_name().into_owned(), cell.text()));
         }
     }
     Ok(cells.into_iter().collect())
@@ -162,4 +162,34 @@ fn bytea_text(bytes: &[u8]) -> String {
         out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use sql_traits::structs::ParserDB;
+    use sqlparser::dialect::PostgreSqlDialect;
+
+    use super::image_of;
+    use crate::backend::{Postgres, Value};
+    use crate::catalog_helpers;
+    use crate::testing::TestEvent;
+    use crate::visibility::EventRow;
+
+    #[test]
+    fn an_image_names_each_column_as_postgres_stores_it() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE TABLE docs (Id INT PRIMARY KEY, \"Owner\" TEXT);",
+        )
+        .expect("the schema parses");
+        let docs = catalog_helpers::table_id::<Postgres, _>(&database, "docs").expect("docs");
+        let table = catalog_helpers::lookup_table(&database, docs).expect("docs");
+        let event =
+            TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::String("alice".into())]);
+        let row = EventRow::current(&event, &database).expect("an insert carries a post-image");
+        let image = image_of(&database, docs, table, &row).expect("the row has an image");
+        assert_eq!(image.value("id"), Some(Some("4")));
+        assert_eq!(image.value("Owner"), Some(Some("alice")));
+    }
 }

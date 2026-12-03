@@ -227,12 +227,14 @@ fn subject<DB: DatabaseLike>(
         )));
     }
     match comparison.operands() {
-        ComparisonOperands::Caller { column, .. } => {
-            Ok((column.column_name().to_string(), TermCaller::Identity))
-        }
-        ComparisonOperands::Set { column, .. } => {
-            Ok((column.column_name().to_string(), TermCaller::Subjects))
-        }
+        ComparisonOperands::Caller { column, .. } => Ok((
+            column.stored_column_name().into_owned(),
+            TermCaller::Identity,
+        )),
+        ComparisonOperands::Set { column, .. } => Ok((
+            column.stored_column_name().into_owned(),
+            TermCaller::Subjects,
+        )),
         _ => Err(RegisterError::MembershipTermRefused(format!(
             "the filter compares with `{setting}`, which the deployment declares as neither the \
              caller nor a set of subjects"
