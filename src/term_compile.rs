@@ -103,27 +103,26 @@ pub fn describe<DB: DatabaseLike>(
         }
     };
     let (subject, caller) = subject(comparison)?;
+    let member = term.member().table(database).ok_or_else(|| {
+        refused(rlsish::Error::UnresolvedRelation(
+            term.member().name().to_string(),
+        ))
+    })?;
     if let Some(relevance) = term.member().relevance() {
         let acting = database
             .role(role)
             .ok_or_else(|| refused(rlsish::Error::UndeclaredRole(role.into())))?;
-        member_rows_unfiltered(
-            database,
-            deployment,
-            term.member().table(),
-            acting,
-            relevance,
-            request,
-        )
-        .map_err(|what| {
-            RegisterError::MembershipTermRefused(format!(
-                "{what}, reading as role {role}. SubQL moves a membership by the member rows the \
-                 comparison with the caller names, so any other filter on those rows would let \
-                 the snapshot and the change path answer differently"
-            ))
-        })?;
+        member_rows_unfiltered(database, deployment, member, acting, relevance, request).map_err(
+            |what| {
+                RegisterError::MembershipTermRefused(format!(
+                    "{what}, reading as role {role}. SubQL moves a membership by the member rows \
+                     the comparison with the caller names, so any other filter on those rows \
+                     would let the snapshot and the change path answer differently"
+                ))
+            },
+        )?;
     }
-    if core::ptr::eq(term.member().table(), table) {
+    if core::ptr::eq(member, table) {
         return Err(RegisterError::MembershipTermRefused(
             "the membership subquery reads the table it filters, so one change would move both \
              a member and a row the membership admits"
@@ -131,7 +130,7 @@ pub fn describe<DB: DatabaseLike>(
         ));
     }
     let member_table = database
-        .table_id(term.member().table())
+        .table_id(member)
         .and_then(|id| TableId::try_from(id).ok())
         .ok_or_else(|| {
             RegisterError::MembershipTermRefused(
