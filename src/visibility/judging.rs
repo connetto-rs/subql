@@ -131,6 +131,21 @@ impl<DB: DatabaseLike> Rules<DB> {
             .chain(resulting)
             .map(|row| self.image(changed, table, row).ok())
             .collect();
+        self.concerned_images(changed, reached, &images, watchers, concerned);
+        Ok(())
+    }
+
+    /// Marks in `concerned` each watcher of `reached` a read of `changed` by
+    /// its policies concerns in one of `images`, the versions of the changed
+    /// row, [`None`] for one whose cells do not decode.
+    pub(crate) fn concerned_images<W: Reader>(
+        &self,
+        changed: TableId,
+        reached: TableId,
+        images: &[Option<Image>],
+        watchers: &[W],
+        concerned: &mut [bool],
+    ) {
         for (watcher, flag) in watchers.iter().zip(concerned.iter_mut()) {
             let request = watcher.request();
             *flag = *flag
@@ -150,7 +165,6 @@ impl<DB: DatabaseLike> Rules<DB> {
                         })
                     });
         }
-        Ok(())
     }
 
     /// The catalog table `table_id` names.

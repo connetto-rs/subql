@@ -273,6 +273,9 @@ tempfile = "3"
 # keeping the item out of any build a downstream crate produces.
 subql = { path = ".", features = ["testing"] }
 
+# rls-parity's recorded cases, which the reach index is checked against.
+sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["parity-fixtures"] }
+
 # Structured fuzzing (needed by regression tests)
 arbitrary = { version = "1", features = ["derive"] }
 
