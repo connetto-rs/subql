@@ -123,6 +123,13 @@ pub fn describe<DB: DatabaseLike>(
             ))
         })?;
     }
+    if core::ptr::eq(term.member().table(), table) {
+        return Err(RegisterError::MembershipTermRefused(
+            "the membership subquery reads the table it filters, so one change would move both \
+             a member and a row the membership admits"
+                .to_string(),
+        ));
+    }
     let member_table = database
         .table_id(term.member().table())
         .and_then(|id| TableId::try_from(id).ok())
