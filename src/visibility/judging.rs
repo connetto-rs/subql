@@ -276,6 +276,13 @@ impl<DB: DatabaseLike> Rules<DB> {
 
 /// The watchers of one row `rlsish` left undecided, each by its position and
 /// the question it asked.
+#[cfg_attr(
+    not(feature = "visibility-postgres"),
+    expect(
+        dead_code,
+        reason = "only the PostgreSQL seam asks PostgreSQL about undecided rows"
+    )
+)]
 pub struct UndecidedReads {
     pub(crate) table_id: TableId,
     pub(crate) image: Image,
@@ -283,6 +290,13 @@ pub struct UndecidedReads {
 }
 
 /// One write's judgement.
+#[cfg_attr(
+    not(feature = "visibility-postgres"),
+    expect(
+        dead_code,
+        reason = "only the PostgreSQL seam asks PostgreSQL about undecided writes"
+    )
+)]
 pub enum WriteJudgement {
     /// `rlsish` settled it.
     Decided(Verdict),
@@ -291,6 +305,13 @@ pub enum WriteJudgement {
 }
 
 /// A write `rlsish` left undecided, with the row versions it reads.
+#[cfg_attr(
+    not(feature = "visibility-postgres"),
+    expect(
+        dead_code,
+        reason = "only the PostgreSQL seam asks PostgreSQL about undecided writes"
+    )
+)]
 pub struct UndecidedWrite {
     pub(crate) table_id: TableId,
     pub(crate) question: Question,
