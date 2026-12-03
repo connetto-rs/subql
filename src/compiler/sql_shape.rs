@@ -2295,6 +2295,64 @@ fn extract_table_and_where_with(
     }
 }
 
+/// The disjunction of per-field equalities that `fields IN (list)` means.
+///
+/// Each item must be a row of the tested row's width whose fields are
+/// literals, the items a scalar `IN` list takes. The disjunction is built
+/// balanced, so a long list nests logarithmically and stays under
+/// [`MAX_EXPR_DEPTH`].
+pub(super) fn row_value_in_disjunction(
+    fields: &[Expr],
+    list: &[Expr],
+) -> Result<Expr, RegisterError> {
+    let refusal = || {
+        RegisterError::UnsupportedSql(
+            "A row-value IN needs a list of rows as wide as the tested row, each field a \
+             literal, like (a, b) IN ((1, 'x'), (2, 'y'))."
+                .to_string(),
+        )
+    };
+    let rows = list
+        .iter()
+        .map(|item| match item {
+            Expr::Tuple(values)
+                if values.len() == fields.len()
+                    && values
+                        .iter()
+                        .all(|value| matches!(value, Expr::Value(_) | Expr::Interval(_))) =>
+            {
+                let equalities = fields
+                    .iter()
+                    .zip(values)
+                    .map(|(field, value)| Expr::BinaryOp {
+                        left: alloc::boxed::Box::new(field.clone()),
+                        op: BinaryOperator::Eq,
+                        right: alloc::boxed::Box::new(value.clone()),
+                    })
+                    .collect();
+                balanced(&BinaryOperator::And, equalities)
+                    .map(|row| Expr::Nested(alloc::boxed::Box::new(row)))
+                    .ok_or_else(refusal)
+            }
+            _ => Err(refusal()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    balanced(&BinaryOperator::Or, rows).ok_or_else(refusal)
+}
+
+/// `operands` joined by `op` as a balanced tree, or `None` when empty.
+fn balanced(op: &BinaryOperator, mut operands: Vec<Expr>) -> Option<Expr> {
+    if operands.len() < 2 {
+        return operands.pop();
+    }
+    let right = operands.split_off(operands.len() / 2);
+    Some(Expr::BinaryOp {
+        left: alloc::boxed::Box::new(balanced(op, operands)?),
+        op: op.clone(),
+        right: alloc::boxed::Box::new(balanced(op, right)?),
+    })
+}
+
 /// Does any expression under `expr` satisfy `matches`?
 ///
 /// Recurses through exactly the composite variants the predicate compiler

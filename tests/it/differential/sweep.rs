@@ -631,6 +631,20 @@ mod tests {
         ]
     }
 
+    /// A row-value `IN` over a list of literal rows, both polarities, with a
+    /// `NULL` field, an arithmetic field, three fields, and beside `OR`.
+    fn row_value_in_forms() -> Vec<&'static str> {
+        vec![
+            "(narrow, wide) IN ((3, 4), (4, 3))",
+            "(narrow, wide) IN ((3, NULL), (4, 4))",
+            "(narrow, wide) NOT IN ((3, 4), (4, NULL))",
+            "NOT ((narrow, wide) IN ((3, 3)))",
+            "(narrow, wide) IN ((3, 4)) OR flag",
+            "(narrow + 1, wide) IN ((4, 4), (5, 3))",
+            "(narrow, wide, flag) IN ((3, 4, true), (4, 4, false), (3, 3, true))",
+        ]
+    }
+
     /// Every NULL pairing of two integer columns and a boolean one, asked of
     /// the engine and of subql in process, which must both answer and agree
     /// on each.
@@ -784,6 +798,45 @@ mod tests {
             connection: db.connect(),
         };
         assert_null_pairings_agree(&mut oracle, Engine::MySql, &coalesce_forms());
+    }
+
+    #[test]
+    fn row_value_in_agrees_with_sqlite_on_every_null_pairing() {
+        assert_null_pairings_agree(
+            &mut SqliteOracle::open(),
+            Engine::Sqlite,
+            &row_value_in_forms(),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Docker; run with --ignored"]
+    fn row_value_in_agrees_with_postgres_on_every_null_pairing() {
+        let db = crate::common::pg_database();
+        let mut oracle = crate::differential::oracle::PgOracle {
+            connection: db.connect(),
+        };
+        assert_null_pairings_agree(&mut oracle, Engine::Postgres, &row_value_in_forms());
+    }
+
+    #[cfg(any(
+        feature = "executor-diesel-postgres",
+        feature = "executor-diesel-async-postgres",
+        feature = "executor-diesel-postgres-r2d2",
+        feature = "executor-diesel-mysql",
+        feature = "executor-diesel-async-mysql",
+        feature = "diesel-typed-mysql",
+        feature = "apply-patchset-mysql",
+        feature = "apply-patchset-mysql-async",
+    ))]
+    #[test]
+    #[ignore = "requires Docker; run with --ignored"]
+    fn row_value_in_agrees_with_mysql_on_every_null_pairing() {
+        let db = crate::common::mysql_database();
+        let mut oracle = crate::differential::oracle::MySqlOracle {
+            connection: db.connect(),
+        };
+        assert_null_pairings_agree(&mut oracle, Engine::MySql, &row_value_in_forms());
     }
 
     #[test]

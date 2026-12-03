@@ -832,6 +832,21 @@ where
             negated,
             global: false,
         } => {
+            if let Expr::Tuple(fields) = expr.as_ref() {
+                let disjunction = sql_shape::row_value_in_disjunction(fields, list)?;
+                compile_expr_recursive::<B, DB>(
+                    &disjunction,
+                    table_id,
+                    database,
+                    out,
+                    depth + 1,
+                    ScalarFamily::Bool.into(),
+                )?;
+                if *negated {
+                    out.push(Instruction::Not);
+                }
+                return Ok(());
+            }
             refuse_condition_operand(expr)?;
             let list_target = tested_side_kind::<B, DB>(expr, table_id, database, depth, "IN")?;
 
