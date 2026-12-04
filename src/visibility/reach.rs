@@ -43,7 +43,7 @@ pub struct Reach {
     /// For each table with row-level security, the tables its policies read.
     read_by: BTreeMap<TableId, Arc<[TableId]>>,
     /// For each table with row-level security, the own columns its read rule
-    /// names under each acting role.
+    /// names under each acting role, whichever columns the role may select.
     columns: BTreeMap<TableId, RoleColumns>,
     /// For each table with row-level security, the request settings its
     /// policies read under each acting role.
@@ -119,7 +119,7 @@ impl Reach {
                         read,
                     });
                 }
-                let rule_columns = match rlsish::read_rule(database, table, &names, role) {
+                let rule_columns = match rlsish::read_rule(database, table, &[], role) {
                     Ok(Rule::Exempt | Rule::Raised(_)) => Some(Arc::from([])),
                     Ok(Rule::Condition(condition)) => {
                         Some(own_columns(database, judged_id, served_table, &condition))
@@ -364,6 +364,29 @@ mod tests {
             None,
             "a role the index never walked depends on every column"
         );
+    }
+
+    #[test]
+    fn policy_columns_include_a_column_the_role_may_not_select() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE app;
+             CREATE TABLE orders (id INT PRIMARY KEY, owner TEXT, status TEXT, quantity INT);
+             GRANT SELECT (id, owner, status) ON orders TO app;
+             ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY mine ON orders USING (
+                 owner = current_setting('app.user_id', true) AND quantity > 0);",
+        )
+        .unwrap();
+        let reach = reach_of(&database).unwrap();
+        let orders = table(&database, "orders");
+        let mut named: Vec<ColumnId> = reach.policy_columns(orders, "app").unwrap().to_vec();
+        named.sort_unstable();
+        let mut expected = vec![
+            column(&database, orders, "owner"),
+            column(&database, orders, "quantity"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(named, expected);
     }
 
     #[test]
