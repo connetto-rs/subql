@@ -724,16 +724,20 @@ fn a_watcher_naming_a_column_the_table_lacks_is_refused() {
     assert_eq!(verdicts, [Verdict::Deny]);
 }
 
-/// A loop-back over a pool reaching no server, giving up on a connection
-/// after 200 milliseconds.
-fn unreachable_policy(ddl: &str, role: &str) -> (Arc<ParserDB>, PostgresPolicy<ParserDB, Request>) {
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the schema parses"));
-    let pool = Pool::builder()
+/// A pool reaching no server, giving up on a connection after 200
+/// milliseconds.
+fn unreachable_pool() -> Pool<AsyncPgConnection> {
+    Pool::builder()
         .connection_timeout(Duration::from_millis(200))
         .build_unchecked(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
             "postgres://nobody@127.0.0.1:1/nowhere",
-        ));
-    let policy = PostgresPolicy::new(Arc::clone(&database), deployment(role), pool)
+        ))
+}
+
+/// A loop-back over [`unreachable_pool`].
+fn unreachable_policy(ddl: &str, role: &str) -> (Arc<ParserDB>, PostgresPolicy<ParserDB, Request>) {
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the schema parses"));
+    let policy = PostgresPolicy::new(Arc::clone(&database), deployment(role), unreachable_pool())
         .expect("the policies walk");
     (database, policy)
 }
@@ -948,47 +952,102 @@ fn a_connection_closed_under_the_loop_back_leaves_the_undecided_watchers_denied(
     });
 }
 
-/// A policy following a live database answers under the served catalog's
-/// ids, which the live database numbers differently once it holds a table
-/// the server does not serve, and reads each served cell under its own
-/// column wherever the live table declares it.
-#[test]
-fn a_followed_policy_answers_under_the_served_ids() {
-    const POLICY: &str = "GRANT SELECT ON items, members TO app;
+/// A served catalog and the live database a policy follows, which holds a
+/// table the server does not serve, so it numbers the tables differently,
+/// declares the served tables' columns in another order, and gives `items`
+/// a column the server does not serve, which its policy reads beside a
+/// read of the unserved `accounts`.
+fn followed_catalogs() -> (ParserDB, Arc<ParserDB>) {
+    let served = ParserDB::parse::<PostgreSqlDialect>(
+        "CREATE ROLE app;
+         CREATE TABLE items(id INT PRIMARY KEY, team INT, owner TEXT);
+         CREATE TABLE members(team INT, person TEXT);
+         CREATE TABLE drafts(id INT PRIMARY KEY);",
+    )
+    .expect("the served catalog parses");
+    let live = ParserDB::parse::<PostgreSqlDialect>(
+        "CREATE ROLE app;
+         CREATE TABLE accounts(id INT PRIMARY KEY, team INT);
+         CREATE TABLE members(person TEXT, team INT);
+         CREATE TABLE items(owner TEXT, archived BOOLEAN, id INT PRIMARY KEY, team INT);
+         GRANT SELECT ON items, members, accounts TO app;
          ALTER TABLE items ENABLE ROW LEVEL SECURITY;
          CREATE POLICY items_read ON items FOR SELECT
            USING (owner = current_setting('app.user_id', true)
                   OR team IN (SELECT team FROM members
-                              WHERE person = current_setting('app.user_id', true)));";
-    let served = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "CREATE ROLE app;
-         CREATE TABLE items(id INT PRIMARY KEY, team INT, owner TEXT);
-         CREATE TABLE members(team INT, person TEXT);
-         CREATE TABLE drafts(id INT PRIMARY KEY);
-         {POLICY}"
-    ))
-    .expect("the served catalog parses");
-    let live = Arc::new(
-        ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "CREATE ROLE app;
-             CREATE TABLE accounts(id INT PRIMARY KEY, team INT);
-             CREATE TABLE members(team INT, person TEXT);
-             CREATE TABLE items(owner TEXT, id INT PRIMARY KEY, team INT);
-             {POLICY}"
-        ))
-        .expect("the live database parses"),
-    );
-    let id = |name: &str| catalog_helpers::table_id::<Postgres, _>(&served, name).expect(name);
-    let (items, members, drafts) = (id("items"), id("members"), id("drafts"));
-    let policy: LocalPolicy<ParserDB, Request> =
-        LocalPolicy::following(&served, live, deployment("app")).expect("the policies walk");
+                              WHERE person = current_setting('app.user_id', true))
+                  OR (archived AND team IN (SELECT team FROM accounts)));",
+    )
+    .expect("the live database parses");
+    (served, Arc::new(live))
+}
 
-    let watchers = [reading("app", "alice"), reading("app", "bob")];
-    let event = TestEvent::<Postgres>::insert(
-        items,
+/// A served table's id.
+fn served_id(served: &ParserDB, name: &str) -> TableId {
+    catalog_helpers::table_id::<Postgres, _>(served, name).expect(name)
+}
+
+/// `alice` and `bob` reading as `app`.
+fn followed_watchers() -> [Request; 2] {
+    [reading("app", "alice"), reading("app", "bob")]
+}
+
+/// Asserts `policy`, following [`followed_catalogs`], answers what the
+/// policies depend on under the served ids, leaving out the unserved
+/// `accounts` and `archived`, and reads a changed `members` row by its
+/// served cells wherever the live table declares their columns.
+fn answers_under_the_served_ids<P>(policy: &P, served: &ParserDB)
+where
+    P: PolicyReach<Watcher = Request, Backend = Postgres>,
+    P::Error: std::fmt::Debug,
+{
+    let (items, members) = (served_id(served, "items"), served_id(served, "members"));
+    let watchers = followed_watchers();
+    assert_eq!(*policy.reaching(members), [items]);
+    assert_eq!(*policy.read_by(items), [members]);
+    assert_eq!(
+        policy.policy_columns(items, &watchers[0]).as_deref(),
+        Some(&[1, 2][..]),
+        "team and owner, as the served catalog numbers them"
+    );
+    assert_eq!(*policy.depending("app.user_id", &watchers[0]), [items]);
+
+    let membership =
+        TestEvent::<Postgres>::insert(members, vec![Value::Int(7), Value::String("alice".into())]);
+    let row = EventRow::current(&membership, served).expect("a post-image");
+    let mut concerned = [false; 2];
+    policy
+        .concerned(None, Some(&row), items, &watchers, &mut concerned)
+        .expect("the membership is read");
+    assert_eq!(concerned, [true, false], "the membership names alice");
+}
+
+/// A row of `drafts`, which the live database lacks.
+fn draft_event(served: &ParserDB) -> TestEvent<Postgres> {
+    TestEvent::<Postgres>::insert(served_id(served, "drafts"), vec![Value::Int(1)])
+        .with_pk_columns([0u16])
+}
+
+/// An `items` row alice owns, its cells in the served catalog's order.
+fn alices_item(served: &ParserDB) -> TestEvent<Postgres> {
+    TestEvent::<Postgres>::insert(
+        served_id(served, "items"),
         vec![Value::Int(1), Value::Int(7), Value::String("alice".into())],
     )
-    .with_pk_columns([0u16]);
+    .with_pk_columns([0u16])
+}
+
+/// A local policy following a live database judges each served row by its
+/// cells under the live columns and answers under the served ids.
+#[test]
+fn a_followed_local_policy_answers_under_the_served_ids() {
+    let (served, live) = followed_catalogs();
+    let policy: LocalPolicy<ParserDB, Request> =
+        LocalPolicy::following(&served, live, deployment("app")).expect("the policies walk");
+    answers_under_the_served_ids(&policy, &served);
+
+    let watchers = followed_watchers();
+    let event = alices_item(&served);
     let row = EventRow::current(&event, &served).expect("a post-image");
     let mut verdicts = Vec::new();
     Verdict::reset(&mut verdicts, watchers.len());
@@ -999,24 +1058,65 @@ fn a_followed_policy_answers_under_the_served_ids() {
         "alice owns the row, and bob's team read needs a database"
     );
 
-    assert_eq!(&*policy.reaching(members), [items]);
-    assert_eq!(&*policy.read_by(items), [members]);
-    assert_eq!(
-        policy.policy_columns(items, &watchers[0]).as_deref(),
-        Some(&[1, 2][..]),
-        "team and owner, as the served catalog numbers them"
-    );
-
-    let draft = TestEvent::<Postgres>::insert(drafts, vec![Value::Int(1)]).with_pk_columns([0u16]);
+    let draft = draft_event(&served);
     let row = EventRow::current(&draft, &served).expect("a post-image");
     Verdict::reset(&mut verdicts, watchers.len());
     let refused = subql::testing::block_on(policy.may_see(&row, &watchers, &mut verdicts));
     assert!(
         matches!(
             refused,
-            Err(JudgeError::Catalog(CatalogError::UnknownTable(table))) if table == drafts
+            Err(JudgeError::Catalog(CatalogError::UnknownTable(table)))
+                if table == served_id(&served, "drafts")
         ),
         "the live database lacks drafts, got {refused:?}"
     );
     assert_eq!(verdicts, [Verdict::Deny, Verdict::Deny]);
+}
+
+/// A loop-back following a live database answers under the served ids as
+/// the local policy does and decides alice's own row by its served cells.
+/// Bob's read would bind `archived`, which no served row carries, so it is
+/// refused before any connection is taken, as is a row of a served table the
+/// live database lacks.
+#[test]
+fn a_followed_loop_back_answers_under_the_served_ids() {
+    let (served, live) = followed_catalogs();
+    let watchers = followed_watchers();
+    common::multi_thread_rt().block_on(async {
+        let policy: PostgresPolicy<ParserDB, Request> =
+            PostgresPolicy::following(&served, live, deployment("app"), unreachable_pool())
+                .expect("the policies walk");
+        answers_under_the_served_ids(&policy, &served);
+
+        let event = alices_item(&served);
+        let row = EventRow::current(&event, &served).expect("a post-image");
+        let mut verdicts = Vec::new();
+        Verdict::reset(&mut verdicts, watchers.len());
+        let judged = policy.may_see(&row, &watchers, &mut verdicts).await;
+        assert!(
+            matches!(
+                &judged,
+                Err(PostgresPolicyError::Judge(JudgeError::Judge(
+                    subql::rlsish::Error::MissingColumn(column)
+                ))) if column == "archived"
+            ),
+            "bob's read binds archived, got {judged:?}"
+        );
+        assert_eq!(verdicts, [Verdict::Allow, Verdict::Deny]);
+
+        let draft = draft_event(&served);
+        let row = EventRow::current(&draft, &served).expect("a post-image");
+        Verdict::reset(&mut verdicts, watchers.len());
+        let refused = policy.may_see(&row, &watchers, &mut verdicts).await;
+        assert!(
+            matches!(
+                refused,
+                Err(PostgresPolicyError::Judge(JudgeError::Catalog(
+                    CatalogError::UnknownTable(table)
+                ))) if table == served_id(&served, "drafts")
+            ),
+            "the live database lacks drafts, got {refused:?}"
+        );
+        assert_eq!(verdicts, [Verdict::Deny, Verdict::Deny]);
+    });
 }
