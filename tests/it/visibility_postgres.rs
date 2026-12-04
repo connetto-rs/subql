@@ -5,19 +5,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use diesel::connection::SimpleConnection;
-use diesel::sql_types::Text;
-use diesel::{Connection, PgConnection, QueryDsl, QueryResult, RunQueryDsl};
+use diesel::sql_types::{Array, Nullable, Text};
+use diesel::{Connection, PgConnection, QueryDsl, QueryResult, QueryableByName, RunQueryDsl};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::AsyncPgConnection;
+use pg_walstream::{ChangeEvent, ColumnValue, Lsn, RowData};
 use sql_traits::structs::{Deployment, ParserDB, SessionSetting, SettingValue};
 use sqlparser::ast::DataType;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
 use subql::rlsish::Request;
 use subql::testing::TestEvent;
-use subql::visibility::{EventRow, LocalPolicy, PostgresPolicy, Verdict, VisibilityPolicy};
-use subql::{catalog_helpers, TableId};
+use subql::visibility::{
+    EventRow, LocalPolicy, PostgresPolicy, Reader, RowWrite, Verdict, VisibilityPolicy,
+};
+use subql::{catalog_helpers, ColumnId, PgChangeEvent, PgCommitPosition, PgLsn, PgXid, TableId};
 
 use crate::common;
 
@@ -199,12 +202,7 @@ fn both_policies_answer_as_postgres_reads() {
     let watchers: Vec<Request> = USERS.iter().map(|user| reading(&role, user)).collect();
 
     common::multi_thread_rt().block_on(async {
-        let pool = Pool::builder()
-            .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
-                server.url(),
-            ))
-            .await
-            .expect("the pool builds");
+        let pool = pool(&server.url()).await;
         let looped: PostgresPolicy<ParserDB, Request> =
             PostgresPolicy::new(Arc::clone(&database), deployment(&role), pool);
         let local: LocalPolicy<ParserDB, Request> =
@@ -291,12 +289,7 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
         .collect();
 
     common::multi_thread_rt().block_on(async {
-        let pool = Pool::builder()
-            .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
-                server.url(),
-            ))
-            .await
-            .expect("the pool builds");
+        let pool = pool(&server.url()).await;
         let looped: PostgresPolicy<ParserDB, Request> =
             PostgresPolicy::new(Arc::clone(&database), deployment, pool);
         assert_eq!(
@@ -309,4 +302,379 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
             "bob's cast fails his own read only, as PostgreSQL raises it for him alone"
         );
     });
+}
+
+/// A pool of connections to `url`.
+async fn pool(url: &str) -> Pool<AsyncPgConnection> {
+    Pool::builder()
+        .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(url))
+        .await
+        .expect("the pool builds")
+}
+
+/// Every column type subql spells into a row image, with its SQL type.
+const KINDS: [(&str, &str); 13] = [
+    ("b", "BOOL"),
+    ("f", "FLOAT8"),
+    ("raw", "BYTEA"),
+    ("u", "UUID"),
+    ("at", "TIMESTAMP"),
+    ("atz", "TIMESTAMPTZ"),
+    ("d", "DATE"),
+    ("t", "TIME"),
+    ("n", "NUMERIC"),
+    ("j", "JSONB"),
+    ("span", "INTERVAL"),
+    ("ints", "INT[]"),
+    ("words", "TEXT[]"),
+];
+
+/// `kinds_copied` admits a row only where every column of the row the gate
+/// binds equals its stored copy, so a cell spelled wrong denies it.
+fn kinds_schema(role: &str) -> String {
+    let columns = KINDS
+        .iter()
+        .map(|(name, kind)| format!("{name} {kind}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let copied = |alias: &str| {
+        KINDS
+            .iter()
+            .map(|(name, _)| format!("{alias}.{name}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "CREATE ROLE {role};
+         CREATE TABLE kinds(id INT PRIMARY KEY, {columns});
+         CREATE TABLE kinds_copy(id INT PRIMARY KEY, {columns});
+         GRANT SELECT ON kinds, kinds_copy TO {role};
+         ALTER TABLE kinds ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY kinds_copied ON kinds FOR SELECT
+           USING (EXISTS (SELECT 1 FROM kinds_copy c WHERE c.id = kinds.id
+                          AND ({}) IS NOT DISTINCT FROM ({})));",
+        copied("c"),
+        copied("kinds")
+    )
+}
+
+const KIND_ROWS: &str = r#"INSERT INTO kinds VALUES
+  (1, true, 1.5, '\x00ff10', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-02-29 13:45:01.5',
+   '2024-02-29 13:45:01.5+02', '2024-02-29', '13:45:01.5', 12.340, '{"a": [1, "x"], "b": null}',
+   '1 day 02:03:04.5', '{1,NULL,3}', ARRAY['a"b', 'c\d', NULL, 'plain', '']),
+  (2, false, 'NaN', '\x', '00000000-0000-0000-0000-000000000000', '1999-12-31 23:59:59',
+   '1999-12-31 23:59:59-08', '0001-01-01', '00:00:00', -0.5, '[]', '-3 mons', '{}', '{}'),
+  (3, NULL, 'Infinity', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (4, NULL, '-Infinity', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (5, NULL, 1e300, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+INSERT INTO kinds_copy SELECT * FROM kinds;"#;
+
+#[derive(QueryableByName)]
+struct Cells {
+    #[diesel(sql_type = Array<Nullable<Text>>)]
+    cells: Vec<Option<String>>,
+}
+
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn every_column_type_reaches_the_loop_back_as_postgres_stores_it() {
+    common::assert_docker_available();
+    let server = common::stock_pg_database(18);
+    let role = format!("kinds_{}", server.name());
+    let ddl = kinds_schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&format!("{ddl} {KIND_ROWS}"))
+        .expect("the schema and rows load");
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let texts = KINDS
+        .iter()
+        // `concat` spells a value with its type's output function, as the
+        // replication stream does, where a cast to text may not (`true` for
+        // `t`).
+        .map(|(name, _)| format!("CASE WHEN {name} IS NULL THEN NULL ELSE concat({name}) END"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows = diesel::sql_query(format!(
+        "SELECT ARRAY[id::text, {texts}] AS cells FROM kinds ORDER BY id"
+    ))
+    .load::<Cells>(&mut pg)
+    .expect("PostgreSQL spells every row");
+    let events: Vec<PgChangeEvent> = rows
+        .iter()
+        .map(|row| {
+            let mut data = RowData::with_capacity(row.cells.len());
+            for (name, cell) in core::iter::once("id")
+                .chain(KINDS.iter().map(|(name, _)| *name))
+                .zip(&row.cells)
+            {
+                let value = cell.as_deref().map_or(ColumnValue::Null, ColumnValue::text);
+                data.push(name.into(), value);
+            }
+            PgChangeEvent::new(
+                ChangeEvent::insert("public", "kinds", 1, data, Lsn::new(0x100)),
+                PgCommitPosition::new(PgLsn(0x100), PgXid(1), 1),
+            )
+        })
+        .collect();
+    let reader = Request {
+        role: role.clone(),
+        settings: BTreeMap::new(),
+    };
+    let read = visible(&mut pg, &role, "alice", |connection| {
+        diesel::sql_query("SELECT id FROM kinds")
+            .load::<Id>(connection)
+            .map(|ids| ids.into_iter().map(|row| row.id).collect())
+    });
+    assert_eq!(read, BTreeSet::from([1, 2, 3, 4, 5]));
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        );
+        for (event, id) in events.iter().zip(1..) {
+            let row = EventRow::current(event, &*database).expect("an insert carries a post-image");
+            let mut verdicts = Vec::new();
+            Verdict::reset(&mut verdicts, 1);
+            looped
+                .may_see(&row, core::slice::from_ref(&reader), &mut verdicts)
+                .await
+                .expect("the row is judged");
+            assert_eq!(
+                verdicts,
+                [Verdict::Allow],
+                "row {id} reaches PostgreSQL unchanged"
+            );
+        }
+    });
+}
+
+#[derive(QueryableByName)]
+struct Id {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    id: i32,
+}
+
+/// Inserts settle on the row alone, while updating and deleting read
+/// `crew`, which only the loop-back answers.
+fn tasks_schema(role: &str) -> String {
+    format!(
+        "CREATE ROLE {role};
+         CREATE TABLE crew(team_id INT, user_id TEXT, PRIMARY KEY (team_id, user_id));
+         CREATE TABLE tasks(id INT PRIMARY KEY, owner TEXT NOT NULL, team_id INT NOT NULL);
+         GRANT SELECT ON crew TO {role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON tasks TO {role};
+         ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY tasks_read ON tasks FOR SELECT USING (true);
+         CREATE POLICY tasks_insert ON tasks FOR INSERT
+           WITH CHECK (owner = current_setting('app.user_id', true));
+         CREATE POLICY tasks_update ON tasks FOR UPDATE
+           USING (team_id IN (SELECT team_id FROM crew
+                              WHERE user_id = current_setting('app.user_id', true)))
+           WITH CHECK (owner = current_setting('app.user_id', true));
+         CREATE POLICY tasks_delete ON tasks FOR DELETE
+           USING (team_id IN (SELECT team_id FROM crew
+                              WHERE user_id = current_setting('app.user_id', true)));"
+    )
+}
+
+/// Whether PostgreSQL applies `statement` for `role` writing as `user`,
+/// rolled back either way.
+fn applied(pg: &mut PgConnection, role: &str, user: &str, statement: &str) -> bool {
+    let mut outcome = None;
+    let _ = pg.transaction::<(), diesel::result::Error, _>(|connection| {
+        // Session control, which the query DSL does not express.
+        diesel::sql_query(format!("SET LOCAL ROLE {role}")).execute(connection)?;
+        diesel::sql_query("SELECT set_config('app.user_id', $1, true)")
+            .bind::<Text, _>(user)
+            .execute(connection)?;
+        outcome = Some(match diesel::sql_query(statement).execute(connection) {
+            Ok(rows) => rows > 0,
+            Err(diesel::result::Error::DatabaseError(..)) => false,
+            Err(error) => panic!("{statement}: {error}"),
+        });
+        Err(diesel::result::Error::RollbackTransaction)
+    });
+    outcome.expect("the statement ran")
+}
+
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn both_policies_judge_writes_as_postgres_applies_them() {
+    common::assert_docker_available();
+    let server = common::stock_pg_database(18);
+    let role = format!("writer_{}", server.name());
+    let ddl = tasks_schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&format!(
+        "{ddl} INSERT INTO crew VALUES (1, 'alice'), (2, 'bob');
+         INSERT INTO tasks VALUES (1, 'alice', 1), (2, 'bob', 2), (3, 'carol', 1);"
+    ))
+    .expect("the schema and rows load");
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let tasks = catalog_helpers::table_id::<Postgres, _>(&*database, "tasks").expect("tasks");
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        );
+        let local: LocalPolicy<ParserDB, Request> =
+            LocalPolicy::new(Arc::clone(&database), deployment(&role));
+        let mut local_grants = 0;
+        for user in USERS {
+            let watcher = reading(&role, user);
+            let cases = write_cases(tasks, user);
+            for (statement, first, second) in &cases {
+                let first = EventRow::current(first, &*database).expect("a post-image");
+                let second = second
+                    .as_ref()
+                    .map(|second| EventRow::current(second, &*database).expect("a post-image"));
+                let write = match (statement.split_whitespace().next(), &second) {
+                    (Some("INSERT"), _) => RowWrite::Insert {
+                        new: &first,
+                        assigned: &[0, 1, 2],
+                    },
+                    (Some("UPDATE"), Some(second)) => RowWrite::Update {
+                        old: &first,
+                        new: second,
+                        assigned: &[1, 2],
+                        read: &[0],
+                    },
+                    (Some("DELETE"), _) => RowWrite::Delete {
+                        old: &first,
+                        read: &[0],
+                    },
+                    _ => RowWrite::UpdateUsing {
+                        old: &first,
+                        read: &[0],
+                    },
+                };
+                let expected = if applied(&mut pg, &role, user, statement) {
+                    Verdict::Allow
+                } else {
+                    Verdict::Deny
+                };
+                let looped_verdict = looped.may_write(write, &watcher).await.expect("judged");
+                assert_eq!(looped_verdict, expected, "{user}: {statement}");
+                let local_verdict = local.may_write(write, &watcher).await.expect("judged");
+                if local_verdict == Verdict::Allow {
+                    assert_eq!(expected, Verdict::Allow, "{user}: {statement} locally");
+                    local_grants += 1;
+                }
+            }
+        }
+        assert!(local_grants > 0, "inserts settle on the row alone");
+    });
+}
+
+/// Each write `user` tries on `tasks`, with the row versions the write
+/// carries: an insert of the new row, and an update, a delete and a locking
+/// read of each stored row.
+fn write_cases(
+    tasks: TableId,
+    user: &str,
+) -> Vec<(String, TestEvent<Postgres>, Option<TestEvent<Postgres>>)> {
+    let event = |id: i32, owner: &str, team: i32| {
+        TestEvent::<Postgres>::insert(
+            tasks,
+            vec![
+                Value::Int(id.into()),
+                Value::String(owner.into()),
+                Value::Int(team.into()),
+            ],
+        )
+        .with_pk_columns([0u16])
+    };
+    let mut cases = Vec::new();
+    for (owner, team) in [("alice", 1), ("bob", 1), ("carol", 9)] {
+        cases.push((
+            format!("INSERT INTO tasks VALUES (10, '{owner}', {team})"),
+            event(10, owner, team),
+            None,
+        ));
+    }
+    for (id, owner, team) in [(1, "alice", 1), (2, "bob", 2), (3, "carol", 1)] {
+        for (to_owner, to_team) in [(owner, team), ("alice", team), (user, 2)] {
+            cases.push((
+                format!(
+                    "UPDATE tasks SET owner = '{to_owner}', team_id = {to_team} WHERE id = {id}"
+                ),
+                event(id, owner, team),
+                Some(event(id, to_owner, to_team)),
+            ));
+        }
+        cases.push((
+            format!("DELETE FROM tasks WHERE id = {id}"),
+            event(id, owner, team),
+            None,
+        ));
+        cases.push((
+            format!("SELECT id FROM tasks WHERE id = {id} FOR UPDATE"),
+            event(id, owner, team),
+            None,
+        ));
+    }
+    cases
+}
+
+/// A watcher naming the columns its subscription reads, as a consumer's
+/// own type would.
+struct Narrow {
+    request: Request,
+    columns: Vec<ColumnId>,
+}
+
+impl Reader for Narrow {
+    fn request(&self) -> &Request {
+        &self.request
+    }
+
+    fn columns_read(&self, _table: TableId) -> Option<&[ColumnId]> {
+        Some(&self.columns)
+    }
+}
+
+/// A watcher behind a shared or borrowed handle is granted on the columns it
+/// names, as PostgreSQL grants a read of only the columns it holds.
+#[test]
+fn a_handle_reads_the_columns_its_watcher_names() {
+    let role = "narrow";
+    let ddl = format!(
+        "CREATE ROLE {role};
+         CREATE TABLE notes(id INT PRIMARY KEY, body TEXT NOT NULL);
+         GRANT SELECT (id) ON notes TO {role};"
+    );
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
+    let event =
+        TestEvent::<Postgres>::insert(notes, vec![Value::Int(1), Value::String("hello".into())])
+            .with_pk_columns([0u16]);
+    let row = EventRow::current(&event, &*database).expect("a post-image");
+    let narrow = |columns: Vec<ColumnId>| Narrow {
+        request: reading(role, "alice"),
+        columns,
+    };
+    let watchers = [narrow(vec![0]), narrow(vec![0, 1])];
+    let expected = [Verdict::Allow, Verdict::Deny];
+
+    let shared: Vec<Arc<Narrow>> = watchers
+        .iter()
+        .map(|watcher| Arc::new(narrow(watcher.columns.clone())))
+        .collect();
+    let policy: LocalPolicy<ParserDB, Arc<Narrow>> =
+        LocalPolicy::new(Arc::clone(&database), deployment(role));
+    let mut verdicts = Vec::new();
+    Verdict::reset(&mut verdicts, shared.len());
+    subql::testing::block_on(policy.may_see(&row, &shared, &mut verdicts)).expect("judged");
+    assert_eq!(verdicts, expected, "through Arc");
+
+    let borrowed: Vec<&Narrow> = watchers.iter().collect();
+    let policy: LocalPolicy<ParserDB, &Narrow> =
+        LocalPolicy::new(Arc::clone(&database), deployment(role));
+    Verdict::reset(&mut verdicts, borrowed.len());
+    subql::testing::block_on(policy.may_see(&row, &borrowed, &mut verdicts)).expect("judged");
+    assert_eq!(verdicts, expected, "through a reference");
 }
