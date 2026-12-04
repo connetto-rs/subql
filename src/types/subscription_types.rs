@@ -1500,3 +1500,30 @@ pub struct MergeReport {
     /// Time spent building merged shard (milliseconds)
     pub build_ms: u64,
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use alloc::collections::BTreeMap;
+
+    use super::SubscriptionRequest;
+    use crate::backend::Postgres;
+    use crate::DefaultIds;
+
+    /// The stated request survives a round trip, so a subscription restored
+    /// from storage is read under the role and settings it was registered
+    /// with.
+    #[test]
+    fn a_stated_request_round_trips() {
+        let spec: SubscriptionRequest<DefaultIds, Postgres> =
+            SubscriptionRequest::new(1u64, "SELECT * FROM notes").request(rlsish::Request {
+                role: "reader".into(),
+                settings: BTreeMap::from([("app.user_id".into(), "alice".into())]),
+            });
+        let stored = serde_json::to_string(&spec).unwrap();
+        let restored: SubscriptionRequest<DefaultIds, Postgres> =
+            serde_json::from_str(&stored).unwrap();
+        assert_eq!(restored.request, spec.request);
+        assert!(restored.request.is_some());
+    }
+}

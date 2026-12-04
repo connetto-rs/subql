@@ -74,14 +74,28 @@ impl Cell {
     }
 }
 
-/// The spelling of one scalar cell, or `None` when the cell is absent or has
-/// no faithful spelling.
+/// The spelling of one scalar cell as PostgreSQL's text input reads it back,
+/// or `None` when the cell is absent or has no faithful spelling.
 fn scalar_cell<V: PgVersion + 'static>(value: &Value<Postgres<V>>) -> Option<Cell> {
-    match value {
-        Value::Missing | Value::Custom(_) => None,
-        Value::Null => Some(Cell::Null),
-        other => text(other).map(Cell::Text),
-    }
+    Some(Cell::Text(match value {
+        Value::Missing | Value::Custom(_) => return None,
+        Value::Null => return Some(Cell::Null),
+        Value::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),
+        Value::Int(number) => number.to_string(),
+        Value::Float(number) => float_text(*number),
+        Value::String(text) => text.clone(),
+        Value::Bytes(bytes) => bytea_text(bytes),
+        Value::Uuid(uuid) => uuid.to_string(),
+        Value::Timestamp(stamp) => stamp.to_string(),
+        Value::TimestampTz(stamp) => stamp.scalar_text().into_owned(),
+        Value::Date(date) => date.to_string(),
+        Value::Time(time) => time.to_string(),
+        Value::Decimal(decimal) => decimal.to_string(),
+        Value::Json(document) | Value::Jsonb(document) => {
+            serde_json::to_string(document.json_document()?).ok()?
+        }
+        Value::Interval(interval) => interval.to_string(),
+    }))
 }
 
 /// The array literal of one array cell, read as [`scalar_cell`] reads a scalar.
@@ -112,28 +126,6 @@ fn array_cell<V: PgVersion + 'static>(cell: ArrayCell<Postgres<V>>) -> Option<Ce
     }
     literal.push('}');
     Some(Cell::Text(literal))
-}
-
-/// A non-`NULL` value as PostgreSQL's text input reads it back.
-fn text<V: PgVersion + 'static>(value: &Value<Postgres<V>>) -> Option<String> {
-    Some(match value {
-        Value::Missing | Value::Null | Value::Custom(_) => return None,
-        Value::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),
-        Value::Int(number) => number.to_string(),
-        Value::Float(number) => float_text(*number),
-        Value::String(text) => text.clone(),
-        Value::Bytes(bytes) => bytea_text(bytes),
-        Value::Uuid(uuid) => uuid.to_string(),
-        Value::Timestamp(stamp) => stamp.to_string(),
-        Value::TimestampTz(stamp) => stamp.scalar_text().into_owned(),
-        Value::Date(date) => date.to_string(),
-        Value::Time(time) => time.to_string(),
-        Value::Decimal(decimal) => decimal.to_string(),
-        Value::Json(document) | Value::Jsonb(document) => {
-            serde_json::to_string(document.json_document()?).ok()?
-        }
-        Value::Interval(interval) => interval.to_string(),
-    })
 }
 
 /// `float8in`'s spelling of the three values that have no digits.

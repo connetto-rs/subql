@@ -247,3 +247,38 @@ impl<DB: DatabaseLike> AccessRules<'_, DB> {
         }
     }
 }
+
+#[cfg(all(test, feature = "membership-term"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use alloc::sync::Arc;
+
+    use super::{Followed, FollowedRules};
+    use crate::backend::Postgres;
+    use crate::catalog_helpers;
+    use crate::testing::deployment;
+
+    /// Followed rules lacking a served table narrow no read of it.
+    #[test]
+    fn rules_lacking_a_table_narrow_no_read_of_it() {
+        let served = deployment::db(
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY);
+             CREATE TABLE drafts(id INTEGER PRIMARY KEY);",
+        );
+        let drafts = catalog_helpers::table_id::<Postgres, _>(&served, "drafts").unwrap();
+        let rules = Followed::new::<Postgres, _>(
+            &served,
+            Arc::new(deployment::db(
+                "CREATE TABLE notes(id INTEGER PRIMARY KEY);
+                 ALTER TABLE notes ENABLE ROW LEVEL SECURITY;",
+            )),
+        );
+        let read = rules.read_rule(
+            &deployment::callers(),
+            drafts,
+            &["\"id\""],
+            &deployment::reading("alice", &[]),
+        );
+        assert_eq!(read.unwrap(), None);
+    }
+}

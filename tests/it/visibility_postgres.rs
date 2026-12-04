@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use diesel::connection::SimpleConnection;
 use diesel::sql_types::{Array, Nullable, Text};
@@ -15,12 +16,16 @@ use sql_traits::structs::{Deployment, ParserDB, SessionSetting, SettingValue};
 use sqlparser::ast::DataType;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
+use subql::reexec::DieselAsyncError;
 use subql::rlsish::Request;
 use subql::testing::TestEvent;
 use subql::visibility::{
-    EventRow, LocalPolicy, PostgresPolicy, Reader, RowWrite, Verdict, VisibilityPolicy,
+    EventRow, JudgeError, LocalPolicy, PostgresPolicy, PostgresPolicyError, Reader, RowWrite,
+    Verdict, VisibilityPolicy,
 };
-use subql::{catalog_helpers, ColumnId, PgChangeEvent, PgCommitPosition, PgLsn, PgXid, TableId};
+use subql::{
+    catalog_helpers, CatalogError, ColumnId, PgChangeEvent, PgCommitPosition, PgLsn, PgXid, TableId,
+};
 
 use crate::common;
 
@@ -677,4 +682,261 @@ fn a_handle_reads_the_columns_its_watcher_names() {
     Verdict::reset(&mut verdicts, borrowed.len());
     subql::testing::block_on(policy.may_see(&row, &borrowed, &mut verdicts)).expect("judged");
     assert_eq!(verdicts, expected, "through a reference");
+}
+
+/// A watcher naming a column its table lacks is an error, which leaves it
+/// denied.
+#[test]
+fn a_watcher_naming_a_column_the_table_lacks_is_refused() {
+    let role = "narrow";
+    let ddl = format!(
+        "CREATE ROLE {role};
+         CREATE TABLE notes(id INT PRIMARY KEY, body TEXT NOT NULL);
+         GRANT SELECT ON notes TO {role};"
+    );
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
+    let event =
+        TestEvent::<Postgres>::insert(notes, vec![Value::Int(1), Value::String("hello".into())])
+            .with_pk_columns([0u16]);
+    let row = EventRow::current(&event, &*database).expect("a post-image");
+    let watchers = [Narrow {
+        request: reading(role, "alice"),
+        columns: vec![0, 9],
+    }];
+    let policy: LocalPolicy<ParserDB, Narrow> =
+        LocalPolicy::new(Arc::clone(&database), deployment(role));
+    let mut verdicts = Vec::new();
+    Verdict::reset(&mut verdicts, watchers.len());
+    let refused = subql::testing::block_on(policy.may_see(&row, &watchers, &mut verdicts));
+    assert!(
+        matches!(
+            refused,
+            Err(JudgeError::Catalog(CatalogError::UnknownColumn { table_id, ordinal: 9 }))
+                if table_id == notes
+        ),
+        "got {refused:?}"
+    );
+    assert_eq!(verdicts, [Verdict::Deny]);
+}
+
+/// A loop-back over a pool reaching no server, giving up on a connection
+/// after 200 milliseconds.
+fn unreachable_policy(ddl: &str, role: &str) -> (Arc<ParserDB>, PostgresPolicy<ParserDB, Request>) {
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the schema parses"));
+    let pool = Pool::builder()
+        .connection_timeout(Duration::from_millis(200))
+        .build_unchecked(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+            "postgres://nobody@127.0.0.1:1/nowhere",
+        ));
+    let policy = PostgresPolicy::new(Arc::clone(&database), deployment(role), pool);
+    (database, policy)
+}
+
+/// `carol`'s read of a `docs` row as `values` hold it, which the team policy
+/// decides unless the row is hers.
+async fn carol_reads(
+    policy: &PostgresPolicy<ParserDB, Request>,
+    database: &ParserDB,
+    role: &str,
+    values: Vec<Value<Postgres>>,
+) -> (Result<(), PostgresPolicyError>, Vec<Verdict>) {
+    let docs = catalog_helpers::table_id::<Postgres, _>(database, "docs").expect("docs");
+    let event = TestEvent::<Postgres>::insert(docs, values).with_pk_columns([0u16]);
+    let row = EventRow::current(&event, database).expect("an insert carries a post-image");
+    let mut verdicts = Vec::new();
+    Verdict::reset(&mut verdicts, 1);
+    let judged = policy
+        .may_see(&row, &[reading(role, "carol")], &mut verdicts)
+        .await;
+    (judged, verdicts)
+}
+
+/// A server out of reach is a database error, which leaves every watcher
+/// the rows alone leave undecided denied.
+#[test]
+fn a_server_out_of_reach_leaves_the_undecided_watchers_denied() {
+    let role = "reader";
+    common::multi_thread_rt().block_on(async {
+        let (database, policy) = unreachable_policy(&schema(role), role);
+        let (judged, verdicts) = carol_reads(
+            &policy,
+            &database,
+            role,
+            vec![
+                Value::Int(3),
+                Value::String("dave".into()),
+                Value::Int(2),
+                Value::String("draft".into()),
+            ],
+        )
+        .await;
+        assert!(
+            matches!(
+                judged,
+                Err(PostgresPolicyError::Database(DieselAsyncError::Pool(_)))
+            ),
+            "got {judged:?}"
+        );
+        assert_eq!(verdicts, [Verdict::Deny]);
+    });
+}
+
+/// A row carrying no value for a column the loop-back binds, such as an
+/// unchanged TOASTed one, cannot be asked about, which is an error before
+/// any connection is taken.
+#[test]
+fn a_row_missing_a_column_the_loop_back_binds_is_refused() {
+    let role = "reader";
+    common::multi_thread_rt().block_on(async {
+        let (database, policy) = unreachable_policy(&schema(role), role);
+        let (judged, verdicts) = carol_reads(
+            &policy,
+            &database,
+            role,
+            vec![
+                Value::Int(3),
+                Value::String("dave".into()),
+                Value::Int(2),
+                Value::Missing,
+            ],
+        )
+        .await;
+        assert!(
+            matches!(
+                judged,
+                Err(PostgresPolicyError::Judge(JudgeError::Judge(_)))
+            ),
+            "got {judged:?}"
+        );
+        assert_eq!(verdicts, [Verdict::Deny]);
+    });
+}
+
+/// `boards_team` reads `crews`, whose own policy reads `app.user_id`, so
+/// PostgreSQL reads the setting on its own and the watchers of one statement
+/// share its value.
+fn crews_schema(role: &str) -> String {
+    format!(
+        "CREATE ROLE {role};
+         CREATE TABLE crews(team_id INT, user_id TEXT, PRIMARY KEY (team_id, user_id));
+         CREATE TABLE boards(id INT PRIMARY KEY, team_id INT NOT NULL);
+         GRANT SELECT ON crews, boards TO {role};
+         ALTER TABLE crews ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE boards ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY crews_own ON crews FOR SELECT
+           USING (user_id = current_setting('app.user_id', true));
+         CREATE POLICY boards_team ON boards FOR SELECT
+           USING (team_id IN (SELECT team_id FROM crews));"
+    )
+}
+
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn a_setting_postgres_reads_on_its_own_is_set_per_watcher() {
+    common::assert_docker_available();
+    let server = common::stock_pg_database(18);
+    let role = format!("crew_{}", server.name());
+    let ddl = crews_schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&format!(
+        "{ddl} INSERT INTO crews VALUES (1, 'alice'), (2, 'bob'), (2, 'carol');
+         INSERT INTO boards VALUES (1, 1), (2, 2), (3, 9);"
+    ))
+    .expect("the schema and rows load");
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let boards = catalog_helpers::table_id::<Postgres, _>(&*database, "boards").expect("boards");
+    let rows: Rows = [(1, 1), (2, 2), (3, 9)]
+        .into_iter()
+        .map(|(id, team)| (id, vec![Value::Int(id.into()), Value::Int(team.into())]))
+        .collect();
+    let read: BTreeMap<&str, BTreeSet<i32>> = USERS
+        .iter()
+        .map(|&user| {
+            let ids = visible(&mut pg, &role, user, |connection| {
+                diesel::sql_query("SELECT id FROM boards")
+                    .load::<Id>(connection)
+                    .map(|ids| ids.into_iter().map(|row| row.id).collect())
+            });
+            (user, ids)
+        })
+        .collect();
+    assert_eq!(
+        read,
+        BTreeMap::from([
+            ("alice", BTreeSet::from([1])),
+            ("bob", BTreeSet::from([2])),
+            ("carol", BTreeSet::from([2])),
+        ])
+    );
+    let watchers: Vec<Request> = USERS.iter().map(|user| reading(&role, user)).collect();
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        );
+        assert_eq!(
+            granted(&looped, &database, boards, &rows, &watchers).await,
+            read
+        );
+    });
+}
+
+/// A connection PostgreSQL closed between two rows is a database error for
+/// the second, which leaves its undecided watchers denied.
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn a_connection_closed_under_the_loop_back_leaves_the_undecided_watchers_denied() {
+    common::assert_docker_available();
+    let server = common::stock_pg_database(18);
+    let role = format!("closed_{}", server.name());
+    let ddl = schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&format!(
+        "{ddl} {ROWS} INSERT INTO team_members VALUES (2, 'carol');"
+    ))
+    .expect("the schema and rows load");
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let team_two_draft = || {
+        vec![
+            Value::Int(3),
+            Value::String("dave".into()),
+            Value::Int(2),
+            Value::String("draft".into()),
+        ]
+    };
+
+    common::multi_thread_rt().block_on(async {
+        let pool = Pool::builder()
+            .max_size(1)
+            .test_on_check_out(false)
+            .build(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+                server.url(),
+            ))
+            .await
+            .expect("the pool builds");
+        let looped: PostgresPolicy<ParserDB, Request> =
+            PostgresPolicy::new(Arc::clone(&database), deployment(&role), pool);
+        let (judged, verdicts) = carol_reads(&looped, &database, &role, team_two_draft()).await;
+        judged.expect("the open connection answers");
+        assert_eq!(verdicts, [Verdict::Allow], "carol is on team 2");
+
+        diesel::sql_query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+        )
+        .execute(&mut pg)
+        .expect("the pool's connection is closed");
+        let (judged, verdicts) = carol_reads(&looped, &database, &role, team_two_draft()).await;
+        assert!(
+            matches!(
+                judged,
+                Err(PostgresPolicyError::Database(DieselAsyncError::Diesel(_)))
+            ),
+            "got {judged:?}"
+        );
+        assert_eq!(verdicts, [Verdict::Deny]);
+    });
 }

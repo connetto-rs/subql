@@ -263,3 +263,55 @@ fn canonically_alike<DB: DatabaseLike>(
     };
     canonical(respelled).is_some_and(|text| canonical(deparsed).is_some_and(|other| text == other))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
+
+    use rlsish::Request;
+    use sql_traits::structs::{Deployment, ParserDB, SessionSetting};
+    use sqlparser::ast::{Expr, Value};
+    use sqlparser::dialect::PostgreSqlDialect;
+
+    use super::read_rule;
+    use crate::backend::Postgres;
+    use crate::catalog_helpers;
+
+    /// A table the role reads without row security adds nothing to the
+    /// filter, and one the role may not read at all admits no row, as
+    /// PostgreSQL refuses the read.
+    #[test]
+    fn an_open_table_adds_nothing_and_an_unreadable_one_admits_no_row() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE reader;
+             CREATE TABLE open(id INTEGER PRIMARY KEY);
+             CREATE TABLE closed(id INTEGER PRIMARY KEY);
+             GRANT SELECT ON open TO reader;",
+        )
+        .unwrap();
+        let deployment =
+            Deployment::new("reader", ["reader"], Vec::<SessionSetting>::new()).unwrap();
+        let request = Request {
+            role: "reader".into(),
+            settings: BTreeMap::new(),
+        };
+        let rule = |name: &str| {
+            let table = catalog_helpers::table_id::<Postgres, _>(&database, name).unwrap();
+            read_rule(
+                &database,
+                &deployment,
+                catalog_helpers::lookup_table(&database, table).unwrap(),
+                &["\"id\""],
+                &request,
+            )
+            .unwrap()
+        };
+        assert_eq!(rule("open"), None);
+        assert_eq!(
+            rule("closed"),
+            Some(Expr::Value(Value::Boolean(false).into()))
+        );
+    }
+}
