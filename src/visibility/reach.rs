@@ -1,9 +1,9 @@
 //! The index behind [`PolicyReach`](super::PolicyReach) for the policies
 //! judging PostgreSQL row-level security through `rlsish`.
 
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
@@ -13,12 +13,13 @@ use sql_traits::structs::Deployment;
 use sqlparser::ast::{visit_expressions, Expr, Ident};
 
 use super::judging::JudgeError;
+use super::served::{ServedIds, ServedTable};
 use crate::backend::Postgres;
 use crate::{catalog_helpers, ColumnId, TableId};
 
 /// The own columns a table's read rule names under each acting role,
 /// [`None`] for every column.
-type RoleColumns = BTreeMap<String, Option<Box<[ColumnId]>>>;
+type RoleColumns = BTreeMap<String, Option<Arc<[ColumnId]>>>;
 
 /// One place the `SELECT` policies of a table read another table when a
 /// role acts.
@@ -31,15 +32,16 @@ pub struct Reading {
     pub(crate) read: Read,
 }
 
-/// What the `SELECT` policies of every table with row-level security read,
-/// for every acting role of a deployment.
+/// What the `SELECT` policies of every served table with row-level security
+/// read, for every acting role of a deployment, every table and column
+/// named by its served id.
 pub struct Reach {
     /// For each table read, every place a policy reads it.
     readings: BTreeMap<TableId, Vec<Reading>>,
     /// For each table read, the tables whose policies read it.
-    reaching: BTreeMap<TableId, Vec<TableId>>,
+    reaching: BTreeMap<TableId, Arc<[TableId]>>,
     /// For each table with row-level security, the tables its policies read.
-    read_by: BTreeMap<TableId, Vec<TableId>>,
+    read_by: BTreeMap<TableId, Arc<[TableId]>>,
     /// For each table with row-level security, the own columns its read rule
     /// names under each acting role.
     columns: BTreeMap<TableId, RoleColumns>,
@@ -48,10 +50,19 @@ pub struct Reach {
     settings: BTreeMap<TableId, BTreeMap<String, Settings>>,
     /// The acting roles the index walked the policies under.
     roles: Vec<String>,
+    /// No table, handed out wherever the index names none.
+    no_tables: Arc<[TableId]>,
+    /// No column, handed out wherever the index names none.
+    no_columns: Arc<[ColumnId]>,
 }
 
 impl Reach {
-    /// The index of `database`'s policies under `deployment`'s acting roles.
+    /// The index of `database`'s policies under `deployment`'s acting roles,
+    /// keyed by the served ids `served` gives its tables and columns.
+    ///
+    /// A table the served catalog lacks has no watcher and no change of its
+    /// rows arrives, so the index leaves out its policies and every read of
+    /// it.
     ///
     /// # Errors
     ///
@@ -61,51 +72,57 @@ impl Reach {
     pub(crate) fn new<DB: DatabaseLike>(
         database: &DB,
         deployment: &Deployment,
+        served: &ServedIds,
     ) -> Result<Self, JudgeError> {
-        let mut reach = Self {
-            readings: BTreeMap::new(),
-            reaching: BTreeMap::new(),
-            read_by: BTreeMap::new(),
-            columns: BTreeMap::new(),
-            settings: BTreeMap::new(),
-            roles: deployment.acting_roles().map(String::from).collect(),
-        };
+        let mut readings: BTreeMap<TableId, Vec<Reading>> = BTreeMap::new();
+        let mut reaching: BTreeMap<TableId, Vec<TableId>> = BTreeMap::new();
+        let mut read_by: BTreeMap<TableId, Vec<TableId>> = BTreeMap::new();
+        let mut all_columns = BTreeMap::new();
+        let mut all_settings = BTreeMap::new();
+        let roles: Vec<String> = deployment.acting_roles().map(String::from).collect();
         for table in database.tables() {
-            let Some(table_id) = database
+            let Some(judged_id) = database
                 .table_id(table)
                 .and_then(|id| TableId::try_from(id).ok())
             else {
                 continue;
             };
-            if !catalog_helpers::rls_of(database, table, table_id)? {
+            let Some(table_id) = served.served(judged_id) else {
+                continue;
+            };
+            if !catalog_helpers::rls_of(database, table, judged_id)? {
                 continue;
             }
-            let names = catalog_helpers::quoted_column_names(database, table_id, table, None)?;
+            let served_table = served.table(table_id)?;
+            let names = catalog_helpers::quoted_column_names(database, judged_id, table, None)?;
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             let mut columns = BTreeMap::new();
             let mut settings = BTreeMap::new();
-            for role in &reach.roles {
+            for role in &roles {
                 let statement = Statement::Select { columns: &names };
                 for read in rlsish::reads(database, table, statement, role)? {
-                    let read_id = read
+                    let read_judged = read
                         .table(database)
                         .and_then(|read_table| database.table_id(read_table))
                         .and_then(|id| TableId::try_from(id).ok())
                         .ok_or_else(|| {
                             rlsish::Error::UnresolvedRelation(read.name().to_string())
                         })?;
-                    insert_once(reach.reaching.entry(read_id).or_default(), table_id);
-                    insert_once(reach.read_by.entry(table_id).or_default(), read_id);
-                    reach.readings.entry(read_id).or_default().push(Reading {
+                    let Some(read_id) = served.served(read_judged) else {
+                        continue;
+                    };
+                    insert_once(reaching.entry(read_id).or_default(), table_id);
+                    insert_once(read_by.entry(table_id).or_default(), read_id);
+                    readings.entry(read_id).or_default().push(Reading {
                         table: table_id,
                         role: role.clone(),
                         read,
                     });
                 }
                 let rule_columns = match rlsish::read_rule(database, table, &names, role) {
-                    Ok(Rule::Exempt | Rule::Raised(_)) => Some(Box::default()),
+                    Ok(Rule::Exempt | Rule::Raised(_)) => Some(Arc::from([])),
                     Ok(Rule::Condition(condition)) => {
-                        Some(own_columns(database, table_id, &condition))
+                        Some(own_columns(database, judged_id, served_table, &condition))
                     }
                     Err(_) => None,
                 };
@@ -116,18 +133,33 @@ impl Reach {
                     rlsish::settings(database, table, statement, role)?,
                 );
             }
-            reach.columns.insert(table_id, columns);
-            reach.settings.insert(table_id, settings);
+            all_columns.insert(table_id, columns);
+            all_settings.insert(table_id, settings);
         }
-        Ok(reach)
+        let owned = |tables: BTreeMap<TableId, Vec<TableId>>| {
+            tables
+                .into_iter()
+                .map(|(table, tables)| (table, Arc::from(tables)))
+                .collect()
+        };
+        Ok(Self {
+            readings,
+            reaching: owned(reaching),
+            read_by: owned(read_by),
+            columns: all_columns,
+            settings: all_settings,
+            roles,
+            no_tables: Arc::from([]),
+            no_columns: Arc::from([]),
+        })
     }
 
-    pub(crate) fn reaching(&self, table: TableId) -> &[TableId] {
-        self.reaching.get(&table).map_or(&[], Vec::as_slice)
+    pub(crate) fn reaching(&self, table: TableId) -> Arc<[TableId]> {
+        Arc::clone(self.reaching.get(&table).unwrap_or(&self.no_tables))
     }
 
-    pub(crate) fn read_by(&self, table: TableId) -> &[TableId] {
-        self.read_by.get(&table).map_or(&[], Vec::as_slice)
+    pub(crate) fn read_by(&self, table: TableId) -> Arc<[TableId]> {
+        Arc::clone(self.read_by.get(&table).unwrap_or(&self.no_tables))
     }
 
     /// Every place the policies of `reading` read `read`.
@@ -148,28 +180,23 @@ impl Reach {
         self.roles.iter().any(|walked| walked == role)
     }
 
-    pub(crate) fn policy_columns(&self, table: TableId, role: &str) -> Option<&[ColumnId]> {
+    pub(crate) fn policy_columns(&self, table: TableId, role: &str) -> Option<Arc<[ColumnId]>> {
         match self.columns.get(&table) {
-            None => Some(&[]),
-            Some(roles) => roles.get(role)?.as_deref(),
+            None => Some(Arc::clone(&self.no_columns)),
+            Some(roles) => roles.get(role)?.clone(),
         }
     }
 
     /// The tables with row-level security whose read answers under `role`
     /// may depend on the request setting `setting`, every one of them for a
     /// role the index never walked.
-    pub(crate) fn depending<'a>(
-        &'a self,
-        setting: &'a str,
-        role: &'a str,
-    ) -> impl Iterator<Item = TableId> + 'a {
+    pub(crate) fn depending(&self, setting: &str, role: &str) -> Arc<[TableId]> {
         let walked = self.walked(role);
         self.settings
             .iter()
-            .filter(move |(_, roles)| {
-                !walked || roles.get(role).is_some_and(|read| read.reads(setting))
-            })
+            .filter(|(_, roles)| !walked || roles.get(role).is_some_and(|read| read.reads(setting)))
             .map(|(&table, _)| table)
+            .collect()
     }
 }
 
@@ -180,23 +207,28 @@ fn insert_once(tables: &mut Vec<TableId>, table: TableId) {
     }
 }
 
-/// The columns of `table_id` an identifier in `condition` may name.
+/// The served columns carrying the columns of the judged `judged_id` an
+/// identifier in `condition` may name.
 ///
 /// An identifier inside a subquery may name a column of another table that
-/// shares a name with one of `table_id`'s, which counts that column too.
+/// shares a name with one of `judged_id`'s, which counts that column too. A
+/// judged column the served table lacks carries no cell and is left out.
 fn own_columns<DB: DatabaseLike>(
     database: &DB,
-    table_id: TableId,
+    judged_id: TableId,
+    served_table: &ServedTable,
     condition: &Expr,
-) -> Box<[ColumnId]> {
+) -> Arc<[ColumnId]> {
     let mut columns: Vec<ColumnId> = Vec::new();
     let mut name = |ident: &Ident| {
-        if let Some(column) = catalog_helpers::column_id_for_name::<Postgres, DB>(
+        let served = catalog_helpers::column_id_for_name::<Postgres, DB>(
             database,
-            table_id,
+            judged_id,
             &ident.value,
             ident.quote_style.is_some(),
-        ) {
+        )
+        .and_then(|judged| *served_table.carried.get(usize::from(judged))?);
+        if let Some(column) = served {
             if !columns.contains(&column) {
                 columns.push(column);
             }
@@ -215,7 +247,7 @@ fn own_columns<DB: DatabaseLike>(
         ControlFlow::Continue(())
     });
     columns.sort_unstable();
-    columns.into_boxed_slice()
+    columns.into()
 }
 
 #[cfg(test)]
@@ -233,6 +265,7 @@ mod tests {
     use crate::rlsish::Request;
     use crate::testing::TestEvent;
     use crate::visibility::judging::JudgeError;
+    use crate::visibility::served::ServedIds;
     use crate::visibility::{EventRow, LocalPolicy, PolicyReach};
     use crate::{catalog_helpers, ColumnId, TableId};
     use alloc::collections::BTreeMap;
@@ -263,22 +296,28 @@ mod tests {
         catalog_helpers::column_id::<Postgres, _>(database, table, name).unwrap()
     }
 
+    /// No table, as an index answer naming none compares.
+    const NO_TABLE: [TableId; 0] = [];
+
+    /// The index of `database` under its own ids.
+    fn reach_of(database: &ParserDB) -> Result<Reach, JudgeError> {
+        Reach::new(database, &deployment(), &ServedIds::identity(database)?)
+    }
+
     #[test]
     fn a_setting_names_the_tables_whose_policies_read_it() {
         let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).unwrap();
-        let reach = Reach::new(&database, &deployment()).unwrap();
+        let reach = reach_of(&database).unwrap();
         let docs = table(&database, "docs");
-        let depending =
-            |setting: &str, role: &str| reach.depending(setting, role).collect::<Vec<_>>();
-        assert_eq!(depending("app.user_id", "app"), [docs]);
+        assert_eq!(*reach.depending("app.user_id", "app"), [docs]);
         assert_eq!(
-            depending("APP.User_Id", "app"),
+            *reach.depending("APP.User_Id", "app"),
             [docs],
             "PostgreSQL folds a setting name's ASCII case"
         );
-        assert!(depending("app.tenant_id", "app").is_empty());
+        assert_eq!(*reach.depending("app.tenant_id", "app"), NO_TABLE);
         assert_eq!(
-            depending("app.tenant_id", "stranger"),
+            *reach.depending("app.tenant_id", "stranger"),
             [docs],
             "a role the index never walked may depend on any setting"
         );
@@ -287,23 +326,23 @@ mod tests {
     #[test]
     fn a_policy_subquery_reaches_its_table_both_ways() {
         let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).unwrap();
-        let reach = Reach::new(&database, &deployment()).unwrap();
+        let reach = reach_of(&database).unwrap();
         let (docs, members, notes) = (
             table(&database, "docs"),
             table(&database, "members"),
             table(&database, "notes"),
         );
-        assert_eq!(reach.reaching(members), [docs]);
-        assert_eq!(reach.read_by(docs), [members]);
-        assert!(reach.reaching(notes).is_empty());
-        assert!(reach.reaching(docs).is_empty());
-        assert!(reach.read_by(notes).is_empty());
+        assert_eq!(*reach.reaching(members), [docs]);
+        assert_eq!(*reach.read_by(docs), [members]);
+        assert_eq!(*reach.reaching(notes), NO_TABLE);
+        assert_eq!(*reach.reaching(docs), NO_TABLE);
+        assert_eq!(*reach.read_by(notes), NO_TABLE);
     }
 
     #[test]
     fn policy_columns_are_the_own_columns_the_read_rule_names() {
         let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).unwrap();
-        let reach = Reach::new(&database, &deployment()).unwrap();
+        let reach = reach_of(&database).unwrap();
         let docs = table(&database, "docs");
         let mut named: Vec<ColumnId> = reach.policy_columns(docs, "app").unwrap().to_vec();
         named.sort_unstable();
@@ -314,7 +353,9 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(named, expected, "title is never read by the policy");
         assert_eq!(
-            reach.policy_columns(table(&database, "notes"), "app"),
+            reach
+                .policy_columns(table(&database, "notes"), "app")
+                .as_deref(),
             Some(&[][..]),
             "a table without row-level security depends on none of its columns"
         );
@@ -335,7 +376,7 @@ mod tests {
              CREATE POLICY ghostly ON docs FOR SELECT USING (EXISTS (SELECT 1 FROM ghosts));",
         )
         .unwrap();
-        let refused = Reach::new(&database, &deployment());
+        let refused = reach_of(&database);
         assert!(
             matches!(
                 refused,

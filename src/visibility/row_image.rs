@@ -14,11 +14,13 @@ use crate::backend::{ArrayCell, JsonDocument, PgVersion, Postgres, ScalarText, V
 use crate::{CatalogError, ColumnId, TableId};
 
 /// `row` of `table` as an [`Image`], keyed by the names PostgreSQL stores for
-/// its columns.
+/// its columns, each column's cell read from the column of `row` that
+/// `carried` names at its position.
 ///
 /// A column whose cell has no spelling PostgreSQL reads back as the same value
-/// is left out, as is a cell the view did not carry, and `rlsish` reads a column
-/// left out as unknown.
+/// is left out, as is a cell the view did not carry and a column `carried`
+/// names no column of `row` for, and `rlsish` reads a column left out as
+/// unknown.
 ///
 /// # Errors
 ///
@@ -28,6 +30,7 @@ pub fn image_of<DB, R, V>(
     database: &DB,
     table_id: TableId,
     table: &DB::Table,
+    carried: &[Option<ColumnId>],
     row: &R,
 ) -> Result<Image, JudgeError>
 where
@@ -42,9 +45,10 @@ where
             error: Box::new(error),
         })?;
     let mut cells: Vec<(String, Option<String>)> = Vec::new();
-    for (ordinal, column) in columns.enumerate() {
-        let id = ColumnId::try_from(ordinal)
-            .map_err(|_| CatalogError::UnknownColumn { table_id, ordinal })?;
+    for (column, &id) in columns.zip(carried) {
+        let Some(id) = id else {
+            continue;
+        };
         let array = column.data_type(database).array_element(database).is_some();
         let cell = if array {
             array_cell(row.list_at(id)?)
@@ -180,7 +184,8 @@ mod tests {
         let event =
             TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::String("alice".into())]);
         let row = EventRow::current(&event, &database).expect("an insert carries a post-image");
-        let image = image_of(&database, docs, table, &row).expect("the row has an image");
+        let carried = [Some(0), Some(1)];
+        let image = image_of(&database, docs, table, &carried, &row).expect("the row has an image");
         assert_eq!(image.value("id"), Some(Some("4")));
         assert_eq!(image.value("Owner"), Some(Some("alice")));
     }

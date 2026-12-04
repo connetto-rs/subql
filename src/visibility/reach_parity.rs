@@ -87,7 +87,7 @@ fn seeded(case: &Case, database: &ParserDB) -> Vec<(TableId, Image)> {
             table
                 .columns(database)
                 .unwrap()
-                .map(|column| column.column_name().to_string())
+                .map(|column| column.stored_column_name().into_owned())
                 .collect()
         } else {
             insert
@@ -106,8 +106,8 @@ fn seeded(case: &Case, database: &ParserDB) -> Vec<(TableId, Image)> {
                         .column_by_id(usize::from(id), database)
                         .unwrap()
                         .unwrap()
-                        .column_name()
-                        .to_string()
+                        .stored_column_name()
+                        .into_owned()
                 })
                 .collect()
         };
@@ -189,14 +189,14 @@ fn tables_match(case: &Case, database: &ParserDB, rules: &Rules<ParserDB>, walks
     for table in database.tables() {
         let id = TableId::try_from(database.table_id(table).unwrap()).unwrap();
         assert_eq!(
-            set(reach.read_by(id)),
+            set(&reach.read_by(id)),
             read_by.remove(&id).unwrap_or_default(),
             "{}: read_by({})",
             case.name,
             table.table_name()
         );
         assert_eq!(
-            set(reach.reaching(id)),
+            set(&reach.reaching(id)),
             reaching.remove(&id).unwrap_or_default(),
             "{}: reaching({})",
             case.name,
@@ -217,9 +217,7 @@ fn settings_match(case: &Case, rules: &Rules<ParserDB>, walks: &[Walk]) {
     for walk in walks {
         for setting in &settings {
             assert_eq!(
-                reach
-                    .depending(setting, &walk.role)
-                    .any(|table| table == walk.table),
+                reach.depending(setting, &walk.role).contains(&walk.table),
                 walk.settings.reads(setting),
                 "{}: {} under {} depending on {setting}",
                 case.name,

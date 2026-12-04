@@ -159,13 +159,44 @@ impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
         deployment: Deployment,
         pool: Pool<AsyncPgConnection>,
     ) -> Result<Self, JudgeError> {
-        Ok(Self {
-            rules: Rules::new(database, deployment)?,
+        Ok(Self::judging(Rules::new(database, deployment)?, pool))
+    }
+
+    /// Judge rows of the served catalog `served` by the policies of `live`,
+    /// the database `pool` connects to, for the roles and settings
+    /// `deployment` declares.
+    ///
+    /// Rows, watchers and every answer name tables and columns by `served`'s
+    /// ids, matched to `live` as
+    /// [`LocalPolicy::following`](super::LocalPolicy::following) matches
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError`] when the catalogs cannot list a table or its columns,
+    /// or `rlsish` cannot walk a table's `SELECT` policies.
+    pub fn following<S: DatabaseLike>(
+        served: &S,
+        live: Arc<DB>,
+        deployment: Deployment,
+        pool: Pool<AsyncPgConnection>,
+    ) -> Result<Self, JudgeError> {
+        Ok(Self::judging(
+            Rules::following(served, live, deployment)?,
+            pool,
+        ))
+    }
+
+    /// Judge rows by `rules`, asking `pool` what the rows alone leave
+    /// undecided.
+    fn judging(rules: Rules<DB>, pool: Pool<AsyncPgConnection>) -> Self {
+        Self {
+            rules,
             pool,
             residuals: Mutex::new(HashMap::new()),
             set_residuals: Mutex::new(HashMap::new()),
             marker: PhantomData,
-        })
+        }
     }
 
     /// The residual of `question` on `table_id` for `role`, built on first use.
@@ -529,11 +560,11 @@ where
     W: Reader + Send + Sync,
     V: PgVersion + 'static,
 {
-    fn reaching(&self, table: TableId) -> &[TableId] {
+    fn reaching(&self, table: TableId) -> Arc<[TableId]> {
         self.rules.reach().reaching(table)
     }
 
-    fn read_by(&self, table: TableId) -> &[TableId] {
+    fn read_by(&self, table: TableId) -> Arc<[TableId]> {
         self.rules.reach().read_by(table)
     }
 
@@ -553,15 +584,11 @@ where
             .concerned(previous, resulting, reached, watchers, concerned)?)
     }
 
-    fn policy_columns(&self, table: TableId, request: &Request) -> Option<&[ColumnId]> {
+    fn policy_columns(&self, table: TableId, request: &Request) -> Option<Arc<[ColumnId]>> {
         self.rules.reach().policy_columns(table, &request.role)
     }
 
-    fn depending<'a>(
-        &'a self,
-        setting: &'a str,
-        watcher: &'a W,
-    ) -> impl Iterator<Item = TableId> + 'a {
+    fn depending(&self, setting: &str, watcher: &W) -> Arc<[TableId]> {
         self.rules
             .reach()
             .depending(setting, &watcher.request().role)

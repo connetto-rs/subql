@@ -20,8 +20,8 @@ use subql::reexec::DieselAsyncError;
 use subql::rlsish::Request;
 use subql::testing::TestEvent;
 use subql::visibility::{
-    EventRow, JudgeError, LocalPolicy, PostgresPolicy, PostgresPolicyError, Reader, RowWrite,
-    Verdict, VisibilityPolicy,
+    EventRow, JudgeError, LocalPolicy, PolicyReach, PostgresPolicy, PostgresPolicyError, Reader,
+    RowWrite, Verdict, VisibilityPolicy,
 };
 use subql::{
     catalog_helpers, CatalogError, ColumnId, PgChangeEvent, PgCommitPosition, PgLsn, PgXid, TableId,
@@ -297,7 +297,8 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
     common::multi_thread_rt().block_on(async {
         let pool = pool(&server.url()).await;
         let looped: PostgresPolicy<ParserDB, Request> =
-            PostgresPolicy::new(Arc::clone(&database), deployment, pool);
+            PostgresPolicy::new(Arc::clone(&database), deployment, pool)
+                .expect("the policies walk");
         assert_eq!(
             granted(&looped, &database, cards, &rows, &watchers).await,
             BTreeMap::from([
@@ -438,7 +439,8 @@ fn every_column_type_reaches_the_loop_back_as_postgres_stores_it() {
             Arc::clone(&database),
             deployment(&role),
             pool(&server.url()).await,
-        );
+        )
+        .expect("the policies walk");
         for (event, id) in events.iter().zip(1..) {
             let row = EventRow::current(event, &*database).expect("an insert carries a post-image");
             let mut verdicts = Vec::new();
@@ -526,9 +528,10 @@ fn both_policies_judge_writes_as_postgres_applies_them() {
             Arc::clone(&database),
             deployment(&role),
             pool(&server.url()).await,
-        );
+        )
+        .expect("the policies walk");
         let local: LocalPolicy<ParserDB, Request> =
-            LocalPolicy::new(Arc::clone(&database), deployment(&role));
+            LocalPolicy::new(Arc::clone(&database), deployment(&role)).expect("the policies walk");
         let mut local_grants = 0;
         for user in USERS {
             let watcher = reading(&role, user);
@@ -671,7 +674,7 @@ fn a_handle_reads_the_columns_its_watcher_names() {
         .map(|watcher| Arc::new(narrow(watcher.columns.clone())))
         .collect();
     let policy: LocalPolicy<ParserDB, Arc<Narrow>> =
-        LocalPolicy::new(Arc::clone(&database), deployment(role));
+        LocalPolicy::new(Arc::clone(&database), deployment(role)).expect("the policies walk");
     let mut verdicts = Vec::new();
     Verdict::reset(&mut verdicts, shared.len());
     subql::testing::block_on(policy.may_see(&row, &shared, &mut verdicts)).expect("judged");
@@ -679,7 +682,7 @@ fn a_handle_reads_the_columns_its_watcher_names() {
 
     let borrowed: Vec<&Narrow> = watchers.iter().collect();
     let policy: LocalPolicy<ParserDB, &Narrow> =
-        LocalPolicy::new(Arc::clone(&database), deployment(role));
+        LocalPolicy::new(Arc::clone(&database), deployment(role)).expect("the policies walk");
     Verdict::reset(&mut verdicts, borrowed.len());
     subql::testing::block_on(policy.may_see(&row, &borrowed, &mut verdicts)).expect("judged");
     assert_eq!(verdicts, expected, "through a reference");
@@ -706,7 +709,7 @@ fn a_watcher_naming_a_column_the_table_lacks_is_refused() {
         columns: vec![0, 9],
     }];
     let policy: LocalPolicy<ParserDB, Narrow> =
-        LocalPolicy::new(Arc::clone(&database), deployment(role));
+        LocalPolicy::new(Arc::clone(&database), deployment(role)).expect("the policies walk");
     let mut verdicts = Vec::new();
     Verdict::reset(&mut verdicts, watchers.len());
     let refused = subql::testing::block_on(policy.may_see(&row, &watchers, &mut verdicts));
@@ -730,7 +733,8 @@ fn unreachable_policy(ddl: &str, role: &str) -> (Arc<ParserDB>, PostgresPolicy<P
         .build_unchecked(AsyncDieselConnectionManager::<AsyncPgConnection>::new(
             "postgres://nobody@127.0.0.1:1/nowhere",
         ));
-    let policy = PostgresPolicy::new(Arc::clone(&database), deployment(role), pool);
+    let policy = PostgresPolicy::new(Arc::clone(&database), deployment(role), pool)
+        .expect("the policies walk");
     (database, policy)
 }
 
@@ -877,7 +881,8 @@ fn a_setting_postgres_reads_on_its_own_is_set_per_watcher() {
             Arc::clone(&database),
             deployment(&role),
             pool(&server.url()).await,
-        );
+        )
+        .expect("the policies walk");
         assert_eq!(
             granted(&looped, &database, boards, &rows, &watchers).await,
             read
@@ -919,7 +924,8 @@ fn a_connection_closed_under_the_loop_back_leaves_the_undecided_watchers_denied(
             .await
             .expect("the pool builds");
         let looped: PostgresPolicy<ParserDB, Request> =
-            PostgresPolicy::new(Arc::clone(&database), deployment(&role), pool);
+            PostgresPolicy::new(Arc::clone(&database), deployment(&role), pool)
+                .expect("the policies walk");
         let (judged, verdicts) = carol_reads(&looped, &database, &role, team_two_draft()).await;
         judged.expect("the open connection answers");
         assert_eq!(verdicts, [Verdict::Allow], "carol is on team 2");
@@ -940,4 +946,77 @@ fn a_connection_closed_under_the_loop_back_leaves_the_undecided_watchers_denied(
         );
         assert_eq!(verdicts, [Verdict::Deny]);
     });
+}
+
+/// A policy following a live database answers under the served catalog's
+/// ids, which the live database numbers differently once it holds a table
+/// the server does not serve, and reads each served cell under its own
+/// column wherever the live table declares it.
+#[test]
+fn a_followed_policy_answers_under_the_served_ids() {
+    const POLICY: &str = "GRANT SELECT ON items, members TO app;
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY items_read ON items FOR SELECT
+           USING (owner = current_setting('app.user_id', true)
+                  OR team IN (SELECT team FROM members
+                              WHERE person = current_setting('app.user_id', true)));";
+    let served = ParserDB::parse::<PostgreSqlDialect>(&format!(
+        "CREATE ROLE app;
+         CREATE TABLE items(id INT PRIMARY KEY, team INT, owner TEXT);
+         CREATE TABLE members(team INT, person TEXT);
+         CREATE TABLE drafts(id INT PRIMARY KEY);
+         {POLICY}"
+    ))
+    .expect("the served catalog parses");
+    let live = Arc::new(
+        ParserDB::parse::<PostgreSqlDialect>(&format!(
+            "CREATE ROLE app;
+             CREATE TABLE accounts(id INT PRIMARY KEY, team INT);
+             CREATE TABLE members(team INT, person TEXT);
+             CREATE TABLE items(owner TEXT, id INT PRIMARY KEY, team INT);
+             {POLICY}"
+        ))
+        .expect("the live database parses"),
+    );
+    let id = |name: &str| catalog_helpers::table_id::<Postgres, _>(&served, name).expect(name);
+    let (items, members, drafts) = (id("items"), id("members"), id("drafts"));
+    let policy: LocalPolicy<ParserDB, Request> =
+        LocalPolicy::following(&served, live, deployment("app")).expect("the policies walk");
+
+    let watchers = [reading("app", "alice"), reading("app", "bob")];
+    let event = TestEvent::<Postgres>::insert(
+        items,
+        vec![Value::Int(1), Value::Int(7), Value::String("alice".into())],
+    )
+    .with_pk_columns([0u16]);
+    let row = EventRow::current(&event, &served).expect("a post-image");
+    let mut verdicts = Vec::new();
+    Verdict::reset(&mut verdicts, watchers.len());
+    subql::testing::block_on(policy.may_see(&row, &watchers, &mut verdicts)).expect("judged");
+    assert_eq!(
+        verdicts,
+        [Verdict::Allow, Verdict::Deny],
+        "alice owns the row, and bob's team read needs a database"
+    );
+
+    assert_eq!(&*policy.reaching(members), [items]);
+    assert_eq!(&*policy.read_by(items), [members]);
+    assert_eq!(
+        policy.policy_columns(items, &watchers[0]).as_deref(),
+        Some(&[1, 2][..]),
+        "team and owner, as the served catalog numbers them"
+    );
+
+    let draft = TestEvent::<Postgres>::insert(drafts, vec![Value::Int(1)]).with_pk_columns([0u16]);
+    let row = EventRow::current(&draft, &served).expect("a post-image");
+    Verdict::reset(&mut verdicts, watchers.len());
+    let refused = subql::testing::block_on(policy.may_see(&row, &watchers, &mut verdicts));
+    assert!(
+        matches!(
+            refused,
+            Err(JudgeError::Catalog(CatalogError::UnknownTable(table))) if table == drafts
+        ),
+        "the live database lacks drafts, got {refused:?}"
+    );
+    assert_eq!(verdicts, [Verdict::Deny, Verdict::Deny]);
 }

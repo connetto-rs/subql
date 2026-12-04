@@ -61,6 +61,7 @@ mod reach_parity;
 pub(crate) mod reader;
 pub(crate) mod row_image;
 pub(crate) mod row_write;
+pub(crate) mod served;
 pub(crate) mod verdict;
 pub(crate) mod visibility_policy;
 

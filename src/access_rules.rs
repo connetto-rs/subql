@@ -66,6 +66,30 @@ pub struct Followed<R> {
     served_ids: HashMap<TableId, TableId>,
 }
 
+/// Each table of `served` by id beside the id of the table of `database` its
+/// written name resolves to under `B`'s comparison.
+///
+/// A served table `database` lacks, or names ambiguously, is left out.
+pub fn matched_tables<B: crate::backend::Backend, DB: DatabaseLike, R: DatabaseLike>(
+    served: &DB,
+    database: &R,
+) -> HashMap<TableId, TableId> {
+    served
+        .tables()
+        .filter_map(|table| {
+            let served_id = u32::try_from(served.table_id(table)?).ok()?;
+            let found = database
+                .resolve_target_table(
+                    catalog_helpers::written_target(table),
+                    B::WRITTEN_TABLE_NAME_CASE,
+                )
+                .ok()??;
+            let rules_id = u32::try_from(database.table_id(found)?).ok()?;
+            Some((served_id, rules_id))
+        })
+        .collect()
+}
+
 impl<R: DatabaseLike> Followed<R> {
     /// Match every table of `served` to the table of `database` its written
     /// name resolves to under `B`'s comparison.
@@ -75,20 +99,7 @@ impl<R: DatabaseLike> Followed<R> {
         served: &DB,
         database: Arc<R>,
     ) -> Self {
-        let rules_ids: HashMap<TableId, TableId> = served
-            .tables()
-            .filter_map(|table| {
-                let served_id = u32::try_from(served.table_id(table)?).ok()?;
-                let found = database
-                    .resolve_target_table(
-                        catalog_helpers::written_target(table),
-                        B::WRITTEN_TABLE_NAME_CASE,
-                    )
-                    .ok()??;
-                let rules_id = u32::try_from(database.table_id(found)?).ok()?;
-                Some((served_id, rules_id))
-            })
-            .collect();
+        let rules_ids = matched_tables::<B, DB, R>(served, &*database);
         #[cfg(feature = "membership-term")]
         let served_ids = rules_ids
             .iter()

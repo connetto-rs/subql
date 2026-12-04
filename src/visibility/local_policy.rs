@@ -90,6 +90,31 @@ impl<DB: DatabaseLike, W, V> LocalPolicy<DB, W, V> {
             marker: PhantomData,
         })
     }
+
+    /// Judge rows of the served catalog `served` by the policies of `live`,
+    /// the database the server follows, for the roles and settings
+    /// `deployment` declares.
+    ///
+    /// Rows, watchers and every answer name tables and columns by `served`'s
+    /// ids. Each served table is judged by the table of `live` its written
+    /// name resolves to, and each served column by the column of that table
+    /// with the same stored name. A row of a served table `live` lacks is
+    /// refused with [`CatalogError::UnknownTable`](crate::CatalogError::UnknownTable).
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError`] when the catalogs cannot list a table or its columns,
+    /// or `rlsish` cannot walk a table's `SELECT` policies.
+    pub fn following<S: DatabaseLike>(
+        served: &S,
+        live: Arc<DB>,
+        deployment: Deployment,
+    ) -> Result<Self, JudgeError> {
+        Ok(Self {
+            rules: Rules::following(served, live, deployment)?,
+            marker: PhantomData,
+        })
+    }
 }
 
 impl<DB, W, V> VisibilityPolicy for LocalPolicy<DB, W, V>
@@ -139,11 +164,11 @@ where
     W: Reader + Send + Sync,
     V: PgVersion + 'static,
 {
-    fn reaching(&self, table: TableId) -> &[TableId] {
+    fn reaching(&self, table: TableId) -> Arc<[TableId]> {
         self.rules.reach().reaching(table)
     }
 
-    fn read_by(&self, table: TableId) -> &[TableId] {
+    fn read_by(&self, table: TableId) -> Arc<[TableId]> {
         self.rules.reach().read_by(table)
     }
 
@@ -162,15 +187,11 @@ where
             .concerned(previous, resulting, reached, watchers, concerned)
     }
 
-    fn policy_columns(&self, table: TableId, request: &Request) -> Option<&[ColumnId]> {
+    fn policy_columns(&self, table: TableId, request: &Request) -> Option<Arc<[ColumnId]>> {
         self.rules.reach().policy_columns(table, &request.role)
     }
 
-    fn depending<'a>(
-        &'a self,
-        setting: &'a str,
-        watcher: &'a W,
-    ) -> impl Iterator<Item = TableId> + 'a {
+    fn depending(&self, setting: &str, watcher: &W) -> Arc<[TableId]> {
         self.rules
             .reach()
             .depending(setting, &watcher.request().role)

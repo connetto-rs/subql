@@ -1,3 +1,5 @@
+use alloc::sync::Arc;
+
 use rlsish::Request;
 
 use super::{RowView, VisibilityPolicy};
@@ -14,10 +16,10 @@ use crate::{ColumnId, TableId};
 pub trait PolicyReach: VisibilityPolicy {
     /// The tables whose read answers read rows of `table`, `table` itself
     /// included when its own answers do.
-    fn reaching(&self, table: TableId) -> &[TableId];
+    fn reaching(&self, table: TableId) -> Arc<[TableId]>;
 
     /// The tables the read answers on `table` read.
-    fn read_by(&self, table: TableId) -> &[TableId];
+    fn read_by(&self, table: TableId) -> Arc<[TableId]>;
 
     /// Marks in `concerned` each watcher of `reached` whose read answers on it
     /// the change of a row from `previous` to `resulting` may move.
@@ -47,7 +49,7 @@ pub trait PolicyReach: VisibilityPolicy {
     ///
     /// A registration asks this with the request it registers under, before
     /// any watcher exists.
-    fn policy_columns(&self, table: TableId, request: &Request) -> Option<&[ColumnId]>;
+    fn policy_columns(&self, table: TableId, request: &Request) -> Option<Arc<[ColumnId]>>;
 
     /// The tables whose read answers for `watcher` may depend on the request
     /// setting `setting`, so that a change of that setting for the watcher
@@ -55,9 +57,5 @@ pub trait PolicyReach: VisibilityPolicy {
     ///
     /// PostgreSQL looks a setting name up without regard to ASCII case, and
     /// so does this.
-    fn depending<'a>(
-        &'a self,
-        setting: &'a str,
-        watcher: &'a Self::Watcher,
-    ) -> impl Iterator<Item = TableId> + 'a;
+    fn depending(&self, setting: &str, watcher: &Self::Watcher) -> Arc<[TableId]>;
 }
