@@ -7,6 +7,48 @@ use crate::checkpoint::{Checkpoint, NoCheckpoint};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// Serde for [`SubscriptionRequest::request`], since `rlsish` derives none.
+mod stated_request {
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(remote = "rlsish::Request")]
+    struct Request {
+        role: String,
+        settings: BTreeMap<String, String>,
+    }
+
+    struct Borrowed<'a>(&'a rlsish::Request);
+
+    impl serde::Serialize for Borrowed<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            Request::serialize(self.0, serializer)
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Owned(#[serde(with = "Request")] rlsish::Request);
+
+    #[expect(
+        clippy::ref_option,
+        reason = "serde's `with` hands the field over by reference"
+    )]
+    pub fn serialize<S: serde::Serializer>(
+        request: &Option<rlsish::Request>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&request.as_ref().map(Borrowed), serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<rlsish::Request>, D::Error> {
+        let owned: Option<Owned> = serde::Deserialize::deserialize(deserializer)?;
+        Ok(owned.map(|Owned(request)| request))
+    }
+}
+
 /// Subscription request provided by caller
 ///
 /// `Eq` is not derived: `binds` holds [`crate::backend::Value<B>`]s,
@@ -56,11 +98,11 @@ pub struct SubscriptionRequest<I: IdTypes, B: Backend = crate::backend::Postgres
     ///
     /// An empty set admits no rows.
     pub(crate) subjects: alloc::vec::Vec<Value<B>>,
-    /// The database role this subscriber reads as, which settles the read
-    /// rules of a membership table a term reads through.
-    pub(crate) acting_role: Option<String>,
-    /// The values the subscriber's requests carry under each request parameter.
-    pub(crate) request_values: alloc::vec::Vec<(String, alloc::vec::Vec<String>)>,
+    /// The role and session settings this subscriber reads as, which settle
+    /// the subscribed table's read rule and the read rules of a membership
+    /// table a term reads through.
+    #[serde(with = "stated_request")]
+    pub(crate) request: Option<rlsish::Request>,
     /// The value rows this caller's subjects currently match, grouped by the
     /// columns each membership subquery compares, each row carrying the subject
     /// that grants it.
@@ -94,8 +136,7 @@ impl<I: IdTypes, B: Backend> Clone for SubscriptionRequest<I, B> {
             binds: self.binds.clone(),
             subscriber: self.subscriber.clone(),
             subjects: self.subjects.clone(),
-            acting_role: self.acting_role.clone(),
-            request_values: self.request_values.clone(),
+            request: self.request.clone(),
             term_values: self.term_values.clone(),
             tracked_columns: self.tracked_columns.clone(),
         }
@@ -122,8 +163,7 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
             binds: alloc::vec::Vec::new(),
             subscriber: None,
             subjects: alloc::vec::Vec::new(),
-            acting_role: None,
-            request_values: alloc::vec::Vec::new(),
+            request: None,
             term_values: alloc::vec::Vec::new(),
             tracked_columns: alloc::vec::Vec::new(),
         }
@@ -194,37 +234,22 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
         self
     }
 
-    /// State the database role this subscriber reads as (default: none).
+    /// State the role and session settings this subscriber reads as (default:
+    /// none).
     ///
-    /// A membership subquery reads its membership table under that table's own
-    /// read rules. Without a role SubQL cannot tell whom those rules narrow, so
-    /// a term reading through a table with row-level security is refused. With
-    /// one, the term is served when no policy narrows the role on that table,
-    /// and refused naming the role when one does.
+    /// The subscribed table's read rule for that role, each clause the
+    /// settings settle replaced by its value, is folded into the filter. A
+    /// membership subquery is planned for the role, and one reading through a
+    /// table with row-level security is refused without it, since nothing says
+    /// whom that table's policies narrow.
     ///
-    /// State the role a connection reading for this subscriber would
-    /// `SET ROLE` to. It is taken on trust, as
+    /// State what a connection reading for this subscriber would `SET ROLE` to
+    /// and `set_config`. It is taken on trust, as
     /// [`subscriber`](Self::subscriber) is, and visibility gates every delivery
     /// afterwards.
     #[must_use]
-    pub fn acting_role(mut self, role: impl Into<String>) -> Self {
-        self.acting_role = Some(role.into());
-        self
-    }
-
-    /// State the values this subscriber's requests carry under the `rls2fga` request `parameter`, as `Subject::request_value` answers them, so the read rule's request-only clauses such as `'items:read' = ANY(string_to_array(current_setting('app.bot_list', true), ','))` fold.
-    ///
-    /// Each value is one element of the split setting, and no values states an unset setting.
-    #[must_use]
-    pub fn request_value<V: Into<String>>(
-        mut self,
-        parameter: impl Into<String>,
-        values: impl IntoIterator<Item = V>,
-    ) -> Self {
-        self.request_values.push((
-            parameter.into(),
-            values.into_iter().map(Into::into).collect(),
-        ));
+    pub fn request(mut self, request: rlsish::Request) -> Self {
+        self.request = Some(request);
         self
     }
 
@@ -949,7 +974,7 @@ pub struct Registered<B: Backend = crate::backend::Postgres> {
     pub not_served_because: Option<NotServed<B>>,
     /// The columns of each table the statement references, whichever tier
     /// maintains it. A caller whose readers hold column privileges answers
-    /// `Subject::columns_read` from it.
+    /// `Reader::columns_read` from it.
     pub columns_read: crate::ColumnsRead,
     /// Where the statement's outputs sit in its select list and the type the
     /// replica stores each as, which lays a delivered aggregate value and
@@ -1474,4 +1499,31 @@ pub struct MergeReport {
     pub dedup_ratio: f32,
     /// Time spent building merged shard (milliseconds)
     pub build_ms: u64,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use alloc::collections::BTreeMap;
+
+    use super::SubscriptionRequest;
+    use crate::backend::Postgres;
+    use crate::DefaultIds;
+
+    /// The stated request survives a round trip, so a subscription restored
+    /// from storage is read under the role and settings it was registered
+    /// with.
+    #[test]
+    fn a_stated_request_round_trips() {
+        let spec: SubscriptionRequest<DefaultIds, Postgres> =
+            SubscriptionRequest::new(1u64, "SELECT * FROM notes").request(rlsish::Request {
+                role: "reader".into(),
+                settings: BTreeMap::from([("app.user_id".into(), "alice".into())]),
+            });
+        let stored = serde_json::to_string(&spec).unwrap();
+        let restored: SubscriptionRequest<DefaultIds, Postgres> =
+            serde_json::from_str(&stored).unwrap();
+        assert_eq!(restored.request, spec.request);
+        assert!(restored.request.is_some());
+    }
 }

@@ -2447,7 +2447,7 @@ pub(super) fn contains_membership_subquery(expr: &Expr) -> bool {
 /// recognised structurally. A literal argument may carry a cast, since
 /// PostgreSQL's deparse writes `current_setting('app.user_id'::text, true)`.
 /// Which calls actually name the caller is registration's question, answered
-/// by `rls2fga`'s registry.
+/// by the deployment.
 fn is_columnless_call(expr: &Expr) -> bool {
     let Expr::Function(function) = expr else {
         return false;
@@ -2619,7 +2619,7 @@ fn exists_refusal(what: &str) -> RegisterError {
 }
 
 /// Append `expr`'s AND-conjuncts to `out`, in written order.
-fn conjuncts_of<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+pub(crate) fn conjuncts_of<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr {
         Expr::BinaryOp {
             left,

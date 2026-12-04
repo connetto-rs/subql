@@ -512,8 +512,6 @@ fn a_null_operand_the_missing_cell_can_outweigh_is_reported() {
 #[cfg(feature = "membership-term")]
 #[test]
 fn an_absent_membership_term_column_is_reported() {
-    use rls2fga::translator::TranslatorBuilder;
-    use rls2fga::types::ConfidenceLevel;
     use subql::testing::deployment;
 
     const DDL_TERM: &str = "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
@@ -529,11 +527,8 @@ fn an_absent_membership_term_column_is_reported() {
         .expect("notes is in the catalog");
     let project_id = catalog_helpers::column_id::<Postgres, _>(&db, notes, "project_id")
         .expect("project_id resolves");
-    let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(
-        TranslatorBuilder::new(deployment::callers())
-            .with_min_confidence(ConfidenceLevel::B)
-            .build(),
-    );
+    let mut engine: Engine =
+        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment::callers());
     let subscription = engine
         .register(
             SubscriptionRequest::new(1u64, TERM)

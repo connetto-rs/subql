@@ -29,13 +29,8 @@ struct Case {
 
 /// Build an empty engine outside the timed registration.
 fn engine(schema: &str) -> Engine {
-    SubscriptionEngine::new(deployment::db(schema), PostgreSqlDialect {}).with_translator(
-        rls2fga::translator::TranslatorBuilder::new(deployment::with_settings([deployment::set(
-            "app.subjects",
-        )]))
-        .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
-        .build(),
-    )
+    SubscriptionEngine::new(deployment::db(schema), PostgreSqlDialect {})
+        .with_deployment(deployment::with_settings([deployment::set("app.subjects")]))
 }
 
 /// Cover comparisons, policy folding, membership slots and boolean chains.

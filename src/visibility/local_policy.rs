@@ -1,0 +1,127 @@
+use alloc::sync::Arc;
+use core::future::Future;
+use core::marker::PhantomData;
+
+use sql_traits::prelude::DatabaseLike;
+use sql_traits::structs::Deployment;
+
+use super::judging::{JudgeError, Rules, WriteJudgement};
+use super::{Reader, RowView, RowWrite, Verdict, VisibilityPolicy};
+use crate::backend::{Pg18, PgVersion, Postgres};
+
+/// Judges PostgreSQL row-level security from the changed row and each
+/// watcher's request alone, through `rlsish`.
+///
+/// A watcher is granted exactly where `rlsish` answers that PostgreSQL would
+/// return the row, or perform the write, for a statement run under the
+/// watcher's [`Reader::request`]. A row whose policies the row and the request
+/// do not settle, such as a policy reading another table, is **denied**. This
+/// is the policy for a caller with no database at hand. A caller holding one
+/// answers those rows on the database with `PostgresPolicy`, behind the
+/// `visibility-postgres` feature, instead.
+///
+/// # Examples
+///
+/// ```
+/// # extern crate alloc;
+/// use alloc::collections::BTreeMap;
+/// use alloc::sync::Arc;
+///
+/// use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
+/// use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
+/// use subql::backend::{Postgres, Value};
+/// use subql::rlsish::Request;
+/// use subql::testing::TestEvent;
+/// use subql::visibility::{EventRow, LocalPolicy, Verdict, VisibilityPolicy};
+/// use subql::{catalog_helpers, ParserDB};
+///
+/// let database = Arc::new(
+///     ParserDB::parse::<PostgreSqlDialect>(
+///         "CREATE ROLE app;
+///          CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
+///          GRANT SELECT ON docs TO app;
+///          ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+///          CREATE POLICY own ON docs USING (owner = current_setting('app.user_id', true));",
+///     )
+///     .expect("the schema parses"),
+/// );
+/// let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+///     .expect("a caller setting");
+/// let deployment = Deployment::new("app", ["app"], vec![caller]).expect("a deployment");
+/// let policy: LocalPolicy<ParserDB, Request> = LocalPolicy::new(Arc::clone(&database), deployment);
+///
+/// let docs = catalog_helpers::table_id::<Postgres, _>(&*database, "docs").expect("docs exists");
+/// let event = TestEvent::<Postgres>::insert(docs, vec![Value::Int(1), Value::String("alice".into())]);
+/// let row = EventRow::current(&event, &*database).expect("an insert carries a post-image");
+///
+/// let reading_as = |user: &str| Request {
+///     role: "app".into(),
+///     settings: BTreeMap::from([("app.user_id".into(), user.into())]),
+/// };
+/// let watchers = [reading_as("alice"), reading_as("bob")];
+/// let mut verdicts = Vec::new();
+/// Verdict::reset(&mut verdicts, watchers.len());
+///
+/// let runtime = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
+/// runtime
+///     .block_on(policy.may_see(&row, &watchers, &mut verdicts))
+///     .expect("the row is judged");
+/// assert_eq!(verdicts, [Verdict::Allow, Verdict::Deny]);
+/// ```
+pub struct LocalPolicy<DB, W, V = Pg18> {
+    rules: Rules<DB>,
+    marker: PhantomData<fn() -> (W, V)>,
+}
+
+impl<DB: DatabaseLike, W, V> LocalPolicy<DB, W, V> {
+    /// Judge rows of `database` for the roles and settings `deployment`
+    /// declares.
+    #[must_use]
+    pub const fn new(database: Arc<DB>, deployment: Deployment) -> Self {
+        Self {
+            rules: Rules::new(database, deployment),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<DB, W, V> VisibilityPolicy for LocalPolicy<DB, W, V>
+where
+    DB: DatabaseLike + Send + Sync,
+    W: Reader + Send + Sync,
+    V: PgVersion + 'static,
+{
+    type Watcher = W;
+    type Error = JudgeError;
+    type Backend = Postgres<V>;
+
+    fn may_see<R>(
+        &self,
+        row: &R,
+        watchers: &[W],
+        verdicts: &mut [Verdict],
+    ) -> impl Future<Output = Result<(), JudgeError>> + Send
+    where
+        R: RowView<Backend = Postgres<V>> + Sync + ?Sized,
+    {
+        core::future::ready(self.rules.see(row, watchers, verdicts).map(drop))
+    }
+
+    fn may_write<R>(
+        &self,
+        write: RowWrite<'_, R>,
+        watcher: &W,
+    ) -> impl Future<Output = Result<Verdict, JudgeError>> + Send
+    where
+        R: RowView<Backend = Postgres<V>> + Sync + ?Sized,
+    {
+        core::future::ready(
+            self.rules
+                .write(write, watcher)
+                .map(|judgement| match judgement {
+                    WriteJudgement::Decided(verdict) => verdict,
+                    WriteJudgement::Undecided(_) => Verdict::Deny,
+                }),
+        )
+    }
+}

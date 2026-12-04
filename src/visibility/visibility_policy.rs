@@ -179,9 +179,9 @@ pub trait VisibilityPolicy: Send + Sync {
     /// Decide, for each watcher, whether it may read the columns it reads of
     /// `row`, where the row itself is already known to be visible to it.
     ///
-    /// `RowPolicy` asks this once it has judged the row from its image and
-    /// only the columns are left, which the row's values never decide. Buffer
-    /// and errors are as in [`may_see`](Self::may_see).
+    /// A caller asks this once it knows the row is visible and only the
+    /// columns are left, which the row's values never decide. Buffer and
+    /// errors are as in [`may_see`](Self::may_see).
     ///
     /// The default asks [`may_see`](Self::may_see), which judges the row as
     /// well and so never grants more. A policy judging `row` from anything

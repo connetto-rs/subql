@@ -1,0 +1,516 @@
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::marker::PhantomData;
+
+use diesel::sql_types::{Array, Bool, Nullable, Text};
+use diesel_async::pooled_connection::bb8::Pool;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl as _, TransactionManager as _};
+use futures_util::future::try_join_all;
+use hashbrown::HashMap;
+use parking_lot::Mutex;
+use rlsish::{Answer, Request, Residual, ResidualGate, SetResidual};
+use sql_traits::prelude::DatabaseLike;
+use sql_traits::structs::Deployment;
+
+use super::judging::{JudgeError, Question, Rules, WriteJudgement};
+use super::{Reader, RowView, RowWrite, Verdict, VisibilityPolicy};
+use crate::backend::{Pg18, PgVersion, Postgres};
+use crate::reexec::DieselAsyncError;
+use crate::TableId;
+
+type PgTransaction = <AsyncPgConnection as AsyncConnection>::TransactionManager;
+
+const SAVEPOINT: &str = "SAVEPOINT subql_visibility";
+const ROLLBACK_TO_SAVEPOINT: &str = "ROLLBACK TO SAVEPOINT subql_visibility";
+
+diesel::define_sql_function! {
+    /// PostgreSQL's `set_config`, which sets `role` as `SET ROLE` does.
+    fn set_config(name: Text, value: Text, local: Bool) -> Text;
+}
+
+/// Why [`PostgresPolicy`] could not reach an answer.
+#[derive(Debug, thiserror::Error)]
+pub enum PostgresPolicyError {
+    /// The row could not be judged at all.
+    #[error(transparent)]
+    Judge(#[from] JudgeError),
+    /// PostgreSQL could not be reached, or the transaction asking it broke.
+    #[error(transparent)]
+    Database(#[from] DieselAsyncError),
+}
+
+impl From<rlsish::Error> for PostgresPolicyError {
+    fn from(error: rlsish::Error) -> Self {
+        Self::Judge(JudgeError::Judge(error))
+    }
+}
+
+impl From<diesel::result::Error> for PostgresPolicyError {
+    fn from(error: diesel::result::Error) -> Self {
+        Self::Database(DieselAsyncError::Diesel(error))
+    }
+}
+
+/// Judges PostgreSQL row-level security as [`LocalPolicy`](super::LocalPolicy)
+/// does, and answers every row `rlsish` leaves undecided by running the
+/// policies on PostgreSQL itself.
+///
+/// The undecided watchers of one role asking one question run as
+/// `rlsish::set_residual` renders their policies, one statement per gate
+/// answering one boolean per watcher, with the row bound as `$1` and the
+/// watchers' settings as `text[]` after it. `SetGates::groups` splits them
+/// where PostgreSQL reads a setting on its own, and each group runs under
+/// its role and shared settings (`set_config('role', …, true)` and
+/// `set_config(…, true)`). The groups of one event share one read-only
+/// transaction, which is rolled back, each behind a savepoint under which its
+/// gate statements are pipelined. A group whose statement PostgreSQL refuses
+/// is asked again watcher by watcher with `rlsish::residual`, so a refusal
+/// denies only the watchers it belongs to. Each residual is built once per
+/// table, statement and role.
+///
+/// A connection or transaction failure returns
+/// [`PostgresPolicyError::Database`], which leaves every watcher not yet
+/// answered denied, as the seam's per-watcher failure rule says.
+///
+/// The pool's connections log in as the deployment's login role, which has
+/// to be a member of every role a watcher acts as.
+pub struct PostgresPolicy<DB, W, V = Pg18> {
+    rules: Rules<DB>,
+    pool: Pool<AsyncPgConnection>,
+    residuals: Mutex<HashMap<ResidualKey, Arc<Residual>>>,
+    set_residuals: Mutex<HashMap<ResidualKey, Arc<SetResidual>>>,
+    marker: PhantomData<fn() -> (W, V)>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct ResidualKey {
+    table: TableId,
+    question: Question,
+    role: String,
+}
+
+/// The watchers one statement per gate answers together, each with where
+/// its verdict goes.
+struct SetGroup<'a> {
+    question: Question,
+    residual: Arc<SetResidual>,
+    members: Vec<(usize, &'a Request)>,
+}
+
+/// The row versions the gates bind, as `$1` spells them.
+struct Literals {
+    existing: Option<String>,
+    resulting: Option<String>,
+}
+
+impl Literals {
+    /// The row version `gate` reads.
+    fn of(&self, gate: &ResidualGate) -> &str {
+        if gate.resulting {
+            self.resulting.as_deref()
+        } else {
+            self.existing.as_deref()
+        }
+        .expect("every statement's gates read a row version its write carries")
+    }
+}
+
+#[derive(diesel::QueryableByName)]
+struct Pass {
+    #[diesel(sql_type = Bool)]
+    passes: bool,
+}
+
+/// The cached value under `key`, built by `build` on first use.
+fn cached<T>(
+    cache: &Mutex<HashMap<ResidualKey, Arc<T>>>,
+    key: ResidualKey,
+    build: impl FnOnce() -> Result<T, PostgresPolicyError>,
+) -> Result<Arc<T>, PostgresPolicyError> {
+    if let Some(found) = cache.lock().get(&key) {
+        return Ok(Arc::clone(found));
+    }
+    let fresh = Arc::new(build()?);
+    Ok(Arc::clone(cache.lock().entry(key).or_insert(fresh)))
+}
+
+/// Writes [`Verdict::Allow`] at `position` when `answer` allows.
+fn record(verdicts: &mut [Verdict], position: usize, answer: &Answer) {
+    if *answer == Answer::Allowed {
+        if let Some(verdict) = verdicts.get_mut(position) {
+            *verdict = Verdict::Allow;
+        }
+    }
+}
+
+impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
+    /// Judge rows of `database` for the roles and settings `deployment`
+    /// declares, asking `pool` what the rows alone leave undecided.
+    #[must_use]
+    pub fn new(database: Arc<DB>, deployment: Deployment, pool: Pool<AsyncPgConnection>) -> Self {
+        Self {
+            rules: Rules::new(database, deployment),
+            pool,
+            residuals: Mutex::new(HashMap::new()),
+            set_residuals: Mutex::new(HashMap::new()),
+            marker: PhantomData,
+        }
+    }
+
+    /// The residual of `question` on `table_id` for `role`, built on first use.
+    fn residual(
+        &self,
+        table_id: TableId,
+        question: &Question,
+        role: &str,
+    ) -> Result<Arc<Residual>, PostgresPolicyError> {
+        let key = ResidualKey {
+            table: table_id,
+            question: question.clone(),
+            role: String::from(role),
+        };
+        cached(&self.residuals, key, || {
+            let table = self.rules.table(table_id).map_err(JudgeError::from)?;
+            Ok(self.rules.residual(table, question, role)?)
+        })
+    }
+
+    /// The set residual of `question` on `table_id` for `role`, built on
+    /// first use.
+    fn set_residual(
+        &self,
+        table_id: TableId,
+        question: &Question,
+        role: &str,
+    ) -> Result<Arc<SetResidual>, PostgresPolicyError> {
+        let key = ResidualKey {
+            table: table_id,
+            question: question.clone(),
+            role: String::from(role),
+        };
+        cached(&self.set_residuals, key, || {
+            let table = self.rules.table(table_id).map_err(JudgeError::from)?;
+            Ok(self.rules.set_residual(table, question, role)?)
+        })
+    }
+
+    /// Split the undecided watchers into the groups one statement per gate
+    /// answers, answering in place each watcher PostgreSQL need not be asked
+    /// about.
+    fn group<'a>(
+        &self,
+        table_id: TableId,
+        undecided: impl IntoIterator<Item = (usize, &'a Request, Question)>,
+        verdicts: &mut [Verdict],
+    ) -> Result<Vec<SetGroup<'a>>, PostgresPolicyError> {
+        let mut asked: Vec<SetGroup<'a>> = Vec::new();
+        for (position, request, question) in undecided {
+            if let Some(group) = asked
+                .iter_mut()
+                .find(|group| group.question == question && group.members[0].1.role == request.role)
+            {
+                group.members.push((position, request));
+                continue;
+            }
+            let residual = self.set_residual(table_id, &question, &request.role)?;
+            match &*residual {
+                SetResidual::Exempt => record(verdicts, position, &Answer::Allowed),
+                SetResidual::Raised(_) => {}
+                SetResidual::Gates(_) => asked.push(SetGroup {
+                    question,
+                    residual,
+                    members: alloc::vec![(position, request)],
+                }),
+            }
+        }
+        let mut groups = Vec::with_capacity(asked.len());
+        for group in asked {
+            let SetResidual::Gates(gates) = &*group.residual else {
+                continue;
+            };
+            let requests: Vec<&Request> =
+                group.members.iter().map(|(_, request)| *request).collect();
+            for positions in gates.groups(&requests) {
+                groups.push(SetGroup {
+                    question: group.question.clone(),
+                    residual: Arc::clone(&group.residual),
+                    members: positions
+                        .into_iter()
+                        .map(|position| group.members[position])
+                        .collect(),
+                });
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Ask PostgreSQL every group's gates in one rolled-back transaction,
+    /// writing each answer to `verdicts`.
+    async fn loop_back(
+        &self,
+        table_id: TableId,
+        groups: &[SetGroup<'_>],
+        literals: &Literals,
+        verdicts: &mut [Verdict],
+    ) -> Result<(), PostgresPolicyError> {
+        let mut connection = self.pool.get().await.map_err(DieselAsyncError::Pool)?;
+        PgTransaction::begin_transaction(&mut *connection).await?;
+        let ran = async {
+            // Transaction control, which the query DSL does not express.
+            diesel::sql_query("SET TRANSACTION READ ONLY")
+                .execute(&mut *connection)
+                .await?;
+            for group in groups {
+                savepoint(&mut connection).await?;
+                let asked = ask_set(&connection, group, literals).await;
+                rollback_to_savepoint(&mut connection).await?;
+                match asked {
+                    Ok(answers) => {
+                        for ((position, _), answer) in group.members.iter().zip(&answers) {
+                            record(verdicts, *position, answer);
+                        }
+                    }
+                    // PostgreSQL refused the group's statement, which some
+                    // watcher's own statement may raise alone.
+                    Err(diesel::result::Error::DatabaseError(..)) => {
+                        for &(position, request) in &group.members {
+                            let residual =
+                                self.residual(table_id, &group.question, &request.role)?;
+                            savepoint(&mut connection).await?;
+                            let asked = ask(&connection, request, &residual, literals).await;
+                            rollback_to_savepoint(&mut connection).await?;
+                            match asked {
+                                Ok(answer) => record(verdicts, position, &answer),
+                                // PostgreSQL refused this watcher's statement.
+                                Err(diesel::result::Error::DatabaseError(..)) => {}
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok::<(), PostgresPolicyError>(())
+        }
+        .await;
+        let rolled_back = PgTransaction::rollback_transaction(&mut *connection).await;
+        ran?;
+        rolled_back?;
+        Ok(())
+    }
+}
+
+/// Opens the savepoint whose rollback undoes a group's role, its settings
+/// and a refused statement.
+async fn savepoint(connection: &mut AsyncPgConnection) -> Result<(), diesel::result::Error> {
+    // Transaction control, which the query DSL does not express.
+    diesel::sql_query(SAVEPOINT).execute(connection).await?;
+    Ok(())
+}
+
+/// Rolls back to the savepoint [`savepoint`] opened.
+async fn rollback_to_savepoint(
+    connection: &mut AsyncPgConnection,
+) -> Result<(), diesel::result::Error> {
+    // Transaction control, which the query DSL does not express.
+    diesel::sql_query(ROLLBACK_TO_SAVEPOINT)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Every answer `group`'s gates give, one per member, its gate statements
+/// pipelined after its role and shared settings.
+async fn ask_set(
+    connection: &AsyncPgConnection,
+    group: &SetGroup<'_>,
+    literals: &Literals,
+) -> Result<Vec<Answer>, diesel::result::Error> {
+    let (SetResidual::Gates(gates), Some(&(_, first))) = (&*group.residual, group.members.first())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut shared = connection;
+    diesel::select(set_config("role", &first.role, true))
+        .execute(&mut shared)
+        .await?;
+    for (name, value) in gates.shared(first) {
+        diesel::select(set_config(name, value, true))
+            .execute(&mut shared)
+            .await?;
+    }
+    let requests: Vec<&Request> = group.members.iter().map(|(_, request)| *request).collect();
+    let bindings = gates.bindings(&requests);
+    let mut statements = Vec::with_capacity(gates.gates().len());
+    for gate in gates.gates() {
+        // The gate is rlsish's SQL for a policy, which no typed query can
+        // stand for.
+        let mut statement = diesel::sql_query(gate.sql.as_str())
+            .into_boxed()
+            .bind::<Text, _>(literals.of(gate));
+        for binding in &bindings {
+            statement = statement.bind::<Array<Nullable<Text>>, _>(binding);
+        }
+        statements.push(statement.load::<Pass>(&mut shared));
+    }
+    let passes: Vec<Vec<bool>> = try_join_all(statements)
+        .await?
+        .into_iter()
+        .map(|rows| rows.into_iter().map(|row| row.passes).collect())
+        .collect();
+    Ok(gates.answers(&passes))
+}
+
+/// The answer `residual`'s gates give `request` alone, its gate statements
+/// pipelined after its role and settings.
+async fn ask(
+    connection: &AsyncPgConnection,
+    request: &Request,
+    residual: &Residual,
+    literals: &Literals,
+) -> Result<Answer, diesel::result::Error> {
+    let Residual::Gates(gates) = residual else {
+        return Ok(residual.answer(&[]));
+    };
+    let mut shared = connection;
+    diesel::select(set_config("role", &request.role, true))
+        .execute(&mut shared)
+        .await?;
+    for (name, value) in &request.settings {
+        diesel::select(set_config(name, value, true))
+            .execute(&mut shared)
+            .await?;
+    }
+    let mut statements = Vec::with_capacity(gates.len());
+    for gate in gates {
+        // The gate is rlsish's SQL for a policy, which no typed query can
+        // stand for.
+        statements.push(
+            diesel::sql_query(format!("SELECT passes FROM ({}) AS gate(passes)", gate.sql))
+                .bind::<Text, _>(literals.of(gate))
+                .get_result::<Pass>(&mut shared),
+        );
+    }
+    let passes: Vec<bool> = try_join_all(statements)
+        .await?
+        .into_iter()
+        .map(|row| row.passes)
+        .collect();
+    Ok(residual.answer(&passes))
+}
+
+impl<DB, W, V> VisibilityPolicy for PostgresPolicy<DB, W, V>
+where
+    DB: DatabaseLike + Send + Sync,
+    W: Reader + Send + Sync,
+    V: PgVersion + 'static,
+{
+    type Watcher = W;
+    type Error = PostgresPolicyError;
+    type Backend = Postgres<V>;
+
+    fn may_see<R>(
+        &self,
+        row: &R,
+        watchers: &[W],
+        verdicts: &mut [Verdict],
+    ) -> impl Future<Output = Result<(), PostgresPolicyError>> + Send
+    where
+        R: RowView<Backend = Postgres<V>> + Sync + ?Sized,
+    {
+        let prepared = self
+            .rules
+            .see(row, watchers, verdicts)
+            .map_err(PostgresPolicyError::from)
+            .and_then(|undecided| {
+                let groups = self.group(
+                    undecided.table_id,
+                    undecided
+                        .questions
+                        .into_iter()
+                        .filter_map(|(position, question)| {
+                            Some((position, watchers.get(position)?.request(), question))
+                        }),
+                    verdicts,
+                )?;
+                if groups.is_empty() {
+                    return Ok(None);
+                }
+                let table = self
+                    .rules
+                    .table(undecided.table_id)
+                    .map_err(JudgeError::from)?;
+                let literals = Literals {
+                    existing: Some(self.rules.row_literal(table, &undecided.image)?),
+                    resulting: None,
+                };
+                Ok(Some((undecided.table_id, groups, literals)))
+            });
+        async move {
+            match prepared? {
+                None => Ok(()),
+                Some((table_id, groups, literals)) => {
+                    self.loop_back(table_id, &groups, &literals, verdicts).await
+                }
+            }
+        }
+    }
+
+    fn may_write<R>(
+        &self,
+        write: RowWrite<'_, R>,
+        watcher: &W,
+    ) -> impl Future<Output = Result<Verdict, PostgresPolicyError>> + Send
+    where
+        R: RowView<Backend = Postgres<V>> + Sync + ?Sized,
+    {
+        let request = watcher.request();
+        let prepared = self
+            .rules
+            .write(write, watcher)
+            .map_err(PostgresPolicyError::from)
+            .and_then(|judgement| {
+                let undecided = match judgement {
+                    WriteJudgement::Decided(verdict) => return Ok(Err(verdict)),
+                    WriteJudgement::Undecided(undecided) => undecided,
+                };
+                let mut verdict = [Verdict::Deny];
+                let groups = self.group(
+                    undecided.table_id,
+                    [(0, request, undecided.question)],
+                    &mut verdict,
+                )?;
+                if groups.is_empty() {
+                    return Ok(Err(verdict[0]));
+                }
+                let table = self
+                    .rules
+                    .table(undecided.table_id)
+                    .map_err(JudgeError::from)?;
+                let literal = |image: Option<&rlsish::Image>| {
+                    image
+                        .map(|image| self.rules.row_literal(table, image))
+                        .transpose()
+                };
+                let literals = Literals {
+                    existing: literal(undecided.existing.as_ref())?,
+                    resulting: literal(undecided.resulting.as_ref())?,
+                };
+                Ok(Ok((undecided.table_id, groups, literals)))
+            });
+        async move {
+            match prepared? {
+                Err(verdict) => Ok(verdict),
+                Ok((table_id, groups, literals)) => {
+                    let mut verdict = [Verdict::Deny];
+                    self.loop_back(table_id, &groups, &literals, &mut verdict)
+                        .await?;
+                    Ok(verdict[0])
+                }
+            }
+        }
+    }
+}

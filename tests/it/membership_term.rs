@@ -7,8 +7,6 @@
 //! discriminating value lives on neither the subscribed row nor the subscriber.
 #![allow(clippy::unwrap_used)]
 
-use rls2fga::translator::{Translator, TranslatorBuilder};
-use rls2fga::types::ConfidenceLevel;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
@@ -46,17 +44,12 @@ const SET_TERM: &str = "SELECT * FROM docs WHERE project_id IN \
 
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
-fn translator() -> Translator {
-    TranslatorBuilder::new(deployment::with_settings([deployment::set("app.subjects")]))
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-}
-
 fn engine() -> (Engine, TableId) {
     let db = deployment::db(DDL);
     let docs = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "docs")
         .expect("docs is in the catalog");
-    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+        .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, docs)
 }
 
@@ -476,7 +469,7 @@ mod refusals {
         let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
         let reason = refusal(&mut engine, subscribe(1, "alice", &[7]));
         assert!(
-            reason.contains("with_translator"),
+            reason.contains("with_deployment"),
             "the refusal should name the missing configuration, got {reason:?}"
         );
     }
@@ -554,10 +547,10 @@ mod refusals {
         );
     }
 
-    /// A relationship `rls2fga` will not compile is refused in its own wording, so
-    /// an operator reads why rather than reading that SubQL dislikes subqueries.
+    /// A relationship that names no caller is refused with the reason, so an
+    /// operator reads why rather than reading that SubQL dislikes subqueries.
     #[test]
-    fn a_relationship_that_does_not_compile_is_refused_in_rls2fga_wording() {
+    fn a_relationship_naming_no_caller_is_refused_with_its_reason() {
         let (mut engine, _) = engine();
         // Nothing about a `docs` row decides this: the inner filter names no caller.
         let sql = "SELECT * FROM docs WHERE project_id IN \
@@ -567,12 +560,8 @@ mod refusals {
             SubscriptionRequest::new(1u64, sql).subscriber(Value::String("alice".into())),
         );
         assert!(
-            !reason.contains("SubQL"),
-            "the reason should be the one rls2fga gave, got {reason:?}"
-        );
-        assert!(
-            !reason.is_empty(),
-            "a refused relationship must carry a non-empty reason"
+            reason.contains("compares no member column with the caller"),
+            "the reason should say the subquery names no caller, got {reason:?}"
         );
     }
     /// A term comparing a column of a different kind than the relationship is keyed
@@ -1200,7 +1189,7 @@ mod changed_membership {
 }
 
 mod describe_terms {
-    use super::{engine, rows_of, subscribe, translator, Engine, SET_TERM, TERM};
+    use super::{engine, rows_of, subscribe, Engine, SET_TERM, TERM};
     use sqlparser::dialect::PostgreSqlDialect;
     use subql::backend::{Postgres, ScalarFamily, Value};
     use subql::term::TermCaller;
@@ -1390,7 +1379,7 @@ mod describe_terms {
             "SELECT * FROM docs WHERE project_id IN {member} AND project_id IN (SELECT \
              project_id FROM project_members WHERE user_id = 'x')"
         ),
-        // A relationship rls2fga will not compile: the inner filter names nobody.
+        // A relationship naming no caller, since the inner filter names nobody.
         "SELECT * FROM docs WHERE project_id IN (SELECT project_id FROM project_members WHERE \
          user_id = 'someone-else')"
             .to_string(),
@@ -1446,8 +1435,8 @@ mod describe_terms {
     /// The compared column and the inner projection are spelled differently, and
     /// the guarded table also carries a decoy column named after the inner one.
     /// The filter must move by the column it compares, never by the name twin.
-    /// Pins the wrong-allow shape rls2fga once had, where the bridge read the
-    /// guarded table's column named after the inner projection.
+    /// Reading the guarded table's column named after the inner projection
+    /// would admit by the decoy.
     #[test]
     fn a_cross_named_correlation_moves_by_the_compared_column() {
         const CROSS_DDL: &str = "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
@@ -1459,8 +1448,8 @@ mod describe_terms {
         let db = deployment::db(CROSS_DDL);
         let reports = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "reports")
             .expect("reports is in the catalog");
-        let mut engine: Engine =
-            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+            .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
 
         engine
             .register(
@@ -1511,8 +1500,8 @@ mod describe_terms {
         let db = deployment::db(QUOTED_DDL);
         let reports = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "reports")
             .expect("reports is in the catalog");
-        let mut engine: Engine =
-            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+            .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
         let request =
             SubscriptionRequest::new(1u64, QUOTED_TERM).subscriber(Value::String("alice".into()));
         let described = engine
@@ -1553,8 +1542,8 @@ mod describe_terms {
         let db = deployment::db(ddl);
         let reports = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, table)
             .expect("the subscribed table is in the catalog");
-        let mut engine: Engine =
-            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+            .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
         let request =
             SubscriptionRequest::new(1u64, term).subscriber(Value::String("alice".into()));
         let described = engine
@@ -1577,7 +1566,7 @@ mod describe_terms {
         assert_eq!(notifs.inserted(), &[1]);
     }
 
-    /// rls2fga is handed the subscribed table as PostgreSQL stores it, so a
+    /// The subscribed table is described as PostgreSQL stores it, so a
     /// quoted `"Reports"` is classified as itself rather than as a `reports`
     /// the catalog does not hold.
     #[test]
@@ -1592,7 +1581,7 @@ mod describe_terms {
         );
     }
 
-    /// A table under a schema reaches rls2fga with its schema, both parts as
+    /// A table under a schema is described with its schema, both parts as
     /// PostgreSQL stores them.
     #[test]
     fn a_quoted_table_under_a_schema_takes_its_membership_term() {
@@ -1620,7 +1609,7 @@ mod describe_terms {
 
         let engine: Engine =
             SubscriptionEngine::new(deployment::db(MIXED_DDL), PostgreSqlDialect {})
-                .with_translator(translator());
+                .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
         let described = engine
             .describe_terms(&SubscriptionRequest::new(1u64, MIXED_TERM))
             .expect("the term is describable");
@@ -1646,7 +1635,7 @@ mod describe_terms {
 
         let catalog = deployment::db(ORG_DDL);
         let engine: Engine = SubscriptionEngine::new(deployment::db(ORG_DDL), PostgreSqlDialect {})
-            .with_translator(translator());
+            .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
         let described = engine
             .describe_terms(&SubscriptionRequest::new(1u64, ORG_TERM))
             .expect("the term is describable");
@@ -1685,7 +1674,7 @@ mod describe_terms {
         let catalog = deployment::db(QUOTED_DDL);
         let engine: Engine =
             SubscriptionEngine::new(deployment::db(QUOTED_DDL), PostgreSqlDialect {})
-                .with_translator(translator());
+                .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
         let described = engine
             .describe_terms(&SubscriptionRequest::new(1u64, QUOTED_TERM))
             .expect("the term is describable");
@@ -1708,16 +1697,16 @@ mod describe_terms {
 /// restrictive cap on the `bot` role and the roles inheriting it.
 mod acting_role {
     use super::{rows_of, Engine};
-    use rls2fga::translator::{Translator, TranslatorBuilder};
-    use rls2fga::types::ConfidenceLevel;
     use sql_traits::structs::{Deployment, ParserDB};
     use sqlparser::dialect::PostgreSqlDialect;
+    use std::collections::BTreeMap;
     use subql::backend::{Postgres, Value};
     use subql::term::TermDescription;
     use subql::testing::{deployment, TestEvent};
     use subql::{catalog_helpers, RegisterError, SubscriptionEngine, SubscriptionRequest, TableId};
 
     const TEAMS: &str = "
+        CREATE ROLE app_login LOGIN;
         CREATE ROLE authenticated NOLOGIN;
         CREATE ROLE bot NOLOGIN;
         CREATE ROLE bot_installation NOLOGIN;
@@ -1731,13 +1720,14 @@ mod acting_role {
         ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;
         CREATE POLICY team_members_open ON team_members FOR ALL USING (true) WITH CHECK (true);
         CREATE POLICY team_members_cap_read ON team_members AS RESTRICTIVE FOR SELECT TO bot
-          USING ('team_members:read' = ANY(string_to_array(current_setting('app.bot_list', true), ',')));";
+          USING ('team_members:read' = ANY(string_to_array(current_setting('app.bot_list', true), ',')));
+        GRANT SELECT ON team_notes, team_members TO authenticated, bot;";
 
     const TEAM_TERM: &str = "SELECT * FROM team_notes WHERE team_id IN \
          (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true))";
 
-    fn translator() -> Translator {
-        let deployment = Deployment::new(
+    fn deployment() -> Deployment {
+        Deployment::new(
             "app_login",
             ["authenticated", "bot", "bot_installation"],
             [
@@ -1745,10 +1735,7 @@ mod acting_role {
                 deployment::set("app.bot_list"),
             ],
         )
-        .expect("a valid deployment");
-        TranslatorBuilder::new(deployment)
-            .with_min_confidence(ConfidenceLevel::B)
-            .build()
+        .expect("a valid deployment")
     }
 
     fn engine() -> (Engine, TableId) {
@@ -1756,7 +1743,7 @@ mod acting_role {
         let notes = catalog_helpers::table_id::<Postgres, _>(&db, "team_notes")
             .expect("team_notes is in the catalog");
         let engine =
-            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_translator(translator());
+            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
         (engine, notes)
     }
 
@@ -1766,16 +1753,38 @@ mod acting_role {
         consumer: u64,
         role: Option<&str>,
     ) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
-        let request = SubscriptionRequest::new(consumer, TEAM_TERM)
+        role.map_or_else(
+            || alice_unrequested(consumer),
+            |role| stating(consumer, role, &[]),
+        )
+    }
+
+    fn alice_unrequested(consumer: u64) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
+        SubscriptionRequest::new(consumer, TEAM_TERM)
             .subscriber(Value::String("alice".into()))
             .term_values(
                 vec!["team_id"],
                 rows_of("alice", vec![Value::String("t1".into())]),
-            );
-        match role {
-            Some(role) => request.acting_role(role),
-            None => request,
-        }
+            )
+    }
+
+    /// `alice`'s subscription reading as `role` with `settings` stated beside
+    /// her identity.
+    fn stating(
+        consumer: u64,
+        role: &str,
+        settings: &[(&str, &str)],
+    ) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
+        let mut stated = BTreeMap::from([("app.user_id".into(), "alice".into())]);
+        stated.extend(
+            settings
+                .iter()
+                .map(|(name, value)| ((*name).into(), (*value).into())),
+        );
+        alice_unrequested(consumer).request(subql::rlsish::Request {
+            role: role.into(),
+            settings: stated,
+        })
     }
 
     fn note(id: &str, team: &str) -> Vec<Value<Postgres>> {
@@ -1839,23 +1848,63 @@ mod acting_role {
     }
 
     /// The restrictive cap narrows `bot` and `bot_installation`, which inherits
-    /// it, and the refusal names the role it was planned for.
+    /// it, and a request stating no capability list leaves it unsettled, so
+    /// the refusal names the cap and the role it was planned for.
     #[test]
     fn a_role_the_membership_cap_narrows_is_refused_naming_it() {
         for role in ["bot", "bot_installation"] {
             let reason = refused(&alice(1, Some(role)));
             assert!(
-                reason.contains(&format!("carries read rules for role {role}")),
+                reason.contains("app.bot_list") && reason.contains("does not settle"),
+                "{role}: {reason}"
+            );
+            assert!(
+                reason.contains(&format!("reading as role {role}")),
                 "{role}: {reason}"
             );
         }
     }
 
-    /// Without a role nothing says whom the membership table's policies narrow.
+    /// A bot whose capability list holds `team_members:read` reads every
+    /// membership row, as PostgreSQL's cap admits, so the term is served.
     #[test]
-    fn no_role_refuses_a_membership_table_with_row_security() {
+    fn a_bot_holding_the_capability_is_served() {
+        let (mut engine, notes) = engine();
+        engine
+            .register(stating(
+                1,
+                "bot",
+                &[("app.bot_list", "notes:read,team_members:read")],
+            ))
+            .expect("the cap settles true for this request");
+        let notifs = engine
+            .consumers(&TestEvent::insert(
+                notes,
+                note("550e8400-e29b-41d4-a716-446655440000", "t1"),
+            ))
+            .unwrap();
+        assert_eq!(notifs.inserted(), &[1]);
+    }
+
+    /// A bot whose capability list lacks `team_members:read` reads no
+    /// membership row, so the cap settles false and the term is refused.
+    #[test]
+    fn a_bot_lacking_the_capability_is_refused() {
+        let reason = refused(&stating(1, "bot", &[("app.bot_list", "notes:read")]));
+        assert!(reason.contains("admit no member row"), "{reason}");
+    }
+
+    /// Without an acting role the term is planned for the deployment's login
+    /// role, which holds no `SELECT` on the membership table, so PostgreSQL
+    /// would refuse its read.
+    #[test]
+    fn no_role_plans_for_the_login_role() {
         let reason = refused(&alice(1, None));
-        assert!(reason.contains("carries its own read rules"), "{reason}");
+        assert!(
+            reason.contains("may not read the member columns")
+                && reason.contains("reading as role app_login"),
+            "{reason}"
+        );
     }
 
     /// Two subscriptions to one filter share its predicate, and the second,

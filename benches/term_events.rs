@@ -31,13 +31,8 @@ fn engine() -> (Engine, TableId) {
     let database = deployment::db(DDL);
     let members = catalog_helpers::table_id::<Postgres, _>(&database, "project_members")
         .expect("project_members is in the catalog");
-    let engine = SubscriptionEngine::new(database, PostgreSqlDialect {}).with_translator(
-        rls2fga::translator::TranslatorBuilder::new(deployment::with_settings([deployment::set(
-            "app.subjects",
-        )]))
-        .with_min_confidence(rls2fga::types::ConfidenceLevel::B)
-        .build(),
-    );
+    let engine = SubscriptionEngine::new(database, PostgreSqlDialect {})
+        .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, members)
 }
 

@@ -15,8 +15,6 @@
 //! covers, and that one fails where this property still passes.
 
 use proptest::prelude::*;
-use rls2fga::translator::{Translator, TranslatorBuilder};
-use rls2fga::types::ConfidenceLevel;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use std::collections::BTreeSet;
@@ -53,19 +51,13 @@ enum Op {
     Truncate,
 }
 
-fn translator() -> Translator {
-    TranslatorBuilder::new(deployment::with_settings([deployment::set("app.subjects")]))
-        .with_min_confidence(ConfidenceLevel::B)
-        .build()
-}
-
 fn engine() -> (Engine, TableId, TableId) {
     let database = deployment::db(DDL);
     let docs = catalog_helpers::table_id::<Postgres, _>(&database, "docs").expect("docs");
     let members =
         catalog_helpers::table_id::<Postgres, _>(&database, "project_members").expect("members");
-    let engine =
-        SubscriptionEngine::new(database, PostgreSqlDialect {}).with_translator(translator());
+    let engine = SubscriptionEngine::new(database, PostgreSqlDialect {})
+        .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, docs, members)
 }
 

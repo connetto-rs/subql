@@ -115,3 +115,44 @@ fn a_resolving_engine_follows_rules_read_under_another_dialect() {
         "the PostgreSQL rules secure the SQLite engine's items, got {refused:?}"
     );
 }
+
+/// A membership the followed rules describe names its member table as the
+/// served catalog numbers it, which the rules number differently, and is
+/// refused when the served catalog lacks the member table.
+#[cfg(feature = "membership-term")]
+#[test]
+fn a_followed_membership_names_the_served_member_table() {
+    use subql::term::TermDescription;
+    use subql::testing::deployment;
+
+    const MEMBERS: &str = "CREATE TABLE project_members(project_id INTEGER, user_id TEXT, \
+                           PRIMARY KEY(project_id, user_id));";
+    const DOCS: &str = "CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER);";
+    let described = |served: &str| {
+        let mut engine: Engine =
+            SubscriptionEngine::new(deployment::db(served), PostgreSqlDialect {})
+                .with_deployment(deployment::callers());
+        engine.follow_access_rules(Arc::new(deployment::db(&format!("{MEMBERS} {DOCS}"))));
+        engine.describe_terms(&SubscriptionRequest::new(
+            1u64,
+            "SELECT * FROM docs WHERE project_id IN (SELECT project_id FROM project_members \
+             WHERE user_id = current_setting('app.user_id', true))",
+        ))
+    };
+
+    let served = described(&format!("{DOCS} {MEMBERS}")).unwrap();
+    let [TermDescription::Membership(term)] = served.as_slice() else {
+        panic!("one membership subquery, got {served:?}");
+    };
+    assert_eq!(term.member_table.name, "project_members");
+
+    let unserved = described(DOCS);
+    assert!(
+        matches!(
+            &unserved,
+            Err(RegisterError::MembershipTermRefused(reason))
+                if reason.contains("served catalog does not hold")
+        ),
+        "got {unserved:?}"
+    );
+}

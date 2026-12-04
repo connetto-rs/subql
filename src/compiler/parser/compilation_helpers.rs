@@ -1210,8 +1210,8 @@ fn unsupported_expression(expr: &Expr) -> RegisterError {
 /// build does not accept a filter another refuses. Dispatch reads the compared
 /// column off the changed row, and the caller's values the request states are
 /// what the term admits. Whether the call names the caller, and whether it
-/// names one value or a set, is registration's question, since answering it
-/// needs `rls2fga`.
+/// names one value or a set, is registration's question, answered by the
+/// deployment.
 fn caller_term<B, DB>(
     expr: &Expr,
     table_id: TableId,

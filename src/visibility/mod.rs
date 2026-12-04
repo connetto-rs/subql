@@ -7,11 +7,14 @@
 //! owns makes the backend answering it an implementation detail rather
 //! than a structural commitment of whoever drives the loop.
 //!
-//! subql defines [`VisibilityPolicy`] and ships nothing behind it. The
-//! backend (Postgres row-level security, an authorization service, a
-//! local evaluation of the row's own columns) is the implementor's
-//! choice, exactly as [`Connector`](crate::reexec::Connector) leaves the
-//! query and its retry to the caller.
+//! subql defines [`VisibilityPolicy`] and ships two policies behind it that
+//! judge PostgreSQL row-level security with `rlsish`. [`LocalPolicy`]
+//! answers from the changed row and the watcher's request alone, and denies
+//! what those leave undecided. `PostgresPolicy`, behind the
+//! `visibility-postgres` feature, runs the undecided policies on PostgreSQL
+//! itself. Any other backend implements the trait, exactly as
+//! [`Connector`](crate::reexec::Connector) leaves the query and its retry to
+//! the caller.
 //!
 //! # Shape
 //!
@@ -41,46 +44,28 @@
 //! a network therefore does not discard correct local answers when the
 //! network call fails.
 
-// `records` carries its own `//!` docs, so no outer doc here: a module
+// `transition` carries its own `//!` docs, so no outer doc here: a module
 // with both resolves its intra-doc links in this file's scope instead of
 // its own, and the types it links to live there.
-#[cfg(feature = "visibility-records")]
-pub mod records;
-
-// `policy` carries its own `//!` docs, for the same reason.
-#[cfg(feature = "visibility-records")]
-pub mod policy;
-
-// `shapes` carries its own `//!` docs, for the same reason.
-#[cfg(feature = "visibility-records")]
-pub mod shapes;
-
-// `openfga` carries its own `//!` docs, for the same reason.
-#[cfg(feature = "visibility-openfga")]
-pub mod openfga;
-
-// `store` carries its own `//!` docs, for the same reason.
-#[cfg(feature = "visibility-records")]
-pub mod store;
-
-// `transition` carries its own `//!` docs, for the same reason.
 pub mod transition;
 
-// Names a test needs, taken from a translation rather than spelled. Test-only, since
-// nothing outside rls2fga may mint one.
-#[cfg(all(test, feature = "visibility-records"))]
-pub(crate) mod test_names;
-
-// Two sources stating one relation, which no translation produces. Test-only.
-#[cfg(all(test, feature = "visibility-records"))]
-pub(crate) mod test_pooling;
-
 pub(crate) mod event_row;
+pub(crate) mod judging;
+pub(crate) mod local_policy;
+#[cfg(feature = "visibility-postgres")]
+pub(crate) mod postgres_policy;
+pub(crate) mod reader;
+pub(crate) mod row_image;
 pub(crate) mod row_write;
 pub(crate) mod verdict;
 pub(crate) mod visibility_policy;
 
 pub use event_row::EventRow;
+pub use judging::JudgeError;
+pub use local_policy::LocalPolicy;
+#[cfg(feature = "visibility-postgres")]
+pub use postgres_policy::{PostgresPolicy, PostgresPolicyError};
+pub use reader::Reader;
 pub use row_write::{RowView, RowWrite};
 pub use verdict::{Verdict, WriteOp};
 pub use visibility_policy::VisibilityPolicy;

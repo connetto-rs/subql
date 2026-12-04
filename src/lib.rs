@@ -73,6 +73,7 @@ pub use clock::StdClock;
 #[cfg(feature = "pg-streaming")]
 pub use clock::TokioTimer;
 pub use clock::{Clock, ClockHandle, ManualClock, Timer};
+pub use rlsish;
 pub use row_set::{row_set_delta, Row, RowSetDelta};
 pub use sql_traits::{
     prelude::{ColumnLike, DatabaseLike, TableLike},

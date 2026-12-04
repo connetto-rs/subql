@@ -539,18 +539,10 @@ mod update_without_old_row;
 
 mod uuid_id_types;
 
-// The delegated half against a real OpenFGA server, which is the one criterion
-// every other visibility test proves only against a counting stand-in. Run with:
-// cargo nextest run -E 'test(visibility_openfga_e2e::)' \
-// --features "visibility-openfga testing" --run-ignored ignored-only --no-capture
-#[cfg(all(feature = "visibility-openfga", feature = "testing"))]
-mod visibility_openfga_e2e;
-
-// Docker-backed differential test: every record subql derives from a real
-// CDC row image must equal what the tuple SQL rls2fga emits for the same
-// rows returns from the same Postgres. This is what stops subql's own
-// value rendering drifting from the loader's. Run with:
-// cargo nextest run -E 'test(visibility_records_parity::)' \
-// --features "membership-term executor-diesel-postgres" --run-ignored ignored-only --no-capture
-#[cfg(all(feature = "membership-term", feature = "executor-diesel-postgres"))]
-mod visibility_records_parity;
+// Run with --features "visibility-postgres postgres-18 testing" --run-ignored ignored-only.
+#[cfg(all(
+    feature = "visibility-postgres",
+    feature = "postgres-18",
+    feature = "testing"
+))]
+mod visibility_postgres;

@@ -85,3 +85,15 @@ pub fn set(name: &str) -> SessionSetting {
     )
     .expect("a set setting")
 }
+
+/// The fixture role reading as `user`, holding `subjects`.
+#[must_use]
+pub fn reading(user: &str, subjects: &[&str]) -> rlsish::Request {
+    rlsish::Request {
+        role: ROLE.into(),
+        settings: BTreeMap::from([
+            ("app.user_id".into(), user.into()),
+            ("app.subjects".into(), subjects.join(",")),
+        ]),
+    }
+}

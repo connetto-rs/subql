@@ -122,7 +122,10 @@ impl PgDatabase {
     }
 
     /// Name of this database inside the shared cluster.
-    #[cfg(feature = "pg-streaming")]
+    #[cfg(any(
+        feature = "pg-streaming",
+        all(feature = "visibility-postgres", feature = "postgres-18")
+    ))]
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -187,10 +190,7 @@ impl Drop for PgDatabase {
 }
 
 /// Whether PostgreSQL runs `sql` as `role`, refusing only for a privilege.
-#[cfg(any(
-    feature = "membership-term",
-    all(feature = "visibility-openfga", feature = "testing")
-))]
+#[cfg(feature = "membership-term")]
 pub fn postgres_allows(pg: &mut PgConnection, role: &str, sql: &str) -> bool {
     use diesel::connection::SimpleConnection;
     pg.batch_execute(&format!("SET ROLE {role}"))

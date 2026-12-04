@@ -322,25 +322,3 @@ pub fn decisions(
         Err(error) => format!("error {error}"),
     }
 }
-
-/// Mapped gRPC port of this run's shared OpenFGA. Blocking: call it from
-/// `spawn_blocking` inside an async test.
-#[cfg(all(feature = "visibility-openfga", feature = "testing"))]
-pub fn openfga_port() -> u16 {
-    use testcontainers::core::WaitFor;
-    let (port, _) = shared_server(
-        "openfga",
-        || {
-            // The image does not declare its gRPC port. The log line precedes
-            // the listener, so callers still wait for a call to succeed.
-            GenericImage::new("openfga/openfga", "v1.10.0")
-                .with_wait_for(WaitFor::message_on_stdout("starting openfga service"))
-                .with_exposed_port(8081.tcp())
-                .with_cmd(["run"])
-        },
-        8081,
-        |port| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
-        Duration::from_mins(1),
-    );
-    port
-}

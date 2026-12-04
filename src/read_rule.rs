@@ -1,127 +1,45 @@
-//! Complete public read rules for caller-bound registration.
+//! The read rule a registration's request folds into its filter.
 
 use alloc::boxed::Box;
-use alloc::format;
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::ops::ControlFlow;
-use hashbrown::{HashMap, HashSet};
-use rls2fga::classifier::function_registry::FunctionRegistry;
-use rls2fga::classifier::patterns::{
-    ClassifiedExpr, ClassifiedPolicy, Composite, ConstantInCallerSet, PatternClass, PolicyMode,
-    RequestTest,
-};
-use rls2fga::classifier::policy_classifier::classify_expr;
-use rls2fga::parser::names::role_keyword;
-use rls2fga::translator::Translator;
-use rls2fga_types::{ConfidenceLevel, PolicyCommand, RequestPredicate};
-use sql_traits::prelude::{DatabaseLike, ExpressionScope, PolicyLike, SemanticProofs, TableLike};
-use sql_traits::structs::IdentifierCase;
+use alloc::string::ToString;
+
+use rlsish::{Request, Rule};
+use sql_traits::prelude::{DatabaseLike, ExpressionScope, SemanticProofs};
+use sql_traits::structs::{Deployment, IdentifierCase};
 use sqlparser::ast::{
-    BinaryOperator, CastKind, DataType, Expr, Function, FunctionArguments, InTarget,
-    ObjectNamePart, UnaryOperator, Value as SqlValue,
+    BinaryOperator, CastKind, DataType, Expr, InTarget, UnaryOperator, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 use sqlparser_canonicalize::{Canonicalizer, Site};
 
-use crate::catalog_helpers::{contract_table_id, lookup_table, rls_of, table_has_rls};
-use crate::visibility::policy::evaluate::request_holds;
-use crate::visibility::policy::RequestValues;
-use crate::{RegisterError, TableId};
+use crate::RegisterError;
 
-/// A table's complete public read rule, beside its request-only clauses, which each registration settles from its request.
-#[derive(Debug)]
-pub struct ReadRule {
-    /// The rule, each request-only clause in it spelled as its policy writes it.
-    rule: Arc<Expr>,
-    /// The request-only clauses `rule` carries, each beside what it tests.
-    gates: Vec<RequestGate>,
-    /// Each set parameter a gate splits, beside the separator its policy splits the setting on.
-    separators: Vec<(String, String)>,
-}
-
-/// One clause of a read rule that reads only the request.
-#[derive(Debug)]
-struct RequestGate {
-    /// The clause as the rule spells it.
-    clause: Expr,
-    /// What it tests of the request.
-    test: RequestPredicate,
-}
-
-impl ReadRule {
-    /// A rule reading no request value.
-    fn fixed(rule: Expr) -> Self {
-        Self {
-            rule: Arc::new(rule),
-            gates: Vec::new(),
-            separators: Vec::new(),
-        }
-    }
-
-    /// The rule with each request-only clause settled from `stated`, or `None` when `stated` omits a parameter one of them reads.
-    ///
-    /// # Errors
-    ///
-    /// [`RegisterError::RequestValueRefused`] when a value stated under a set parameter holds the separator its policy splits the setting on.
-    pub fn settle(
-        &self,
-        stated: &[(String, Vec<String>)],
-    ) -> Result<Option<Arc<Expr>>, RegisterError> {
-        let sent = |parameter: &str, out: &mut RequestValues| stated_value(stated, parameter, out);
-        let mut values = RequestValues::new();
-        for (parameter, separator) in &self.separators {
-            values.reset();
-            if sent(parameter, &mut values)
-                && values
-                    .values()
-                    .any(|value| value.contains(separator.as_str()))
-            {
-                return Err(RegisterError::RequestValueRefused(format!(
-                    "a value stated under '{parameter}' holds '{separator}', the separator the \
-                     read rule splits that setting on, so no request carries it as one value"
-                )));
-            }
-        }
-        if self.gates.is_empty() {
-            return Ok(Some(Arc::clone(&self.rule)));
-        }
-        let mut verdicts = Vec::with_capacity(self.gates.len());
-        for gate in &self.gates {
-            // The acting role is left unstated, so a gate on it keeps query-only matching.
-            let Some(verdict) = request_holds(&gate.test, None, &sent, &mut values) else {
-                return Ok(None);
-            };
-            verdicts.push(verdict);
-        }
-        Ok(Some(Arc::new(settled(&self.rule, &self.gates, &verdicts))))
-    }
-}
-
-/// Push the values `stated` gives `parameter` into `out`, answering whether `stated` names it.
-fn stated_value(
-    stated: &[(String, Vec<String>)],
-    parameter: &str,
-    out: &mut RequestValues,
-) -> bool {
-    let mut named = false;
-    for (_, values) in stated.iter().filter(|(name, _)| name == parameter) {
-        named = true;
-        for value in values {
-            out.push(value);
-        }
-    }
-    named
-}
-
-/// `rule` with each of `gates` replaced by its verdict.
-fn settled(rule: &Expr, gates: &[RequestGate], verdicts: &[bool]) -> Expr {
-    replaced(rule, &mut |node| {
-        let position = gates.iter().position(|gate| gate.clause == *node)?;
-        Some(Expr::Value(SqlValue::Boolean(verdicts[position]).into()))
+/// The condition `request` reads `columns` of `table` under, each clause its
+/// settings settle replaced by its value, or [`None`] when no policy applies.
+///
+/// A read PostgreSQL refuses sees no row, so it folds as `FALSE`.
+///
+/// # Errors
+///
+/// [`RegisterError::ReadRuleRefused`] when `rlsish` cannot compose or settle
+/// the rule, such as for a role the schema never declares.
+pub fn read_rule<DB: DatabaseLike>(
+    database: &DB,
+    deployment: &Deployment,
+    table: &DB::Table,
+    columns: &[&str],
+    request: &Request,
+) -> Result<Option<Expr>, RegisterError> {
+    let refused = |error: rlsish::Error| RegisterError::ReadRuleRefused(error.to_string());
+    let rule = rlsish::read_rule(database, table, columns, &request.role)
+        .and_then(|rule| rule.settled(database, deployment, table, request))
+        .map_err(refused)?;
+    Ok(match rule {
+        Rule::Exempt => None,
+        Rule::Raised(_) => Some(Expr::Value(SqlValue::Boolean(false).into())),
+        Rule::Condition(condition) => Some(written_spelling(&condition, table, database)),
     })
 }
 
@@ -154,259 +72,6 @@ const fn connective(clause: &Expr) -> bool {
             ..
         } | Expr::Nested(_)
     )
-}
-
-/// Compose each RLS-enabled table's complete public read rule, keyed by the
-/// id `served` gives the table, beside the translator's registry enriched
-/// with the functions `database` defines.
-///
-/// A table `served` gives no id is left out.
-pub fn read_rules<DB: DatabaseLike>(
-    database: &DB,
-    translator: &Translator,
-    served: impl Fn(TableId) -> Option<TableId>,
-) -> (HashMap<TableId, ReadRule>, FunctionRegistry) {
-    let min_confidence = translator.min_confidence();
-    let (classified, registry) = translator.classify_with_effective_registry(database);
-    let rules = rules_by_table(database, &classified, &registry, min_confidence)
-        .into_iter()
-        .filter_map(|(table, rule)| Some((served(table)?, rule)))
-        .collect();
-    (rules, registry)
-}
-
-/// Each RLS-enabled table's complete public read rule, keyed by its id in
-/// `database`.
-fn rules_by_table<DB: DatabaseLike>(
-    database: &DB,
-    classified: &[ClassifiedPolicy],
-    registry: &FunctionRegistry,
-    min_confidence: ConfidenceLevel,
-) -> HashMap<TableId, ReadRule> {
-    let mut refused = HashSet::new();
-    for policy in database.policies() {
-        if policy.applies_to_public()
-            || !matches!(
-                policy.command(),
-                sqlparser::ast::CreatePolicyCommand::Select
-                    | sqlparser::ast::CreatePolicyCommand::All
-            )
-        {
-            continue;
-        }
-        let Ok(table) = policy.table(database) else {
-            return HashMap::new();
-        };
-        if let Some(id) = table
-            .table_id(database)
-            .and_then(|id| u32::try_from(id).ok())
-        {
-            refused.insert(id);
-        }
-    }
-
-    let mut by_table: HashMap<&rls2fga_types::TableId, Vec<&ClassifiedPolicy>> = HashMap::new();
-    for policy in classified {
-        let Some(target) = policy.resolved_table() else {
-            continue;
-        };
-        if !matches!(policy.command(), PolicyCommand::Select | PolicyCommand::All) {
-            continue;
-        }
-        by_table.entry(target).or_default().push(policy);
-    }
-
-    let mut rules: HashMap<TableId, ReadRule> = HashMap::new();
-    for (target, reads) in by_table {
-        let Some(table) = contract_table_id(database, target) else {
-            continue;
-        };
-        if refused.contains(&table) {
-            continue;
-        }
-        let Some(scope) = lookup_table(database, table)
-            .ok()
-            .filter(|scope| matches!(rls_of(database, scope, table), Ok(true)))
-        else {
-            continue;
-        };
-        match public_read_rule(&reads, registry, min_confidence, scope, database) {
-            Some(rule) => {
-                rules.insert(table, rule);
-            }
-            None => {
-                refused.insert(table);
-            }
-        }
-    }
-
-    // Row security without a permissive read policy admits nobody.
-    for table in database.tables() {
-        let Some(index) = table.table_id(database) else {
-            continue;
-        };
-        let Ok(table_id) = u32::try_from(index) else {
-            continue;
-        };
-        if rules.contains_key(&table_id) || refused.contains(&table_id) {
-            continue;
-        }
-        let Ok(true) = table_has_rls(database, table_id) else {
-            continue;
-        };
-        rules.insert(
-            table_id,
-            ReadRule::fixed(Expr::Value(SqlValue::Boolean(false).into())),
-        );
-    }
-
-    rules
-}
-
-/// Compose public permissive grants and restrictive barriers, or decline the fold.
-fn public_read_rule<DB: DatabaseLike>(
-    reads: &[&ClassifiedPolicy],
-    registry: &FunctionRegistry,
-    min_confidence: ConfidenceLevel,
-    table: &DB::Table,
-    database: &DB,
-) -> Option<ReadRule> {
-    let mut permissive: Vec<Expr> = Vec::new();
-    let mut restrictive: Vec<Expr> = Vec::new();
-    let mut gates = Gates::default();
-    for policy in reads {
-        // Missing clauses have no classified rule to fold.
-        let (Some(clause), Some(classification)) = (policy.using(), policy.using_classification())
-        else {
-            return None;
-        };
-        // A person's identity cannot answer the request's database role.
-        if role_keyworded(clause) {
-            return None;
-        }
-        if !complete(classification, min_confidence) {
-            return None;
-        }
-        let clause = written_spelling(clause, table, database);
-        let classify = |part: &Expr| {
-            classify_expr(
-                part,
-                database,
-                registry,
-                policy.table_name(),
-                policy.command(),
-            )
-        };
-        let clause = gates.gated(&clause, &classify, min_confidence);
-        match policy.mode() {
-            PolicyMode::Permissive => permissive.push(clause),
-            PolicyMode::Restrictive => restrictive.push(clause),
-        }
-    }
-    Some(ReadRule {
-        rule: Arc::new(compose(permissive, restrictive)),
-        gates: gates.gates,
-        separators: gates.separators,
-    })
-}
-
-/// The request-only clauses found across one table's policies.
-#[derive(Default)]
-struct Gates {
-    gates: Vec<RequestGate>,
-    separators: Vec<(String, String)>,
-}
-
-impl Gates {
-    /// `clause` with its constant tests settled and its request-only clauses, each the largest reading only the request, recorded.
-    fn gated(
-        &mut self,
-        clause: &Expr,
-        classify: &impl Fn(&Expr) -> ClassifiedExpr,
-        min_confidence: ConfidenceLevel,
-    ) -> Expr {
-        replaced(clause, &mut |node| {
-            let classified = classify(node);
-            if classified.confidence < min_confidence {
-                return None;
-            }
-            match classified.pattern.request_test()? {
-                RequestTest::Constant(holds) => Some(Expr::Value(SqlValue::Boolean(holds).into())),
-                RequestTest::Predicate(test) => {
-                    self.split_sets(&classified.pattern);
-                    if !self.gates.iter().any(|gate| gate.clause == *node) {
-                        self.gates.push(RequestGate {
-                            clause: node.clone(),
-                            test,
-                        });
-                    }
-                    Some(node.clone())
-                }
-            }
-        })
-    }
-
-    /// Record the separator each caller set `pattern` splits is split on.
-    fn split_sets(&mut self, pattern: &PatternClass) {
-        match pattern {
-            PatternClass::P16ConstantInCallerSet(ConstantInCallerSet {
-                separator: Some(separator),
-                source,
-                ..
-            }) => {
-                let split = (source.request_parameter().into(), separator.clone());
-                if !self.separators.contains(&split) {
-                    self.separators.push(split);
-                }
-            }
-            PatternClass::P8Composite(Composite { parts, .. }) => {
-                for part in parts {
-                    self.split_sets(&part.pattern);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Require every nested classification to reach the confidence threshold.
-fn complete(classification: &ClassifiedExpr, min_confidence: ConfidenceLevel) -> bool {
-    if classification.confidence < min_confidence {
-        return false;
-    }
-    match &classification.pattern {
-        PatternClass::Unknown(_) => false,
-        PatternClass::P5ParentInheritance(inheritance) => {
-            complete(&inheritance.inner_pattern, min_confidence)
-        }
-        PatternClass::ExpandedFunction(expanded) => complete(&expanded.inner, min_confidence),
-        PatternClass::P7AbacAnd(abac) => complete(&abac.relationship_part, min_confidence),
-        PatternClass::P8Composite(Composite { parts, .. }) => {
-            parts.iter().all(|part| complete(part, min_confidence))
-        }
-        // Other patterns contain no nested classifications.
-        _ => true,
-    }
-}
-
-/// Whether the clause reads the request's database role, which sqlparser parses as an argument-less call.
-fn role_keyworded(clause: &Expr) -> bool {
-    sqlparser::ast::visit_expressions(clause, |node| match node {
-        Expr::Function(Function {
-            name,
-            args: FunctionArguments::None,
-            ..
-        }) if matches!(
-            name.0.as_slice(),
-            [ObjectNamePart::Identifier(ident)]
-                if ident.quote_style.is_none() && role_keyword(&ident.value).is_some()
-        ) =>
-        {
-            ControlFlow::Break(())
-        }
-        _ => ControlFlow::Continue(()),
-    })
-    .is_break()
 }
 
 /// `clause` with each comparison PostgreSQL's deparse spells respelled as
@@ -599,20 +264,54 @@ fn canonically_alike<DB: DatabaseLike>(
     canonical(respelled).is_some_and(|text| canonical(deparsed).is_some_and(|other| text == other))
 }
 
-/// Intersect restrictive clauses with the permissive union.
-fn compose(permissive: Vec<Expr>, restrictive: Vec<Expr>) -> Expr {
-    let rule = permissive.into_iter().reduce(|left, right| Expr::BinaryOp {
-        left: Box::new(left),
-        op: BinaryOperator::Or,
-        right: Box::new(right),
-    });
-    let mut rule = rule.unwrap_or_else(|| Expr::Value(SqlValue::Boolean(false).into()));
-    for clause in restrictive {
-        rule = Expr::BinaryOp {
-            left: Box::new(rule),
-            op: BinaryOperator::And,
-            right: Box::new(clause),
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
+
+    use rlsish::Request;
+    use sql_traits::structs::{Deployment, ParserDB, SessionSetting};
+    use sqlparser::ast::{Expr, Value};
+    use sqlparser::dialect::PostgreSqlDialect;
+
+    use super::read_rule;
+    use crate::backend::Postgres;
+    use crate::catalog_helpers;
+
+    /// A table the role reads without row security adds nothing to the
+    /// filter, and one the role may not read at all admits no row, as
+    /// PostgreSQL refuses the read.
+    #[test]
+    fn an_open_table_adds_nothing_and_an_unreadable_one_admits_no_row() {
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE ROLE reader;
+             CREATE TABLE open(id INTEGER PRIMARY KEY);
+             CREATE TABLE closed(id INTEGER PRIMARY KEY);
+             GRANT SELECT ON open TO reader;",
+        )
+        .unwrap();
+        let deployment =
+            Deployment::new("reader", ["reader"], Vec::<SessionSetting>::new()).unwrap();
+        let request = Request {
+            role: "reader".into(),
+            settings: BTreeMap::new(),
         };
+        let rule = |name: &str| {
+            let table = catalog_helpers::table_id::<Postgres, _>(&database, name).unwrap();
+            read_rule(
+                &database,
+                &deployment,
+                catalog_helpers::lookup_table(&database, table).unwrap(),
+                &["\"id\""],
+                &request,
+            )
+            .unwrap()
+        };
+        assert_eq!(rule("open"), None);
+        assert_eq!(
+            rule("closed"),
+            Some(Expr::Value(Value::Boolean(false).into()))
+        );
     }
-    rule
 }

@@ -62,13 +62,13 @@ For reconnect catchup, `match_rows(&event)` on `SubscriptionEngine` and `AutoRes
 
 ## Caller-bound read rules
 
-With `membership-term`, `with_translator` intersects caller-bound row subscriptions with the table's complete classified public read rule. `Served::read_rule_folded` reports whether the intersection is served in process. Rules that cannot be classified or served keep query-only matching and require the caller's visibility check.
+With `membership-term`, `with_deployment` intersects caller-bound row subscriptions with the table's complete classified public read rule. `Served::read_rule_folded` reports whether the intersection is served in process. Rules that cannot be classified or served keep query-only matching and require the caller's visibility check.
 
 The fold admits no rows when the table has row security and no permissive read policy.
 
 Identity and subject-set comparisons use separate term slots, including when they compare one column. Empty subject sets admit nobody through the set comparison. `describe_terms` exposes seed reads for membership-table rules, whose current admissions, granting subjects, and membership watches persist in durable shards.
 
-A membership term reading through a table with row-level security is planned for the role the subscriber states with `SubscriptionRequest::acting_role`, and is served when no policy on that table narrows the role.
+A membership term reading through a table with row-level security is planned for the role and settings of the `rlsish::Request` supplied through `SubscriptionRequest::request`, or for the deployment's login role without one. It is served when that table's policies, settled by the request, filter the member rows by nothing but the comparison with the caller.
 
 `unregister_query` accepts the original query interest, and complete owner transfers report both audiences. Missing old-image cells remain `unanswered` and require a read before a transition can be settled.
 
