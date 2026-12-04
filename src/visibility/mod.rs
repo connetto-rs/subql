@@ -52,17 +52,23 @@ pub mod transition;
 pub(crate) mod event_row;
 pub(crate) mod judging;
 pub(crate) mod local_policy;
+pub(crate) mod policy_reach;
 #[cfg(feature = "visibility-postgres")]
 pub(crate) mod postgres_policy;
+pub(crate) mod reach;
+#[cfg(test)]
+mod reach_parity;
 pub(crate) mod reader;
 pub(crate) mod row_image;
 pub(crate) mod row_write;
+pub(crate) mod served;
 pub(crate) mod verdict;
 pub(crate) mod visibility_policy;
 
 pub use event_row::EventRow;
 pub use judging::JudgeError;
 pub use local_policy::LocalPolicy;
+pub use policy_reach::PolicyReach;
 #[cfg(feature = "visibility-postgres")]
 pub use postgres_policy::{PostgresPolicy, PostgresPolicyError};
 pub use reader::Reader;

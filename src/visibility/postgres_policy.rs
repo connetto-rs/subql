@@ -16,10 +16,10 @@ use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::Deployment;
 
 use super::judging::{JudgeError, Question, Rules, WriteJudgement};
-use super::{Reader, RowView, RowWrite, Verdict, VisibilityPolicy};
+use super::{PolicyReach, Reader, RowView, RowWrite, Verdict, VisibilityPolicy};
 use crate::backend::{Pg18, PgVersion, Postgres};
 use crate::reexec::DieselAsyncError;
-use crate::TableId;
+use crate::{ColumnId, TableId};
 
 type PgTransaction = <AsyncPgConnection as AsyncConnection>::TransactionManager;
 
@@ -149,10 +149,49 @@ fn record(verdicts: &mut [Verdict], position: usize, answer: &Answer) {
 impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
     /// Judge rows of `database` for the roles and settings `deployment`
     /// declares, asking `pool` what the rows alone leave undecided.
-    #[must_use]
-    pub fn new(database: Arc<DB>, deployment: Deployment, pool: Pool<AsyncPgConnection>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies,
+    /// such as for a policy reading a relation the schema does not hold.
+    pub fn new(
+        database: Arc<DB>,
+        deployment: Deployment,
+        pool: Pool<AsyncPgConnection>,
+    ) -> Result<Self, JudgeError> {
+        Ok(Self::judging(Rules::new(database, deployment)?, pool))
+    }
+
+    /// Judge rows of the served catalog `served` by the policies of `live`,
+    /// the database `pool` connects to, for the roles and settings
+    /// `deployment` declares.
+    ///
+    /// Rows, watchers and every answer name tables and columns by `served`'s
+    /// ids, matched to `live` as
+    /// [`LocalPolicy::following`](super::LocalPolicy::following) matches
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError`] when the catalogs cannot list a table or its columns,
+    /// or `rlsish` cannot walk a table's `SELECT` policies.
+    pub fn following<S: DatabaseLike>(
+        served: &S,
+        live: Arc<DB>,
+        deployment: Deployment,
+        pool: Pool<AsyncPgConnection>,
+    ) -> Result<Self, JudgeError> {
+        Ok(Self::judging(
+            Rules::following(served, live, deployment)?,
+            pool,
+        ))
+    }
+
+    /// Judge rows by `rules`, asking `pool` what the rows alone leave
+    /// undecided.
+    fn judging(rules: Rules<DB>, pool: Pool<AsyncPgConnection>) -> Self {
         Self {
-            rules: Rules::new(database, deployment),
+            rules,
             pool,
             residuals: Mutex::new(HashMap::new()),
             set_residuals: Mutex::new(HashMap::new()),
@@ -512,5 +551,46 @@ where
                 }
             }
         }
+    }
+}
+
+impl<DB, W, V> PolicyReach for PostgresPolicy<DB, W, V>
+where
+    DB: DatabaseLike + Send + Sync,
+    W: Reader + Send + Sync,
+    V: PgVersion + 'static,
+{
+    fn reaching(&self, table: TableId) -> Arc<[TableId]> {
+        self.rules.reach().reaching(table)
+    }
+
+    fn read_by(&self, table: TableId) -> Arc<[TableId]> {
+        self.rules.reach().read_by(table)
+    }
+
+    fn concerned<R>(
+        &self,
+        previous: Option<&R>,
+        resulting: Option<&R>,
+        reached: TableId,
+        watchers: &[W],
+        concerned: &mut [bool],
+    ) -> Result<(), PostgresPolicyError>
+    where
+        R: RowView<Backend = Postgres<V>> + ?Sized,
+    {
+        Ok(self
+            .rules
+            .concerned(previous, resulting, reached, watchers, concerned)?)
+    }
+
+    fn policy_columns(&self, table: TableId, request: &Request) -> Option<Arc<[ColumnId]>> {
+        self.rules.reach().policy_columns(table, &request.role)
+    }
+
+    fn depending(&self, setting: &str, watcher: &W) -> Arc<[TableId]> {
+        self.rules
+            .reach()
+            .depending(setting, &watcher.request().role)
     }
 }

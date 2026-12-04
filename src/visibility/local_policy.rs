@@ -2,12 +2,14 @@ use alloc::sync::Arc;
 use core::future::Future;
 use core::marker::PhantomData;
 
+use rlsish::Request;
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::Deployment;
 
 use super::judging::{JudgeError, Rules, WriteJudgement};
-use super::{Reader, RowView, RowWrite, Verdict, VisibilityPolicy};
+use super::{PolicyReach, Reader, RowView, RowWrite, Verdict, VisibilityPolicy};
 use crate::backend::{Pg18, PgVersion, Postgres};
+use crate::{ColumnId, TableId};
 
 /// Judges PostgreSQL row-level security from the changed row and each
 /// watcher's request alone, through `rlsish`.
@@ -48,7 +50,8 @@ use crate::backend::{Pg18, PgVersion, Postgres};
 /// let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
 ///     .expect("a caller setting");
 /// let deployment = Deployment::new("app", ["app"], vec![caller]).expect("a deployment");
-/// let policy: LocalPolicy<ParserDB, Request> = LocalPolicy::new(Arc::clone(&database), deployment);
+/// let policy: LocalPolicy<ParserDB, Request> =
+///     LocalPolicy::new(Arc::clone(&database), deployment).expect("the policies walk");
 ///
 /// let docs = catalog_helpers::table_id::<Postgres, _>(&*database, "docs").expect("docs exists");
 /// let event = TestEvent::<Postgres>::insert(docs, vec![Value::Int(1), Value::String("alice".into())]);
@@ -76,12 +79,41 @@ pub struct LocalPolicy<DB, W, V = Pg18> {
 impl<DB: DatabaseLike, W, V> LocalPolicy<DB, W, V> {
     /// Judge rows of `database` for the roles and settings `deployment`
     /// declares.
-    #[must_use]
-    pub const fn new(database: Arc<DB>, deployment: Deployment) -> Self {
-        Self {
-            rules: Rules::new(database, deployment),
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies,
+    /// such as for a policy reading a relation the schema does not hold.
+    pub fn new(database: Arc<DB>, deployment: Deployment) -> Result<Self, JudgeError> {
+        Ok(Self {
+            rules: Rules::new(database, deployment)?,
             marker: PhantomData,
-        }
+        })
+    }
+
+    /// Judge rows of the served catalog `served` by the policies of `live`,
+    /// the database the server follows, for the roles and settings
+    /// `deployment` declares.
+    ///
+    /// Rows, watchers and every answer name tables and columns by `served`'s
+    /// ids. Each served table is judged by the table of `live` its written
+    /// name resolves to, and each served column by the column of that table
+    /// with the same stored name. A row of a served table `live` lacks is
+    /// refused with [`CatalogError::UnknownTable`](crate::CatalogError::UnknownTable).
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError`] when the catalogs cannot list a table or its columns,
+    /// or `rlsish` cannot walk a table's `SELECT` policies.
+    pub fn following<S: DatabaseLike>(
+        served: &S,
+        live: Arc<DB>,
+        deployment: Deployment,
+    ) -> Result<Self, JudgeError> {
+        Ok(Self {
+            rules: Rules::following(served, live, deployment)?,
+            marker: PhantomData,
+        })
     }
 }
 
@@ -123,5 +155,45 @@ where
                     WriteJudgement::Undecided(_) => Verdict::Deny,
                 }),
         )
+    }
+}
+
+impl<DB, W, V> PolicyReach for LocalPolicy<DB, W, V>
+where
+    DB: DatabaseLike + Send + Sync,
+    W: Reader + Send + Sync,
+    V: PgVersion + 'static,
+{
+    fn reaching(&self, table: TableId) -> Arc<[TableId]> {
+        self.rules.reach().reaching(table)
+    }
+
+    fn read_by(&self, table: TableId) -> Arc<[TableId]> {
+        self.rules.reach().read_by(table)
+    }
+
+    fn concerned<R>(
+        &self,
+        previous: Option<&R>,
+        resulting: Option<&R>,
+        reached: TableId,
+        watchers: &[W],
+        concerned: &mut [bool],
+    ) -> Result<(), JudgeError>
+    where
+        R: RowView<Backend = Postgres<V>> + ?Sized,
+    {
+        self.rules
+            .concerned(previous, resulting, reached, watchers, concerned)
+    }
+
+    fn policy_columns(&self, table: TableId, request: &Request) -> Option<Arc<[ColumnId]>> {
+        self.rules.reach().policy_columns(table, &request.role)
+    }
+
+    fn depending(&self, setting: &str, watcher: &W) -> Arc<[TableId]> {
+        self.rules
+            .reach()
+            .depending(setting, &watcher.request().role)
     }
 }

@@ -9,6 +9,8 @@ use rlsish::{Answer, Image, Request, Statement};
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::Deployment;
 
+use super::reach::Reach;
+use super::served::ServedIds;
 use super::{row_image, Reader, RowView, RowWrite, Verdict};
 use crate::backend::{PgVersion, Postgres};
 use crate::{catalog_helpers, CatalogError, ColumnId, TableId, ValueError};
@@ -65,26 +67,143 @@ impl Question {
     }
 }
 
-/// The schema and deployment the policies judge rows by.
+/// The schema and deployment the policies judge rows by, with what their
+/// read answers depend on, every table and column named by the served
+/// catalog's ids.
 pub struct Rules<DB> {
     database: Arc<DB>,
     deployment: Deployment,
+    served: ServedIds,
+    reach: Reach,
 }
 
 impl<DB: DatabaseLike> Rules<DB> {
-    pub(crate) const fn new(database: Arc<DB>, deployment: Deployment) -> Self {
-        Self {
+    /// The rules of `database` under `deployment`, its policies walked once,
+    /// `database` being the served catalog itself.
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies.
+    pub(crate) fn new(database: Arc<DB>, deployment: Deployment) -> Result<Self, JudgeError> {
+        let served = ServedIds::identity(&*database)?;
+        Self::judging(database, deployment, served)
+    }
+
+    /// The rules of `live` under `deployment`, its policies walked once,
+    /// answering under the ids of `served`'s tables and columns.
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies.
+    pub(crate) fn following<S: DatabaseLike>(
+        served: &S,
+        live: Arc<DB>,
+        deployment: Deployment,
+    ) -> Result<Self, JudgeError> {
+        let served = ServedIds::matched(served, &*live)?;
+        Self::judging(live, deployment, served)
+    }
+
+    /// The rules of `database` under `deployment`, answering under `served`.
+    fn judging(
+        database: Arc<DB>,
+        deployment: Deployment,
+        served: ServedIds,
+    ) -> Result<Self, JudgeError> {
+        let reach = Reach::new(&*database, &deployment, &served)?;
+        Ok(Self {
             database,
             deployment,
+            served,
+            reach,
+        })
+    }
+
+    /// What the read answers depend on.
+    pub(crate) const fn reach(&self) -> &Reach {
+        &self.reach
+    }
+
+    /// Marks in `concerned` each watcher of `reached` whose read answers the
+    /// change of a row from `previous` to `resulting` may move.
+    ///
+    /// A watcher is concerned when a read the policies of `reached` make
+    /// under its role concerns either version under its request. A role the
+    /// index never walked, a version whose cells do not decode, and a read
+    /// `rlsish` cannot evaluate each count as concerning.
+    ///
+    /// # Errors
+    ///
+    /// [`JudgeError::Catalog`] when the catalog does not know the changed
+    /// row's table.
+    pub(crate) fn concerned<R, V, W>(
+        &self,
+        previous: Option<&R>,
+        resulting: Option<&R>,
+        reached: TableId,
+        watchers: &[W],
+        concerned: &mut [bool],
+    ) -> Result<(), JudgeError>
+    where
+        R: RowView<Backend = Postgres<V>> + ?Sized,
+        V: PgVersion + 'static,
+        W: Reader,
+    {
+        let Some(changed) = previous.or(resulting).map(RowView::table_id) else {
+            return Ok(());
+        };
+        if self.reach.readings(changed, reached).next().is_none() {
+            return Ok(());
+        }
+        let table = self.table(changed)?;
+        let images: Vec<Option<Image>> = previous
+            .into_iter()
+            .chain(resulting)
+            .map(|row| self.image(changed, table, row).ok())
+            .collect();
+        self.concerned_images(changed, reached, &images, watchers, concerned);
+        Ok(())
+    }
+
+    /// Marks in `concerned` each watcher of `reached` a read of `changed` by
+    /// its policies concerns in one of `images`, the versions of the changed
+    /// row, [`None`] for one whose cells do not decode.
+    pub(crate) fn concerned_images<W: Reader>(
+        &self,
+        changed: TableId,
+        reached: TableId,
+        images: &[Option<Image>],
+        watchers: &[W],
+        concerned: &mut [bool],
+    ) {
+        for (watcher, flag) in watchers.iter().zip(concerned.iter_mut()) {
+            let request = watcher.request();
+            *flag = *flag
+                || !self.reach.walked(&request.role)
+                || self
+                    .reach
+                    .readings(changed, reached)
+                    .filter(|reading| reading.role == request.role)
+                    .any(|reading| {
+                        images.iter().any(|image| {
+                            image.as_ref().is_none_or(|image| {
+                                reading
+                                    .read
+                                    .concerns(&*self.database, &self.deployment, request, image)
+                                    .unwrap_or(true)
+                            })
+                        })
+                    });
         }
     }
 
-    /// The catalog table `table_id` names.
+    /// The judged table the served `table_id` names.
     pub(crate) fn table(&self, table_id: TableId) -> Result<&DB::Table, CatalogError> {
-        catalog_helpers::lookup_table(&*self.database, table_id)
+        catalog_helpers::lookup_table(&*self.database, self.served.table(table_id)?.judged)
     }
 
-    /// `row` as `rlsish` reads it.
+    /// `row` of the served `table_id` as `rlsish` reads it in `table`, the
+    /// judged table [`table`](Self::table) answers for it.
     pub(crate) fn image<R, V>(
         &self,
         table_id: TableId,
@@ -95,17 +214,18 @@ impl<DB: DatabaseLike> Rules<DB> {
         R: RowView<Backend = Postgres<V>> + ?Sized,
         V: PgVersion + 'static,
     {
-        row_image::image_of(&*self.database, table_id, table, row)
+        let carried = &self.served.table(table_id)?.carried;
+        row_image::image_of(&*self.database, table_id, table, carried, row)
     }
 
-    /// The names `rlsish` looks `columns` up by, every column for [`None`].
+    /// The names `rlsish` looks the served `columns` of `table_id` up by,
+    /// every served column for [`None`].
     pub(crate) fn column_names(
         &self,
         table_id: TableId,
-        table: &DB::Table,
         columns: Option<&[ColumnId]>,
     ) -> Result<Vec<String>, CatalogError> {
-        catalog_helpers::quoted_column_names(&*self.database, table_id, table, columns)
+        self.served.table(table_id)?.column_names(table_id, columns)
     }
 
     /// Judge `row` for every watcher reading it, granting in `verdicts` each
@@ -128,12 +248,12 @@ impl<DB: DatabaseLike> Rules<DB> {
         let mut undecided = Vec::new();
         for (position, (watcher, verdict)) in watchers.iter().zip(verdicts.iter_mut()).enumerate() {
             let reads: Arc<[String]> = match watcher.columns_read(table_id) {
-                Some(columns) => self.column_names(table_id, table, Some(columns))?.into(),
+                Some(columns) => self.column_names(table_id, Some(columns))?.into(),
                 None => match &every_column {
                     Some(names) => Arc::clone(names),
-                    None => Arc::clone(
-                        every_column.insert(self.column_names(table_id, table, None)?.into()),
-                    ),
+                    None => {
+                        Arc::clone(every_column.insert(self.column_names(table_id, None)?.into()))
+                    }
                 },
             };
             let question = Question {
@@ -194,10 +314,10 @@ impl<DB: DatabaseLike> Rules<DB> {
                 RowWrite::UpdateUsing { .. } => StatementKind::SelectLocking,
                 RowWrite::Delete { .. } => StatementKind::Delete,
             },
-            reads: self.column_names(table_id, table, Some(reads))?.into(),
+            reads: self.column_names(table_id, Some(reads))?.into(),
             sets: match write {
                 RowWrite::Update { assigned, .. } => {
-                    self.column_names(table_id, table, Some(assigned))?.into()
+                    self.column_names(table_id, Some(assigned))?.into()
                 }
                 _ => Arc::from([]),
             },

@@ -3494,6 +3494,7 @@ dependencies = [
  "once_cell",
  "recursive",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "sql-values 0.8.0",
  "sqlparser",
@@ -3504,6 +3505,7 @@ dependencies = [
  "sqlstate",
  "stacker",
  "thiserror",
+ "toml",
  "unicode-normalization",
  "yoke",
 ]
