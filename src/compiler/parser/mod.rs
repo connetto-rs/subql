@@ -29,6 +29,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use compilation_helpers::{compile_expression, wrap_bare_value_as_tri};
 use sql_traits::prelude::DatabaseLike;
+use sql_traits::utils::walk::walk_expressions_mut;
 use sqlparser::ast::{Expr, ObjectName, Statement, Value as SqlValue};
 use sqlparser::dialect::Dialect;
 use sqlparser_canonicalize::Canonicalizer;
@@ -782,7 +783,7 @@ fn resolve_expr_placeholders<B: Backend>(
     next_positional: &mut usize,
 ) -> Result<(), RegisterError> {
     let mut failure = None;
-    let _: core::ops::ControlFlow<()> = sqlparser::ast::visit_expressions_mut(expr, |inner| {
+    let _: core::ops::ControlFlow<()> = walk_expressions_mut(expr, |inner| {
         let Expr::Value(val) = inner else {
             return core::ops::ControlFlow::Continue(());
         };

@@ -8,10 +8,11 @@ use core::ops::ControlFlow;
 
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::TargetName;
+use sql_traits::utils::walk::walk;
 use sqlparser::ast::{
     AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
     JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderByKind, Query, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, Visit, Visitor,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, Visitor,
 };
 
 use super::sql_shape::{written_column, written_table_name};
@@ -70,7 +71,7 @@ impl ColumnsRead {
             scopes: Vec::new(),
             not_columns: Vec::new(),
         };
-        if query.visit(&mut references).is_break() {
+        if walk(query.as_ref(), &mut references).is_break() {
             return Self::default();
         }
         Self {
