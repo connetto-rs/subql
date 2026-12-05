@@ -10,7 +10,8 @@ use core::ops::ControlFlow;
 use rlsish::{Read, Rule, Settings, Statement};
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::Deployment;
-use sqlparser::ast::{visit_expressions, Expr, Ident};
+use sql_traits::utils::walk::walk_expressions;
+use sqlparser::ast::{Expr, Ident};
 
 use super::judging::JudgeError;
 use super::served::{ServedIds, ServedTable};
@@ -234,7 +235,7 @@ fn own_columns<DB: DatabaseLike>(
             }
         }
     };
-    let _: ControlFlow<()> = visit_expressions(condition, |expr| {
+    let _: ControlFlow<()> = walk_expressions(condition, |expr| {
         match expr {
             Expr::Identifier(ident) => name(ident),
             Expr::CompoundIdentifier(parts) => {

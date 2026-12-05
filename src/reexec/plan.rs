@@ -213,7 +213,7 @@ where
     // table whose changes never trigger the query, so the subscription would go
     // quietly stale instead of failing.
     let mut names = Vec::new();
-    let _: ControlFlow<()> = sqlparser::ast::visit_relations(&statement, |name| {
+    let _: ControlFlow<()> = sql_traits::utils::walk::walk_relations(&statement, |name| {
         names.push(name.clone());
         ControlFlow::Continue(())
     });
@@ -893,9 +893,9 @@ fn statement_reads_more_than(
         }
         core::ops::ControlFlow::<()>::Continue(())
     };
-    let _ = sqlparser::ast::visit_relations(select, &mut note);
+    let _ = sql_traits::utils::walk::walk_relations(select, &mut note);
     if let Some(order_by) = order_by {
-        let _ = sqlparser::ast::visit_relations(order_by, &mut note);
+        let _ = sql_traits::utils::walk::walk_relations(order_by, &mut note);
     }
     other
 }

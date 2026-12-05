@@ -3,14 +3,19 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 use sql_traits::{
-    prelude::DatabaseLike, structs::TargetName, utils::identifier_resolution::identifiers_match,
+    prelude::DatabaseLike,
+    structs::TargetName,
+    utils::{
+        identifier_resolution::identifiers_match,
+        walk::{walk, walk_expressions, walk_expressions_mut},
+    },
 };
 use sqlparser::ast::{
     BinaryOperator, CastKind, Distinct, DuplicateTreatment, Expr, Fetch, ForClause, FormatClause,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr,
     Ident, InTarget, LimitClause, LockClause, ObjectName, OrderBy, PipeOperator, Query, Select,
     SelectItem, SelectItemQualifiedWildcardKind, SelectModifiers, SetExpr, Setting, Statement,
-    TableFactor, Visit, Visitor, With,
+    TableFactor, Visitor, With,
 };
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
@@ -1822,7 +1827,7 @@ fn refuse_deep_nesting(stmt: &Statement) -> Result<(), crate::RegisterError> {
         }
     }
 
-    match stmt.visit(&mut Depth { current: 0 }) {
+    match walk(stmt, &mut Depth { current: 0 }) {
         ControlFlow::Break(()) => Err(crate::RegisterError::UnsupportedSql(
             "Expression nesting too deep".to_string(),
         )),
@@ -2990,7 +2995,7 @@ pub(super) fn derive_update_follow_sql_and_set_binds(
 pub(crate) fn count_placeholders_in_expr(expr: &Expr) -> usize {
     use sqlparser::ast::Value as SqlValue;
     let mut count = 0;
-    let _: core::ops::ControlFlow<()> = sqlparser::ast::visit_expressions(expr, |inner| {
+    let _: core::ops::ControlFlow<()> = walk_expressions(expr, |inner| {
         if let Expr::Value(v) = inner {
             count += usize::from(matches!(&v.value, SqlValue::Placeholder(_)));
         }
@@ -3005,7 +3010,7 @@ pub(crate) fn count_placeholders_in_expr(expr: &Expr) -> usize {
 /// caller trims the bind vector from the front to match.
 fn renumber_placeholders(expr: &mut Expr, set_bind_count: usize) {
     use sqlparser::ast::Value as SqlValue;
-    let _: core::ops::ControlFlow<()> = sqlparser::ast::visit_expressions_mut(expr, |inner| {
+    let _: core::ops::ControlFlow<()> = walk_expressions_mut(expr, |inner| {
         if let Expr::Value(v) = inner {
             if let SqlValue::Placeholder(token) = &mut v.value {
                 if let Some(idx) = token
