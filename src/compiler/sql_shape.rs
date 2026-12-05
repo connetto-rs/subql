@@ -1796,10 +1796,8 @@ fn select_projection_mut(stmt: &mut Statement) -> Option<&mut Vec<SelectItem>> {
 /// it stops at the ceiling, which is what keeps the check itself off the same
 /// cliff.
 ///
-/// Nesting a visitor cannot see is bounded before the parse instead:
-/// [`tokenize_within_bounds`] counts parentheses, brackets and array suffixes,
-/// the last because a type nests once per suffix and the visitor has no
-/// hook to count that.
+/// A type nests once per array suffix, which the visitor has no hook for, and
+/// sqlparser charges each suffix to its recursion limit.
 fn refuse_deep_nesting(stmt: &Statement) -> Result<(), crate::RegisterError> {
     struct Depth {
         current: usize,
@@ -1846,7 +1844,7 @@ pub(crate) fn parse_error(error: &sqlparser::parser::ParserError) -> crate::Regi
 
 /// Tokenize `sql`, refusing text that fuzzing found drives sqlparser to near-exponential parse times.
 ///
-/// Nesting, array suffixes and operator runs are counted over tokens, so a
+/// Nesting and operator runs are counted over tokens, so a
 /// character inside a literal, a quoted name or a comment is never structure.
 fn tokenize_within_bounds(
     sql: &str,
@@ -1868,7 +1866,6 @@ fn tokenize_within_bounds(
 
     let mut paren_depth: usize = 0;
     let mut bracket_depth: usize = 0;
-    let mut bracket_pairs: usize = 0;
     let mut consecutive_ops: usize = 0;
 
     for token in &tokens {
@@ -1881,11 +1878,8 @@ fn tokenize_within_bounds(
                 paren_depth = paren_depth.saturating_sub(1);
                 consecutive_ops = 0;
             }
-            // Unmatched `[` runs drove GenericDialect into array-subscript backtracking.
             Token::LBracket => {
                 bracket_depth += 1;
-                // `INT[][][]` nests once per suffix while its depth stays at one.
-                bracket_pairs += 1;
                 consecutive_ops = 0;
             }
             Token::RBracket => {
@@ -1897,11 +1891,7 @@ fn tokenize_within_bounds(
             _ => consecutive_ops = 0,
         }
 
-        if paren_depth > MAX_EXPR_DEPTH
-            || bracket_depth > MAX_EXPR_DEPTH
-            || bracket_pairs > MAX_EXPR_DEPTH
-            || consecutive_ops > MAX_EXPR_DEPTH
-        {
+        if paren_depth > MAX_EXPR_DEPTH || consecutive_ops > MAX_EXPR_DEPTH {
             return Err(crate::RegisterError::UnsupportedSql(
                 "Expression nesting too deep".to_string(),
             ));
@@ -3055,6 +3045,20 @@ mod sanity_tests {
         assert!(matches!(&err, RegisterError::UnsupportedSql(m) if m.contains("square brackets")));
     }
 
+    /// Subscripts side by side nest nothing, however many the statement holds.
+    #[test]
+    fn accepts_flat_subscripts_past_the_bound() {
+        let items = (0..super::MAX_EXPR_DEPTH + 8)
+            .map(|index| format!("tags[{index}]"))
+            .collect::<alloc::vec::Vec<_>>()
+            .join(", ");
+        super::parse_single_statement(
+            &format!("SELECT * FROM t WHERE tags[1] IN ({items})"),
+            &PostgreSqlDialect {},
+        )
+        .unwrap();
+    }
+
     #[test]
     fn rejects_a_run_of_spaced_operators_past_the_bound() {
         let sql = format!(
@@ -3410,8 +3414,8 @@ mod written_column_tests {
     }
 
     /// A type nests once per array suffix and no expression nests with it,
-    /// so the expression gate never sees this one and the clause is cloned
-    /// as deep as the suffixes are many.
+    /// so the expression gate never sees this one and the parser's recursion
+    /// limit is what refuses it.
     #[test]
     fn a_tower_of_array_suffixes_is_refused() {
         let suffix = "[]".repeat(super::MAX_EXPR_DEPTH + 8);
@@ -3421,8 +3425,8 @@ mod written_column_tests {
         )
         .expect_err("past the ceiling");
         assert!(
-            alloc::string::ToString::to_string(&refusal).contains("deep"),
-            "the refusal names the nesting, got {refusal:?}"
+            matches!(&refusal, crate::RegisterError::ParseError { message, .. } if message.contains("recursion limit")),
+            "the parser refuses the tower, got {refusal:?}"
         );
     }
 
