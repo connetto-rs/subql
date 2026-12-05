@@ -78,6 +78,7 @@ pub fn coalesce_arguments(expr: &Expr) -> Option<Vec<&Expr>> {
         || function.over.is_some()
         || function.null_treatment.is_some()
         || !function.within_group.is_empty()
+        || function.keep.is_some()
         || !matches!(function.parameters, FunctionArguments::None)
     {
         return None;
@@ -95,4 +96,27 @@ pub fn coalesce_arguments(expr: &Expr) -> Option<Vec<&Expr>> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::coalesce_arguments;
+    use sqlparser::dialect::GenericDialect;
+
+    fn expr(sql: &str) -> super::Expr {
+        sqlparser::parser::Parser::new(&GenericDialect {})
+            .try_with_sql(sql)
+            .unwrap()
+            .parse_expr()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_coalesce_carrying_a_keep_clause_yields_no_arguments() {
+        assert!(coalesce_arguments(&expr("coalesce(a, b)")).is_some());
+        assert!(
+            coalesce_arguments(&expr("coalesce(a, b) KEEP (DENSE_RANK LAST ORDER BY c)")).is_none()
+        );
+    }
 }

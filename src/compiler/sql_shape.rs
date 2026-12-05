@@ -382,10 +382,10 @@ enum LoneArgument<'f> {
     Column(&'f Ident),
 }
 
-/// Read `f`'s lone argument, refusing `FILTER`, `OVER`, `DISTINCT`, any other
-/// arity and any expression. `display` is the upper-cased function name the
-/// refusals use, and `admits_star` only changes their wording, since `COUNT`
-/// is the one aggregate whose refusal should say `*` is accepted.
+/// Read `f`'s lone argument, refusing `FILTER`, `OVER`, `KEEP`, `DISTINCT`,
+/// any other arity and any expression. `display` is the upper-cased function
+/// name the refusals use, and `admits_star` only changes their wording, since
+/// `COUNT` is the one aggregate whose refusal should say `*` is accepted.
 fn lone_argument<'f>(
     display: &str,
     f: &'f sqlparser::ast::Function,
@@ -400,6 +400,11 @@ fn lone_argument<'f>(
         return Err(RegisterError::UnsupportedSql(
             WINDOW_FUNCTIONS_NOT_SUPPORTED.to_string(),
         ));
+    }
+    if f.keep.is_some() {
+        return Err(RegisterError::UnsupportedSql(format!(
+            "{display}(...) KEEP (...) not supported"
+        )));
     }
     let FunctionArguments::List(list) = &f.args else {
         return Err(RegisterError::UnsupportedSql(format!(
@@ -1593,6 +1598,7 @@ fn filtered_agg(name: &str, column: &Expr, filter: Expr) -> Expr {
         null_treatment: None,
         over: None,
         within_group: Vec::new(),
+        keep: None,
     })
 }
 
@@ -1696,6 +1702,7 @@ fn agg_call(name: &str, arg: FunctionArgExpr) -> Expr {
         null_treatment: None,
         over: None,
         within_group: Vec::new(),
+        keep: None,
     })
 }
 
@@ -2458,6 +2465,7 @@ fn is_columnless_call(expr: &Expr) -> bool {
         || function.null_treatment.is_some()
         || function.over.is_some()
         || !function.within_group.is_empty()
+        || function.keep.is_some()
     {
         return false;
     }
@@ -3649,5 +3657,45 @@ mod bootstrap_refusal_tests {
             table
         )
         .is_none());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod keep_clause_tests {
+    use super::{is_caller_comparison, lone_argument, Expr, RegisterError};
+    use sqlparser::dialect::GenericDialect;
+
+    fn expr(sql: &str) -> Expr {
+        sqlparser::parser::Parser::new(&GenericDialect {})
+            .try_with_sql(sql)
+            .unwrap()
+            .parse_expr()
+            .unwrap()
+    }
+
+    /// A `KEEP` clause orders by a column, so the call it rides on is no
+    /// longer columnless.
+    #[test]
+    fn a_call_carrying_a_keep_clause_is_no_caller() {
+        assert!(is_caller_comparison(&expr(
+            "owner = current_setting('app.user_id')"
+        )));
+        assert!(!is_caller_comparison(&expr(
+            "owner = current_setting('app.user_id') KEEP (DENSE_RANK FIRST ORDER BY id)"
+        )));
+    }
+
+    /// `MAX(x) KEEP (...)` answers from the first or last ranked rows only,
+    /// which a maintained `MAX(x)` does not.
+    #[test]
+    fn an_aggregate_carrying_a_keep_clause_is_refused() {
+        let Expr::Function(function) = expr("MAX(x) KEEP (DENSE_RANK LAST ORDER BY y)") else {
+            panic!("a call");
+        };
+        assert!(matches!(
+            lone_argument("MAX", &function, false),
+            Err(RegisterError::UnsupportedSql(message)) if message == "MAX(...) KEEP (...) not supported"
+        ));
     }
 }
