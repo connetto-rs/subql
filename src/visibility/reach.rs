@@ -22,6 +22,17 @@ use crate::{catalog_helpers, ColumnId, TableId};
 /// [`None`] for every column.
 type RoleColumns = BTreeMap<String, Option<Arc<[ColumnId]>>>;
 
+const JUDGED: [Statement<'static>; 5] = [
+    Statement::Select { columns: &[] },
+    Statement::SelectLocking { columns: &[] },
+    Statement::Insert { columns: &[] },
+    Statement::Update {
+        reads: &[],
+        sets: &[],
+    },
+    Statement::Delete { reads: &[] },
+];
+
 /// One place the `SELECT` policies of a table read another table when a
 /// role acts.
 pub struct Reading {
@@ -69,7 +80,9 @@ impl Reach {
     ///
     /// [`JudgeError`] when the catalog cannot list a table or its columns, or
     /// `rlsish` cannot walk a table's policies, such as for a policy reading a
-    /// relation the schema does not hold.
+    /// relation the schema does not hold. A gate raising on every row for the
+    /// request holding no caller, under a statement the role may run, is
+    /// refused as [`rlsish::Error::AbsentCallerRaises`].
     pub(crate) fn new<DB: DatabaseLike>(
         database: &DB,
         deployment: &Deployment,
@@ -100,6 +113,9 @@ impl Reach {
             let mut columns = BTreeMap::new();
             let mut settings = BTreeMap::new();
             for role in &roles {
+                for statement in JUDGED {
+                    rlsish::absent_caller(database, deployment, table, statement, role)?;
+                }
                 let statement = Statement::Select { columns: &names };
                 for read in rlsish::reads(database, table, statement, role)? {
                     let read_judged = read
@@ -254,6 +270,7 @@ fn own_columns<DB: DatabaseLike>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -500,5 +517,78 @@ mod tests {
             )
             .unwrap();
         assert_eq!(concerned, [false]);
+    }
+
+    const ABSENT: &str = "connetto:absent:9a3c1f0e7b2d4c11";
+
+    const OWN: &str = "CREATE POLICY own ON docs
+        USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
+
+    /// The setting and clause `LocalPolicy::new` refuses `docs` for, `app`
+    /// granted `grant` and `app.user_id` a `uuid` caller a request holding
+    /// none sets to `absent`, or [`None`] where it builds.
+    fn absent_refusal(grant: &str, policies: &str, absent: &str) -> Option<(String, String)> {
+        let database = Arc::new(
+            ParserDB::parse::<PostgreSqlDialect>(&alloc::format!(
+                "CREATE ROLE app;
+                 CREATE TABLE docs (id INT PRIMARY KEY, owner UUID);
+                 GRANT {grant} TO app;
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 {policies}"
+            ))
+            .unwrap(),
+        );
+        let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
+            .unwrap()
+            .may_be_unset()
+            .with_absent_value(absent);
+        let deployment = Deployment::new("app", ["app"], vec![caller]).unwrap();
+        match LocalPolicy::<ParserDB, Request>::new(database, deployment) {
+            Ok(_) => None,
+            Err(JudgeError::Judge(rlsish::Error::AbsentCallerRaises { setting, clause })) => {
+                Some((setting, clause))
+            }
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+
+    #[test]
+    fn a_read_gate_raising_for_the_absent_caller_refuses_the_policy() {
+        assert_eq!(
+            absent_refusal("SELECT ON docs", OWN, ABSENT),
+            Some((
+                "app.user_id".into(),
+                "owner = NULLIF(current_setting('app.user_id', true), '')::UUID".into()
+            ))
+        );
+        assert_eq!(absent_refusal("SELECT ON docs", OWN, ""), None);
+        assert!(
+            absent_refusal("SELECT (id) ON docs", OWN, ABSENT).is_some(),
+            "a role granted some columns only reads the table too"
+        );
+    }
+
+    #[test]
+    fn a_write_gate_raising_for_the_absent_caller_refuses_the_policy() {
+        for write in [
+            "FOR INSERT WITH CHECK",
+            "FOR UPDATE USING",
+            "FOR DELETE USING",
+        ] {
+            let policies = alloc::format!(
+                "CREATE POLICY reading ON docs FOR SELECT USING (true);
+                 CREATE POLICY writing ON docs {write}
+                     (owner = current_setting('app.user_id', true)::uuid);"
+            );
+            assert!(
+                absent_refusal("ALL ON docs", &policies, ABSENT).is_some(),
+                "{write}"
+            );
+            assert_eq!(
+                absent_refusal("SELECT ON docs", &policies, ABSENT),
+                None,
+                "{write} gates a statement the role may not run"
+            );
+        }
     }
 }

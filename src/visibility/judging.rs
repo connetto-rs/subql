@@ -83,7 +83,8 @@ impl<DB: DatabaseLike> Rules<DB> {
     ///
     /// # Errors
     ///
-    /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies.
+    /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies,
+    /// or a gate raises on every row for the request holding no caller.
     pub(crate) fn new(database: Arc<DB>, deployment: Deployment) -> Result<Self, JudgeError> {
         let served = ServedIds::identity(&*database)?;
         Self::judging(database, deployment, served)
@@ -94,7 +95,8 @@ impl<DB: DatabaseLike> Rules<DB> {
     ///
     /// # Errors
     ///
-    /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies.
+    /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies,
+    /// or a gate raises on every row for the request holding no caller.
     pub(crate) fn following<S: DatabaseLike>(
         served: &S,
         live: Arc<DB>,
