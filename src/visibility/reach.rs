@@ -270,7 +270,6 @@ fn own_columns<DB: DatabaseLike>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -524,10 +523,9 @@ mod tests {
     const OWN: &str = "CREATE POLICY own ON docs
         USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);";
 
-    /// The setting and clause `LocalPolicy::new` refuses `docs` for, `app`
-    /// granted `grant` and `app.user_id` a `uuid` caller a request holding
-    /// none sets to `absent`, or [`None`] where it builds.
-    fn absent_refusal(grant: &str, policies: &str, absent: &str) -> Option<(String, String)> {
+    /// `LocalPolicy::new` over `docs`, `app` granted `grant` and
+    /// `app.user_id` a `uuid` caller a request holding none sets to `absent`.
+    fn built(grant: &str, policies: &str, absent: &str) -> Result<(), JudgeError> {
         let database = Arc::new(
             ParserDB::parse::<PostgreSqlDialect>(&alloc::format!(
                 "CREATE ROLE app;
@@ -543,28 +541,36 @@ mod tests {
             .may_be_unset()
             .with_absent_value(absent);
         let deployment = Deployment::new("app", ["app"], vec![caller]).unwrap();
-        match LocalPolicy::<ParserDB, Request>::new(database, deployment) {
-            Ok(_) => None,
-            Err(JudgeError::Judge(rlsish::Error::AbsentCallerRaises { setting, clause })) => {
-                Some((setting, clause))
-            }
-            Err(error) => panic!("unexpected error: {error}"),
-        }
+        LocalPolicy::<ParserDB, Request>::new(database, deployment).map(drop)
+    }
+
+    /// Whether `result` refuses the policy for the caller holding no
+    /// `app.user_id`.
+    fn refused_absent(result: &Result<(), JudgeError>) -> bool {
+        matches!(
+            result,
+            Err(JudgeError::Judge(rlsish::Error::AbsentCallerRaises { setting, .. }))
+                if setting == "app.user_id"
+        )
     }
 
     #[test]
     fn a_read_gate_raising_for_the_absent_caller_refuses_the_policy() {
-        assert_eq!(
-            absent_refusal("SELECT ON docs", OWN, ABSENT),
-            Some((
-                "app.user_id".into(),
-                "owner = NULLIF(current_setting('app.user_id', true), '')::UUID".into()
-            ))
-        );
-        assert_eq!(absent_refusal("SELECT ON docs", OWN, ""), None);
+        let refused = built("SELECT ON docs", OWN, ABSENT);
         assert!(
-            absent_refusal("SELECT (id) ON docs", OWN, ABSENT).is_some(),
-            "a role granted some columns only reads the table too"
+            matches!(
+                &refused,
+                Err(JudgeError::Judge(rlsish::Error::AbsentCallerRaises { setting, clause }))
+                    if setting == "app.user_id"
+                        && clause == "owner = NULLIF(current_setting('app.user_id', true), '')::UUID"
+            ),
+            "{refused:?}"
+        );
+        built("SELECT ON docs", OWN, "").unwrap();
+        let partly_granted = built("SELECT (id) ON docs", OWN, ABSENT);
+        assert!(
+            refused_absent(&partly_granted),
+            "a role granted some columns only reads the table too: {partly_granted:?}"
         );
     }
 
@@ -580,15 +586,9 @@ mod tests {
                  CREATE POLICY writing ON docs {write}
                      (owner = current_setting('app.user_id', true)::uuid);"
             );
-            assert!(
-                absent_refusal("ALL ON docs", &policies, ABSENT).is_some(),
-                "{write}"
-            );
-            assert_eq!(
-                absent_refusal("SELECT ON docs", &policies, ABSENT),
-                None,
-                "{write} gates a statement the role may not run"
-            );
+            let writer = built("ALL ON docs", &policies, ABSENT);
+            assert!(refused_absent(&writer), "{write}: {writer:?}");
+            built("SELECT ON docs", &policies, ABSENT).unwrap();
         }
     }
 }
