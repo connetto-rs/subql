@@ -153,7 +153,9 @@ impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
     /// # Errors
     ///
     /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies,
-    /// such as for a policy reading a relation the schema does not hold.
+    /// such as for a policy reading a relation the schema does not hold, or
+    /// when a gate raises on every row for the request holding no caller, as
+    /// [`rlsish::Error::AbsentCallerRaises`].
     pub fn new(
         database: Arc<DB>,
         deployment: Deployment,
@@ -174,7 +176,8 @@ impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
     /// # Errors
     ///
     /// [`JudgeError`] when the catalogs cannot list a table or its columns,
-    /// or `rlsish` cannot walk a table's `SELECT` policies.
+    /// `rlsish` cannot walk a table's `SELECT` policies, or a gate raises on
+    /// every row for the request holding no caller.
     pub fn following<S: DatabaseLike>(
         served: &S,
         live: Arc<DB>,

@@ -945,7 +945,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "pg2sqlite"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#d6d306f306f6e8a0e2100d1081737d290ee06919"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c7bb0030082d01f0d3fb876d0af8b2727093cca7"
 dependencies = [
  "diesel",
  "pg2sqlite-runtime",
@@ -961,7 +961,7 @@ dependencies = [
 [[package]]
 name = "pg2sqlite-runtime"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#d6d306f306f6e8a0e2100d1081737d290ee06919"
+source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c7bb0030082d01f0d3fb876d0af8b2727093cca7"
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
@@ -1165,7 +1165,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rlsish"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/rlsish?branch=main#2cb2272d65d075102f6f359f10f2659c40d75105"
+source = "git+https://github.com/connetto-rs/rlsish?branch=main#477237407f7ce76460c7f4afd6bc69948009ca4d"
 dependencies = [
  "sql-traits",
  "sqlparser",
@@ -1326,7 +1326,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#2ced7ddaca884d7e9e850ab666219c24fa1138a5"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#d1cef43175b3d5fc97a5c27bd5fc41547b1bddc8"
 dependencies = [
  "geometric-traits",
  "once_cell",
