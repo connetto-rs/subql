@@ -2442,17 +2442,27 @@ pub(super) fn contains_membership_subquery(expr: &Expr) -> bool {
 }
 
 /// Whether `expr` is a call carrying no column reference, which is a bare
-/// keyword function or a function whose arguments are literals or such calls.
+/// keyword function or a function whose arguments are literals or such calls,
+/// alone or under a plain cast.
 ///
 /// The shape a session accessor takes (`current_setting('app.user_id', true)`,
 /// `current_user`, `string_to_array(current_setting('app.subjects', true), ',')`),
 /// recognised structurally. A literal argument may carry a cast, since
-/// PostgreSQL's deparse writes `current_setting('app.user_id'::text, true)`.
-/// Which calls actually name the caller is registration's question, answered
-/// by the deployment.
+/// PostgreSQL's deparse writes `current_setting('app.user_id'::text, true)`,
+/// and so may the call, since a caller declared at another type than text is
+/// read as `current_setting('app.user_id', true)::uuid`. Which calls actually
+/// name the caller, and whether a cast is the declared type, is registration's
+/// question, answered by the deployment.
 fn is_columnless_call(expr: &Expr) -> bool {
-    let Expr::Function(function) = expr else {
-        return false;
+    let function = match expr {
+        Expr::Function(function) => function,
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
+            format: None,
+            ..
+        } => return is_columnless_call(expr),
+        _ => return false,
     };
     if function.uses_odbc_syntax
         || !matches!(function.parameters, FunctionArguments::None)
@@ -2497,7 +2507,7 @@ fn is_literal_argument(expr: &Expr) -> bool {
 /// The column and the call of a comparison of a column to the caller, when
 /// `expr` is one structurally. That is `<column> = <columnless call>` in either
 /// operand order, or `<column> = ANY(<columnless call>)`, the set-valued form
-/// of the same question.
+/// of the same question, the call cast or not.
 ///
 /// Structural on purpose, mirroring the membership subquery. The form is
 /// recognised in every build, and whether the call names the caller, and
