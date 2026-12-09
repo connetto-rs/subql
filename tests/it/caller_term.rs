@@ -793,3 +793,174 @@ mod describe_terms {
         }
     }
 }
+
+/// A caller declared as `uuid`, read the way PostgreSQL types it: cast to the
+/// declared type, alone or behind `NULLIF(<read>, '')`.
+mod uuid_caller {
+    use super::Engine;
+    use sql_traits::structs::{SessionSetting, SetPacking, SettingValue};
+    use sqlparser::ast::DataType;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use subql::backend::{Postgres, ScalarFamily, Value};
+    use subql::term::{TermCaller, TermDescription};
+    use subql::testing::{deployment, TestEvent};
+    use subql::{
+        catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest,
+        TableId,
+    };
+
+    const DDL: &str = "CREATE TABLE project_members(project_id INTEGER, user_id UUID, PRIMARY KEY(project_id, user_id));
+         CREATE TABLE notes(id INTEGER PRIMARY KEY, owner UUID, project_id INTEGER, title TEXT);";
+
+    const ALICE: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const BOB: &str = "550e8400-e29b-41d4-a716-446655440001";
+
+    const READS: [&str; 3] = [
+        "current_setting('app.user_id', true)::uuid",
+        "CAST(current_setting('app.user_id', true) AS uuid)",
+        "NULLIF(current_setting('app.user_id', true), '')::uuid",
+    ];
+
+    fn engine() -> (Engine, TableId) {
+        let db = deployment::db(DDL);
+        let notes = catalog_helpers::table_id::<Postgres, _>(&db, "notes")
+            .expect("notes is in the catalog");
+        let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(
+            deployment::with_settings([
+                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
+                    .expect("a caller setting"),
+                SessionSetting::value(
+                    "app.subjects",
+                    SettingValue::Set {
+                        element: DataType::Uuid,
+                        packing: SetPacking::Delimited(",".to_string()),
+                    },
+                )
+                .expect("a set setting"),
+            ]),
+        );
+        (engine, notes)
+    }
+
+    fn uuid(text: &str) -> Value<Postgres> {
+        Value::Uuid(text.parse().unwrap())
+    }
+
+    fn note(id: i64, owner: &str) -> Vec<Value<Postgres>> {
+        vec![
+            Value::Int(id),
+            uuid(owner),
+            Value::Int(7),
+            Value::String("hello".into()),
+        ]
+    }
+
+    /// The one caller comparison `sql` describes.
+    fn described_caller(engine: &Engine, sql: &str) -> subql::term::CallerTermDescription {
+        let described = engine
+            .describe_terms(&SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql))
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        match <[TermDescription; 1]>::try_from(described) {
+            Ok([TermDescription::Caller(caller)]) => caller,
+            other => panic!("{sql}: one caller comparison, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cast_caller_read_is_served_as_the_caller() {
+        let comparisons = READS
+            .iter()
+            .flat_map(|read| [format!("owner = {read}"), format!("{read} = owner")]);
+        for comparison in comparisons {
+            let sql = format!("SELECT * FROM notes WHERE {comparison}");
+            let (mut engine, notes) = engine();
+            let caller = described_caller(&engine, &sql);
+            assert_eq!(caller.column, "owner", "{sql}");
+            assert_eq!(caller.caller, TermCaller::Identity, "{sql}");
+            assert_eq!(caller.kind, ScalarFamily::Uuid, "{sql}");
+
+            engine
+                .register(SubscriptionRequest::new(1u64, sql.as_str()).subscriber(uuid(ALICE)))
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            let notifs = engine
+                .consumers(&TestEvent::insert(notes, note(1, ALICE)))
+                .unwrap();
+            assert_eq!(notifs.inserted(), &[1], "{sql}: the row names alice");
+            let notifs = engine
+                .consumers(&TestEvent::insert(notes, note(2, BOB)))
+                .unwrap();
+            assert!(notifs.inserted().is_empty(), "{sql}: the row names bob");
+        }
+    }
+
+    #[test]
+    fn a_cast_set_read_is_served_as_the_subjects() {
+        let sql = "SELECT * FROM notes WHERE owner = ANY(\
+             string_to_array(current_setting('app.subjects', true), ',')::uuid[])";
+        let (mut engine, notes) = engine();
+        let caller = described_caller(&engine, sql);
+        assert_eq!(caller.caller, TermCaller::Subjects);
+        assert_eq!(caller.kind, ScalarFamily::Uuid);
+
+        engine
+            .register(SubscriptionRequest::new(1u64, sql).subjects([uuid(ALICE)]))
+            .unwrap();
+        let notifs = engine
+            .consumers(&TestEvent::insert(notes, note(1, ALICE)))
+            .unwrap();
+        assert_eq!(notifs.inserted(), &[1], "a subject the set holds");
+        let notifs = engine
+            .consumers(&TestEvent::insert(notes, note(2, BOB)))
+            .unwrap();
+        assert!(notifs.inserted().is_empty(), "a subject nobody holds");
+    }
+
+    #[test]
+    fn a_membership_subquery_reading_a_cast_caller_is_described() {
+        let subqueries = READS.iter().flat_map(|read| {
+            [
+                format!(
+                    "project_id IN (SELECT project_id FROM project_members WHERE user_id = {read})"
+                ),
+                format!(
+                    "EXISTS (SELECT 1 FROM project_members m WHERE m.project_id = notes.project_id \
+                     AND m.user_id = {read})"
+                ),
+            ]
+        });
+        for subquery in subqueries {
+            let sql = format!("SELECT * FROM notes WHERE {subquery}");
+            let (engine, _) = engine();
+            let described = engine
+                .describe_terms(&SubscriptionRequest::<DefaultIds, Postgres>::new(
+                    1u64,
+                    sql.as_str(),
+                ))
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            let [TermDescription::Membership(membership)] = described.as_slice() else {
+                panic!("{sql}: one membership subquery, got {described:?}");
+            };
+            assert_eq!(membership.member_subject, "user_id", "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_caller_read_cast_to_another_type_is_refused() {
+        let sql = "SELECT * FROM notes WHERE owner = current_setting('app.user_id', true)::text";
+        let (mut engine, _) = engine();
+        let spec =
+            SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql).subscriber(uuid(ALICE));
+        let Err(RegisterError::MembershipTermRefused(described)) = engine.describe_terms(&spec)
+        else {
+            panic!("describe_terms must refuse the cast");
+        };
+        let Err(RegisterError::MembershipTermRefused(registered)) = engine.register(spec) else {
+            panic!("register must refuse the cast");
+        };
+        assert_eq!(described, registered);
+        assert!(
+            registered.contains("not its declared type"),
+            "the refusal names the cast: {registered}"
+        );
+    }
+}
