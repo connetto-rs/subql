@@ -14,7 +14,7 @@ The `postcard` envelope carries the context, revision, boundary, and instance re
 
 ## Admissions
 
-`prepare_register(instance, spec, at, tables, quota, authorize)` admits one instance at the engine's published boundary. `spec` must carry `SubscriptionScope::Durable`, `at` must equal that boundary, `authorize` approves the declaration once before anything is retained, and `tables` follow the operator bootstrap contract, which for a live source is a live exported snapshot or a quiescent slot or read equivalent at that boundary. `quota` is a non-zero byte budget for the instance's complete retained encoding, declaration, operator state, and metadata, and `state_bytes(instance)` reports the retained charge the admission compares against.
+`prepare_register(instance, spec, at, tables, quota, authorize)` admits one instance at the engine's published boundary. `spec` must carry `SubscriptionScope::Durable`, `at` must equal that boundary, `authorize` approves the declaration once before anything is retained, and `tables` follow the operator bootstrap contract, one per table `dependencies(&spec)` names, which for a live source is a live exported snapshot or a quiescent slot or read equivalent at that boundary. `quota` is a non-zero byte budget for the instance's complete retained encoding, declaration, operator state, and metadata, and `state_bytes(instance)` reports the retained charge the admission compares against.
 
 ## Source transactions
 

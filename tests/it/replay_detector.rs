@@ -913,17 +913,51 @@ fn a_shared_aggregate_over_row_security_stays_refused_where_replay_admits_it() {
 }
 
 #[cfg(feature = "membership-term")]
+const TEAM_NOTES_DDL: &str = "CREATE TABLE team_members (team_id INT, member_id TEXT, PRIMARY KEY (team_id, member_id));
+    CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT, words INT, score DOUBLE PRECISION);
+    ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY team_notes_p ON team_notes FOR ALL USING (
+        team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)));";
+
+#[cfg(feature = "membership-term")]
+#[test]
+fn replay_dependencies_name_the_tables_every_owners_tier_replays() {
+    use subql::testing::deployment;
+
+    let db = deployment::db(TEAM_NOTES_DDL);
+    let notes = table_of(&db, "team_notes");
+    let members = table_of(&db, "team_members");
+    let engine = engine_of(db).with_deployment(deployment::callers());
+    for sql in [
+        "SELECT COUNT(*) FROM team_notes",
+        "SELECT team_id, SUM(words) FROM team_notes GROUP BY team_id",
+        "SELECT MAX(score) FROM team_notes",
+        "SELECT team_id, MAX(score) FROM team_notes GROUP BY team_id",
+    ] {
+        let dependencies = engine
+            .replay_dependencies(&alice_reading(sql))
+            .unwrap_or_else(|error| panic!("{sql} names its dependencies: {error:?}"));
+        assert_eq!(dependencies, [notes, members], "{sql}");
+        let inputs = dependencies
+            .iter()
+            .map(|&table_id| ReplayTable {
+                table_id,
+                rows: Vec::new(),
+            })
+            .collect();
+        let detector = engine
+            .replay_detector(&alice_reading(sql), inputs)
+            .unwrap_or_else(|error| panic!("{sql} replays its dependencies: {error:?}"));
+        assert_eq!(detector.dependencies(), dependencies, "{sql}");
+    }
+}
+
+#[cfg(feature = "membership-term")]
 #[test]
 fn a_membership_change_refolds_the_owners_aggregates_and_extremes() {
     use subql::testing::deployment;
 
-    let db = deployment::db(
-        "CREATE TABLE team_members (team_id INT, member_id TEXT, PRIMARY KEY (team_id, member_id));
-        CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT, words INT, score DOUBLE PRECISION);
-        ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;
-        CREATE POLICY team_notes_p ON team_notes FOR ALL USING (
-            team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)));",
-    );
+    let db = deployment::db(TEAM_NOTES_DDL);
     let notes = table_of(&db, "team_notes");
     let members = table_of(&db, "team_members");
     let engine = engine_of(db.clone()).with_deployment(deployment::callers());

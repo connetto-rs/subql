@@ -952,6 +952,21 @@ where
         self.replay_detector_bounded(spec, tables, usize::MAX)
     }
 
+    /// The tables [`Self::replay_detector`] takes one [`ReplayTable`] each for, in the order
+    /// [`ReplayDetector::dependencies`] reports them, answered without any input.
+    ///
+    /// Over row-level security the owner's read rule is folded in, so a membership table only
+    /// that rule reads is named too.
+    ///
+    /// # Errors
+    /// The refusal `replay_detector` gives a statement or caller it does not replay.
+    pub fn replay_dependencies(
+        &self,
+        spec: &SubscriptionRequest<I, E::Backend>,
+    ) -> Result<Vec<TableId>, ReplayError> {
+        self.resolve(spec).map(|plan| plan.deps)
+    }
+
     pub(crate) fn replay_detector_bounded(
         &self,
         spec: &SubscriptionRequest<I, E::Backend>,
