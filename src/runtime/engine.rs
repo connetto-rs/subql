@@ -139,6 +139,15 @@ struct CompiledSpec<I: IdTypes, B: Backend> {
     storage_layout: Option<crate::emit::StorageLayout>,
 }
 
+/// Who reads the answer a compiled registration serves.
+#[derive(Clone, Copy)]
+enum Readers {
+    /// Every consumer of the predicate shares one in-process state.
+    Shared { database_reads_per_consumer: bool },
+    /// Only the request's own caller reads it, as a durable instance's owner does.
+    Owner,
+}
+
 struct AggregateRegistration<I: IdTypes, B: Backend> {
     consumer: I::ConsumerId,
     scope: SubscriptionScope<I>,
@@ -626,7 +635,7 @@ where
         &self,
         spec: &SubscriptionRequest<I, E::Backend>,
         tracked_columns: &[String],
-        database_reads_per_consumer: bool,
+        readers: Readers,
     ) -> Result<
         (
             CompiledQuery<E::Backend>,
@@ -647,93 +656,114 @@ where
             return Err(RegisterError::TrackedColumnsWithoutRows);
         }
 
-        // Registration policy: under RLS, viewers observe different rows,
-        // so a single in-process aggregate state cannot be shared across
-        // consumers. Reject aggregate registrations on RLS tables here,
-        // the sole choke point for both `register` and `register_batch`,
-        // so the guarantee holds for every caller and any future entry
-        // point. Row subscriptions are filtered per viewer at delivery and
-        // stay accepted. MIN/MAX never reach this branch: they fail the
-        // compile step above with UnsupportedSql and are captured by the
-        // reexec wrapper, which applies its own RLS guard.
+        // A shared aggregate state would mix rows that consumers under row-level security or a term see apart.
+        // MIN/MAX fail the compile above and meet the reexec wrapper's own guard.
         // Read for every projection, so a table the followed rules lack is refused.
         let row_security = self.access_rules().table_has_rls(compiled.table_id)?;
-        if matches!(
-            compiled.projection,
-            QueryProjection::Aggregate(_) | QueryProjection::GroupedAggregate { .. }
-        ) && row_security
+        if let Readers::Shared {
+            database_reads_per_consumer,
+        } = readers
         {
-            if database_reads_per_consumer {
-                return Err(RegisterError::NotServedInProcess(
-                    Refusal::RowSecurityNeedsPerConsumerRead {
-                        table: compiled.table_id,
-                    },
-                ));
+            if matches!(
+                compiled.projection,
+                QueryProjection::Aggregate(_) | QueryProjection::GroupedAggregate { .. }
+            ) {
+                if row_security {
+                    if database_reads_per_consumer {
+                        return Err(RegisterError::NotServedInProcess(
+                            Refusal::RowSecurityNeedsPerConsumerRead {
+                                table: compiled.table_id,
+                            },
+                        ));
+                    }
+                    return Err(RegisterError::AggregatorOnRlsTable {
+                        table_id: compiled.table_id,
+                    });
+                }
+                if !compiled.terms.is_empty() {
+                    return Err(RegisterError::MembershipTermRefused(
+                        "an aggregate cannot carry a membership term. SubQL keeps one accumulator \
+                         per aggregate and shares it between consumers, and a membership term gives \
+                         each consumer a different set of rows to aggregate."
+                            .to_string(),
+                    ));
+                }
             }
-            return Err(RegisterError::AggregatorOnRlsTable {
-                table_id: compiled.table_id,
-            });
         }
 
-        let plans = self.check_membership_terms(
-            &compiled.terms,
-            compiled.table_id,
-            &compiled.projection,
-            spec.request.as_ref(),
-        )?;
+        let plans =
+            self.check_membership_terms(&compiled.terms, compiled.table_id, spec.request.as_ref())?;
         #[cfg(feature = "membership-term")]
-        if row_security
-            && (spec.subscriber.is_some() || !spec.subjects.is_empty())
-            && matches!(
-                compiled.projection,
-                QueryProjection::Rows | QueryProjection::Columns { .. }
-            )
-        {
-            if let (Some(request), Some(deployment)) = (&spec.request, &self.deployment) {
-                let table = catalog_helpers::lookup_table(&self.database, compiled.table_id)?;
-                let names = catalog_helpers::quoted_column_names(
-                    &self.database,
+        if row_security {
+            if let (Some(rule), Some(request)) = (
+                self.caller_read_rule(
+                    spec,
                     compiled.table_id,
-                    table,
                     compiled.columns_read.get(compiled.table_id),
-                )?;
-                let columns: Vec<&str> = names.iter().map(String::as_str).collect();
-                if let Some(rule) = self.access_rules().read_rule(
-                    deployment,
-                    compiled.table_id,
-                    &columns,
-                    request,
-                )? {
-                    if let Ok(folded) =
-                        crate::compiler::parser::parse_compile_normalize_and_prefilter_with_read_rule::<
-                            E::Backend,
-                            DB,
-                        >(
-                            &spec.sql,
-                            &self.dialect,
-                            &self.database,
-                            &spec.binds,
-                            self.division_increment,
-                            &rule,
-                        )
+                )?,
+                &spec.request,
+            ) {
+                if let Ok(folded) =
+                    crate::compiler::parser::parse_compile_normalize_and_prefilter_with_read_rule::<
+                        E::Backend,
+                        DB,
+                    >(
+                        &spec.sql,
+                        &self.dialect,
+                        &self.database,
+                        &spec.binds,
+                        self.division_increment,
+                        &rule,
+                    )
+                {
+                    if let Some(plans) =
+                        self.folded_term_plans(spec, &folded.terms, folded.table_id, request)
                     {
-                        if let Ok(plans) = self.check_membership_terms(
-                            &folded.terms,
-                            folded.table_id,
-                            &folded.projection,
-                            Some(request),
-                        ) {
-                            if plans.iter().all(|plan| {
-                                plan.caller != TermCaller::Identity || spec.subscriber.is_some()
-                            }) {
-                                return Ok((folded, plans, Some(Arc::new(rule))));
-                            }
-                        }
+                        return Ok((folded, plans, Some(Arc::new(rule))));
                     }
                 }
             }
         }
         Ok((compiled, plans, None))
+    }
+
+    /// The read rule `spec`'s caller reads `columns` of `table_id` under, or [`None`] when the request names no caller or nothing settles the rule.
+    #[cfg(feature = "membership-term")]
+    fn caller_read_rule(
+        &self,
+        spec: &SubscriptionRequest<I, E::Backend>,
+        table_id: TableId,
+        columns: Option<&[ColumnId]>,
+    ) -> Result<Option<sqlparser::ast::Expr>, RegisterError> {
+        if spec.subscriber.is_none() && spec.subjects.is_empty() {
+            return Ok(None);
+        }
+        let (Some(request), Some(deployment)) = (&spec.request, &self.deployment) else {
+            return Ok(None);
+        };
+        let table = catalog_helpers::lookup_table(&self.database, table_id)?;
+        let names = catalog_helpers::quoted_column_names(&self.database, table_id, table, columns)?;
+        let columns: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.access_rules()
+            .read_rule(deployment, table_id, &columns, request)
+    }
+
+    /// The plans of the terms a folded read rule brings, or [`None`] when one cannot be served for `spec`'s caller.
+    #[cfg(feature = "membership-term")]
+    fn folded_term_plans(
+        &self,
+        spec: &SubscriptionRequest<I, E::Backend>,
+        terms: &[CompiledTerm],
+        table_id: TableId,
+        request: &rlsish::Request,
+    ) -> Option<Vec<TermPlan>> {
+        let plans = self
+            .check_membership_terms(terms, table_id, Some(request))
+            .ok()?;
+        plans
+            .iter()
+            .all(|plan| plan.caller != TermCaller::Identity || spec.subscriber.is_some())
+            .then_some(plans)
     }
 
     /// What each term in `spec`'s filter needs stated, without registering
@@ -764,8 +794,13 @@ where
         &self,
         spec: &SubscriptionRequest<I, E::Backend>,
     ) -> Result<Vec<TermDescription>, RegisterError> {
-        let (compiled, plans, _) =
-            self.compile_and_plan_terms(spec, &spec.tracked_columns, false)?;
+        let (compiled, plans, _) = self.compile_and_plan_terms(
+            spec,
+            &spec.tracked_columns,
+            Readers::Shared {
+                database_reads_per_consumer: false,
+            },
+        )?;
         plans
             .iter()
             .zip(&compiled.terms)
@@ -786,10 +821,10 @@ where
         &self,
         spec: SubscriptionRequest<I, E::Backend>,
         tracked_columns: &[String],
-        database_reads_per_consumer: bool,
+        readers: Readers,
     ) -> Result<CompiledSpec<I, E::Backend>, RegisterError> {
         let (compiled, term_plans, folded_rule) =
-            self.compile_and_plan_terms(&spec, tracked_columns, database_reads_per_consumer)?;
+            self.compile_and_plan_terms(&spec, tracked_columns, readers)?;
         let CompiledQuery {
             table_id,
             program: bytecode,
@@ -953,27 +988,10 @@ where
         &self,
         terms: &[CompiledTerm],
         table_id: TableId,
-        projection: &QueryProjection,
         request: Option<&rlsish::Request>,
     ) -> Result<Vec<TermPlan>, RegisterError> {
         if terms.is_empty() {
             return Ok(Vec::new());
-        }
-
-        // One accumulator per aggregate is shared between consumers, and a term
-        // gives each consumer a different set of rows to aggregate, so the
-        // number one subscriber reads would be another's. Same reason an
-        // aggregate on a table with row-level security is refused above.
-        if matches!(
-            projection,
-            QueryProjection::Aggregate(_) | QueryProjection::GroupedAggregate { .. }
-        ) {
-            return Err(RegisterError::MembershipTermRefused(
-                "an aggregate cannot carry a membership term. SubQL keeps one accumulator \
-                 per aggregate and shares it between consumers, and a membership term gives \
-                 each consumer a different set of rows to aggregate."
-                    .to_string(),
-            ));
         }
 
         for term in terms {
@@ -1830,8 +1848,13 @@ where
             SubscriptionScope::Session(s) => Some(*s),
             SubscriptionScope::Durable => None,
         };
-        let compiled = match self.compile_spec(spec, &tracked_columns, database_reads_per_consumer)
-        {
+        let compiled = match self.compile_spec(
+            spec,
+            &tracked_columns,
+            Readers::Shared {
+                database_reads_per_consumer,
+            },
+        ) {
             Ok(compiled) => compiled,
             Err(RegisterError::UnsupportedSql(prose)) => {
                 return self.plan_reread(
@@ -3250,7 +3273,13 @@ where
             .scope(entry.scope);
             // Planning again reopens the aggregate the shards still route events to.
             let mut compiled = self
-                .compile_spec(spec, &[], entry.database_reads_per_consumer)
+                .compile_spec(
+                    spec,
+                    &[],
+                    Readers::Shared {
+                        database_reads_per_consumer: entry.database_reads_per_consumer,
+                    },
+                )
                 .ok();
             let aggregate_bootstrap = compiled
                 .as_mut()
@@ -3668,7 +3697,13 @@ where
 
         for mut spec in specs {
             let tracked_columns = core::mem::take(&mut spec.tracked_columns);
-            match self.compile_spec(spec, &tracked_columns, false) {
+            match self.compile_spec(
+                spec,
+                &tracked_columns,
+                Readers::Shared {
+                    database_reads_per_consumer: false,
+                },
+            ) {
                 Ok(mut compiled_spec) => {
                     // Check dedup index for idempotent re-registration.
                     let natural_key = (
