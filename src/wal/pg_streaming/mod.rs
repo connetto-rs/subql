@@ -11,6 +11,7 @@
 //! slot's `confirmed_flush_lsn` moves to the end of each commit the
 //! consumer has acknowledged, and no further.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -375,7 +376,8 @@ impl PgStreamingCdcSource {
         tables: &[(&str, &str)],
     ) -> impl core::future::Future<Output = Result<AlignedSnapshot, PgStreamingError>> + Send + 'static
     {
-        let capture = self.reader.capture_aligned(tables);
+        // Boxed once here, since pg-walstream's capture future spans 18 KB.
+        let capture = Box::pin(self.reader.capture_aligned(tables));
         async move { Ok(capture.await?) }
     }
 
