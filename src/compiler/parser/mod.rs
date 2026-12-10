@@ -424,18 +424,7 @@ where
     let (table_name, where_clause) = sql_shape::extract_single_table_and_where(&stmt)?;
     let columns_read = ColumnsRead::of::<B, DB>(&stmt, database);
     let where_clause = resolve_where_placeholders::<B>(where_clause, binds)?;
-    let where_clause = if let Some(rule) = read_rule {
-        Some(where_clause.map_or_else(
-            || rule.clone(),
-            |interest| Expr::BinaryOp {
-                left: alloc::boxed::Box::new(interest),
-                op: sqlparser::ast::BinaryOperator::And,
-                right: alloc::boxed::Box::new(rule.clone()),
-            },
-        ))
-    } else {
-        where_clause
-    };
+    let where_clause = intersect_read_rule(where_clause, read_rule);
     let table_id = resolve_table_id::<B, DB>(&table_name, database)?;
     let projection = sql_shape::extract_projection::<B, DB>(&stmt, table_id, database)?;
     let canonicalizer = Canonicalizer::new(dialect as &dyn Dialect);
@@ -453,6 +442,21 @@ where
         columns_read,
         storage_layout,
     })
+}
+
+/// `where_clause` intersected with `read_rule` when one is given.
+fn intersect_read_rule(where_clause: Option<Expr>, read_rule: Option<&Expr>) -> Option<Expr> {
+    let Some(rule) = read_rule else {
+        return where_clause;
+    };
+    Some(where_clause.map_or_else(
+        || rule.clone(),
+        |interest| Expr::BinaryOp {
+            left: alloc::boxed::Box::new(interest),
+            op: sqlparser::ast::BinaryOperator::And,
+            right: alloc::boxed::Box::new(rule.clone()),
+        },
+    ))
 }
 
 /// Parse SQL once and produce compiled bytecode, canonical normalized form,
@@ -646,50 +650,57 @@ where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
+    let (parsed, terms) =
+        parse_table_and_where_terms::<B, DB>(sql, dialect, database, binds, increment, None)?;
+    // The scalar aggregates this serves share one accumulator, which a term would split per consumer.
+    if !terms.is_empty() {
+        return Err(RegisterError::MembershipTermRefused(
+            "an aggregate cannot carry a membership term. SubQL keeps one accumulator \
+             per aggregate and shares it between consumers, and a membership term gives \
+             each consumer a different set of rows to aggregate."
+                .to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// [`parse_table_and_where_deps`] over the WHERE clause intersected with `read_rule` when one is given, answering the membership terms the clause lifts.
+pub(crate) fn parse_table_and_where_terms<B, DB>(
+    sql: &str,
+    dialect: &B::Dialect,
+    database: &DB,
+    binds: &[Value<B>],
+    increment: Option<crate::backend::DivisionPrecisionIncrement>,
+    read_rule: Option<&Expr>,
+) -> Result<(TableAndWhereDeps<B>, Vec<CompiledTerm>), RegisterError>
+where
+    B: Backend + SqlLiteralParse,
+    DB: DatabaseLike,
+{
     let stmt = sql_shape::parse_single_statement(sql, dialect as &dyn Dialect)?;
     let (table_name, where_clause) = sql_shape::extract_single_table_and_where(&stmt)?;
-    let where_clause = resolve_where_placeholders::<B>(where_clause, binds)?;
+    let where_clause = intersect_read_rule(
+        resolve_where_placeholders::<B>(where_clause, binds)?,
+        read_rule,
+    );
     let table_id = resolve_table_id::<B, DB>(&table_name, database)?;
-    let where_program: BytecodeProgram<B> = if let Some(expr) = where_clause.as_ref() {
-        let (program, terms) = compile_expression::<B, DB>(
-            expr,
-            table_id,
-            database,
-            &Canonicalizer::new(dialect as &dyn Dialect),
-            increment,
-        )?;
-        // This path serves the queries the engine itself rejects, which are the
-        // scalar aggregates. One in-process accumulator is shared by every
-        // consumer of the aggregate, and a term makes their row sets differ, so
-        // the count one subscriber reads would be another's. That is the same
-        // reason an aggregate on a table with row-level security is refused.
-        if !terms.is_empty() {
-            return Err(RegisterError::MembershipTermRefused(
-                "an aggregate cannot carry a membership term. SubQL keeps one accumulator \
-                 per aggregate and shares it between consumers, and a membership term gives \
-                 each consumer a different set of rows to aggregate."
-                    .to_string(),
-            ));
-        }
-        program
-    } else {
-        // No WHERE clause matches every row. Feed the bare `true` literal
-        // through the same wrapper that trailing bare-value predicates use
-        // so the VM sees a Tri-typed result at TOS.
-        let mut instructions = alloc::vec![Instruction::PushLiteral(B::parse_literal(
-            &SqlValue::Boolean(true),
-            ScalarFamily::Bool.into(),
-        )?)];
-        wrap_bare_value_as_tri::<B>(&mut instructions, ComparisonRef::NONE)?;
-        BytecodeProgram::new(instructions)
-    };
-    let where_dependency_columns = where_program.dependency_columns.clone();
-    Ok(TableAndWhereDeps {
+    let (where_program, terms) = compile_where_clause::<B, DB>(
+        where_clause.as_ref(),
         table_id,
-        where_program,
-        where_dependency_columns,
-        statement: stmt,
-    })
+        database,
+        dialect,
+        increment,
+    )?;
+    let where_dependency_columns = where_program.dependency_columns.clone();
+    Ok((
+        TableAndWhereDeps {
+            table_id,
+            where_program,
+            where_dependency_columns,
+            statement: stmt,
+        },
+        terms,
+    ))
 }
 
 fn resolve_table_id<B: Backend, DB: DatabaseLike>(

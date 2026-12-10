@@ -771,6 +771,7 @@ fn an_unfolded_read_policy_refuses_replay_admission() {
 
     for sql in [
         "SELECT id FROM rls_items",
+        "SELECT COUNT(*) FROM rls_items",
         "SELECT MAX(price) FROM rls_items",
     ] {
         let error = engine
@@ -787,6 +788,280 @@ fn an_unfolded_read_policy_refuses_replay_admission() {
             "{sql} returned {error:?}"
         );
     }
+}
+
+#[cfg(feature = "membership-term")]
+const OWNED_DDL: &str = "CREATE TABLE rls_items (id INT PRIMARY KEY, owner TEXT, grp INT, qty INT, price DOUBLE PRECISION);
+    ALTER TABLE rls_items ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY rls_items_p ON rls_items FOR ALL USING (owner = current_setting('app.user_id', true));";
+
+#[cfg(feature = "membership-term")]
+fn owned_item(id: i64, owner: &str, grp: i64, qty: i64, price: f64) -> Vec<Value<Postgres>> {
+    vec![
+        Value::Int(id),
+        Value::String(owner.into()),
+        Value::Int(grp),
+        Value::Int(qty),
+        Value::Float(price),
+    ]
+}
+
+#[cfg(feature = "membership-term")]
+fn alice_reading(sql: &str) -> SubscriptionRequest<DefaultIds, Postgres> {
+    SubscriptionRequest::new(1, sql)
+        .request(subql::testing::deployment::reading("alice", &[]))
+        .subscriber(Value::String("alice".into()))
+}
+
+/// How a case spells the answer it expects.
+#[cfg(feature = "membership-term")]
+type AnswerText = fn(&ReplayAnswer<Postgres>) -> String;
+
+#[cfg(feature = "membership-term")]
+#[test]
+fn an_owners_read_rule_narrows_folds_and_extremes_to_the_owners_rows() {
+    use subql::testing::deployment;
+
+    let db = deployment::db(OWNED_DDL);
+    let table = table_of(&db, "rls_items");
+    let engine = engine_of(db.clone()).with_deployment(deployment::callers());
+    let seed = vec![
+        owned_item(1, "alice", 1, 5, 1.5),
+        owned_item(2, "bob", 1, 50, 9.5),
+        owned_item(3, "alice", 2, 7, 0.5),
+        owned_item(4, "carol", 2, 70, 8.0),
+    ];
+    let hidden = insert(table, owned_item(5, "bob", 1, 500, 99.0));
+    let visible = insert(table, owned_item(6, "alice", 1, 1, 3.0));
+
+    let cases: [(&str, AnswerText, &str, &str); 5] = [
+        (
+            "SELECT COUNT(*) FROM rls_items",
+            |answer| count_star_of(answer).to_string(),
+            "2",
+            "3",
+        ),
+        (
+            "SELECT SUM(qty) FROM rls_items",
+            |answer| sum_integer_of(answer).to_string(),
+            "12",
+            "13",
+        ),
+        (
+            "SELECT MAX(price) FROM rls_items",
+            |answer| format!("{:?}", extreme_of(answer)),
+            "Float(1.5)",
+            "Float(3.0)",
+        ),
+        (
+            "SELECT grp, SUM(qty) FROM rls_items GROUP BY grp",
+            |answer| format!("{:?}", grouped_fold_of(answer)),
+            "[(1, 5), (2, 7)]",
+            "[(1, 6), (2, 7)]",
+        ),
+        (
+            "SELECT grp, MAX(price) FROM rls_items GROUP BY grp",
+            |answer| format!("{:?}", grouped_extreme_of(answer)),
+            "[(1, 1.5), (2, 0.5)]",
+            "[(1, 3.0), (2, 0.5)]",
+        ),
+    ];
+    for (sql, read, admitted, after_visible) in cases {
+        let mut detector = engine
+            .replay_detector(
+                &alice_reading(sql),
+                vec![ReplayTable {
+                    table_id: table,
+                    rows: seed.clone(),
+                }],
+            )
+            .unwrap_or_else(|error| panic!("{sql} replays under alice's rule: {error:?}"));
+        assert_eq!(read(detector.answer()), admitted, "{sql}");
+        assert!(
+            !detector
+                .apply_transaction(core::slice::from_ref(&hidden), &db)
+                .expect("the hidden insert applies"),
+            "{sql} moves on a row alice cannot read"
+        );
+        assert_eq!(read(detector.answer()), admitted, "{sql}");
+        assert!(
+            detector
+                .apply_transaction(core::slice::from_ref(&visible), &db)
+                .expect("the visible insert applies"),
+            "{sql} misses a row alice reads"
+        );
+        assert_eq!(read(detector.answer()), after_visible, "{sql}");
+        let bytes = detector.checkpoint().expect("the checkpoint encodes");
+        let restored = engine
+            .restore_replay_detector(&alice_reading(sql), &bytes)
+            .unwrap_or_else(|error| panic!("{sql} restores under alice's rule: {error:?}"));
+        assert_eq!(restored.answer(), detector.answer(), "{sql}");
+    }
+}
+
+#[cfg(feature = "membership-term")]
+#[test]
+fn a_shared_aggregate_over_row_security_stays_refused_where_replay_admits_it() {
+    use subql::testing::deployment;
+
+    let db = deployment::db(OWNED_DDL);
+    let mut engine = engine_of(db).with_deployment(deployment::callers());
+    assert!(matches!(
+        engine.register(alice_reading("SELECT COUNT(*) FROM rls_items")),
+        Err(subql::RegisterError::AggregatorOnRlsTable { .. })
+    ));
+}
+
+#[cfg(feature = "membership-term")]
+#[test]
+fn a_membership_change_refolds_the_owners_aggregates_and_extremes() {
+    use subql::testing::deployment;
+
+    let db = deployment::db(
+        "CREATE TABLE team_members (team_id INT, member_id TEXT, PRIMARY KEY (team_id, member_id));
+        CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT, words INT, score DOUBLE PRECISION);
+        ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY team_notes_p ON team_notes FOR ALL USING (
+            team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)));",
+    );
+    let notes = table_of(&db, "team_notes");
+    let members = table_of(&db, "team_members");
+    let engine = engine_of(db.clone()).with_deployment(deployment::callers());
+    let note = |id: i64, team: i64, words: i64, score: f64| {
+        vec![
+            Value::Int(id),
+            Value::Int(team),
+            Value::Int(words),
+            Value::Float(score),
+        ]
+    };
+    let member = |team: i64, user: &str| vec![Value::Int(team), Value::String(user.into())];
+    let member_event = |event: Event| event.with_pk_columns([0u16, 1]);
+    let inputs = || {
+        vec![
+            ReplayTable {
+                table_id: notes,
+                rows: vec![note(1, 1, 5, 1.5), note(2, 2, 50, 9.5), note(3, 1, 7, 0.5)],
+            },
+            ReplayTable {
+                table_id: members,
+                rows: vec![member(1, "alice"), member(2, "bob")],
+            },
+        ]
+    };
+    let joins_and_writes = [
+        insert(notes, note(4, 2, 1, 20.0)),
+        member_event(Event::insert(members, member(2, "alice"))),
+    ];
+    let bob_joins = [member_event(Event::insert(members, member(1, "bob")))];
+    let leaves = [member_event(Event::delete(members, member(1, "alice")))];
+
+    let cases: [(&str, AnswerText, [&str; 3]); 5] = [
+        (
+            "SELECT COUNT(*) FROM team_notes",
+            |answer| count_star_of(answer).to_string(),
+            ["2", "4", "2"],
+        ),
+        (
+            "SELECT SUM(words) FROM team_notes",
+            |answer| sum_integer_of(answer).to_string(),
+            ["12", "63", "51"],
+        ),
+        (
+            "SELECT MAX(score) FROM team_notes",
+            |answer| format!("{:?}", extreme_of(answer)),
+            ["Float(1.5)", "Float(20.0)", "Float(20.0)"],
+        ),
+        (
+            "SELECT team_id, SUM(words) FROM team_notes GROUP BY team_id",
+            |answer| format!("{:?}", grouped_fold_of(answer)),
+            ["[(1, 12)]", "[(1, 12), (2, 51)]", "[(2, 51)]"],
+        ),
+        (
+            "SELECT team_id, MAX(score) FROM team_notes GROUP BY team_id",
+            |answer| format!("{:?}", grouped_extreme_of(answer)),
+            ["[(1, 1.5)]", "[(1, 1.5), (2, 20.0)]", "[(2, 20.0)]"],
+        ),
+    ];
+    for (sql, read, [admitted, joined, left]) in cases {
+        let mut detector = engine
+            .replay_detector(&alice_reading(sql), inputs())
+            .unwrap_or_else(|error| panic!("{sql} replays under alice's rule: {error:?}"));
+        assert_eq!(read(detector.answer()), admitted, "{sql}");
+        assert!(
+            detector
+                .apply_transaction(&joins_and_writes, &db)
+                .expect("the join applies"),
+            "{sql}"
+        );
+        assert_eq!(read(detector.answer()), joined, "{sql}");
+        assert!(
+            !detector
+                .apply_transaction(&bob_joins, &db)
+                .expect("bob's join applies"),
+            "{sql} moves on a membership alice does not hold"
+        );
+        assert_eq!(
+            detector
+                .apply_transaction(&leaves, &db)
+                .expect("the leave applies"),
+            joined != left,
+            "{sql}"
+        );
+        assert_eq!(read(detector.answer()), left, "{sql}");
+        let restored = engine
+            .restore_replay_detector(
+                &alice_reading(sql),
+                &detector.checkpoint().expect("the checkpoint encodes"),
+            )
+            .unwrap_or_else(|error| panic!("{sql} restores under alice's rule: {error:?}"));
+        assert_eq!(restored.answer(), detector.answer(), "{sql}");
+    }
+}
+
+#[cfg(feature = "membership-term")]
+#[test]
+fn an_owners_fold_serves_a_membership_term_its_filter_names() {
+    use subql::testing::deployment;
+
+    let db = deployment::db(
+        "CREATE TABLE team_members (team_id INT, member_id TEXT, PRIMARY KEY (team_id, member_id));
+        CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT);",
+    );
+    let notes = table_of(&db, "team_notes");
+    let members = table_of(&db, "team_members");
+    let engine = engine_of(db.clone()).with_deployment(deployment::callers());
+    let spec = SubscriptionRequest::new(
+        1,
+        "SELECT COUNT(*) FROM team_notes WHERE team_id IN \
+         (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true))",
+    )
+    .subscriber(Value::String("alice".into()));
+    let mut detector = engine
+        .replay_detector(
+            &spec,
+            vec![
+                ReplayTable {
+                    table_id: notes,
+                    rows: vec![
+                        vec![Value::Int(1), Value::Int(1)],
+                        vec![Value::Int(2), Value::Int(2)],
+                    ],
+                },
+                ReplayTable {
+                    table_id: members,
+                    rows: vec![vec![Value::Int(1), Value::String("alice".into())]],
+                },
+            ],
+        )
+        .expect("an owner's count carries its membership term");
+    assert_eq!(count_star_of(detector.answer()), 1);
+    let joins = Event::insert(members, vec![Value::Int(2), Value::String("alice".into())])
+        .with_pk_columns([0u16, 1]);
+    assert!(detector
+        .apply_transaction(&[joins], &db)
+        .expect("the join applies"));
+    assert_eq!(count_star_of(detector.answer()), 2);
 }
 
 #[test]

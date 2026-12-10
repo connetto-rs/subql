@@ -1083,7 +1083,7 @@ where
         &self,
         spec: &SubscriptionRequest<I, E::Backend>,
     ) -> Result<ResolvedPlan<E::Backend>, ReplayError> {
-        match self.compile_spec(spec.clone(), &spec.tracked_columns, false) {
+        match self.compile_spec(spec.clone(), &spec.tracked_columns, super::Readers::Owner) {
             Ok(compiled) => self.resolve_compiled(compiled),
             Err(RegisterError::UnsupportedSql(_) | RegisterError::NotServedInProcess(_)) => {
                 self.resolve_reread(spec)
@@ -1210,16 +1210,8 @@ where
         match plan {
             QueryPlan::Partial(plan) if plan.where_program.term_columns.is_empty() => {
                 let table = plan.table_id;
-                let rls = self
-                    .access_rules()
-                    .table_has_rls(table)
-                    .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
-                if rls {
-                    return Err(ReplayError::Unsupported(
-                        "row-level security keeps the extreme per consumer".into(),
-                    ));
-                }
-                let deps = vec![table];
+                let (program, term_plans) = self.owner_filter(spec, table, plan.where_program)?;
+                let deps = dependency_tables(table, &term_plans);
                 Ok(ResolvedPlan {
                     extreme_comparison: Some(extreme_comparison::<E::Backend, DB>(
                         &self.database,
@@ -1231,25 +1223,17 @@ where
                         kind: plan.kind,
                         column: plan.agg_column,
                     },
-                    program: plan.where_program,
+                    program,
                     table,
                     pks: primary_keys(&self.database, &deps)?,
                     deps,
-                    term_plans: Vec::new(),
+                    term_plans,
                 })
             }
             QueryPlan::GroupedPartial(plan) if plan.where_program.term_columns.is_empty() => {
                 let table = plan.table_id;
-                let rls = self
-                    .access_rules()
-                    .table_has_rls(table)
-                    .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
-                if rls {
-                    return Err(ReplayError::Unsupported(
-                        "row-level security keeps the extreme per consumer".into(),
-                    ));
-                }
-                let deps = vec![table];
+                let (program, term_plans) = self.owner_filter(spec, table, plan.where_program)?;
+                let deps = dependency_tables(table, &term_plans);
                 Ok(ResolvedPlan {
                     extreme_comparison: Some(extreme_comparison::<E::Backend, DB>(
                         &self.database,
@@ -1264,11 +1248,11 @@ where
                         encoder: plan.group_key_encoder,
                         having: plan.having,
                     },
-                    program: plan.where_program,
+                    program,
                     table,
                     pks: primary_keys(&self.database, &deps)?,
                     deps,
-                    term_plans: Vec::new(),
+                    term_plans,
                 })
             }
             QueryPlan::Partial(_) | QueryPlan::GroupedPartial(_) => Err(ReplayError::Unsupported(
@@ -1278,6 +1262,64 @@ where
                 "the statement is not maintainable in process".into(),
             )),
         }
+    }
+
+    /// `program`, or over row-level security the statement's filter with the owner's read rule folded in and the plans of the terms it brings.
+    #[cfg_attr(
+        not(feature = "membership-term"),
+        expect(
+            unused_variables,
+            reason = "only a deployment states the owner's read rule"
+        )
+    )]
+    fn owner_filter(
+        &self,
+        spec: &SubscriptionRequest<I, E::Backend>,
+        table: TableId,
+        program: Arc<BytecodeProgram<E::Backend>>,
+    ) -> Result<(Arc<BytecodeProgram<E::Backend>>, Vec<TermPlan>), ReplayError> {
+        if !self
+            .access_rules()
+            .table_has_rls(table)
+            .map_err(|error| ReplayError::InvalidState(error.to_string()))?
+        {
+            return Ok((program, Vec::new()));
+        }
+        #[cfg(feature = "membership-term")]
+        {
+            let statement = crate::compiler::sql_shape::parse_single_statement(
+                &spec.sql,
+                self.dialect() as &dyn sqlparser::dialect::Dialect,
+            )
+            .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
+            let columns_read = crate::ColumnsRead::of::<E::Backend, DB>(&statement, &self.database);
+            if let (Some(rule), Some(request)) = (
+                self.caller_read_rule(spec, table, columns_read.get(table))
+                    .map_err(|error| ReplayError::InvalidState(error.to_string()))?,
+                &spec.request,
+            ) {
+                if let Ok((folded, terms)) =
+                    crate::compiler::parser::parse_table_and_where_terms::<E::Backend, DB>(
+                        &spec.sql,
+                        self.dialect(),
+                        &self.database,
+                        &spec.binds,
+                        self.division_increment,
+                        Some(&rule),
+                    )
+                {
+                    if let Some(plans) = self.folded_term_plans(spec, &terms, table, request) {
+                        // The fold tiers' compile settles the same seeds, so both admit the same callers.
+                        self.settle_term_seeds(&terms, &plans, table, spec)
+                            .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
+                        return Ok((Arc::new(folded.where_program), plans));
+                    }
+                }
+            }
+        }
+        Err(ReplayError::Unsupported(
+            "the read rule is not folded into the predicate".into(),
+        ))
     }
 }
 
@@ -1816,7 +1858,16 @@ impl<B: Backend> ReplayDetector<B> {
                 return Err(ReplayError::Capacity(budget));
             }
         }
-        staged.finish_folds(folds)?;
+        if staged.grants == self.grants || matches!(staged.plan.tier, Tier::Rows { .. }) {
+            staged.finish_folds(folds)?;
+        } else {
+            // Moved grants change which retained rows match, which no staged delta records.
+            staged.fold = None;
+            staged.groups = RedBlackTreeMap::new_sync();
+            staged.extreme = None;
+            staged.extreme_groups = RedBlackTreeMap::new_sync();
+            staged.seed_folds(database)?;
+        }
         staged.recompute_answer(database)?;
         let changed = !answers_match(&self.answer, &staged.answer);
         Ok((staged, changed))

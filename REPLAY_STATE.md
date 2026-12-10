@@ -10,9 +10,9 @@
 - Scalar folds. `COUNT(*)`, `COUNT(col)`, and `SUM(col)` over the table, the sum over a numeric column or a PostgreSQL `interval` column.
 - Grouped folds. The same three with `GROUP BY` and the `HAVING` the compiler admits.
 - Extremes. `MIN(col)` and `MAX(col)`, scalar or grouped with the admitted `HAVING`.
-- Caller membership. The existing admitted membership terms, seeded from `SubscriptionRequest::subscriber` and `SubscriptionRequest::subjects`, whose membership tables are dependencies.
+- Caller membership. The existing admitted membership terms, seeded from `SubscriptionRequest::subscriber` and `SubscriptionRequest::subjects`, whose membership tables are dependencies. A membership change that moves what the caller is granted rebuilds every fold and extreme from the retained rows.
 
-Joins, `ORDER BY`, `LIMIT`, `AVG`, variance, standard deviation, `COUNT(DISTINCT ...)`, windows, set operations, general subqueries, and other database-reread plans are outside this surface. Text extremes require backend-reproducible ordering, equality, and admitted `HAVING` comparisons. Row-level security requires the read rule folded into the predicate. Extremes over membership terms or row-level-secure tables are refused.
+Joins, `ORDER BY`, `LIMIT`, `AVG`, variance, standard deviation, `COUNT(DISTINCT ...)`, windows, set operations, general subqueries, and other database-reread plans are outside this surface. Text extremes require backend-reproducible ordering, equality, and admitted `HAVING` comparisons. Row-level security requires the owner's read rule folded into the predicate, for rows, folds and extremes alike. An extreme whose own `WHERE` names a membership term is refused.
 
 Grouped numeric `HAVING` follows backend literal typing and widening. Integer and decimal boundaries remain exact unless the backend requires floating coercion. Single-precision sums and double-precision means retain independent histories.
 
