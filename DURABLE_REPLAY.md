@@ -22,7 +22,7 @@ The `postcard` envelope carries the context, revision, boundary, and instance re
 
 Each healthy instance whose dependencies the events touch applies the transaction under its quota. A changed selected result records `DurableChange { instance, consumer, at }` and advances `unread` to `at`. Every successful instance advances `last_valid` to `at`, while an unchanged result, including transaction-local cancellation, retains its prior `unread`.
 
-Quota exhaustion ends that instance's wake guarantee and records `DurableFailure { instance, at, last_valid, quota }`. The instance retains its last valid operator state and unread evidence, while unrelated instances advance in the same receipt. The terminal failure ledger is outside the healthy quota and permits no continued evaluation.
+Quota exhaustion, or a `ReplayError` the instance's operator answers the transaction with, such as an evaluation failure or an input conflict, ends that instance's wake guarantee and records `DurableFailure { instance, at, last_valid, cause }`, whose `DurableFailureCause` is `Capacity { quota }` or `Replay(error)`. The instance retains its last valid operator state and unread evidence, while unrelated instances advance in the same receipt. The terminal failure ledger is outside the healthy quota and permits no continued evaluation.
 
 ## Acknowledgements and removal
 

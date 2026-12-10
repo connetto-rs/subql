@@ -4,8 +4,8 @@ use subql::backend::{Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, DurableAuthorizationError, DurableContext, DurableEngine,
-    DurableError, DurablePersistError, DurableRefusalCause, PgLsn, ReplayTable, SubscriptionEngine,
-    SubscriptionRequest,
+    DurableError, DurableFailureCause, DurablePersistError, DurableRefusalCause, PgLsn,
+    ReplayError, ReplayTable, SubscriptionEngine, SubscriptionRequest,
 };
 
 type Event = TestEvent<Postgres, PgLsn>;
@@ -439,6 +439,10 @@ fn isolated_capacity_failure_preserves_unread_until_failure_persistence_succeeds
             .persist(|receipt| {
                 assert_eq!(receipt.failures[0].instance, 42);
                 assert_eq!(receipt.failures[0].last_valid, PgLsn(2));
+                assert_eq!(
+                    receipt.failures[0].cause,
+                    DurableFailureCause::Capacity { quota }
+                );
                 assert_eq!(receipt.changed[0].instance, 43);
                 Err("failure record rejected")
             })
@@ -510,6 +514,84 @@ fn a_failed_instance_stored_past_its_quota_restores() {
         PgLsn(2)
     );
     assert_eq!(restored.last_valid(42), Some(&PgLsn(1)));
+}
+
+/// An instance whose evaluation fails stops alone, and the others advance in the same receipt.
+#[test]
+fn an_evaluation_error_fails_only_its_instance() {
+    let (mut engine, table) = engine();
+    engine
+        .prepare_register(
+            42,
+            SubscriptionRequest::new(7, "SELECT COUNT(*) FROM items WHERE 100 / cost > 1"),
+            PgLsn(1),
+            vec![ReplayTable {
+                table_id: table,
+                rows: vec![vec![Value::Int(1), Value::Int(5)]],
+            }],
+            1_000_000,
+            |_| Ok(()),
+        )
+        .expect("admission")
+        .persist(|_| Ok::<_, ()>(()))
+        .expect("persist admission");
+    register_instance(&mut engine, table, 43, 1_000_000);
+    let insert = |id, cost, at| {
+        [Event::insert(table, vec![Value::Int(id), Value::Int(cost)]).with_checkpoint(PgLsn(at))]
+    };
+    engine
+        .prepare_transaction(
+            b"source-generation-1",
+            &PgLsn(1),
+            PgLsn(2),
+            &insert(2, 4, 2),
+        )
+        .expect("prepare")
+        .expect("new commit")
+        .persist(|_| Ok::<_, ()>(()))
+        .expect("persist");
+    let prepared = engine
+        .prepare_transaction(
+            b"source-generation-1",
+            &PgLsn(2),
+            PgLsn(3),
+            &insert(3, 0, 3),
+        )
+        .expect("one instance's evaluation error isolates")
+        .expect("new commit");
+    let commit = prepared.commit();
+    assert_eq!(commit.at, PgLsn(3));
+    assert_eq!(commit.changed.len(), 1);
+    assert_eq!(commit.changed[0].instance, 43);
+    assert_eq!(commit.failures.len(), 1);
+    let failure = commit.failures[0].clone();
+    assert_eq!(failure.instance, 42);
+    assert_eq!(failure.at, PgLsn(3));
+    assert_eq!(failure.last_valid, PgLsn(2));
+    assert!(matches!(
+        failure.cause,
+        DurableFailureCause::Replay(ReplayError::Evaluation(_))
+    ));
+    prepared
+        .persist(|_| Ok::<_, ()>(()))
+        .expect("persist failure");
+    assert_eq!(engine.failure(42), Some(&failure));
+    assert_eq!(engine.unread(42), Some(&PgLsn(2)));
+    assert_eq!(engine.last_valid(42), Some(&PgLsn(2)));
+    assert_eq!(engine.last_valid(43), Some(&PgLsn(3)));
+    assert_eq!(engine.unread(43), Some(&PgLsn(3)));
+    let restored = Engine::restore(
+        compiler().0,
+        context(),
+        engine.revision(),
+        PgLsn(3),
+        &engine.checkpoint().expect("checkpoint"),
+        |_, _| Ok(()),
+    )
+    .expect("a failed instance restores")
+    .engine;
+    assert_eq!(restored.failure(42), Some(&failure));
+    assert_eq!(restored.unread(42), Some(&PgLsn(2)));
 }
 
 /// A healthy stored instance larger than its quota is a corrupt receipt, not a refusal.

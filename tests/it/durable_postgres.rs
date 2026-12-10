@@ -109,7 +109,6 @@ diesel::table! {
         instance -> BigInt,
         at -> Bytea,
         last_valid -> Bytea,
-        quota -> BigInt,
     }
 }
 
@@ -163,7 +162,7 @@ impl Store {
         .expect("the evidence table");
         sql_query(
             "CREATE TABLE durable_failure (instance BIGINT PRIMARY KEY, at BYTEA NOT NULL, \
-             last_valid BYTEA NOT NULL, quota BIGINT NOT NULL)",
+             last_valid BYTEA NOT NULL)",
         )
         .execute(&mut conn)
         .expect("the failure table");
@@ -239,8 +238,6 @@ impl Store {
                                     durable_failure::at.eq(failure.at.to_opaque().0),
                                     durable_failure::last_valid
                                         .eq(failure.last_valid.to_opaque().0),
-                                    durable_failure::quota
-                                        .eq(i64::try_from(failure.quota).expect("the quota fits")),
                                 ),
                             )
                             .on_conflict(durable_failure::instance)
@@ -248,8 +245,6 @@ impl Store {
                             .set((
                                 durable_failure::at.eq(failure.at.to_opaque().0),
                                 durable_failure::last_valid.eq(failure.last_valid.to_opaque().0),
-                                durable_failure::quota
-                                    .eq(i64::try_from(failure.quota).expect("the quota fits")),
                             ))
                             .execute(tx)?;
                     }
@@ -318,15 +313,11 @@ impl Store {
             .expect("the evidence read runs")
     }
 
-    fn failure(&mut self, instance: i64) -> Option<(Vec<u8>, Vec<u8>, i64)> {
+    fn failure(&mut self, instance: i64) -> Option<(Vec<u8>, Vec<u8>)> {
         durable_failure::table
             .find(instance)
-            .select((
-                durable_failure::at,
-                durable_failure::last_valid,
-                durable_failure::quota,
-            ))
-            .first::<(Vec<u8>, Vec<u8>, i64)>(&mut self.conn)
+            .select((durable_failure::at, durable_failure::last_valid))
+            .first::<(Vec<u8>, Vec<u8>)>(&mut self.conn)
             .optional()
             .expect("the failure read runs")
     }

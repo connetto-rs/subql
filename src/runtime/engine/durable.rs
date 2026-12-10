@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use rpds::RedBlackTreeMapSync;
 use serde::{Deserialize, Serialize};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// The source generation and authority revision required for recovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,14 +92,23 @@ pub struct DurableChange<I: IdTypes, C: Checkpoint> {
     pub at: C,
 }
 
-/// A terminal detector-capacity failure preserves the last valid boundary.
+/// Why an instance's wake guarantee ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DurableFailureCause {
+    /// The instance's retained state exceeds its byte quota.
+    Capacity { quota: usize },
+    /// The instance's operator refused the source transaction.
+    Replay(ReplayError),
+}
+
+/// A terminal instance failure preserves the last valid boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct DurableFailure<C: Checkpoint> {
     pub instance: u64,
     pub at: C,
     pub last_valid: C,
-    pub quota: usize,
+    pub cause: DurableFailureCause,
 }
 
 /// The storage-side effect accompanying a checkpoint revision.
@@ -349,7 +358,7 @@ where
                 })
                 || record.failure.as_ref().is_some_and(|failure| {
                     failure.instance != id
-                        || failure.quota != record.quota
+                        || matches!(failure.cause, DurableFailureCause::Capacity { quota } if quota != record.quota)
                         || failure.last_valid != record.last_valid
                         || failure.at <= record.last_valid
                         || failure.at > state.at
@@ -460,7 +469,9 @@ where
     /// Stages one complete source transaction, returning nothing for a duplicate.
     ///
     /// # Errors
-    /// Rejects source/history mismatches, incomplete events or failed operator evaluation.
+    /// Rejects source/history mismatches and events outside the declared commit. An
+    /// instance whose operator refuses the transaction or exceeds its quota stops alone
+    /// as a [`DurableFailure`] in the receipt.
     #[expect(
         clippy::too_many_lines,
         reason = "one pass settles each instance's operator, evidence and failure at a source boundary"
@@ -507,7 +518,7 @@ where
             });
             let mut staged = published.as_ref().clone();
             staged.last_valid = at.clone();
-            let mut over_capacity = false;
+            let mut cause = None;
             let result_changed = if relevant {
                 staged.unread = None;
                 let metadata = postcard::experimental::serialized_size(&staged.declaration.len())?
@@ -534,10 +545,15 @@ where
                         changed
                     }
                     Err(ReplayError::Capacity(_)) => {
-                        over_capacity = true;
+                        cause = Some(DurableFailureCause::Capacity {
+                            quota: staged.quota,
+                        });
                         false
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => {
+                        cause = Some(DurableFailureCause::Replay(error));
+                        false
+                    }
                 }
             } else {
                 false
@@ -547,12 +563,20 @@ where
             } else {
                 published.unread.clone()
             };
-            if over_capacity || instance_bytes(&staged)? > staged.quota {
+            let cause = match cause {
+                None if instance_bytes(&staged)? > staged.quota => {
+                    Some(DurableFailureCause::Capacity {
+                        quota: staged.quota,
+                    })
+                }
+                cause => cause,
+            };
+            if let Some(cause) = cause {
                 let failure = DurableFailure {
                     instance: id,
                     at: at.clone(),
                     last_valid: published.last_valid.clone(),
-                    quota: published.quota,
+                    cause,
                 };
                 let mut stopped = published.as_ref().clone();
                 stopped.failure = Some(failure.clone());
@@ -694,7 +718,7 @@ where
         self.state.instances.get(&instance)?.unread.as_ref()
     }
 
-    /// The terminal capacity failure, when this instance's wake guarantee has ended.
+    /// The terminal failure, when this instance's wake guarantee has ended.
     #[must_use]
     pub fn failure(&self, instance: u64) -> Option<&DurableFailure<E::Checkpoint>> {
         self.state.instances.get(&instance)?.failure.as_ref()
