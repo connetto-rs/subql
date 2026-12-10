@@ -124,6 +124,32 @@ fn the_last_answer_takes_the_consumer_name_with_it() {
     );
 }
 
+/// Ending an answer forgets it was asked, so asking again serves the consumer.
+#[test]
+fn an_ended_answer_can_be_asked_for_again() {
+    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let ended = engine
+        .register(SubscriptionRequest::new(1u64, PAID))
+        .expect("registers")
+        .subscription_id;
+    engine
+        .register(SubscriptionRequest::new(2u64, PAID))
+        .expect("a second consumer keeps the predicate alive");
+    assert!(engine.unregister_subscription(ended), "the answer ends");
+
+    engine
+        .register(SubscriptionRequest::new(1u64, PAID))
+        .expect("the same answer registers again");
+
+    let mut told = engine
+        .consumers(&paid_row(1))
+        .expect("the event dispatches")
+        .inserted()
+        .to_vec();
+    told.sort_unstable();
+    assert_eq!(told, [1, 2], "the consumer that asked again is told again");
+}
+
 /// Ending by statement reports what it removed.
 ///
 /// One statement can hold several answers, and the report is how a

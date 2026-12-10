@@ -4402,14 +4402,12 @@ where
         self.aggregates.remove(&subscription_id);
         self.grouped_aggregates.remove(&subscription_id);
         self.aggregate_registrations.remove(&subscription_id);
-        // Capture dedup key from binding before removing it.
-        let dedup_key = self.dedup_key_for_subscription(subscription_id);
-
         let (table_id, removal) = self.remove_binding_anywhere(subscription_id)?;
         self.subscription_to_table.remove(&subscription_id);
         self.subscription_activity.remove(&subscription_id);
-        if let Some(key) = dedup_key {
-            self.binding_dedup.remove(&key);
+        if let Some(predicate_hash) = removal.predicate_hash {
+            self.binding_dedup
+                .remove(&(removal.consumer_id, predicate_hash, removal.scope));
         }
         self.cleanup_consumer_if_unreferenced(table_id, removal.consumer_id);
         Some(removal.predicate_removed)
@@ -4441,36 +4439,6 @@ where
                     .mutate(|txn| txn.remove_binding(subscription_id))
                     .map(|removal| (table_id, removal))
             })
-    }
-
-    /// Look up the dedup natural key for a subscription by finding its binding.
-    fn dedup_key_for_subscription(
-        &self,
-        subscription_id: SubscriptionId,
-    ) -> Option<(I::ConsumerId, u128, SubscriptionScope<I>)> {
-        if let Some(&table_id) = self.subscription_to_table.get(&subscription_id) {
-            if let Some(partition) = self.partitions.get(&table_id) {
-                let snapshot = partition.load_snapshot();
-                if let Some(binding) = snapshot.predicates.bindings.get(&subscription_id) {
-                    let pred_hash = snapshot
-                        .predicates
-                        .get_predicate(binding.predicate_id)
-                        .map(|p| p.hash)?;
-                    return Some((binding.consumer_id, pred_hash, binding.scope));
-                }
-            }
-        }
-        for partition in self.partitions.values() {
-            let snapshot = partition.load_snapshot();
-            if let Some(binding) = snapshot.predicates.bindings.get(&subscription_id) {
-                let pred_hash = snapshot
-                    .predicates
-                    .get_predicate(binding.predicate_id)
-                    .map(|p| p.hash)?;
-                return Some((binding.consumer_id, pred_hash, binding.scope));
-            }
-        }
-        None
     }
 
     /// Dispatch an event to the consumers this engine answers from the
