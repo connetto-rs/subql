@@ -4,7 +4,7 @@ use super::replay::{ReplayAnswer, ReplayDetector, ReplayError, ReplayTable};
 use super::state_codec;
 use super::{CdcEvent, DatabaseLike, IdTypes, SqlLiteralParse, SubscriptionEngine};
 use crate::backend::Backend;
-use crate::{Checkpoint, SubscriptionRequest, SubscriptionScope};
+use crate::{Checkpoint, SubscriptionRequest, SubscriptionScope, TableId};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -393,6 +393,23 @@ where
         }
         engine.state = state;
         Ok(DurableRestore { engine, refused })
+    }
+
+    /// The tables [`Self::prepare_register`] takes one [`ReplayTable`] each for, in the order
+    /// the admitted detector reports them, answered without any input.
+    ///
+    /// # Errors
+    /// The refusal `prepare_register` gives `spec` past authorization and inputs,
+    /// [`DurableError::Scope`] for a request that is not durable and the [`ReplayError`] for
+    /// a statement or caller it does not replay.
+    pub fn dependencies(
+        &self,
+        spec: &SubscriptionRequest<I, E::Backend>,
+    ) -> Result<Vec<TableId>, DurableError> {
+        if spec.scope != SubscriptionScope::Durable {
+            return Err(DurableError::Scope);
+        }
+        Ok(self.compiler.replay_dependencies(spec)?)
     }
 
     /// Prepares admission from complete dependency inputs at the acknowledged boundary.

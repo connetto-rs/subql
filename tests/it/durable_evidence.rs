@@ -952,3 +952,114 @@ async fn persistence_errors_return_admission_and_transaction_for_retry() {
         )))
     );
 }
+
+fn refusals_agree(
+    engine: &mut Engine,
+    spec: SubscriptionRequest<DefaultIds, Postgres>,
+    tables: &[subql::TableId],
+) {
+    let refused = engine
+        .dependencies(&spec)
+        .expect_err("the request names no dependencies");
+    let inputs = tables
+        .iter()
+        .map(|&table_id| ReplayTable {
+            table_id,
+            rows: Vec::new(),
+        })
+        .collect();
+    let admission = engine
+        .prepare_register(42, spec, PgLsn(1), inputs, 1_000_000, |_| Ok(()))
+        .expect_err("admission refuses the request");
+    assert_eq!(format!("{refused:?}"), format!("{admission:?}"));
+}
+
+#[test]
+fn dependencies_refuse_what_admission_refuses() {
+    let (mut engine, table) = engine();
+    for spec in [
+        SubscriptionRequest::new(7, "SELECT AVG(cost) FROM items"),
+        SubscriptionRequest::new(7, "SELECT COUNT(*) FROM items")
+            .scope(subql::SubscriptionScope::Session(1)),
+    ] {
+        refusals_agree(&mut engine, spec, &[table]);
+    }
+}
+
+#[cfg(feature = "membership-term")]
+#[test]
+fn dependencies_name_the_membership_table_an_owners_read_rule_reads() {
+    use subql::testing::deployment;
+
+    let db = deployment::db(
+        "CREATE TABLE team_members (team_id INT, member_id TEXT, PRIMARY KEY (team_id, member_id));
+        CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT);
+        ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY team_notes_p ON team_notes FOR ALL USING (
+            team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)));",
+    );
+    let notes = catalog_helpers::table_id::<Postgres, _>(&db, "team_notes").expect("team_notes");
+    let members =
+        catalog_helpers::table_id::<Postgres, _>(&db, "team_members").expect("team_members");
+    let compiler =
+        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment::callers());
+    let mut engine = Engine::new(compiler, context(), PgLsn(1)).expect("durable engine");
+    let spec = SubscriptionRequest::new(7, "SELECT COUNT(*) FROM team_notes")
+        .request(deployment::reading("alice", &[]));
+    let alice = spec.clone().subscriber(Value::String("alice".into()));
+    let dependencies = engine
+        .dependencies(&alice)
+        .expect("an owner's count is replayed");
+    assert_eq!(dependencies, [notes, members]);
+
+    refusals_agree(
+        &mut engine,
+        spec.subscriber(Value::Float(1.0)),
+        &dependencies,
+    );
+    let inputs = |tables: &[subql::TableId]| {
+        tables
+            .iter()
+            .map(|&table_id| ReplayTable {
+                table_id,
+                rows: if table_id == notes {
+                    vec![
+                        vec![Value::Int(1), Value::Int(1)],
+                        vec![Value::Int(2), Value::Int(2)],
+                    ]
+                } else {
+                    vec![vec![Value::Int(1), Value::String("alice".into())]]
+                },
+            })
+            .collect()
+    };
+    assert!(matches!(
+        engine.prepare_register(
+            42,
+            alice.clone(),
+            PgLsn(1),
+            inputs(&[notes]),
+            1_000_000,
+            |_| Ok(())
+        ),
+        Err(DurableError::Replay(ReplayError::InvalidState(_)))
+    ));
+    engine
+        .prepare_register(
+            42,
+            alice,
+            PgLsn(1),
+            inputs(&dependencies),
+            1_000_000,
+            |_| Ok(()),
+        )
+        .expect("admission")
+        .persist(|_| Ok::<_, ()>(()))
+        .expect("persist admission");
+    assert_eq!(
+        engine.answer(42),
+        Some(&subql::ReplayAnswer::Scalar(subql::ReplayValue::Folded(
+            subql::AggValue::CountStar(1)
+        )))
+    );
+}
