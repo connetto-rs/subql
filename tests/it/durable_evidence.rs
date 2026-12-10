@@ -1,11 +1,13 @@
+use serde::{Deserialize, Serialize};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
+use std::collections::BTreeMap;
 use subql::backend::{Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, DurableAuthorizationError, DurableContext, DurableEngine,
-    DurableError, DurableFailureCause, DurablePersistError, DurableRefusalCause, PgLsn,
-    ReplayError, ReplayTable, SubscriptionEngine, SubscriptionRequest,
+    DurableError, DurableFailure, DurableFailureCause, DurablePersistError, DurableRefusalCause,
+    PgLsn, ReplayError, ReplayTable, SubscriptionEngine, SubscriptionRequest,
 };
 
 type Event = TestEvent<Postgres, PgLsn>;
@@ -516,9 +518,8 @@ fn a_failed_instance_stored_past_its_quota_restores() {
     assert_eq!(restored.last_valid(42), Some(&PgLsn(1)));
 }
 
-/// An instance whose evaluation fails stops alone, and the others advance in the same receipt.
-#[test]
-fn an_evaluation_error_fails_only_its_instance() {
+/// Instance 42 divides by `cost` and instance 43 counts, both advanced to `PgLsn(2)`.
+fn divider_and_counter() -> (Engine, subql::TableId) {
     let (mut engine, table) = engine();
     engine
         .prepare_register(
@@ -536,26 +537,35 @@ fn an_evaluation_error_fails_only_its_instance() {
         .persist(|_| Ok::<_, ()>(()))
         .expect("persist admission");
     register_instance(&mut engine, table, 43, 1_000_000);
-    let insert = |id, cost, at| {
-        [Event::insert(table, vec![Value::Int(id), Value::Int(cost)]).with_checkpoint(PgLsn(at))]
-    };
     engine
         .prepare_transaction(
             b"source-generation-1",
             &PgLsn(1),
             PgLsn(2),
-            &insert(2, 4, 2),
+            &[Event::insert(table, vec![Value::Int(2), Value::Int(4)]).with_checkpoint(PgLsn(2))],
         )
         .expect("prepare")
         .expect("new commit")
         .persist(|_| Ok::<_, ()>(()))
         .expect("persist");
+    (engine, table)
+}
+
+/// Inserts a row whose zero `cost` fails instance 42's predicate at `PgLsn(3)`.
+fn divide_by_zero(table: subql::TableId) -> [Event; 1] {
+    [Event::insert(table, vec![Value::Int(3), Value::Int(0)]).with_checkpoint(PgLsn(3))]
+}
+
+/// An instance whose evaluation fails stops alone, and the others advance in the same receipt.
+#[test]
+fn an_evaluation_error_fails_only_its_instance() {
+    let (mut engine, table) = divider_and_counter();
     let prepared = engine
         .prepare_transaction(
             b"source-generation-1",
             &PgLsn(2),
             PgLsn(3),
-            &insert(3, 0, 3),
+            &divide_by_zero(table),
         )
         .expect("one instance's evaluation error isolates")
         .expect("new commit");
@@ -594,7 +604,7 @@ fn an_evaluation_error_fails_only_its_instance() {
     assert_eq!(restored.unread(42), Some(&PgLsn(2)));
 }
 
-/// An operator that fits its budget can still leave no room for a wide unread boundary.
+/// An operator that fits the quota can still leave no room for a wide unread boundary.
 #[test]
 fn an_unread_boundary_past_the_quota_fails_on_capacity() {
     let far = PgLsn(1 << 40);
@@ -628,6 +638,150 @@ fn an_unread_boundary_past_the_quota_fails_on_capacity() {
     );
     assert_eq!(engine.last_valid(42), Some(&PgLsn(1)));
     assert_eq!(engine.unread(42), None);
+}
+
+/// The stored layout of a durable checkpoint, read and rewritten to forge receipts.
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredCheckpoint {
+    version: u32,
+    backend: String,
+    checkpoint_type: String,
+    context: DurableContext,
+    revision: u64,
+    at: PgLsn,
+    instances: BTreeMap<u64, StoredInstance>,
+}
+
+/// The stored layout of one durable instance record.
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredInstance {
+    declaration: Vec<u8>,
+    operator: Vec<u8>,
+    quota: usize,
+    unread: Option<PgLsn>,
+    last_valid: PgLsn,
+    failure: Option<DurableFailure<PgLsn>>,
+}
+
+/// Instance 42 failed at `PgLsn(3)` with last valid `PgLsn(2)`, and instance 43 is healthy there.
+fn failed_and_healthy() -> (Engine, StoredCheckpoint, Vec<u8>) {
+    let (mut engine, table) = divider_and_counter();
+    engine
+        .prepare_transaction(
+            b"source-generation-1",
+            &PgLsn(2),
+            PgLsn(3),
+            &divide_by_zero(table),
+        )
+        .expect("prepare")
+        .expect("new commit")
+        .persist(|_| Ok::<_, ()>(()))
+        .expect("persist");
+    let bytes = engine.checkpoint().expect("checkpoint");
+    let stored: StoredCheckpoint = postcard::from_bytes(&bytes).expect("the stored layout");
+    assert_eq!(
+        postcard::to_allocvec(&stored).expect("encoding"),
+        bytes,
+        "the stored layout reproduces the checkpoint"
+    );
+    (engine, stored, bytes)
+}
+
+/// `state_bytes` is the size of the instance record the checkpoint stores.
+#[test]
+fn state_bytes_measures_the_stored_record() {
+    let (engine, stored, _) = failed_and_healthy();
+    for (id, record) in &stored.instances {
+        assert_eq!(
+            engine.state_bytes(*id).expect("state size"),
+            Some(postcard::to_allocvec(record).expect("encoding").len())
+        );
+    }
+}
+
+/// The healthy instance 43 of a [`failed_and_healthy`] receipt.
+fn healthy(forged: &mut StoredCheckpoint) -> &mut StoredInstance {
+    forged.instances.get_mut(&43).expect("instance 43")
+}
+
+/// The failure record of instance 42 in a [`failed_and_healthy`] receipt.
+fn failure(forged: &mut StoredCheckpoint) -> &mut DurableFailure<PgLsn> {
+    forged
+        .instances
+        .get_mut(&42)
+        .and_then(|record| record.failure.as_mut())
+        .expect("instance 42 failed")
+}
+
+/// A named rewrite of a stored receipt.
+type Forgery = (&'static str, fn(&mut StoredCheckpoint));
+
+/// Restore refuses a receipt whose envelope or any instance record is inconsistent.
+#[test]
+fn restore_refuses_every_inconsistent_record() {
+    let (engine, stored, bytes) = failed_and_healthy();
+    let restore = |bytes: &[u8]| {
+        Engine::restore(
+            compiler().0,
+            context(),
+            engine.revision(),
+            PgLsn(3),
+            bytes,
+            |_, _| Ok(()),
+        )
+    };
+    assert!(restore(&bytes).is_ok());
+    let forge = |change: fn(&mut StoredCheckpoint)| {
+        let mut forged = stored.clone();
+        change(&mut forged);
+        postcard::to_allocvec(&forged).expect("encoding")
+    };
+    let consistent_capacity = forge(|forged| {
+        let record = forged.instances.get_mut(&42).expect("instance 42");
+        let quota = record.quota;
+        record.failure.as_mut().expect("instance 42 failed").cause =
+            DurableFailureCause::Capacity { quota };
+    });
+    assert!(restore(&consistent_capacity).is_ok());
+    let forgeries: [Forgery; 11] = [
+        ("another envelope version", |forged| forged.version = 1),
+        ("another backend", |forged| forged.backend.push('X')),
+        ("another checkpoint type", |forged| {
+            forged.checkpoint_type.push('X');
+        }),
+        ("a failed record with a zero quota", |forged| {
+            forged.instances.get_mut(&42).expect("instance 42").quota = 0;
+        }),
+        ("a healthy record behind the boundary", |forged| {
+            let record = healthy(forged);
+            record.last_valid = PgLsn(2);
+            record.unread = None;
+        }),
+        ("unread evidence past the last valid boundary", |forged| {
+            healthy(forged).unread = Some(PgLsn(4));
+        }),
+        ("a failure naming another instance", |forged| {
+            failure(forged).instance = 43;
+        }),
+        ("a capacity failure under another quota", |forged| {
+            failure(forged).cause = DurableFailureCause::Capacity { quota: 1 };
+        }),
+        ("a failure with another last valid boundary", |forged| {
+            failure(forged).last_valid = PgLsn(1);
+        }),
+        ("a failure at its last valid boundary", |forged| {
+            failure(forged).at = PgLsn(2);
+        }),
+        ("a failure past the receipt boundary", |forged| {
+            failure(forged).at = PgLsn(4);
+        }),
+    ];
+    for (forgery, change) in forgeries {
+        assert!(
+            matches!(restore(&forge(change)), Err(DurableError::State)),
+            "restore accepted {forgery}"
+        );
+    }
 }
 
 /// A healthy stored instance larger than its quota is a corrupt receipt, not a refusal.
@@ -723,6 +877,20 @@ fn unchanged_results_can_fill_the_exact_record_quota() {
     assert_eq!(bounded.last_valid(42), Some(&PgLsn(2)));
     assert_eq!(
         bounded.state_bytes(42).expect("the record measures"),
+        Some(quota)
+    );
+    let restored = Engine::restore(
+        compiler().0,
+        context(),
+        bounded.revision(),
+        PgLsn(2),
+        &bounded.checkpoint().expect("checkpoint"),
+        |_, _| Ok(()),
+    )
+    .expect("a record filling its quota restores")
+    .engine;
+    assert_eq!(
+        restored.state_bytes(42).expect("the record measures"),
         Some(quota)
     );
 }

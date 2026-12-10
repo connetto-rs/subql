@@ -350,7 +350,6 @@ where
                     .map_err(|error| DurableError::Declaration(error.to_string()))?;
             if request.scope != SubscriptionScope::Durable
                 || record.quota == 0
-                || record.last_valid > state.at
                 || record.last_valid.transaction_boundary().as_ref() != Some(&record.last_valid)
                 || (record.failure.is_none() && record.last_valid != state.at)
                 || record.unread.as_ref().is_some_and(|at| {
@@ -453,7 +452,7 @@ where
             detector: Some(Arc::new(detector)),
         };
         let required = instance_bytes(&record)?;
-        if quota == 0 || required > quota {
+        if required > quota {
             return Err(DurableError::Capacity { required, quota });
         }
         let mut state = self.state.clone();
@@ -520,25 +519,12 @@ where
             staged.last_valid = at.clone();
             let mut cause = None;
             let result_changed = if relevant {
-                staged.unread = None;
-                let metadata = postcard::experimental::serialized_size(&staged.declaration.len())?
-                    + staged.declaration.len()
-                    + postcard::experimental::serialized_size(&(
-                        staged.quota,
-                        &staged.unread,
-                        &staged.last_valid,
-                        &staged.failure,
-                    ))?;
-                let available = staged.quota.saturating_sub(metadata);
-                let mut budget = available.saturating_sub(1);
-                while budget > 0
-                    && budget.saturating_add(postcard::experimental::serialized_size(&budget)?)
-                        > available
-                {
-                    budget -= 1;
-                }
                 let mut detector = detector.as_ref().clone();
-                match detector.apply_transaction_limited(events, self.compiler.database(), budget) {
+                match detector.apply_transaction_limited(
+                    events,
+                    self.compiler.database(),
+                    staged.quota,
+                ) {
                     Ok((changed, checkpoint)) => {
                         staged.operator = Arc::new(checkpoint);
                         staged.detector = Some(Arc::new(detector));
