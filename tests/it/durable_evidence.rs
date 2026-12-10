@@ -594,6 +594,42 @@ fn an_evaluation_error_fails_only_its_instance() {
     assert_eq!(restored.unread(42), Some(&PgLsn(2)));
 }
 
+/// An operator that fits its budget can still leave no room for a wide unread boundary.
+#[test]
+fn an_unread_boundary_past_the_quota_fails_on_capacity() {
+    let far = PgLsn(1 << 40);
+    let advance = |quota| {
+        let (mut engine, table) = engine();
+        register(&mut engine, table, quota);
+        let events =
+            [Event::insert(table, vec![Value::Int(2), Value::Int(4)]).with_checkpoint(far)];
+        engine
+            .prepare_transaction(b"source-generation-1", &PgLsn(1), far, &events)
+            .expect("prepare")
+            .expect("new commit")
+            .persist(|_| Ok::<_, ()>(()))
+            .expect("persist");
+        engine
+    };
+    let mut quota = 1_000_000;
+    for _ in 0..2 {
+        let measured = advance(quota);
+        assert!(measured.failure(42).is_none());
+        quota = measured
+            .state_bytes(42)
+            .expect("state size")
+            .expect("instance");
+    }
+    let quota = quota - 1;
+    let engine = advance(quota);
+    assert_eq!(
+        engine.failure(42).map(|failure| &failure.cause),
+        Some(&DurableFailureCause::Capacity { quota })
+    );
+    assert_eq!(engine.last_valid(42), Some(&PgLsn(1)));
+    assert_eq!(engine.unread(42), None);
+}
+
 /// A healthy stored instance larger than its quota is a corrupt receipt, not a refusal.
 #[test]
 fn restore_rejects_a_healthy_instance_stored_over_its_quota() {
