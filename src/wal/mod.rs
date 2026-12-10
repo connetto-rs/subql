@@ -39,7 +39,7 @@ pub(crate) use shared_helpers::{changed_columns_by_name, resolve_table};
 #[cfg(feature = "pg-streaming")]
 pub(crate) use streaming::ExitFlagGuard;
 #[cfg(feature = "std")]
-pub use streaming::{CdcSource, SourceItem, SourceItemOf};
+pub use streaming::{BoundedCdcSource, CdcSource, SourceItem, SourceItemOf};
 /// What a Postgres source yields, a row change, the table definition a
 /// relation message states, or the commit ending its transaction.
 #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]

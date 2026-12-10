@@ -44,7 +44,7 @@ use super::verdict::{refusal_reasons, Incompatibility};
 use crate::backend::{Backend, CdcEvent};
 use crate::clock::Timer;
 use crate::types::TableId;
-use crate::wal::{CdcSource, SourceItem, SourceItemOf};
+use crate::wal::{BoundedCdcSource, CdcSource, SourceItem, SourceItemOf};
 
 /// A schema message that names the table it is about, so a
 /// [`DriftGuard`] can judge and resync that one table.
@@ -344,6 +344,7 @@ impl RefusalView for RefusedTables {
 ///
 /// A failed or cancelled live read is retried by `next_item` before any further output or source items.
 /// A source item that arrives during a reconciliation run or a read of every table's rules is held until it ends, so an event of a table the run refuses is dropped.
+/// Over a [`BoundedCdcSource`] the guard is one too, and a held item at or past a bounded read's boundary waits for a later read.
 pub struct DriftGuard<S, C, R, T>
 where
     S: CdcSource,
@@ -363,7 +364,63 @@ where
     run: Option<TableId>,
     pending_judgment: Option<TableId>,
     /// A source result that arrived during a run, handled once it ends.
-    held: Option<Result<Option<SourceItemOf<S>>, S::Error>>,
+    held: Option<Result<Pulled<SourceItemOf<S>>, S::Error>>,
+}
+
+/// What one read of the inner source answered.
+enum Pulled<I> {
+    Item(I),
+    /// The source shut down.
+    Closed,
+    /// A bounded read found every commit below its boundary delivered.
+    Reached,
+}
+
+/// How the guard reads its inner source.
+trait SourceRead<S: CdcSource>: Copy + Send {
+    fn pull(
+        self,
+        source: &mut S,
+    ) -> impl Future<Output = Result<Pulled<SourceItemOf<S>>, S::Error>> + Send + '_;
+
+    /// Whether `item`, pulled by an earlier read, waits for a later one.
+    fn defers(self, item: &SourceItemOf<S>) -> bool;
+}
+
+/// [`CdcSource::next_item`].
+#[derive(Clone, Copy)]
+struct Next;
+
+impl<S: CdcSource> SourceRead<S> for Next {
+    fn pull(
+        self,
+        source: &mut S,
+    ) -> impl Future<Output = Result<Pulled<SourceItemOf<S>>, S::Error>> + Send + '_ {
+        let next = source.next_item();
+        async move { Ok(next.await?.map_or(Pulled::Closed, Pulled::Item)) }
+    }
+
+    fn defers(self, _item: &SourceItemOf<S>) -> bool {
+        false
+    }
+}
+
+/// [`BoundedCdcSource::next_item_before`] at the boundary it holds.
+#[derive(Clone, Copy)]
+struct Before<B>(B);
+
+impl<S: BoundedCdcSource> SourceRead<S> for Before<S::Boundary> {
+    fn pull(
+        self,
+        source: &mut S,
+    ) -> impl Future<Output = Result<Pulled<SourceItemOf<S>>, S::Error>> + Send + '_ {
+        let next = source.next_item_before(self.0);
+        async move { Ok(next.await?.map_or(Pulled::Reached, Pulled::Item)) }
+    }
+
+    fn defers(self, item: &SourceItemOf<S>) -> bool {
+        S::at_or_past(item, self.0)
+    }
 }
 
 /// The catalog, the live reader and the judgments made so far, under the
@@ -526,7 +583,7 @@ where
     }
 }
 
-impl<S, C, R, T> CdcSource for DriftGuard<S, C, R, T>
+impl<S, C, R, T> DriftGuard<S, C, R, T>
 where
     S: CdcSource,
     S::Relation: DriftTableSignal,
@@ -534,14 +591,13 @@ where
     R: LiveShapeReader,
     T: Timer,
 {
-    type Event = S::Event;
-    type Commit = S::Commit;
-    type Relation = DriftSignal<R::Database>;
-    type Error = DriftGuardError<S::Error, R::Error>;
-
-    fn next_item(
-        &mut self,
-    ) -> impl Future<Output = Result<Option<SourceItemOf<Self>>, Self::Error>> + Send {
+    /// The next item `read` pulls from the inner source, judged and
+    /// filtered.
+    fn next_from<'a, P: SourceRead<S> + 'a>(
+        &'a mut self,
+        read: P,
+    ) -> impl Future<Output = Result<Option<SourceItemOf<Self>>, <Self as CdcSource>::Error>> + Send + 'a
+    {
         let this = self;
         async move {
             loop {
@@ -569,37 +625,44 @@ where
                 if let Some(signal) = this.judge.signals.pop_front() {
                     return Ok(Some(SourceItem::Relation(signal)));
                 }
-                let pulled = if let Some(pulled) = this.held.take() {
-                    pulled
-                } else {
-                    let mut pending = pin!(this.inner.next_item());
-                    loop {
-                        let due = this.timer.sleep_until(this.next_run_micros);
-                        if let Some(pulled) = race(pending.as_mut(), due).await {
-                            break pulled;
-                        }
-                        this.run = this.judge.first_table();
-                        beside(
-                            pending.as_mut(),
-                            &mut this.held,
-                            this.judge.judge_from(&mut this.run),
-                        )
-                        .await
-                        .map_err(DriftGuardError::Shape)?;
-                        this.next_run_micros = next_run(&this.timer, this.interval_micros);
-                        beside(pending.as_mut(), &mut this.held, this.judge.settle_rules())
+                let pulled = match this.held.take() {
+                    Some(Ok(Pulled::Item(item))) if read.defers(&item) => {
+                        this.held = Some(Ok(Pulled::Item(item)));
+                        return Ok(None);
+                    }
+                    // A bounded read's end answers only that read.
+                    None | Some(Ok(Pulled::Reached)) => {
+                        let mut pending = pin!(read.pull(&mut this.inner));
+                        loop {
+                            let due = this.timer.sleep_until(this.next_run_micros);
+                            if let Some(pulled) = race(pending.as_mut(), due).await {
+                                break pulled;
+                            }
+                            this.run = this.judge.first_table();
+                            beside(
+                                pending.as_mut(),
+                                &mut this.held,
+                                this.judge.judge_from(&mut this.run),
+                            )
                             .await
                             .map_err(DriftGuardError::Shape)?;
-                        if let Some(signal) = this.judge.signals.pop_front() {
-                            return Ok(Some(SourceItem::Relation(signal)));
-                        }
-                        if let Some(pulled) = this.held.take() {
-                            break pulled;
+                            this.next_run_micros = next_run(&this.timer, this.interval_micros);
+                            beside(pending.as_mut(), &mut this.held, this.judge.settle_rules())
+                                .await
+                                .map_err(DriftGuardError::Shape)?;
+                            if let Some(signal) = this.judge.signals.pop_front() {
+                                return Ok(Some(SourceItem::Relation(signal)));
+                            }
+                            if let Some(pulled) = this.held.take() {
+                                break pulled;
+                            }
                         }
                     }
+                    Some(pulled) => pulled,
                 };
-                let Some(item) = pulled.map_err(DriftGuardError::Inner)? else {
-                    return Ok(None);
+                let item = match pulled.map_err(DriftGuardError::Inner)? {
+                    Pulled::Item(item) => item,
+                    Pulled::Closed | Pulled::Reached => return Ok(None),
                 };
                 match item {
                     SourceItem::Relation(signal) => this.on_signal(&signal),
@@ -629,6 +692,26 @@ where
             }
         }
     }
+}
+
+impl<S, C, R, T> CdcSource for DriftGuard<S, C, R, T>
+where
+    S: CdcSource,
+    S::Relation: DriftTableSignal,
+    C: DatabaseLike,
+    R: LiveShapeReader,
+    T: Timer,
+{
+    type Event = S::Event;
+    type Commit = S::Commit;
+    type Relation = DriftSignal<R::Database>;
+    type Error = DriftGuardError<S::Error, R::Error>;
+
+    fn next_item(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<SourceItemOf<Self>>, Self::Error>> + Send {
+        self.next_from(Next)
+    }
 
     fn ack(
         &mut self,
@@ -636,6 +719,31 @@ where
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         let inner = &mut self.inner;
         async move { inner.ack(upto).await.map_err(DriftGuardError::Inner) }
+    }
+}
+
+impl<S, C, R, T> BoundedCdcSource for DriftGuard<S, C, R, T>
+where
+    S: BoundedCdcSource,
+    S::Relation: DriftTableSignal,
+    C: DatabaseLike,
+    R: LiveShapeReader,
+    T: Timer,
+{
+    type Boundary = S::Boundary;
+
+    fn next_item_before(
+        &mut self,
+        boundary: S::Boundary,
+    ) -> impl Future<Output = Result<Option<SourceItemOf<Self>>, Self::Error>> + Send {
+        self.next_from(Before(boundary))
+    }
+
+    fn at_or_past<Relation>(
+        item: &SourceItem<S::Event, S::Commit, Relation>,
+        boundary: S::Boundary,
+    ) -> bool {
+        S::at_or_past(item, boundary)
     }
 }
 
@@ -1073,6 +1181,82 @@ mod tests {
             _upto: PgCommitPosition,
         ) -> impl Future<Output = Result<(), Self::Error>> + Send {
             ready(Ok(()))
+        }
+    }
+
+    /// An idle stream whose bounded read also ends once the server has
+    /// reported a position at or past the boundary.
+    struct KeepaliveSource {
+        queue: Arc<Mutex<VecDeque<SourceItemOf<Self>>>>,
+        reported: Arc<Mutex<PgLsn>>,
+    }
+
+    impl KeepaliveSource {
+        fn new(queue: &Arc<Mutex<VecDeque<SourceItemOf<Self>>>>) -> (Self, Arc<Mutex<PgLsn>>) {
+            let reported = Arc::new(Mutex::new(PgLsn(0)));
+            let source = Self {
+                queue: Arc::clone(queue),
+                reported: Arc::clone(&reported),
+            };
+            (source, reported)
+        }
+    }
+
+    impl CdcSource for KeepaliveSource {
+        type Event = TestEvent<Postgres, PgCommitPosition>;
+        type Commit = PgCommit;
+        type Relation = TableSignal;
+        type Error = std::io::Error;
+
+        fn next_item(
+            &mut self,
+        ) -> impl Future<Output = Result<Option<SourceItemOf<Self>>, Self::Error>> + Send {
+            let queue = &self.queue;
+            poll_fn(move |_| {
+                queue
+                    .lock()
+                    .pop_front()
+                    .map_or(Poll::Pending, |item| Poll::Ready(Ok(Some(item))))
+            })
+        }
+
+        fn ack(
+            &mut self,
+            _upto: PgCommitPosition,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            ready(Ok(()))
+        }
+    }
+
+    impl BoundedCdcSource for KeepaliveSource {
+        type Boundary = PgLsn;
+
+        fn next_item_before(
+            &mut self,
+            boundary: PgLsn,
+        ) -> impl Future<Output = Result<Option<SourceItemOf<Self>>, Self::Error>> + Send {
+            let (queue, reported) = (&self.queue, &self.reported);
+            poll_fn(move |_| {
+                let mut queue = queue.lock();
+                match queue.front() {
+                    Some(item) if Self::at_or_past(item, boundary) => Poll::Ready(Ok(None)),
+                    Some(_) => Poll::Ready(Ok(queue.pop_front())),
+                    None if *reported.lock() >= boundary => Poll::Ready(Ok(None)),
+                    None => Poll::Pending,
+                }
+            })
+        }
+
+        fn at_or_past<Relation>(
+            item: &SourceItem<Self::Event, PgCommit, Relation>,
+            boundary: PgLsn,
+        ) -> bool {
+            let position = match item {
+                SourceItem::Event(event) => event.checkpoint(),
+                SourceItem::Commit(commit) => Some(commit.position()),
+                SourceItem::Relation(_) => None,
+            };
+            position.is_some_and(|position| position.commit_lsn() >= boundary)
         }
     }
 
@@ -1619,6 +1803,153 @@ mod tests {
         assert!(
             queue.lock().is_empty(),
             "the refused table's event is dropped"
+        );
+    }
+
+    /// The checkpoint of `item` when it is an event.
+    fn event_checkpoint<S: CdcSource>(item: Option<SourceItemOf<S>>) -> Option<PgCommitPosition>
+    where
+        S::Event: CdcEvent<Checkpoint = PgCommitPosition>,
+    {
+        item.and_then(SourceItem::into_event)
+            .and_then(|event| event.checkpoint())
+    }
+
+    #[test]
+    fn a_bounded_read_yields_the_judged_items_below_the_boundary_and_keeps_the_rest() {
+        let catalog = orders_and_ledger();
+        let ledger = table(&catalog, "ledger");
+        let below = PgCommitPosition::new(PgLsn(100), PgXid(1), 2);
+        let past = PgCommitPosition::new(PgLsn(200), PgXid(2), 1);
+        let queue = Arc::new(Mutex::new(VecDeque::from([
+            SourceItem::Event(
+                TestEvent::insert(u32::MAX, vec![Value::Int(1)])
+                    .with_checkpoint(PgCommitPosition::new(PgLsn(100), PgXid(1), 1)),
+            ),
+            SourceItem::Event(
+                TestEvent::insert(ledger, vec![Value::Int(2)]).with_checkpoint(below),
+            ),
+            SourceItem::Commit(commit_at(100)),
+            SourceItem::Event(TestEvent::insert(ledger, vec![Value::Int(3)]).with_checkpoint(past)),
+        ])));
+        let (source, _reported) = KeepaliveSource::new(&queue);
+        let probe = LiveProbe::new(catalog.clone());
+        let mut guard = build_guard(source, catalog, &probe, &Arc::new(ManualClock::new(0)));
+        let boundary = PgLsn(200);
+
+        assert_eq!(
+            event_checkpoint::<Guard<KeepaliveSource>>(
+                block_on(guard.next_item_before(boundary)).unwrap()
+            ),
+            Some(below),
+            "the event of a table the catalog does not know is dropped"
+        );
+        assert_eq!(
+            block_on(guard.next_item_before(boundary))
+                .unwrap()
+                .and_then(SourceItem::into_commit),
+            Some(commit_at(100))
+        );
+        assert!(block_on(guard.next_item_before(boundary))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            event_checkpoint::<Guard<KeepaliveSource>>(block_on(guard.next_item()).unwrap()),
+            Some(past),
+            "the transaction at the boundary waits for the next read"
+        );
+    }
+
+    #[test]
+    fn an_item_a_run_held_at_the_boundary_waits_for_a_later_read() {
+        let catalog = orders_and_ledger();
+        let orders = table(&catalog, "orders");
+        let ledger = table(&catalog, "ledger");
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let (source, _reported) = KeepaliveSource::new(&queue);
+        let probe = LiveProbe::new(catalog.clone());
+        let clock = Arc::new(ManualClock::new(0));
+        let mut guard = build_guard(source, catalog, &probe, &clock);
+        probe.set_live(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY);
+             CREATE TABLE ledger (id INTEGER PRIMARY KEY);",
+        );
+        probe.hold_reads();
+        let position = PgCommitPosition::new(PgLsn(300), PgXid(3), 1);
+        {
+            let mut next = pin!(guard.next_item());
+            assert!(poll_once(next.as_mut()).is_pending());
+            clock.advance(INTERVAL);
+            assert!(poll_once(next.as_mut()).is_pending());
+            queue.lock().push_back(SourceItem::Event(
+                TestEvent::insert(ledger, vec![Value::Int(3)]).with_checkpoint(position),
+            ));
+            assert!(poll_once(next.as_mut()).is_pending());
+            probe.release_reads();
+            assert!(matches!(
+                poll_once(next.as_mut()),
+                Poll::Ready(Ok(Some(SourceItem::Relation(DriftSignal::Refused { table, .. }))))
+                    if table == orders
+            ));
+        }
+        assert!(
+            queue.lock().is_empty(),
+            "the run holds the event that arrived"
+        );
+
+        assert!(
+            block_on(guard.next_item_before(PgLsn(300)))
+                .unwrap()
+                .is_none(),
+            "the held event commits at the boundary"
+        );
+        assert_eq!(
+            event_checkpoint::<Guard<KeepaliveSource>>(
+                block_on(guard.next_item_before(PgLsn(301))).unwrap()
+            ),
+            Some(position),
+            "a later boundary takes the held event"
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_bounded_read_a_run_held_does_not_end_a_later_read() {
+        let catalog = orders_and_ledger();
+        let orders = table(&catalog, "orders");
+        let ledger = table(&catalog, "ledger");
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let (source, reported) = KeepaliveSource::new(&queue);
+        let probe = LiveProbe::new(catalog.clone());
+        let clock = Arc::new(ManualClock::new(0));
+        let mut guard = build_guard(source, catalog, &probe, &clock);
+        probe.set_live(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY);
+             CREATE TABLE ledger (id INTEGER PRIMARY KEY);",
+        );
+        probe.hold_reads();
+        {
+            let mut next = pin!(guard.next_item_before(PgLsn(300)));
+            assert!(poll_once(next.as_mut()).is_pending());
+            clock.advance(INTERVAL);
+            assert!(poll_once(next.as_mut()).is_pending());
+            *reported.lock() = PgLsn(300);
+            assert!(poll_once(next.as_mut()).is_pending());
+            probe.release_reads();
+            assert!(matches!(
+                poll_once(next.as_mut()),
+                Poll::Ready(Ok(Some(SourceItem::Relation(DriftSignal::Refused { table, .. }))))
+                    if table == orders
+            ));
+        }
+
+        let position = PgCommitPosition::new(PgLsn(400), PgXid(4), 1);
+        queue.lock().push_back(SourceItem::Event(
+            TestEvent::insert(ledger, vec![Value::Int(4)]).with_checkpoint(position),
+        ));
+        assert_eq!(
+            event_checkpoint::<Guard<KeepaliveSource>>(block_on(guard.next_item()).unwrap()),
+            Some(position),
+            "a plain read pulls the source again"
         );
     }
 

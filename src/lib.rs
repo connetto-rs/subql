@@ -55,7 +55,7 @@ pub use wal::{
 #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
 pub use wal::{BinaryUnavailable, PgTypeRegistry, PgTypeRegistryError, UnsendableColumn};
 #[cfg(feature = "std")]
-pub use wal::{CdcSource, SourceItem, SourceItemOf};
+pub use wal::{BoundedCdcSource, CdcSource, SourceItem, SourceItemOf};
 #[cfg(feature = "pg-streaming")]
 pub use wal::{
     ClusterIdentity, PgStreamingCdcSource, PgStreamingConfig, PgStreamingError, TimelineSwitch,

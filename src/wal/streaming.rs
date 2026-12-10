@@ -157,6 +157,32 @@ pub trait CdcSource: Send {
     ) -> impl core::future::Future<Output = Result<(), Self::Error>> + Send;
 }
 
+/// A [`CdcSource`] whose read can stop at a commit boundary, such as the
+/// consistent point of a snapshot taken beside the stream.
+pub trait BoundedCdcSource: CdcSource {
+    /// The commit position a bounded read stops at.
+    type Boundary: Copy + Send;
+
+    /// Pull the next item committed below `boundary`.
+    ///
+    /// Returns `Ok(None)` once every transaction committed below
+    /// `boundary` has been delivered, proven by the next item lying at or
+    /// past it or, on an idle stream, by the server reporting its position
+    /// at or past it. Items at or past `boundary` stay queued for the next read.
+    /// A relation carries no commit position and is delivered as it comes.
+    fn next_item_before(
+        &mut self,
+        boundary: Self::Boundary,
+    ) -> impl core::future::Future<Output = Result<Option<SourceItemOf<Self>>, Self::Error>> + Send;
+
+    /// Whether `item` belongs to a transaction committed at or past
+    /// `boundary`, which a relation never does.
+    fn at_or_past<Relation>(
+        item: &SourceItem<Self::Event, Self::Commit, Relation>,
+        boundary: Self::Boundary,
+    ) -> bool;
+}
+
 /// Sets an `AtomicBool` when the loop task exits, however it exits.
 ///
 /// Both Postgres CDC sources run their transport on a task and report
