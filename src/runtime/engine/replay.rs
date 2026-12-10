@@ -60,7 +60,7 @@ impl<B: Backend> core::fmt::Debug for ReplayTable<B> {
 }
 
 /// A rejected durable replay state.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum ReplayError {
     /// The statement is outside the shapes this crate replays in process.
     #[error("replay refuses the statement: {0}")]
