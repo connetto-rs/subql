@@ -7,7 +7,7 @@ use super::{
 };
 use crate::backend::Backend;
 use crate::term::TermKey;
-use crate::{ColumnId, EventKind, IdTypes, SubscriptionId, TableId};
+use crate::{ColumnId, EventKind, IdTypes, SubscriptionId, SubscriptionScope, TableId};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use arc_swap::ArcSwap;
@@ -121,11 +121,14 @@ impl<I: IdTypes, B: Backend> TablePartitionSnapshot<I, B> {
     }
 }
 
-/// What removing a binding removed: the consumer it belonged to, and whether
-/// its predicate went with it.
+/// What removing a binding removed: the consumer it belonged to, its scope,
+/// the hash of its predicate, and whether that predicate went with it.
 pub struct BindingRemoval<I: IdTypes> {
     pub predicate_removed: bool,
     pub consumer_id: I::ConsumerId,
+    pub scope: SubscriptionScope<I>,
+    /// `None` when the store held no predicate under the binding's id.
+    pub predicate_hash: Option<u128>,
 }
 
 /// Table partition with atomic swap
@@ -404,17 +407,19 @@ impl<I: IdTypes, B: Backend> PartitionTxn<'_, I, B> {
         let predicate_id = store.bindings.get(&sub_id)?.predicate_id;
         let bits = store.get_predicate(predicate_id).map(|pred| {
             (
+                pred.hash,
                 Arc::clone(&pred.index_atoms),
                 Arc::clone(&pred.dependency_columns),
                 pred.projection.clone(),
             )
         });
+        let predicate_hash = bits.as_ref().map(|(hash, ..)| *hash);
         let removal = store.remove_binding(sub_id)?;
         let binding = removal.binding;
         let removed = removal.predicate_removed;
         self.dirty = true;
         if removed && !self.rebuild_all {
-            if let Some((atoms, deps, projection)) = bits {
+            if let Some((_, atoms, deps, projection)) = bits {
                 let patched = self
                     .indexes
                     .get_or_insert_with(|| self.partition.load_snapshot().indexes.clone());
@@ -429,6 +434,8 @@ impl<I: IdTypes, B: Backend> PartitionTxn<'_, I, B> {
         Some(BindingRemoval {
             predicate_removed: removed,
             consumer_id: binding.consumer_id,
+            scope: binding.scope,
+            predicate_hash,
         })
     }
 
