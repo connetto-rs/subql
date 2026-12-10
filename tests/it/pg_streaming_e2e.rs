@@ -25,14 +25,16 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use diesel::{sql_query, Connection, ExpressionMethods, PgConnection, RunQueryDsl};
-use pg_walstream::{error::ReplicationError, ColumnValue, EventType, ReplicaIdentity};
+use pg_walstream::{
+    error::ReplicationError, AlignedSnapshot, ColumnValue, EventType, ReplicaIdentity,
+};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::CdcEvent;
 use subql::{
-    CdcSource, EventKind, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgRelation,
-    PgRelationColumn, PgStreamingCdcSource, PgStreamingConfig, PgStreamingError, SourceItem,
-    TimelineSwitch,
+    BoundedCdcSource, CdcSource, EventKind, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
+    PgRelation, PgRelationColumn, PgStreamingCdcSource, PgStreamingConfig, PgStreamingError,
+    SourceItem, TimelineSwitch,
 };
 
 diesel::table! {
@@ -2131,5 +2133,125 @@ fn startup_never_blocks_the_current_thread_runtime() {
         "a startup handshake blocked the current-thread runtime"
     );
     router.finish();
+    common::drop_slot(&mut setup, &slot);
+}
+
+/// Capture the `orders` table as `publication` publishes it, aligned with the
+/// running stream, and answer its consistent point.
+async fn capture_point(url: &str, publication: &str) -> (AlignedSnapshot, PgLsn) {
+    let capture = AlignedSnapshot::capture(url, &[publication], &[("public", "orders")])
+        .await
+        .expect("capture the aligned snapshot");
+    let point = PgLsn(capture.consistent_point().value());
+    (capture, point)
+}
+
+/// Every item a read bounded at `boundary` delivers before it ends.
+async fn read_before(source: &mut PgStreamingCdcSource, boundary: PgLsn) -> Vec<Item> {
+    let mut items = Vec::new();
+    while let Some(item) = tokio::time::timeout(ARRIVAL, source.next_item_before(boundary))
+        .await
+        .expect("the bounded read ends")
+        .expect("next_item_before must not error")
+    {
+        items.push(item);
+    }
+    items
+}
+
+/// On a database nothing writes to after the capture, the read bounded at
+/// its consistent point ends on the server's reported position alone, and
+/// the next transaction still arrives.
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn a_bounded_read_on_an_idle_database_ends_at_the_capture_point() {
+    common::assert_docker_available();
+    let db = common::pg_database();
+    let mut setup = db.connect();
+    let mut dml = db.connect();
+    sql_query(PG_DDL).execute(&mut setup).expect("create table");
+    let slot = db.slot("subql_pg_streaming_idle_before");
+    let publication = "subql_pg_streaming_idle_before_pub";
+    common::create_publication(&mut setup, publication, "orders");
+    common::create_pgoutput_slot(&mut setup, &slot);
+    let config = PgStreamingConfig::new(db.url(), &slot, publication)
+        .status_interval(Duration::from_millis(100));
+    let url = db.url();
+
+    current_thread_rt().block_on(async move {
+        let mut source = connect_when_free(&config).await;
+        insert(&mut dml, &[1]);
+        next_row(&mut source).await;
+        let drained = next_commit(&mut source).await;
+        source
+            .ack(drained.position())
+            .await
+            .expect("ack the commit");
+
+        let (capture, boundary) = capture_point(&url, publication).await;
+        assert!(drained.position().commit_lsn() < boundary);
+        let delivered = read_before(&mut source, boundary).await;
+        assert!(
+            delivered.is_empty(),
+            "nothing committed between the drained commit and the capture, got {delivered:?}"
+        );
+        drop(capture);
+
+        insert(&mut dml, &[2]);
+        let row = next_row(&mut source).await;
+        assert!(
+            row.position().commit_lsn() >= boundary,
+            "a transaction after the capture commits at or past its point"
+        );
+    });
+
+    common::drop_slot(&mut setup, &slot);
+}
+
+/// The read bounded at a capture's consistent point delivers the transaction
+/// committed before the capture and ends, leaving the one committed after it
+/// to the next read.
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn a_bounded_read_ends_before_the_first_transaction_committed_after_the_capture() {
+    common::assert_docker_available();
+    let db = common::pg_database();
+    let mut setup = db.connect();
+    let mut dml = db.connect();
+    sql_query(PG_DDL).execute(&mut setup).expect("create table");
+    let slot = db.slot("subql_pg_streaming_before");
+    let publication = "subql_pg_streaming_before_pub";
+    common::create_publication(&mut setup, publication, "orders");
+    common::create_pgoutput_slot(&mut setup, &slot);
+    let config = PgStreamingConfig::new(db.url(), &slot, publication)
+        .status_interval(Duration::from_millis(100));
+    let url = db.url();
+
+    current_thread_rt().block_on(async move {
+        let mut source = connect_when_free(&config).await;
+        insert(&mut dml, &[1]);
+        let (_capture, boundary) = capture_point(&url, publication).await;
+        insert(&mut dml, &[2]);
+
+        let delivered = read_before(&mut source, boundary).await;
+        let [SourceItem::Relation(_), SourceItem::Event(row), SourceItem::Commit(commit)] =
+            delivered.as_slice()
+        else {
+            panic!("the relation, the row and the commit before the capture, got {delivered:?}");
+        };
+        assert!(row.position().commit_lsn() < boundary);
+        assert_eq!(commit.position().commit_lsn(), row.position().commit_lsn());
+
+        let after = next_row(&mut source).await;
+        assert!(
+            after.position().commit_lsn() >= boundary,
+            "the transaction after the capture waits for the next read"
+        );
+        assert_eq!(
+            next_commit(&mut source).await.position().commit_lsn(),
+            after.position().commit_lsn()
+        );
+    });
+
     common::drop_slot(&mut setup, &slot);
 }

@@ -18,14 +18,14 @@ use core::time::Duration;
 
 use pg_walstream::error::ReplicationError;
 use pg_walstream::{
-    LogicalReplicationStream, ReplicationStreamConfig, RetryConfig, SharedLsnFeedback,
+    LogicalReplicationStream, Lsn, ReplicationStreamConfig, RetryConfig, SharedLsnFeedback,
 };
 use sql_traits::prelude::DatabaseLike;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    PgChangeEvent, PgCommit, PgOutputOrder, PgRelation, PgRowItem, PgSourceItem, ReleaseQueue,
-    SourceItem, TransactionOrderError,
+    BoundedCdcSource, PgChangeEvent, PgCommit, PgOutputOrder, PgRelation, PgRowItem, PgSourceItem,
+    ReleaseQueue, SourceItem, TransactionOrderError,
 };
 use crate::{PgCommitPosition, PgLsn};
 
@@ -360,16 +360,16 @@ impl PgStreamingCdcSource {
         self.acked_lsn = self.acked_lsn.max(end.0);
         self.reader.shared_lsn_feedback.update_applied_lsn(end.0);
     }
-}
 
-impl crate::CdcSource for PgStreamingCdcSource {
-    type Event = PgChangeEvent;
-    type Commit = PgCommit;
-    type Relation = PgRelation;
-    type Error = PgStreamingError;
-
-    async fn next_item(&mut self) -> Result<Option<PgSourceItem>, Self::Error> {
+    /// The next item, or with `before` the next one committed below it.
+    async fn next_from(
+        &mut self,
+        before: Option<PgLsn>,
+    ) -> Result<Option<PgSourceItem>, PgStreamingError> {
         loop {
+            if before.is_some_and(|boundary| self.delivery.reached(boundary)) {
+                return Ok(None);
+            }
             if let Some((item, released)) = self.delivery.next_item() {
                 if !self.terminal {
                     if let Some(end) = released {
@@ -384,8 +384,17 @@ impl crate::CdcSource for PgStreamingCdcSource {
             if self.terminal {
                 return Err(PgStreamingError::SourceClosed);
             }
-            let staged = match self.reader.next_event(&self.cancel).await {
-                Ok(change) => self.delivery.stage(change).map_err(PgStreamingError::from),
+            let read = match before {
+                None => self.reader.next_event(&self.cancel).await.map(Some),
+                Some(boundary) => {
+                    self.reader
+                        .next_event_before(Lsn::new(boundary.0), &self.cancel)
+                        .await
+                }
+            };
+            let staged = match read {
+                Ok(Some(change)) => self.delivery.stage(change).map_err(PgStreamingError::from),
+                Ok(None) => return Ok(None),
                 Err(error) => Err(PgStreamingError::from_reader(error)),
             };
             if let Err(error) = staged {
@@ -393,6 +402,17 @@ impl crate::CdcSource for PgStreamingCdcSource {
                 return Err(error);
             }
         }
+    }
+}
+
+impl crate::CdcSource for PgStreamingCdcSource {
+    type Event = PgChangeEvent;
+    type Commit = PgCommit;
+    type Relation = PgRelation;
+    type Error = PgStreamingError;
+
+    async fn next_item(&mut self) -> Result<Option<PgSourceItem>, Self::Error> {
+        self.next_from(None).await
     }
 
     async fn ack(&mut self, upto: PgCommitPosition) -> Result<(), Self::Error> {
@@ -408,6 +428,31 @@ impl crate::CdcSource for PgStreamingCdcSource {
         }
         self.acked_seen = true;
         Ok(())
+    }
+}
+
+/// The boundary is a commit LSN, and an idle stream reaches it once a
+/// keepalive reports the server's WAL end at or past it.
+impl BoundedCdcSource for PgStreamingCdcSource {
+    type Boundary = PgLsn;
+
+    async fn next_item_before(
+        &mut self,
+        boundary: PgLsn,
+    ) -> Result<Option<PgSourceItem>, Self::Error> {
+        self.next_from(Some(boundary)).await
+    }
+
+    fn at_or_past<Relation>(
+        item: &SourceItem<PgChangeEvent, PgCommit, Relation>,
+        boundary: PgLsn,
+    ) -> bool {
+        let position = match item {
+            SourceItem::Event(event) => event.position(),
+            SourceItem::Commit(commit) => commit.position(),
+            SourceItem::Relation(_) => return false,
+        };
+        position.commit_lsn() >= boundary
     }
 }
 
@@ -445,27 +490,45 @@ impl Delivery {
 
     /// The next staged item past the resume filter, alongside the flush
     /// end its delivery releases when the item is a commit.
+    fn next_item(&mut self) -> Option<(PgSourceItem, Option<PgLsn>)> {
+        while let Some(item) = self.items.pop_front() {
+            if !self.passes(&item) {
+                continue;
+            }
+            let released = match &item {
+                SourceItem::Commit(commit) => {
+                    self.releases.committed(*commit);
+                    // The consumer may have acknowledged past this commit
+                    // before it was returned.
+                    self.releases.release()
+                }
+                SourceItem::Event(_) | SourceItem::Relation(_) => None,
+            };
+            return Some((item, released));
+        }
+        None
+    }
+
+    /// Whether the next staged item past the resume filter belongs to a
+    /// transaction committed at or past `boundary`.
+    fn reached(&self, boundary: PgLsn) -> bool {
+        self.items
+            .iter()
+            .find(|item| self.passes(item))
+            .is_some_and(|item| PgStreamingCdcSource::at_or_past(item, boundary))
+    }
+
+    /// Whether `item` passes the resume filter.
     ///
     /// A relation always passes. The resume filter applies to commit
     /// positions, and a relation carries a message LSN instead, which a
     /// reconnected consumer may not hold yet.
-    fn next_item(&mut self) -> Option<(PgSourceItem, Option<PgLsn>)> {
-        while let Some(item) = self.items.pop_front() {
-            match item {
-                SourceItem::Event(ref row) if self.unseen(row.position()) => {
-                    return Some((item, None));
-                }
-                SourceItem::Relation(_) => return Some((item, None)),
-                SourceItem::Commit(ref commit) if self.unseen(commit.position()) => {
-                    self.releases.committed(*commit);
-                    // The consumer may have acknowledged past this commit
-                    // before it was returned.
-                    return Some((SourceItem::Commit(*commit), self.releases.release()));
-                }
-                _ => {}
-            }
+    fn passes(&self, item: &PgSourceItem) -> bool {
+        match item {
+            SourceItem::Event(row) => self.unseen(row.position()),
+            SourceItem::Commit(commit) => self.unseen(commit.position()),
+            SourceItem::Relation(_) => true,
         }
-        None
     }
 
     /// Record the consumer's acknowledgement, returning the flush end it
@@ -477,5 +540,147 @@ impl Delivery {
 
     fn unseen(&self, position: PgCommitPosition) -> bool {
         self.start.is_none_or(|start| position > start)
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "The staged frames are well formed.")]
+mod tests {
+    use pg_walstream::{ChangeEvent, ColumnValue, RelationColumn, ReplicaIdentity, RowData};
+
+    use super::{Delivery, Lsn, PgOutputOrder, PgSourceItem, SourceItem};
+    use crate::{PgCommitPosition, PgLsn, PgXid};
+
+    fn begin(xid: u32, commit: u64) -> ChangeEvent {
+        ChangeEvent::begin(
+            xid,
+            Lsn::new(commit),
+            chrono::DateTime::UNIX_EPOCH,
+            Lsn::new(0),
+        )
+    }
+
+    fn commit(commit: u64, end: u64) -> ChangeEvent {
+        ChangeEvent::commit(
+            chrono::DateTime::UNIX_EPOCH,
+            Lsn::new(end),
+            Lsn::new(commit),
+            Lsn::new(end),
+        )
+    }
+
+    fn insert(record: u64) -> ChangeEvent {
+        ChangeEvent::insert(
+            "public",
+            "orders",
+            1,
+            RowData::from_pairs(vec![("id", ColumnValue::text("1"))]),
+            Lsn::new(record),
+        )
+    }
+
+    fn relation(lsn: u64) -> ChangeEvent {
+        ChangeEvent::relation(
+            1,
+            "public",
+            "orders",
+            ReplicaIdentity::Default,
+            vec![RelationColumn {
+                name: "id".into(),
+                type_id: 20,
+                type_modifier: -1,
+                is_key: true,
+            }],
+            Lsn::new(lsn),
+        )
+    }
+
+    /// A transaction committed at 0x100 with one row, then one committed at
+    /// 0x200 whose table's relation leads its two rows.
+    fn two_transactions() -> [ChangeEvent; 8] {
+        [
+            begin(7, 0x100),
+            insert(0x80),
+            commit(0x100, 0x110),
+            begin(8, 0x200),
+            relation(0x180),
+            insert(0x190),
+            insert(0x1a0),
+            commit(0x200, 0x210),
+        ]
+    }
+
+    fn staged(
+        start: Option<PgCommitPosition>,
+        changes: impl IntoIterator<Item = ChangeEvent>,
+    ) -> Delivery {
+        let mut delivery = Delivery::new(start, PgOutputOrder::new());
+        for change in changes {
+            delivery.stage(change).unwrap();
+        }
+        delivery
+    }
+
+    /// The commit position of each item a bounded read takes before
+    /// `boundary` stops it, `None` for a relation.
+    fn read_before(delivery: &mut Delivery, boundary: PgLsn) -> Vec<Option<PgCommitPosition>> {
+        let mut positions = Vec::new();
+        while !delivery.reached(boundary) {
+            let Some((item, _)) = delivery.next_item() else {
+                break;
+            };
+            positions.push(position(&item));
+        }
+        positions
+    }
+
+    fn position(item: &PgSourceItem) -> Option<PgCommitPosition> {
+        match item {
+            SourceItem::Event(event) => Some(event.position()),
+            SourceItem::Commit(commit) => Some(commit.position()),
+            SourceItem::Relation(_) => None,
+        }
+    }
+
+    #[test]
+    fn a_bounded_read_stops_at_the_first_staged_item_committed_at_the_boundary() {
+        let mut delivery = staged(None, two_transactions());
+        assert_eq!(
+            read_before(&mut delivery, PgLsn(0x200)),
+            [
+                Some(PgCommitPosition::new(PgLsn(0x100), PgXid(7), 1)),
+                Some(PgCommitPosition::at_commit(PgLsn(0x100), PgXid(7))),
+                None,
+            ],
+            "the relation carries no commit position and passes"
+        );
+        assert!(delivery.reached(PgLsn(0x200)));
+        assert!(!delivery.reached(PgLsn(0x201)));
+        assert_eq!(
+            delivery.next_item().map(|(item, _)| position(&item)),
+            Some(Some(PgCommitPosition::new(PgLsn(0x200), PgXid(8), 1))),
+            "the stopped item stays queued for the next read"
+        );
+    }
+
+    #[test]
+    fn a_resumed_bounded_read_judges_the_boundary_past_the_items_already_seen() {
+        let start = PgCommitPosition::at_commit(PgLsn(0x100), PgXid(7));
+        let mut delivery = staged(
+            Some(start),
+            [
+                begin(7, 0x100),
+                insert(0x80),
+                commit(0x100, 0x110),
+                begin(8, 0x200),
+                insert(0x190),
+                commit(0x200, 0x210),
+            ],
+        );
+        assert_eq!(
+            read_before(&mut delivery, PgLsn(0x200)),
+            [],
+            "the seen transaction is skipped and the next one is at the boundary"
+        );
     }
 }
