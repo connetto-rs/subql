@@ -2136,14 +2136,64 @@ fn startup_never_blocks_the_current_thread_runtime() {
     common::drop_slot(&mut setup, &slot);
 }
 
-/// Capture the `orders` table as `publication` publishes it, aligned with the
-/// running stream, and answer its consistent point.
-async fn capture_point(url: &str, publication: &str) -> (AlignedSnapshot, PgLsn) {
-    let capture = AlignedSnapshot::capture(url, &[publication], &[("public", "orders")])
+/// Capture the `orders` table as the source's publication publishes it,
+/// aligned with the source's stream, and answer its consistent point.
+async fn capture_point(source: &PgStreamingCdcSource) -> (AlignedSnapshot, PgLsn) {
+    let capture = source
+        .capture_aligned(&[("public", "orders")])
         .await
         .expect("capture the aligned snapshot");
     let point = PgLsn(capture.consistent_point().value());
     (capture, point)
+}
+
+/// A capture whose side connection reaches another timeline than the
+/// stream's fails, and the stream keeps delivering.
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn an_aligned_capture_refuses_a_side_connection_on_another_timeline() {
+    common::assert_docker_available();
+    let db = common::pg_database();
+    let mut setup = db.connect();
+    let mut dml = db.connect();
+    // CREATE TABLE, which the query DSL does not express.
+    sql_query(PG_DDL).execute(&mut setup).expect("create table");
+    let slot = db.slot("subql_pg_streaming_aligned_elsewhere");
+    let publication = "subql_pg_streaming_aligned_elsewhere_pub";
+    common::create_publication(&mut setup, publication, "orders");
+    common::create_pgoutput_slot(&mut setup, &slot);
+    let clone = PitrCluster::promoted(db.name(), db.container(), &mut setup);
+
+    // The stream's connection reaches the primary, every later one the clone.
+    let router = EndpointRouter::start(
+        loopback_port(&db.url()),
+        clone.port,
+        Duration::ZERO,
+        Instant::now() + Duration::from_mins(2),
+        None,
+    );
+    let config = PgStreamingConfig::new(router.url(db.name()), &slot, publication)
+        .status_interval(Duration::from_millis(100));
+
+    current_thread_rt().block_on(async {
+        let mut source = connect_when_free(&config).await;
+        let refused = source.capture_aligned(&[("public", "orders")]).await;
+        assert!(
+            matches!(
+                refused,
+                Err(PgStreamingError::Postgres(
+                    ReplicationError::PermanentConnection(..)
+                ))
+            ),
+            "a capture on the clone's timeline must fail, got {:?}",
+            refused.map(|capture| capture.consistent_point())
+        );
+        insert(&mut dml, &[1]);
+        assert_eq!(inserted_id(&next_row(&mut source).await), 1);
+    });
+
+    router.finish();
+    common::drop_slot(&mut setup, &slot);
 }
 
 /// Every item a read bounded at `boundary` delivers before it ends.
@@ -2176,7 +2226,6 @@ fn a_bounded_read_on_an_idle_database_ends_at_the_capture_point() {
     common::create_pgoutput_slot(&mut setup, &slot);
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_millis(100));
-    let url = db.url();
 
     current_thread_rt().block_on(async move {
         let mut source = connect_when_free(&config).await;
@@ -2188,7 +2237,7 @@ fn a_bounded_read_on_an_idle_database_ends_at_the_capture_point() {
             .await
             .expect("ack the commit");
 
-        let (capture, boundary) = capture_point(&url, publication).await;
+        let (capture, boundary) = capture_point(&source).await;
         assert!(drained.position().commit_lsn() < boundary);
         let delivered = read_before(&mut source, boundary).await;
         assert!(
@@ -2225,12 +2274,11 @@ fn a_bounded_read_ends_before_the_first_transaction_committed_after_the_capture(
     common::create_pgoutput_slot(&mut setup, &slot);
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_millis(100));
-    let url = db.url();
 
     current_thread_rt().block_on(async move {
         let mut source = connect_when_free(&config).await;
         insert(&mut dml, &[1]);
-        let (_capture, boundary) = capture_point(&url, publication).await;
+        let (_capture, boundary) = capture_point(&source).await;
         insert(&mut dml, &[2]);
 
         let delivered = read_before(&mut source, boundary).await;

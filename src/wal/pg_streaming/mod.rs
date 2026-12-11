@@ -11,6 +11,7 @@
 //! slot's `confirmed_flush_lsn` moves to the end of each commit the
 //! consumer has acknowledged, and no further.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,7 +19,8 @@ use core::time::Duration;
 
 use pg_walstream::error::ReplicationError;
 use pg_walstream::{
-    LogicalReplicationStream, Lsn, ReplicationStreamConfig, RetryConfig, SharedLsnFeedback,
+    AlignedSnapshot, LogicalReplicationStream, Lsn, ReplicationStreamConfig, RetryConfig,
+    SharedLsnFeedback,
 };
 use sql_traits::prelude::DatabaseLike;
 use tokio_util::sync::CancellationToken;
@@ -353,6 +355,30 @@ impl PgStreamingCdcSource {
     #[must_use]
     pub const fn cluster_identity(&self) -> &ClusterIdentity {
         &self.cluster_identity
+    }
+
+    /// Capture `tables`, given as `(schema, table)` catalog names, as this
+    /// source's publication publishes them, at the consistent point of a new
+    /// temporary slot on the server the source streams from.
+    ///
+    /// The capture connects with the source's connection string and fails
+    /// before creating its slot when that connection reaches another cluster
+    /// or timeline than [`cluster_identity`](Self::cluster_identity) names.
+    /// The future borrows nothing from the source, which can keep being read
+    /// while the capture waits for the server's open transactions.
+    ///
+    /// # Errors
+    ///
+    /// [`PgStreamingError::Postgres`] when the capture fails, including when
+    /// its connection reaches another cluster or timeline.
+    pub fn capture_aligned(
+        &self,
+        tables: &[(&str, &str)],
+    ) -> impl core::future::Future<Output = Result<AlignedSnapshot, PgStreamingError>> + Send + 'static
+    {
+        // Boxed once here, since pg-walstream's capture future spans 18 KB.
+        let capture = Box::pin(self.reader.capture_aligned(tables));
+        async move { Ok(capture.await?) }
     }
 
     /// Queue a released commit end for the reader's feedback.
