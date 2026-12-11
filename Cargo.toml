@@ -8,10 +8,10 @@ exclude = ["fuzz"]
 [patch.crates-io]
 # Followed at main, whose version the `pg_walstream` requirement must match for the patch to apply.
 pg_walstream = { git = "https://github.com/isdaniel/pg-walstream", branch = "main" }
-# The fork's `future` branch is diesel main plus #5395 and #5396, whose table-valued functions pg2sqlite registers.
-diesel = { git = "https://github.com/LucaCappelletti94/diesel", branch = "future" }
-diesel-async = { git = "https://github.com/LucaCappelletti94/diesel", branch = "future" }
-sqlstate = { git = "https://github.com/LucaCappelletti94/diesel", branch = "future" }
+# The diesel-rs branch pg2sqlite follows, carrying the table-valued functions of #5441 and the stack on it.
+diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
+diesel-async = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
+sqlstate = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 # Followed at main, whose version the `sqlparser` requirement must match for the patch to apply.
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
@@ -19,11 +19,7 @@ sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", 
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 # Followed at main, whose version the `sqlite-diff-rs` requirement must match for the patch to apply.
 sqlite-diff-rs = { git = "https://github.com/connetto-rs/sqlite-diff-rs", branch = "main" }
-diesel-dynamic-schema = { git = "https://github.com/LucaCappelletti94/diesel", branch = "future" }
-
-# pg2sqlite-runtime names diesel-dynamic-schema from diesel-rs, so it follows the fork as well.
-[patch."https://github.com/diesel-rs/diesel"]
-diesel-dynamic-schema = { git = "https://github.com/LucaCappelletti94/diesel", branch = "future" }
+diesel-dynamic-schema = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 
 [package]
 name = "subql"
@@ -176,7 +172,7 @@ diesel = { version = "2", optional = true }
 r2d2 = { version = "0.8", optional = true }
 
 # Async re-exec connectors and async patchset apply, with backends chosen by subql's own features.
-# Its `diesel ~2.4.0` requirement is met by the diesel-rs main patch, so both share one diesel.
+# Its `diesel ~2.4.0` requirement is met by the diesel patch, so both share one diesel.
 diesel-async = { version = "0.10", optional = true, default-features = false }
 
 # The PostgreSQL live catalog the drift guard reads, enabled by `postgres-14` to `postgres-18`.

@@ -864,6 +864,21 @@ mod canonical_group_key_tests {
         );
     }
 
+    /// Text without a collation compares under whichever collation another
+    /// operand carries, so no single-column key can stand for its grouping.
+    #[test]
+    fn text_without_a_collation_has_no_canonical_key() {
+        let absent = || {
+            vec![column_with_collation(
+                ScalarFamily::String,
+                ColumnCollation::Absent,
+            )]
+        };
+        assert!(Postgres::<Pg18>::group_key_encoder(absent()).is_none());
+        assert!(<MySql as Backend>::group_key_encoder(absent()).is_none());
+        assert!(SQLite::group_key_encoder(absent()).is_none());
+    }
+
     #[test]
     fn sqlite_builtin_collations_have_exact_canonical_forms() {
         let nocase = SQLite::group_key_encoder(vec![column_with_collation(
