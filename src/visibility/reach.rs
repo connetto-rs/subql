@@ -116,8 +116,9 @@ impl Reach {
                 for statement in JUDGED {
                     rlsish::absent_caller(database, deployment, table, statement, role)?;
                 }
-                let statement = Statement::Select { columns: &names };
-                for read in rlsish::reads(database, table, statement, role)? {
+                let walked =
+                    rlsish::reads(database, table, Statement::Select { columns: &names }, role)?;
+                for read in walked.reads() {
                     let read_judged = read
                         .table(database)
                         .and_then(|read_table| database.table_id(read_table))
@@ -133,7 +134,7 @@ impl Reach {
                     readings.entry(read_id).or_default().push(Reading {
                         table: table_id,
                         role: role.clone(),
-                        read,
+                        read: read.clone(),
                     });
                 }
                 let rule_columns = match rlsish::read_rule(database, table, &[], role) {
@@ -144,11 +145,7 @@ impl Reach {
                     Err(_) => None,
                 };
                 columns.insert(role.clone(), rule_columns);
-                let statement = Statement::Select { columns: &names };
-                settings.insert(
-                    role.clone(),
-                    rlsish::settings(database, table, statement, role)?,
-                );
+                settings.insert(role.clone(), walked.settings().clone());
             }
             all_columns.insert(table_id, columns);
             all_settings.insert(table_id, settings);
