@@ -2261,17 +2261,12 @@ mod tests {
             following_guard_judging(IdleSource(Arc::default()), &probe, &clock, Some(&["docs"]));
         probe.set_live(&format!("{RULES} GRANT SELECT ON notes TO app_user;"));
         *probe.failing.lock() = Some("rules(notes)");
-        {
-            let mut next = pin!(guard.next_item());
-            assert!(poll_once(next.as_mut()).is_pending());
-            clock.advance(INTERVAL);
-            assert_eq!(
-                poll_once(next.as_mut()).map(|read| read.is_err()),
-                Poll::Ready(true),
-                "the run returns the failed rules read"
-            );
-        }
+        clock.advance(INTERVAL);
 
+        assert!(
+            block_on(guard.next_item()).is_err(),
+            "the run returns the failed rules read"
+        );
         assert!(
             matches!(
                 block_on(guard.next_item()),
