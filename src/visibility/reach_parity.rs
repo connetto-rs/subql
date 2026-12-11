@@ -47,22 +47,22 @@ fn walks(database: &ParserDB, deployment: &Deployment) -> Result<Vec<Walk>, rlsi
         let names = catalog_helpers::quoted_column_names(database, table_id, table, None).unwrap();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         for role in deployment.acting_roles() {
-            let reads =
-                rlsish::reads(database, table, Statement::Select { columns: &names }, role)?
-                    .into_iter()
-                    .map(|read| {
-                        let read_table = read.table(database).unwrap();
-                        let read_id = TableId::try_from(database.table_id(read_table).unwrap());
-                        (read_id.unwrap(), read)
-                    })
-                    .collect();
-            let settings =
-                rlsish::settings(database, table, Statement::Select { columns: &names }, role)?;
+            let walked =
+                rlsish::reads(database, table, Statement::Select { columns: &names }, role)?;
+            let reads = walked
+                .reads()
+                .iter()
+                .map(|read| {
+                    let read_table = read.table(database).unwrap();
+                    let read_id = TableId::try_from(database.table_id(read_table).unwrap());
+                    (read_id.unwrap(), read.clone())
+                })
+                .collect();
             walks.push(Walk {
                 table: table_id,
                 role: role.to_string(),
                 reads,
-                settings,
+                settings: walked.settings().clone(),
             });
         }
     }
