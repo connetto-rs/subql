@@ -259,7 +259,8 @@ impl<B: Backend> Compiling<B> {
                             Some(alloc::string::String::from(collation.name().name()))
                         }
                         crate::backend::ColumnCollation::DatabaseDefault
-                        | crate::backend::ColumnCollation::Unknown => None,
+                        | crate::backend::ColumnCollation::Unknown
+                        | crate::backend::ColumnCollation::Absent => None,
                     });
                 return Err(RegisterError::NotServedInProcess(
                     crate::errors::Refusal::CollationNotReproducible { column, collation },

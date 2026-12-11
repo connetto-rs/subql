@@ -594,7 +594,9 @@ impl<C> ColumnComparison<C> {
             ColumnCollation::Named(collation) => {
                 collation.mysql_padding() == Some(MySqlCollationPadding::PadSpace)
             }
-            ColumnCollation::DatabaseDefault | ColumnCollation::Unknown => false,
+            ColumnCollation::DatabaseDefault
+            | ColumnCollation::Unknown
+            | ColumnCollation::Absent => false,
         }
     }
 }
@@ -1516,7 +1518,7 @@ pub(super) fn postgres_reproduces(
         (_, TextOperation::Ordering | TextOperation::CaseInsensitivePattern) => false,
         (ColumnCollation::DatabaseDefault, _) => true,
         (ColumnCollation::Named(collation), _) => collation.postgres_deterministic() == Some(true),
-        (ColumnCollation::Unknown, _) => false,
+        (ColumnCollation::Unknown | ColumnCollation::Absent, _) => false,
     }
 }
 
@@ -1558,7 +1560,7 @@ pub(super) fn sqlite_text_rule(column: &ColumnComparisonOf<SQLite>) -> Option<Te
     let name = match &column.collation {
         ColumnCollation::DatabaseDefault => return Some(TextRule::EXACT),
         ColumnCollation::Named(collation) => collation.name().name(),
-        ColumnCollation::Unknown => return None,
+        ColumnCollation::Unknown | ColumnCollation::Absent => return None,
     };
     if name.eq_ignore_ascii_case("binary") {
         Some(TextRule::EXACT)
