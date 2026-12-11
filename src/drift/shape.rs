@@ -346,6 +346,7 @@ pub struct ColumnShape {
     boolean: TypeMatch,
     nullable: bool,
     has_default: bool,
+    computed: bool,
 }
 
 impl ColumnShape {
@@ -371,6 +372,12 @@ impl ColumnShape {
     #[must_use]
     pub const fn has_default(&self) -> bool {
         self.has_default
+    }
+
+    /// Whether a `GENERATED ALWAYS AS (expression)` derives the value.
+    #[must_use]
+    pub const fn computed(&self) -> bool {
+        self.computed
     }
 
     /// Whether the declared type, bounds, members and boolean reading match, excluding collations.
@@ -446,6 +453,7 @@ impl TableShape {
                 },
                 nullable: column.is_nullable(database)?,
                 has_default: column.has_default(),
+                computed: column.generation_expression().is_some(),
             });
         }
         let primary_key = table

@@ -125,7 +125,8 @@ pub enum Incompatibility {
     /// changes reach the stream.
     Unpublished,
     /// A catalog column the publication's column list leaves out, so its
-    /// values never reach the stream.
+    /// values never reach the stream. A column both sides compute is never
+    /// one, since the replica computes it from the published columns.
     ColumnUnpublished {
         /// The catalog column's name.
         column: String,
@@ -239,7 +240,9 @@ fn column_reasons(catalog: &TableShape, live: &TableShape, reasons: &mut Vec<Inc
             });
             continue;
         };
-        if published_columns.is_some_and(|columns| !columns.iter().any(|c| c == column)) {
+        if !(catalog_column.computed() && live_column.computed())
+            && published_columns.is_some_and(|columns| !columns.iter().any(|c| c == column))
+        {
             reasons.push(Incompatibility::ColumnUnpublished {
                 column: column.into(),
             });
@@ -1065,6 +1068,42 @@ mod tests {
             Verdict::Incompatible {
                 reasons: vec![Incompatibility::ColumnUnpublished {
                     column: "note".into()
+                }]
+            }
+        );
+    }
+
+    const COMPUTED: &str = "CREATE TABLE r (a INTEGER PRIMARY KEY, \
+                            archived BOOLEAN GENERATED ALWAYS AS (a IS NOT NULL) STORED)";
+
+    /// `ddl` as a source whose publication streams column `a` alone.
+    fn streaming_a(ddl: &str) -> TableShape {
+        shape_of::<PostgreSqlDialect>(ddl).with_publication(Publication::Published {
+            operations: PublishedChange::ALL.to_vec(),
+            columns: Some(vec!["a".into()]),
+            row_filter: None,
+        })
+    }
+
+    #[test]
+    fn a_computed_column_the_column_list_leaves_out_keeps_the_table() {
+        let catalog = shape_of::<PostgreSqlDialect>(COMPUTED);
+        assert_eq!(
+            judge(&catalog, Some(&streaming_a(COMPUTED))),
+            Verdict::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_column_computed_only_at_the_source_the_column_list_leaves_out_is_unpublished() {
+        let catalog = shape_of::<PostgreSqlDialect>(
+            "CREATE TABLE r (a INTEGER PRIMARY KEY, archived BOOLEAN)",
+        );
+        assert_eq!(
+            judge(&catalog, Some(&streaming_a(COMPUTED))),
+            Verdict::Incompatible {
+                reasons: vec![Incompatibility::ColumnUnpublished {
+                    column: "archived".into()
                 }]
             }
         );
