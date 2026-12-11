@@ -1369,14 +1369,29 @@ mod tests {
     where
         S: CdcSource<Event = TestEvent<Postgres, PgCommitPosition>, Relation = TableSignal>,
     {
+        following_guard_judging(source, probe, clock, None)
+    }
+
+    /// A [`following_guard`] judging only the `RULES` tables `judged` names,
+    /// every one for `None`.
+    fn following_guard_judging<S>(
+        source: S,
+        probe: &LiveProbe,
+        clock: &Arc<ManualClock>,
+        judged: Option<&[&str]>,
+    ) -> Guard<S>
+    where
+        S: CdcSource<Event = TestEvent<Postgres, PgCommitPosition>, Relation = TableSignal>,
+    {
         let catalog = parse(RULES);
         let mut reader = LiveReader(probe.clone());
         let baseline = block_on(read_live_rules(&catalog, &mut reader)).unwrap();
         let marker = Some(table(&catalog, "policy_changes"));
+        let judged = judged.map(|names| names.iter().map(|name| table(&catalog, name)).collect());
         block_on(DriftGuard::new(
             source,
             catalog,
-            None,
+            judged,
             reader,
             INTERVAL,
             Arc::clone(clock),
@@ -2203,24 +2218,11 @@ mod tests {
 
     #[test]
     fn an_idle_run_finds_changed_rules_of_a_table_outside_the_judged_set() {
-        let catalog = parse(RULES);
-        let docs = table(&catalog, "docs");
-        let notes = table(&catalog, "notes");
-        let marker = table(&catalog, "policy_changes");
+        let notes = table(&parse(RULES), "notes");
         let probe = LiveProbe::new(parse(RULES));
         let clock = Arc::new(ManualClock::new(0));
-        let mut reader = LiveReader(probe.clone());
-        let baseline = block_on(read_live_rules(&catalog, &mut reader)).unwrap();
-        let mut guard = block_on(DriftGuard::new(
-            IdleSource(Arc::default()),
-            catalog,
-            Some(BTreeSet::from([docs])),
-            reader,
-            INTERVAL,
-            Arc::clone(&clock),
-            Some(RulesFollowing::new(baseline, Some(marker))),
-        ))
-        .unwrap();
+        let mut guard =
+            following_guard_judging(IdleSource(Arc::default()), &probe, &clock, Some(&["docs"]));
         probe.set_live(&format!("{RULES} GRANT SELECT ON notes TO app_user;"));
         let mut next = pin!(guard.next_item());
         assert!(poll_once(next.as_mut()).is_pending());
@@ -2247,6 +2249,70 @@ mod tests {
                 EVERY_TABLE,
             ],
             "a table outside the judged set is read for its rules alone"
+        );
+    }
+
+    #[test]
+    fn a_failed_rules_read_of_an_unjudged_table_is_returned_and_resumed_there() {
+        let notes = table(&parse(RULES), "notes");
+        let probe = LiveProbe::new(parse(RULES));
+        let clock = Arc::new(ManualClock::new(0));
+        let mut guard =
+            following_guard_judging(IdleSource(Arc::default()), &probe, &clock, Some(&["docs"]));
+        probe.set_live(&format!("{RULES} GRANT SELECT ON notes TO app_user;"));
+        *probe.failing.lock() = Some("rules(notes)");
+        {
+            let mut next = pin!(guard.next_item());
+            assert!(poll_once(next.as_mut()).is_pending());
+            clock.advance(INTERVAL);
+            assert_eq!(
+                poll_once(next.as_mut()).map(|read| read.is_err()),
+                Poll::Ready(true),
+                "the run returns the failed rules read"
+            );
+        }
+
+        assert!(
+            matches!(
+                block_on(guard.next_item()),
+                Ok(Some(SourceItem::Relation(DriftSignal::RulesChanged { tables, .. })))
+                    if tables == [notes]
+            ),
+            "the next item reads the unjudged table's rules again"
+        );
+        assert_eq!(
+            probe.reads()[4..],
+            ["docs", "rules(notes)", "rules(notes)", EVERY_TABLE],
+            "the run resumes at the table whose read failed"
+        );
+    }
+
+    #[test]
+    fn a_dropped_unjudged_table_is_neither_refused_nor_named_as_changed() {
+        let notes = table(&parse(RULES), "notes");
+        let probe = LiveProbe::new(parse(RULES));
+        let clock = Arc::new(ManualClock::new(0));
+        let mut guard =
+            following_guard_judging(IdleSource(Arc::default()), &probe, &clock, Some(&["docs"]));
+        probe.set_live(&rules_changed(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY);",
+            "",
+        ));
+        {
+            let mut next = pin!(guard.next_item());
+            assert!(poll_once(next.as_mut()).is_pending());
+            clock.advance(INTERVAL);
+            assert!(
+                poll_once(next.as_mut()).is_pending(),
+                "the run yields nothing for the dropped table"
+            );
+        }
+
+        assert!(!guard.is_refused(notes));
+        assert_eq!(
+            probe.reads()[4..],
+            ["docs", "rules(notes)", "rules(policy_changes)"],
+            "a dropped unjudged table leaves the rules fresh"
         );
     }
 
