@@ -267,6 +267,61 @@ fn a_postgres_18_publication_reports_its_skipped_changes_column_list_and_row_fil
     assert_publication_read_from(18);
 }
 
+/// Judge a table with a stored generated column against its own DDL under
+/// each publication `members` names, read from a stock PostgreSQL `major`
+/// server, none of which streams the generated column before PostgreSQL 18.
+fn assert_stored_generated_column_keeps_the_table(major: u32, members: &[&str]) {
+    assert_docker_available();
+    let database = stock_pg_database(major);
+    let ddl = "CREATE TABLE r (a INT PRIMARY KEY, \
+               archived BOOLEAN GENERATED ALWAYS AS (a IS NOT NULL) STORED)";
+    let mut reader = reader(
+        &database,
+        &format!("{ddl}; ALTER TABLE r REPLICA IDENTITY FULL;"),
+    );
+    for member in members {
+        run(
+            &database,
+            &format!("DROP PUBLICATION IF EXISTS {PUBLICATION}; CREATE PUBLICATION {PUBLICATION} {member};"),
+        );
+        assert_eq!(
+            judge(&catalog_shape(ddl), live_shape(&mut reader, "r").as_ref()),
+            Verdict::Unchanged,
+            "PostgreSQL {major}, {member}"
+        );
+    }
+}
+
+#[cfg(feature = "postgres-15")]
+#[test]
+fn a_postgres_15_publication_keeps_a_table_with_a_stored_generated_column() {
+    assert_stored_generated_column_keeps_the_table(15, &["FOR TABLE r", "FOR TABLE r (a)"]);
+}
+
+#[cfg(feature = "postgres-16")]
+#[test]
+fn a_postgres_16_publication_keeps_a_table_with_a_stored_generated_column() {
+    assert_stored_generated_column_keeps_the_table(16, &["FOR TABLE r", "FOR TABLE r (a)"]);
+}
+
+#[cfg(feature = "postgres-17")]
+#[test]
+fn a_postgres_17_publication_keeps_a_table_with_a_stored_generated_column() {
+    assert_stored_generated_column_keeps_the_table(17, &["FOR TABLE r", "FOR TABLE r (a)"]);
+}
+
+#[test]
+fn a_postgres_18_publication_keeps_a_table_with_a_stored_generated_column() {
+    assert_stored_generated_column_keeps_the_table(
+        18,
+        &[
+            "FOR TABLE r",
+            "FOR TABLE r (a)",
+            "FOR TABLE r WITH (publish_generated_columns = stored)",
+        ],
+    );
+}
+
 #[test]
 fn quoted_mixed_case_names_read_as_stored() {
     assert_docker_available();
