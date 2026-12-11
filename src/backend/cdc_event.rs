@@ -880,6 +880,14 @@ mod canonical_group_key_tests {
     }
 
     #[test]
+    fn text_without_a_collation_declares_no_padding() {
+        assert!(
+            !column_with_collation(ScalarFamily::String, ColumnCollation::Absent)
+                .collation_pads_trailing_spaces()
+        );
+    }
+
+    #[test]
     fn sqlite_builtin_collations_have_exact_canonical_forms() {
         let nocase = SQLite::group_key_encoder(vec![column_with_collation(
             ScalarFamily::String,
