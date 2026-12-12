@@ -815,10 +815,12 @@ mod uuid_caller {
     const ALICE: &str = "550e8400-e29b-41d4-a716-446655440000";
     const BOB: &str = "550e8400-e29b-41d4-a716-446655440001";
 
-    const READS: [&str; 3] = [
+    const READS: [&str; 5] = [
         "current_setting('app.user_id', true)::uuid",
         "CAST(current_setting('app.user_id', true) AS uuid)",
         "NULLIF(current_setting('app.user_id', true), '')::uuid",
+        "(current_setting('app.user_id'::text, true))::uuid",
+        "(NULLIF(current_setting('app.user_id'::text, true), ''::text))::uuid",
     ];
 
     fn engine() -> (Engine, TableId) {
