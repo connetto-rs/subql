@@ -2,6 +2,9 @@
 
 use sql_traits::structs::Deployment;
 use sql_traits::structs::ParserDB;
+use sql_traits::structs::SessionSetting;
+use sql_traits::structs::SettingValue;
+use sqlparser::ast::DataType;
 use sqlparser::dialect::PostgreSqlDialect;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2127,6 +2130,8 @@ fn a_deparsed_rule_folds_wherever_its_written_form_folds() {
     }
 
     for rule in [
+        "owner = (current_setting('app.user_id', true))",
+        "owner = (NULLIF(current_setting('app.user_id', true), ''))",
         "vc = current_setting('app.user_id', true)",
         "((vc)::text = current_setting('app.user_id'::text, true))",
         "ch = current_setting('app.user_id', true)",
@@ -2146,5 +2151,55 @@ fn a_deparsed_rule_folds_wherever_its_written_form_folds() {
                 .read_rule_folded,
             "{rule}"
         );
+    }
+}
+
+/// PostgreSQL deparses a cast caller read with the read in parentheses, as
+/// `(NULLIF(current_setting('app.user_id'::text, true), ''::text))::uuid`.
+#[test]
+fn a_deparsed_uuid_caller_rule_folds_as_its_written_form_folds() {
+    const ALICE: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const BOB: &str = "550e8400-e29b-41d4-a716-446655440001";
+    let uuid = |text: &str| Value::<Postgres>::Uuid(text.parse().expect("a uuid"));
+    for rule in [
+        "owner = NULLIF(current_setting('app.user_id', true), '')::uuid",
+        "(owner = (NULLIF(current_setting('app.user_id'::text, true), ''::text))::uuid)",
+        "owner = current_setting('app.user_id', true)::uuid",
+        "(owner = (current_setting('app.user_id'::text, true))::uuid)",
+    ] {
+        let db = parse(&format!(
+            "CREATE TABLE owned(id INTEGER PRIMARY KEY, owner UUID);
+             ALTER TABLE owned ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY owned_p ON owned FOR ALL USING ({rule});"
+        ));
+        let owned = table_id(&db, "owned");
+        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(
+            deployment::with_settings([
+                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
+                    .expect("a caller setting"),
+                deployment::set("app.subjects"),
+            ]),
+        );
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1u64, "SELECT * FROM owned")
+                    .subscriber(uuid(ALICE))
+                    .request(deployment::reading(ALICE, &[])),
+            )
+            .unwrap_or_else(|error| panic!("{rule}: {error:?}"));
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "{rule}"
+        );
+
+        for (id, owner, admitted) in [(1, ALICE, &[1u64][..]), (2, BOB, &[])] {
+            let notifs = engine
+                .consumers(&TestEvent::insert(owned, vec![Value::Int(id), uuid(owner)]))
+                .expect("dispatch runs");
+            assert_eq!(notifs.inserted(), admitted, "{owner} under {rule}");
+        }
     }
 }

@@ -2443,20 +2443,22 @@ pub(super) fn contains_membership_subquery(expr: &Expr) -> bool {
 
 /// Whether `expr` is a call carrying no column reference, which is a bare
 /// keyword function or a function whose arguments are literals or such calls,
-/// alone or under a plain cast.
+/// alone, in parentheses or under a plain cast.
 ///
 /// The shape a session accessor takes (`current_setting('app.user_id', true)`,
 /// `current_user`, `string_to_array(current_setting('app.subjects', true), ',')`),
 /// recognised structurally. A literal argument may carry a cast, since
 /// PostgreSQL's deparse writes `current_setting('app.user_id'::text, true)`,
 /// and so may the call, since a caller declared at another type than text is
-/// read as `current_setting('app.user_id', true)::uuid`. Which calls actually
-/// name the caller, and whether a cast is the declared type, is registration's
-/// question, answered by the deployment.
+/// read as `current_setting('app.user_id', true)::uuid`, which PostgreSQL
+/// deparses as `(current_setting('app.user_id'::text, true))::uuid`. Which
+/// calls actually name the caller, and whether a cast is the declared type, is
+/// registration's question, answered by the deployment.
 fn is_columnless_call(expr: &Expr) -> bool {
     let function = match expr {
         Expr::Function(function) => function,
-        Expr::Cast {
+        Expr::Nested(expr)
+        | Expr::Cast {
             kind: CastKind::Cast | CastKind::DoubleColon,
             expr,
             format: None,
