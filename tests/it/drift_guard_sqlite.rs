@@ -77,6 +77,7 @@ fn live_db_with_source_catalog(
     let guard = subql::testing::block_on(DriftGuard::new(
         source,
         catalog,
+        None,
         InlineLiveReader::new(reader_connection),
         INTERVAL,
         ManualClock::new(0),
@@ -603,6 +604,7 @@ fn locked_live_shape_reads_surface_errors_without_refusing_tables() {
     let startup = subql::testing::block_on(DriftGuard::new(
         source,
         catalog,
+        None,
         InlineLiveReader::new(reader_connection),
         INTERVAL,
         ManualClock::new(0),

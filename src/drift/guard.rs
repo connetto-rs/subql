@@ -2,14 +2,15 @@
 //! against the catalog and drops the events of refused tables.
 //!
 //! The guard wraps any [`CdcSource`] whose schema messages name a table
-//! ([`DriftTableSignal`]), a fixed [`DatabaseLike`] catalog, one
-//! [`LiveShapeReader`] per backend and a [`Timer`]. Before the first event
-//! it judges every catalog table against a live read. On a schema message
-//! it re-judges the table, and every reconciliation interval it re-judges
-//! every table it has not refused, which finds a dropped table and a change
-//! no schema message announces. It drops the events of refused tables and of
-//! tables the catalog does not know, so the fold, dispatch and apply
-//! never meet a table the consumer cannot read. It yields one
+//! ([`DriftTableSignal`]), a fixed [`DatabaseLike`] catalog, the catalog
+//! tables it judges, every one by default, one [`LiveShapeReader`] per
+//! backend and a [`Timer`]. Before the first event it judges every judged
+//! table against a live read. On a schema message it re-judges the table,
+//! and every reconciliation interval it re-judges every judged table it has
+//! not refused, which finds a dropped table and a change no schema message
+//! announces. It drops the events of refused tables and of tables it does
+//! not judge, so the fold, dispatch and apply never meet a table the
+//! consumer cannot read. It yields one
 //! [`DriftSignal::Refused`] item per newly refused table, naming the
 //! table and every reason, and one [`DriftSignal::ChangesLost`] item
 //! per table whose undrained changes the source lost, so the consumer
@@ -18,8 +19,9 @@
 //!
 //! A consumer that follows the live access rules hands the guard the
 //! [`TableRules`] it runs ([`RulesFollowing`]). Every live read then
-//! compares the table's rules too, and a difference, or an event of the
-//! consumer's marker table, makes the guard read every table it has not
+//! compares the table's rules too, a reconciliation run reads the rules of
+//! every catalog table it does not judge, and a difference, or an event of
+//! the consumer's marker table, makes the guard read every table it has not
 //! refused at once and yield one [`DriftSignal::RulesChanged`] naming each
 //! table whose rules changed, with the database read.
 
@@ -339,7 +341,7 @@ impl RefusalView for RefusedTables {
 /// reconciliation run. The guard is one [`CdcSource`]
 /// itself: events, commits and acks of usable tables pass through
 /// unchanged, schema messages come back as [`DriftSignal`] items, and
-/// the events of refused tables and of tables absent from the catalog
+/// the events of refused tables and of tables the guard does not judge
 /// are dropped. The refused set is shared with the apply path through the [`RefusedTables`] handle [`DriftGuard::refusals`] hands out, so an upload naming a refused table is refused before any op applies.
 ///
 /// A failed or cancelled live read is retried by `next_item` before any further output or source items.
@@ -437,9 +439,11 @@ struct Judge<C, R: LiveShapeReader, B> {
     /// Kept until the guard is dropped: a refused table stays refused,
     /// and a restart re-judges every table.
     refusals: RefusedTables,
-    /// The catalog's table ids, so an event the catalog does not know
-    /// is dropped rather than folded.
+    /// The catalog's table ids, every one of which a run reads.
     known: BTreeSet<TableId>,
+    /// The catalog tables judged, `None` for every one. Only their events
+    /// pass, so the event of any other table is dropped rather than folded.
+    judged: Option<BTreeSet<TableId>>,
     /// Signals the guard produced but the consumer has not taken yet.
     signals: VecDeque<DriftSignal<R::Database>>,
     /// The live rules the guard follows, `None` for a consumer that does
@@ -469,8 +473,13 @@ where
     R: LiveShapeReader,
     T: Timer,
 {
-    /// Judge every catalog table against a live read, before the first
+    /// Judge every table of `judged` against a live read, before the first
     /// event, then start the first reconciliation interval.
+    ///
+    /// `judged` names catalog tables by their catalog ids, and `None` judges
+    /// every catalog table. A table outside it is never judged or refused,
+    /// and its schema messages and events are dropped. An id the catalog
+    /// lacks names no table.
     ///
     /// A table the live database does not conform to is refused up
     /// front, and its [`DriftSignal::Refused`] item is yielded ahead of
@@ -478,9 +487,9 @@ where
     /// `interval` after the previous one ended, by `timer`'s reading.
     ///
     /// With `rules`, every live read compares the table's rules too,
-    /// starting from the baseline, and a
-    /// [`DriftSignal::RulesChanged`] found at startup precedes the first
-    /// event.
+    /// starting from the baseline, each run reads the rules of every catalog
+    /// table outside `judged`, and a [`DriftSignal::RulesChanged`] found at
+    /// startup precedes the first event.
     ///
     /// # Errors
     ///
@@ -489,6 +498,7 @@ where
     pub async fn new(
         inner: S,
         catalog: C,
+        judged: Option<BTreeSet<TableId>>,
         reader: R,
         interval: Duration,
         timer: T,
@@ -500,6 +510,7 @@ where
             reader,
             refusals: RefusedTables::default(),
             known,
+            judged,
             signals: VecDeque::new(),
             following: rules.map(|rules| Following {
                 last: rules.baseline,
@@ -565,9 +576,12 @@ where
 
     /// Queue resync output and retain the table judgment across live-read errors and cancellation.
     fn on_signal(&mut self, signal: &S::Relation) {
-        let Some(table) = signal.table(&self.judge.catalog) else {
-            // A table the catalog does not know is not judged, and its
-            // events are dropped by the loop.
+        let Some(table) = signal
+            .table(&self.judge.catalog)
+            .filter(|table| self.judge.judges(*table))
+        else {
+            // A table the guard does not judge gets no judgment and no
+            // resync, and the loop drops its events.
             return;
         };
         if self.judge.refusals.is_refused(table) {
@@ -678,12 +692,11 @@ where
                             // change of rules, which the next iteration
                             // reads.
                             following.stale = true;
-                        } else if this.judge.known.contains(&table)
-                            && !this.judge.refusals.is_refused(table)
+                        } else if this.judge.judges(table) && !this.judge.refusals.is_refused(table)
                         {
                             // A refused table's events are dropped as they
                             // arrive, and so are the events of a table the
-                            // catalog does not know.
+                            // guard does not judge.
                             return Ok(Some(SourceItem::Event(event)));
                         }
                     }
@@ -753,20 +766,35 @@ where
     R: LiveShapeReader,
     B: Backend,
 {
-    /// The first table a run judges.
+    /// The first table a run reads.
     fn first_table(&self) -> Option<TableId> {
         self.known.first().copied()
     }
 
-    /// Judge every table not yet refused from `next` on, in id order.
+    /// Whether `table` is a catalog table the judge judges.
+    fn judges(&self, table: TableId) -> bool {
+        self.known.contains(&table)
+            && self
+                .judged
+                .as_ref()
+                .is_none_or(|judged| judged.contains(&table))
+    }
+
+    /// Judge every judged table not yet refused from `next` on, in id
+    /// order, and re-read the rules of every other table when the judge
+    /// follows them.
     ///
-    /// `next` names the table still to judge, so a failed or cancelled
+    /// `next` names the table still to read, so a failed or cancelled
     /// read resumes at that table, and it is `None` once every table is
-    /// judged.
+    /// read.
     async fn judge_from(&mut self, next: &mut Option<TableId>) -> Result<(), R::Error> {
         while let Some(table) = *next {
-            if !self.refusals.is_refused(table) {
-                self.judge_table(table).await?;
+            if self.judges(table) {
+                if !self.refusals.is_refused(table) {
+                    self.judge_table(table).await?;
+                }
+            } else {
+                self.follow_table_rules(table).await?;
             }
             *next = self
                 .known
@@ -813,6 +841,20 @@ where
             });
             self.refusals
                 .insert(table, catalog_table.table_name(), reasons);
+        }
+        Ok(())
+    }
+
+    /// Re-read the rules of a table the judge does not judge, when it
+    /// follows rules not yet stale, and mark them stale when they differ
+    /// from the last read of every table.
+    async fn follow_table_rules(&mut self, table: TableId) -> Result<(), R::Error> {
+        let Some(following) = self.following.as_mut().filter(|following| !following.stale) else {
+            return Ok(());
+        };
+        let read = read_rules_of(&self.catalog, &mut self.reader, core::iter::once(table)).await?;
+        if let Some(rules) = read.rules.get(&table) {
+            following.stale |= following.last.get(&table) != Some(rules);
         }
         Ok(())
     }
@@ -1287,6 +1329,7 @@ mod tests {
         block_on(DriftGuard::new(
             source,
             catalog,
+            None,
             LiveReader(probe.clone()),
             INTERVAL,
             Arc::clone(clock),
@@ -1326,13 +1369,29 @@ mod tests {
     where
         S: CdcSource<Event = TestEvent<Postgres, PgCommitPosition>, Relation = TableSignal>,
     {
+        following_guard_judging(source, probe, clock, None)
+    }
+
+    /// A [`following_guard`] judging only the `RULES` tables `judged` names,
+    /// every one for `None`.
+    fn following_guard_judging<S>(
+        source: S,
+        probe: &LiveProbe,
+        clock: &Arc<ManualClock>,
+        judged: Option<&[&str]>,
+    ) -> Guard<S>
+    where
+        S: CdcSource<Event = TestEvent<Postgres, PgCommitPosition>, Relation = TableSignal>,
+    {
         let catalog = parse(RULES);
         let mut reader = LiveReader(probe.clone());
         let baseline = block_on(read_live_rules(&catalog, &mut reader)).unwrap();
         let marker = Some(table(&catalog, "policy_changes"));
+        let judged = judged.map(|names| names.iter().map(|name| table(&catalog, name)).collect());
         block_on(DriftGuard::new(
             source,
             catalog,
+            judged,
             reader,
             INTERVAL,
             Arc::clone(clock),
@@ -1534,6 +1593,51 @@ mod tests {
         assert_eq!(delivered, commit);
         block_on(guard.ack(delivered.position())).unwrap();
         assert!(block_on(guard.next_item()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_table_outside_the_judged_set_is_never_read_refused_or_streamed() {
+        let catalog = orders_and_ledger();
+        let orders = table(&catalog, "orders");
+        let ledger = table(&catalog, "ledger");
+        let commit = commit_at(800);
+        let probe = LiveProbe::new(parse(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER);",
+        ));
+        let clock = Arc::new(ManualClock::new(0));
+        let source = transaction(vec![
+            SourceItem::Relation(TableSignal::ChangesLost("ledger")),
+            insert_at(ledger, 800),
+            insert_at(orders, 800),
+            SourceItem::Commit(commit),
+        ]);
+        let mut guard = block_on(DriftGuard::new(
+            source,
+            catalog,
+            Some(BTreeSet::from([orders])),
+            LiveReader(probe.clone()),
+            INTERVAL,
+            Arc::clone(&clock),
+            None,
+        ))
+        .unwrap();
+
+        let first = block_on(guard.next_item()).unwrap();
+        assert!(
+            matches!(&first, Some(SourceItem::Event(event)) if event.table_id(guard.catalog()) == orders),
+            "only the judged table's event passes: {first:?}"
+        );
+        assert_eq!(
+            block_on(guard.next_item())
+                .unwrap()
+                .and_then(SourceItem::into_commit),
+            Some(commit)
+        );
+        block_on(guard.ack(commit.position())).unwrap();
+        clock.advance(INTERVAL);
+        assert!(block_on(guard.next_item()).unwrap().is_none());
+        assert!(!guard.is_refused(ledger));
+        assert_eq!(probe.reads(), ["orders", "orders"]);
     }
 
     #[test]
@@ -2113,6 +2217,101 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_run_finds_changed_rules_of_a_table_outside_the_judged_set() {
+        let notes = table(&parse(RULES), "notes");
+        let probe = LiveProbe::new(parse(RULES));
+        let clock = Arc::new(ManualClock::new(0));
+        let mut guard =
+            following_guard_judging(IdleSource(Arc::default()), &probe, &clock, Some(&["docs"]));
+        probe.set_live(&format!("{RULES} GRANT SELECT ON notes TO app_user;"));
+        let mut next = pin!(guard.next_item());
+        assert!(poll_once(next.as_mut()).is_pending());
+        clock.advance(INTERVAL);
+
+        assert!(
+            matches!(
+                poll_once(next.as_mut()),
+                Poll::Ready(Ok(Some(SourceItem::Relation(DriftSignal::RulesChanged {
+                    tables, ..
+                })))) if tables == [notes]
+            ),
+            "the run must find the unjudged table's changed rules"
+        );
+        assert_eq!(
+            probe.reads(),
+            [
+                EVERY_TABLE,
+                "docs",
+                "rules(notes)",
+                "rules(policy_changes)",
+                "docs",
+                "rules(notes)",
+                EVERY_TABLE,
+            ],
+            "a table outside the judged set is read for its rules alone"
+        );
+    }
+
+    #[test]
+    fn a_failed_rules_read_of_an_unjudged_table_is_returned_and_resumed_there() {
+        let notes = table(&parse(RULES), "notes");
+        let probe = LiveProbe::new(parse(RULES));
+        let clock = Arc::new(ManualClock::new(0));
+        let mut guard =
+            following_guard_judging(IdleSource(Arc::default()), &probe, &clock, Some(&["docs"]));
+        probe.set_live(&format!("{RULES} GRANT SELECT ON notes TO app_user;"));
+        *probe.failing.lock() = Some("rules(notes)");
+        clock.advance(INTERVAL);
+
+        assert!(
+            block_on(guard.next_item()).is_err(),
+            "the run returns the failed rules read"
+        );
+        assert!(
+            matches!(
+                block_on(guard.next_item()),
+                Ok(Some(SourceItem::Relation(DriftSignal::RulesChanged { tables, .. })))
+                    if tables == [notes]
+            ),
+            "the next item reads the unjudged table's rules again"
+        );
+        assert_eq!(
+            probe.reads()[4..],
+            ["docs", "rules(notes)", "rules(notes)", EVERY_TABLE],
+            "the run resumes at the table whose read failed"
+        );
+    }
+
+    #[test]
+    fn a_dropped_unjudged_table_is_neither_refused_nor_named_as_changed() {
+        let notes = table(&parse(RULES), "notes");
+        let probe = LiveProbe::new(parse(RULES));
+        let clock = Arc::new(ManualClock::new(0));
+        let mut guard =
+            following_guard_judging(IdleSource(Arc::default()), &probe, &clock, Some(&["docs"]));
+        probe.set_live(&rules_changed(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY);",
+            "",
+        ));
+        {
+            let mut next = pin!(guard.next_item());
+            assert!(poll_once(next.as_mut()).is_pending());
+            clock.advance(INTERVAL);
+            assert!(
+                poll_once(next.as_mut()).is_pending(),
+                "the run yields nothing for the dropped table"
+            );
+        }
+
+        assert!(!guard.is_refused(notes));
+        assert_eq!(
+            probe.reads()[4..],
+            ["docs", "rules(notes)", "rules(policy_changes)"],
+            "a dropped unjudged table leaves the rules fresh"
+        );
+    }
+
+    #[test]
     fn a_failed_rules_read_in_an_idle_run_is_returned_and_read_again() {
         let docs = table(&parse(RULES), "docs");
         let probe = LiveProbe::new(parse(RULES));
@@ -2183,6 +2382,7 @@ mod tests {
         let mut guard = block_on(DriftGuard::new(
             source,
             catalog,
+            None,
             reader,
             INTERVAL,
             Arc::new(ManualClock::new(0)),
