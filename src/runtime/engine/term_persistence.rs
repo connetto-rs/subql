@@ -230,6 +230,7 @@ fn rebuild_term_watches<B: Backend, I: IdTypes>(
                     columns: columns.clone(),
                     member_keys: movement.member_keys.clone(),
                     member_subject: movement.member_subject,
+                    restated: movement.restated.clone(),
                 });
             }
         }
@@ -296,10 +297,15 @@ where
         table_id: TableId,
     ) -> HashMap<PredicateId, Vec<(u16, TermMovement)>> {
         let mut movements: HashMap<PredicateId, Vec<(u16, TermMovement)>> = HashMap::new();
+        // A restated watch is indexed under its dependencies too, and counted once, under its member table.
         for watch in self
             .term_watch
-            .values()
-            .flatten()
+            .iter()
+            .flat_map(|(table, watches)| {
+                watches
+                    .iter()
+                    .filter(move |watch| watch.member_table == *table)
+            })
             .filter(|watch| watch.subscribed == table_id)
         {
             movements.entry(watch.predicate).or_default().push((
@@ -308,6 +314,7 @@ where
                     member_table: watch.member_table,
                     member_keys: watch.member_keys.clone(),
                     member_subject: watch.member_subject,
+                    restated: watch.restated.clone(),
                 },
             ));
         }
@@ -432,6 +439,7 @@ mod tests {
             member_table: ORDERS,
             member_keys: keys,
             member_subject: subject,
+            restated: None,
         }
     }
 

@@ -403,6 +403,11 @@ where
     /// arrives on another table entirely.
     ///
     term_watch: HashMap<TableId, Vec<TermWatch>>,
+    /// Seed rereads marked since the last dispatch handed them out.
+    term_restatements: Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>>,
+    /// The newest change that left each subscription's term awaiting a
+    /// reread, which the reread's fence has to hold before the wait ends.
+    term_marks: HashMap<(SubscriptionId, u16), Option<E::Checkpoint>>,
     /// Running total per aggregate subscription.
     ///
     /// The engine owns these, so an aggregate subscription reports its value
@@ -466,6 +471,19 @@ struct TermWatch {
     member_keys: Vec<crate::ColumnId>,
     /// The column of the changed row naming the subscriber it admits.
     member_subject: crate::ColumnId,
+    /// How the term moves when its member policies read other tables, under
+    /// whose ids the watch is indexed too.
+    restated: Option<crate::term::TermRestatement>,
+}
+
+impl TermWatch {
+    /// Whether a change to `table` may move member rows of subscribers other
+    /// than the one a member row names.
+    fn moves_everyone(&self, table: TableId) -> bool {
+        self.restated
+            .as_ref()
+            .is_some_and(|restated| restated.dependencies.contains(&table))
+    }
 }
 
 /// One term movement read from a membership event, applied under the
@@ -479,6 +497,9 @@ enum TermAction<B: Backend> {
     },
     /// Withdraw everything the term admits, as a truncate does.
     Clear,
+    /// Reread the seed of the subscribers claiming `subject`, or of every
+    /// subscriber holding the term for [`None`].
+    Restate { subject: Option<TermKey<B>> },
 }
 
 /// One subscription's term seeding, held until its predicate id is final.
@@ -1232,18 +1253,134 @@ where
                     member_table: movement.member_table,
                     member_keys: movement.member_keys.clone(),
                     member_subject: movement.member_subject,
+                    restated: movement.restated.clone(),
                 })
             })
             .collect()
+    }
+
+    /// The seed rereads marked since they were last taken, for subscriptions
+    /// still registered.
+    pub(crate) fn take_term_restatements(
+        &mut self,
+    ) -> Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>> {
+        let mut taken = core::mem::take(&mut self.term_restatements);
+        taken.retain(|trigger| {
+            self.subscription_to_table
+                .contains_key(&trigger.subscription_id)
+        });
+        self.term_marks
+            .retain(|(subscription, _), _| self.subscription_to_table.contains_key(subscription));
+        taken
+    }
+
+    /// Queue a reread of every restated term `table` holds, since a stream
+    /// resumed from storage may already be past a change that moved it.
+    #[cfg(feature = "std")]
+    fn await_restated_terms(&mut self, table: TableId) {
+        let watches: Vec<TermWatch> = self
+            .term_watch
+            .iter()
+            .flat_map(|(indexed, watches)| {
+                watches
+                    .iter()
+                    .filter(move |watch| watch.member_table == *indexed)
+            })
+            .filter(|watch| watch.subscribed == table && watch.restated.is_some())
+            .cloned()
+            .collect();
+        let Some(partition) = self.partitions.get_mut(&table) else {
+            return;
+        };
+        let mut restatements = Vec::new();
+        partition.mutate(|txn| {
+            for watch in &watches {
+                Self::await_term(txn, watch, None, None, &mut restatements);
+            }
+        });
+        self.queue_restatements(restatements);
+    }
+
+    /// A seed reread for every subscription holding a term whose member
+    /// policies may read the clock, since time moves those sets with no change
+    /// to any table.
+    ///
+    /// The subscriptions keep their answers meanwhile, so a set lags the clock
+    /// by at most the period between two calls and the reads they queue.
+    pub fn clock_term_rereads(
+        &self,
+    ) -> Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>> {
+        let mut rereads = Vec::new();
+        for (indexed, watches) in &self.term_watch {
+            for watch in watches {
+                let reads_clock = watch
+                    .restated
+                    .as_ref()
+                    .is_some_and(|restated| restated.reads_clock);
+                if !reads_clock || watch.member_table != *indexed {
+                    continue;
+                }
+                if let Some(partition) = self.partitions.get(&watch.subscribed) {
+                    Self::seed_rereads(
+                        &partition.load_snapshot().predicates,
+                        watch,
+                        None,
+                        None,
+                        &mut rereads,
+                    );
+                }
+            }
+        }
+        rereads
+    }
+
+    /// Hand out `restatements` with the next dispatch, each recording the
+    /// change that marked it.
+    fn queue_restatements(
+        &mut self,
+        restatements: Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>>,
+    ) {
+        for trigger in &restatements {
+            if let crate::reexec::ReExecutionRead::TermSeed { slot, .. } = trigger.read {
+                self.term_marks
+                    .insert((trigger.subscription_id, slot), trigger.checkpoint.clone());
+            }
+        }
+        self.term_restatements.extend(restatements);
+    }
+
+    /// The restated term `slot` of the predicate `predicate` on `table`.
+    fn restated_watch(
+        &self,
+        table: TableId,
+        predicate: PredicateId,
+        slot: u16,
+    ) -> Option<&TermWatch> {
+        self.term_watch.values().flatten().find(|watch| {
+            watch.subscribed == table
+                && watch.predicate == predicate
+                && watch.slot == slot
+                && watch.restated.is_some()
+        })
     }
 
     /// Index the tables whose changes move a term, skipping a watch already
     /// registered because another subscription shares the predicate.
     fn watch_terms(&mut self, watches: Vec<TermWatch>) {
         for watch in watches {
-            let indexed = self.term_watch.entry(watch.member_table).or_default();
-            if !indexed.contains(&watch) {
-                indexed.push(watch);
+            let mut tables = alloc::vec![watch.member_table];
+            if let Some(restated) = &watch.restated {
+                for &table in &restated.dependencies {
+                    if !tables.contains(&table) {
+                        tables.push(table);
+                    }
+                }
+            }
+            for table in tables {
+                let indexed = self.term_watch.entry(table).or_default();
+                if !indexed.contains(&watch) {
+                    indexed.push(watch.clone());
+                }
             }
         }
     }
@@ -1276,6 +1413,7 @@ where
                     &self.access_rules(),
                     deployment,
                     request,
+                    &self.dialect,
                 )
             })
             .collect()
@@ -1511,6 +1649,8 @@ where
             folded_rules: HashMap::new(),
             division_increment: None,
             term_watch: HashMap::new(),
+            term_restatements: Vec::new(),
+            term_marks: HashMap::new(),
             aggregates: HashMap::new(),
             grouped_aggregates: HashMap::new(),
             max_changes_during_aggregate_read:
@@ -2858,6 +2998,7 @@ where
         if bootstrap_unseeded {
             triggers.extend(self.unseeded_aggregate_triggers(event));
         }
+        triggers.extend(self.take_term_restatements());
         triggers.sort_unstable_by(|left, right| {
             left.subscription_id
                 .cmp(&right.subscription_id)
@@ -4025,6 +4166,7 @@ where
                     columns: plan.columns.clone(),
                     member_keys: movement.member_keys.clone(),
                     member_subject: movement.member_subject,
+                    restated: movement.restated.clone(),
                 })
             }));
         }
@@ -4497,7 +4639,10 @@ where
         event: &E,
     ) -> Result<crate::ConsumerNotifications<I, E::Checkpoint, E::Backend>, DispatchError> {
         let event = crate::backend::ResolvedEvent::new(event, &self.database);
-        self.consumers_resolved(&event)
+        let notifications = self.consumers_resolved(&event);
+        // Nothing here hands reads out, so the subscribers they would settle stay unanswered.
+        self.term_restatements.clear();
+        notifications
     }
 
     /// Match only `consumer_id`'s row subscriptions against current admissions without moving memberships or activity.
@@ -4641,69 +4786,11 @@ where
         // however many terms it moves.
         let mut actions: Vec<(TermWatch, TermAction<E::Backend>)> = Vec::new();
         for watch in watches {
-            match event.kind() {
-                EventKind::Insert => {
-                    if let Some((values, subject)) =
-                        self.read_term_pair(event, &watch, RowKind::New)
-                    {
-                        actions.push((
-                            watch,
-                            TermAction::Move {
-                                values,
-                                subject,
-                                entered: true,
-                            },
-                        ));
-                    }
-                }
-                EventKind::Delete => {
-                    if let Some((values, subject)) =
-                        self.read_term_pair(event, &watch, RowKind::Old)
-                    {
-                        actions.push((
-                            watch,
-                            TermAction::Move {
-                                values,
-                                subject,
-                                entered: false,
-                            },
-                        ));
-                    }
-                }
-                EventKind::Update => {
-                    let before = self.read_term_pair(event, &watch, RowKind::Old);
-                    let after = self.read_term_pair(event, &watch, RowKind::New);
-                    if before == after {
-                        continue;
-                    }
-                    // The gained half first, so a row moving between two subjects one
-                    // caller holds never reports a withdrawal it takes back.
-                    if let Some((values, subject)) = after {
-                        actions.push((
-                            watch.clone(),
-                            TermAction::Move {
-                                values,
-                                subject,
-                                entered: true,
-                            },
-                        ));
-                    }
-                    if let Some((values, subject)) = before {
-                        actions.push((
-                            watch,
-                            TermAction::Move {
-                                values,
-                                subject,
-                                entered: false,
-                            },
-                        ));
-                    }
-                }
-                // Every membership is gone, so every value the term admitted is
-                // withdrawn. Doing nothing here would leave the sets admitting
-                // rows through memberships that no longer exist, which is the one
-                // error direction the whole design refuses.
-                EventKind::Truncate => actions.push((watch, TermAction::Clear)),
+            if watch.moves_everyone(table_id) {
+                actions.push((watch.clone(), TermAction::Restate { subject: None }));
+            }
+            if watch.member_table == table_id {
+                self.member_actions(event, watch, &mut actions);
             }
         }
 
@@ -4718,6 +4805,8 @@ where
             }
         }
         let mut out = Vec::new();
+        let checkpoint = event.checkpoint();
+        let mut restatements = Vec::new();
         for (table, list) in grouped {
             let Some(partition) = self.partitions.get_mut(&table) else {
                 continue;
@@ -4731,11 +4820,142 @@ where
                             entered,
                         } => Self::move_term(txn, &watch, values, &subject, entered, &mut out),
                         TermAction::Clear => Self::clear_term(txn, &watch, &mut out),
+                        TermAction::Restate { subject } => Self::await_term(
+                            txn,
+                            &watch,
+                            subject.as_ref(),
+                            checkpoint.as_ref(),
+                            &mut restatements,
+                        ),
                     }
                 }
             });
         }
+        self.queue_restatements(restatements);
         out
+    }
+
+    /// How one change to a member row moves `watch`'s term.
+    fn member_actions(
+        &self,
+        event: &crate::backend::ResolvedEvent<'_, E>,
+        watch: TermWatch,
+        actions: &mut Vec<(TermWatch, TermAction<E::Backend>)>,
+    ) {
+        // A member row a restated term gains may be one its member policies hide.
+        let restated = watch.restated.is_some();
+        let gained = |values, subject| {
+            if restated {
+                TermAction::Restate {
+                    subject: Some(subject),
+                }
+            } else {
+                TermAction::Move {
+                    values,
+                    subject,
+                    entered: true,
+                }
+            }
+        };
+        let lost = |values, subject| TermAction::Move {
+            values,
+            subject,
+            entered: false,
+        };
+        match event.kind() {
+            EventKind::Insert => {
+                if let Some((values, subject)) = self.read_term_pair(event, &watch, RowKind::New) {
+                    actions.push((watch.clone(), gained(values, subject)));
+                }
+            }
+            EventKind::Delete => {
+                if let Some((values, subject)) = self.read_term_pair(event, &watch, RowKind::Old) {
+                    actions.push((watch, lost(values, subject)));
+                }
+            }
+            EventKind::Update => {
+                let before = self.read_term_pair(event, &watch, RowKind::Old);
+                let after = self.read_term_pair(event, &watch, RowKind::New);
+                if before == after {
+                    // Another column of the row may be one the member policies read.
+                    if let (true, Some((_, subject))) = (restated, after) {
+                        actions.push((
+                            watch,
+                            TermAction::Restate {
+                                subject: Some(subject),
+                            },
+                        ));
+                    }
+                    return;
+                }
+                // The gained half first, so a row moving between two subjects one
+                // caller holds never reports a withdrawal it takes back.
+                if let Some((values, subject)) = after {
+                    actions.push((watch.clone(), gained(values, subject)));
+                }
+                if let Some((values, subject)) = before {
+                    actions.push((watch, lost(values, subject)));
+                }
+            }
+            // Doing nothing would leave sets admitting rows through memberships that are gone.
+            EventKind::Truncate => actions.push((watch, TermAction::Clear)),
+        }
+    }
+
+    /// Mark the subscribers claiming `subject`, or every subscriber holding
+    /// the term for [`None`], as awaiting a reread of the term's seed, and
+    /// queue one per subscription.
+    fn await_term(
+        txn: &mut PartitionTxn<'_, I, E::Backend>,
+        watch: &TermWatch,
+        subject: Option<&TermKey<E::Backend>>,
+        checkpoint: Option<&E::Checkpoint>,
+        out: &mut Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>>,
+    ) {
+        let ordinals = Self::seed_rereads(txn.store(), watch, subject, checkpoint, out);
+        if !ordinals.is_empty() {
+            txn.await_term_restatement(watch.predicate, watch.slot, &ordinals);
+        }
+    }
+
+    /// Queue a seed reread for every subscription claiming `subject`, or
+    /// holding the term for [`None`], and answer their ordinals.
+    fn seed_rereads(
+        store: &super::predicate::PredicateStore<I, E::Backend>,
+        watch: &TermWatch,
+        subject: Option<&TermKey<E::Backend>>,
+        checkpoint: Option<&E::Checkpoint>,
+        out: &mut Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>>,
+    ) -> roaring::RoaringBitmap {
+        let (Some(restated), Some(members), Some(bound)) = (
+            &watch.restated,
+            store.term_members(watch.predicate, watch.slot),
+            store.consumers_of(watch.predicate),
+        ) else {
+            return roaring::RoaringBitmap::new();
+        };
+        let claiming = subject.map_or_else(
+            || Some(members.claimed()),
+            |subject| members.claimed_by(subject),
+        );
+        let Some(ordinals) = claiming.map(|claiming| claiming & bound) else {
+            return roaring::RoaringBitmap::new();
+        };
+        for subscription_id in subscriptions_for(store, watch.predicate, &ordinals) {
+            let Some(binding) = store.bindings.get(&subscription_id) else {
+                continue;
+            };
+            out.push(crate::reexec::ReExecutionTrigger {
+                subscription_id,
+                consumer_id: binding.consumer_id,
+                read: crate::reexec::ReExecutionRead::TermSeed {
+                    slot: watch.slot,
+                    query: crate::reexec::BoundQuery::new(restated.seed_sql.clone(), Vec::new()),
+                },
+                checkpoint: checkpoint.cloned(),
+            });
+        }
+        ordinals
     }
 
     /// The value row and the subscriber one membership row names, or [`None`]
@@ -5749,6 +5969,7 @@ where
         let watches = self.rebuild_term_state(table_id, payload, &consumer_dict, &mut partition)?;
         self.replace_table_state(table_id, partition, consumer_dict, &entries);
         self.watch_terms(watches);
+        self.await_restated_terms(table_id);
         Ok(())
     }
 

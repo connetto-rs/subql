@@ -22,7 +22,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use crate::access_rules::AccessRules;
-use crate::term::{CompiledTerm, TermCaller, TermMovement, TermPlan};
+use crate::term::{CompiledTerm, TermCaller, TermMovement, TermPlan, TermRestatement};
 use crate::{catalog_helpers, RegisterError, TableId};
 
 /// What the access rules say about one term, columns named by their stored
@@ -41,6 +41,11 @@ pub enum TermShape {
         /// The member column compared with the caller.
         subject: String,
         caller: TermCaller,
+        /// The other tables the member policies read, empty when the member
+        /// row and the session decide alone.
+        dependencies: Vec<TableId>,
+        /// Whether the member policies may read the clock.
+        reads_clock: bool,
     },
 }
 
@@ -51,9 +56,10 @@ pub enum TermShape {
 ///
 /// [`RegisterError::MembershipTermRefused`] when `rlsish` refuses the
 /// membership subquery, the filter compares no single column with the
-/// caller or a set of subjects the deployment declares, or the member rows
-/// are filtered by more than that comparison once `request` settles what
-/// reads only the session.
+/// caller or a set of subjects the deployment declares, the member policies
+/// read a table the catalog does not number, or, when they read no other
+/// table, the member rows are filtered by more than that comparison once
+/// `request` settles what reads only the session.
 pub fn describe<DB: DatabaseLike>(
     database: &DB,
     deployment: &Deployment,
@@ -108,7 +114,14 @@ pub fn describe<DB: DatabaseLike>(
             term.member().name().to_string(),
         ))
     })?;
-    if let Some(relevance) = term.member().relevance() {
+    let dependencies = dependency_tables(database, term.dependencies())?;
+    let reads_clock = term.reads_clock();
+    // A restated term's seed read runs under the member policies, which may then filter further.
+    if let (true, false, Some(relevance)) = (
+        dependencies.is_empty(),
+        reads_clock,
+        term.member().relevance(),
+    ) {
         let acting = database
             .role(role)
             .ok_or_else(|| refused(rlsish::Error::UndeclaredRole(role.into())))?;
@@ -142,7 +155,34 @@ pub fn describe<DB: DatabaseLike>(
         pairs: term.pairs().to_vec(),
         subject,
         caller,
+        dependencies,
+        reads_clock,
     })
+}
+
+/// The ids of the tables `reads` name, each once, in the order first read.
+fn dependency_tables<DB: DatabaseLike>(
+    database: &DB,
+    reads: &[rlsish::Read],
+) -> Result<Vec<TableId>, RegisterError> {
+    let mut tables = Vec::new();
+    for read in reads {
+        let id = read
+            .table(database)
+            .and_then(|table| database.table_id(table))
+            .and_then(|id| TableId::try_from(id).ok())
+            .ok_or_else(|| {
+                RegisterError::MembershipTermRefused(format!(
+                    "the member table's policies read `{}`, a table the catalog does not number, \
+                     so no change to it would reach SubQL",
+                    read.name()
+                ))
+            })?;
+        if !tables.contains(&id) {
+            tables.push(id);
+        }
+    }
+    Ok(tables)
 }
 
 /// Whether the member rows `relevance` admits are exactly those its one
@@ -256,6 +296,7 @@ pub fn plan_term<B: crate::backend::Backend, DB: DatabaseLike>(
     rules: &AccessRules<'_, DB>,
     deployment: &Deployment,
     request: Option<&Request>,
+    dialect: &dyn sqlparser::dialect::Dialect,
 ) -> Result<TermPlan, RegisterError> {
     match rules.describe_term(deployment, table, &term.expr, request)? {
         TermShape::Caller { column, caller } => {
@@ -279,9 +320,20 @@ pub fn plan_term<B: crate::backend::Backend, DB: DatabaseLike>(
             pairs,
             subject,
             caller,
+            dependencies,
+            reads_clock,
         } => {
-            let movement =
+            let mut movement =
                 movement::<B, DB>(term, table, database, member_table, &pairs, &subject)?;
+            if !dependencies.is_empty() || reads_clock {
+                movement.restated = Some(TermRestatement {
+                    dependencies,
+                    reads_clock,
+                    seed_sql: crate::term::seed_sql::<B, DB>(
+                        term, table, database, &subject, dialect,
+                    )?,
+                });
+            }
             // Each value the term compares has to be the value the membership
             // row keys its object on at the same position, or the lookup
             // stores under one key and reads under another.
@@ -369,6 +421,7 @@ fn movement<B: crate::backend::Backend, DB: DatabaseLike>(
         member_table,
         member_keys,
         member_subject,
+        restated: None,
     })
 }
 
@@ -478,6 +531,8 @@ mod tests {
                 pairs: vec![("project_id".into(), "project_id".into())],
                 subject: "user_id".into(),
                 caller: TermCaller::Identity,
+                dependencies: Vec::new(),
+                reads_clock: false,
             }
         );
         assert!(matches!(
@@ -597,6 +652,7 @@ mod tests {
                 &AccessRules::Served(&database),
                 &deployment::callers(),
                 None,
+                &sqlparser::dialect::PostgreSqlDialect {},
             ) {
                 Ok(_) => String::new(),
                 Err(RegisterError::MembershipTermRefused(reason)) => reason,

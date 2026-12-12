@@ -65,6 +65,17 @@ pub enum ScalarInstalled<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::N
     ReadAgain(ReExecutionTrigger<I, C, B>),
 }
 
+/// What installing a term seed reread produced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TermSeedInstalled<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCheckpoint> {
+    /// Every value row the subscriber's set gained or lost, per subscription
+    /// sharing its set.
+    pub narrowings: Vec<crate::TermNarrowing<B>>,
+    /// Another reread, when a membership change the read missed leaves the
+    /// set still awaiting one.
+    pub read_again: Option<ReExecutionTrigger<I, C, B>>,
+}
+
 /// One page of a re-read captured query, delivered to its consumer.
 ///
 /// A whole-re-read capture holds no answer, so a change does not produce a
@@ -139,6 +150,15 @@ pub enum ReExecutionRead<B: Backend = crate::backend::Postgres> {
     /// [`FenceInstall`](crate::FenceInstall), which lets values drop the
     /// changes they keep for their next read once the database shows them.
     Fence,
+    /// Reread the member rows one membership term admits for the
+    /// subscription's consumer, under the consumer's own identity, and install
+    /// them with [`TermSeedInstall`](crate::TermSeedInstall).
+    TermSeed {
+        /// The term's position in its filter.
+        slot: u16,
+        /// The term's seed read, whose rows pair a value with its subscriber.
+        query: crate::reexec::BoundQuery<B>,
+    },
 }
 
 // Manual rather than derived: the derive would demand `B: Clone` although
@@ -157,6 +177,10 @@ impl<B: Backend> Clone for ReExecutionRead<B> {
                 column_kinds: *column_kinds,
             },
             Self::Fence => Self::Fence,
+            Self::TermSeed { slot, query } => Self::TermSeed {
+                slot: *slot,
+                query: query.clone(),
+            },
         }
     }
 }
@@ -168,6 +192,7 @@ pub enum ReadSlot {
     Value,
     Group(Vec<u8>),
     Fence,
+    Term(u16),
 }
 
 impl<B: Backend> ReExecutionRead<B> {
@@ -176,6 +201,7 @@ impl<B: Backend> ReExecutionRead<B> {
             Self::Subscription => ReadSlot::Value,
             Self::GroupedScalar { group, .. } => ReadSlot::Group(group.clone()),
             Self::Fence => ReadSlot::Fence,
+            Self::TermSeed { slot, .. } => ReadSlot::Term(*slot),
         }
     }
 
@@ -184,6 +210,9 @@ impl<B: Backend> ReExecutionRead<B> {
         match (self, other) {
             (Self::Subscription, Self::Subscription) | (Self::Fence, Self::Fence) => true,
             (Self::GroupedScalar { group: left, .. }, Self::GroupedScalar { group: right, .. }) => {
+                left == right
+            }
+            (Self::TermSeed { slot: left, .. }, Self::TermSeed { slot: right, .. }) => {
                 left == right
             }
             _ => false,
@@ -197,10 +226,14 @@ impl<B: Backend> ReExecutionRead<B> {
                 ReExecutionRead::Subscription => 0,
                 ReExecutionRead::GroupedScalar { .. } => 1,
                 ReExecutionRead::Fence => 2,
+                ReExecutionRead::TermSeed { .. } => 3,
             }
         }
         match (self, other) {
             (Self::GroupedScalar { group: left, .. }, Self::GroupedScalar { group: right, .. }) => {
+                left.cmp(right)
+            }
+            (Self::TermSeed { slot: left, .. }, Self::TermSeed { slot: right, .. }) => {
                 left.cmp(right)
             }
             _ => rank(self).cmp(&rank(other)),
@@ -360,6 +393,9 @@ pub enum ReadDelivery<
     Transition(crate::MaintenanceTransition<B>),
     /// A subscription ended by a permanent read failure.
     Stopped(StoppedRead<I, Error>),
+    /// A value row a term seed reread added to or removed from a
+    /// subscription's set.
+    Narrowing(crate::TermNarrowing<B>),
 }
 
 /// Every delivery of one `resolve` drain, buffered by channel.
@@ -388,6 +424,8 @@ pub struct ResolvedReads<
     pub transitions: Vec<crate::MaintenanceTransition<B>>,
     /// Subscriptions ended by permanent read failures.
     pub stopped: Vec<StoppedRead<I, Error>>,
+    /// Term set changes from seed rereads, in delivery order.
+    pub narrowings: Vec<crate::TermNarrowing<B>>,
 }
 
 impl<I: IdTypes, B: Backend, C: crate::Checkpoint, Error> Default
@@ -401,6 +439,7 @@ impl<I: IdTypes, B: Backend, C: crate::Checkpoint, Error> Default
             row_deltas: Vec::new(),
             transitions: Vec::new(),
             stopped: Vec::new(),
+            narrowings: Vec::new(),
         }
     }
 }
@@ -415,6 +454,7 @@ impl<I: IdTypes, B: Backend, C: crate::Checkpoint, Error> ResolvedReads<I, B, C,
             ReadDelivery::Delta(delta) => self.row_deltas.push(delta),
             ReadDelivery::Transition(transition) => self.transitions.push(transition),
             ReadDelivery::Stopped(stopped) => self.stopped.push(stopped),
+            ReadDelivery::Narrowing(narrowing) => self.narrowings.push(narrowing),
         }
     }
 }

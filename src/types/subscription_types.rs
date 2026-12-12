@@ -1302,6 +1302,20 @@ pub struct FenceInstall<C: Checkpoint = NoCheckpoint> {
     pub fence: Option<C::Fence>,
 }
 
+/// The answer to a
+/// [`ReExecutionRead::TermSeed`](crate::reexec::ReExecutionRead::TermSeed)
+/// read, run as the subscription's consumer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TermSeedInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
+    /// The term the read restates, as the read named it.
+    pub slot: u16,
+    /// The rows the read returned, each the granting subject followed by one
+    /// value per compared column in the filter's order.
+    pub rows: Vec<Vec<Value<B>>>,
+    /// What the read saw, so a membership change it missed asks for it again.
+    pub fence: Option<C::Fence>,
+}
+
 /// A result struct does not match the registered tier or identity.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InstallError {
@@ -1315,6 +1329,16 @@ pub enum InstallError {
         subscription: SubscriptionId,
         /// Concrete input struct the caller supplied.
         input: &'static str,
+    },
+    /// A term seed row SubQL cannot hold, for the reason given.
+    #[error("subscription {subscription} term {slot} refused a seed row: {reason}")]
+    TermSeedRow {
+        /// Subscription that was addressed.
+        subscription: SubscriptionId,
+        /// The term the row was meant for.
+        slot: u16,
+        /// Why the row was refused.
+        reason: String,
     },
 }
 

@@ -94,4 +94,5 @@ pub(crate) use engine::ReExecEntry;
 pub use engine::{
     Dispatched, ReExecNotifications, ReExecutionRead, ReExecutionTrigger, ReadDelivery,
     ResolvedReads, RowDelta, RowsUpdate, ScalarInstalled, ScalarUpdate, StoppedRead,
+    TermSeedInstalled,
 };

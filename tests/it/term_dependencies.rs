@@ -1,0 +1,481 @@
+//! Membership terms whose member policies read other tables or the clock.
+#![allow(clippy::unwrap_used)]
+
+use core::convert::Infallible;
+use std::sync::Arc;
+
+use sql_traits::structs::{Deployment, ParserDB};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::reexec::{
+    AutoResolvingEngine, Connector, CursorError, CursorId, ReExecutionRead, ReExecutionTrigger,
+    RowPage, Snapshot, SyncMode,
+};
+use subql::term::TermDescription;
+use subql::testing::{deployment, TestEvent};
+use subql::{
+    catalog_helpers, Checkpoint, DefaultIds, Install, NoCheckpoint, PgLsn, SubscriptionEngine,
+    SubscriptionId, SubscriptionRequest, TableId, TermSeedInstall,
+};
+
+use crate::common::store::TempStore;
+
+const DEPENDENT_DDL: &str = "CREATE TABLE teams(id INTEGER PRIMARY KEY, active BOOLEAN);
+     CREATE TABLE team_members(team_id INTEGER, user_id TEXT, PRIMARY KEY(team_id, user_id));
+     ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY members_p ON team_members FOR SELECT USING (
+       EXISTS (SELECT 1 FROM teams WHERE teams.id = team_members.team_id AND teams.active));
+     CREATE TABLE docs(id INTEGER PRIMARY KEY, team_id INTEGER, title TEXT);
+     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY docs_p ON docs FOR ALL USING (
+       EXISTS (SELECT 1 FROM team_members
+               WHERE team_members.team_id = docs.team_id
+                 AND team_members.user_id = current_setting('app.user_id', true)));";
+
+const CLOCK_DDL: &str = "CREATE TABLE team_members(team_id INTEGER, user_id TEXT, expires_at TIMESTAMPTZ, PRIMARY KEY(team_id, user_id));
+     ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY members_p ON team_members FOR SELECT USING (expires_at > now());
+     CREATE TABLE docs(id INTEGER PRIMARY KEY, team_id INTEGER, title TEXT);
+     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY docs_p ON docs FOR ALL USING (
+       EXISTS (SELECT 1 FROM team_members
+               WHERE team_members.team_id = docs.team_id
+                 AND team_members.user_id = current_setting('app.user_id', true)));";
+
+const QUERY: &str = "SELECT * FROM docs";
+
+type Engine<C = NoCheckpoint> = SubscriptionEngine<TestEvent<Postgres, C>, DefaultIds, ParserDB>;
+
+fn deployment() -> Deployment {
+    deployment::with_settings([deployment::set("app.subjects")])
+}
+
+fn table_id(database: &ParserDB, name: &str) -> TableId {
+    catalog_helpers::table_id::<Postgres, _>(database, name).unwrap()
+}
+
+struct Tables {
+    teams: TableId,
+    members: TableId,
+    docs: TableId,
+}
+
+fn tables() -> Tables {
+    let database = deployment::db(DEPENDENT_DDL);
+    let database = &database;
+    Tables {
+        teams: table_id(database, "teams"),
+        members: table_id(database, "team_members"),
+        docs: table_id(database, "docs"),
+    }
+}
+
+fn alice(teams: &[i64]) -> SubscriptionRequest<DefaultIds, Postgres> {
+    SubscriptionRequest::new(1u64, QUERY)
+        .subscriber(Value::String("alice".into()))
+        .request(deployment::reading("alice", &[]))
+        .term_values(
+            vec!["team_id"],
+            teams
+                .iter()
+                .map(|team| (Value::String("alice".into()), vec![Value::Int(*team)]))
+                .collect(),
+        )
+}
+
+fn served<C: Checkpoint>(ddl: &str) -> Engine<C> {
+    SubscriptionEngine::new(deployment::db(ddl), PostgreSqlDialect {}).with_deployment(deployment())
+}
+
+fn doc<C: Checkpoint>(docs: TableId, id: i64, team: i64) -> TestEvent<Postgres, C> {
+    TestEvent::insert(
+        docs,
+        vec![
+            Value::Int(id),
+            Value::Int(team),
+            Value::String("title".into()),
+        ],
+    )
+}
+
+fn team<C: Checkpoint>(
+    teams: TableId,
+    id: i64,
+    before: bool,
+    after: bool,
+) -> TestEvent<Postgres, C> {
+    TestEvent::update(
+        teams,
+        vec![Value::Int(id), Value::Bool(before)],
+        vec![Value::Int(id), Value::Bool(after)],
+    )
+}
+
+fn membership(team: i64) -> Vec<Value<Postgres>> {
+    vec![Value::Int(team), Value::String("alice".into())]
+}
+
+fn seed_row(team: i64) -> Vec<Value<Postgres>> {
+    vec![Value::String("alice".into()), Value::Int(team)]
+}
+
+fn seed_rereads<C: Checkpoint>(
+    triggers: &[ReExecutionTrigger<DefaultIds, C, Postgres>],
+) -> Vec<(SubscriptionId, u16, String)> {
+    triggers
+        .iter()
+        .filter_map(|trigger| match &trigger.read {
+            ReExecutionRead::TermSeed { slot, query } => {
+                Some((trigger.subscription_id, *slot, query.sql().to_string()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn seed_sql<C: Checkpoint>(engine: &Engine<C>) -> String {
+    let described = engine.describe_terms(&alice(&[])).unwrap();
+    let [TermDescription::Membership(membership)] = described.as_slice() else {
+        panic!("one membership seed read, got {described:?}")
+    };
+    membership.seed_sql.clone()
+}
+
+#[test]
+fn a_dependency_change_holds_the_subscriber_until_the_reread_lands() {
+    let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
+    let seed_sql = seed_sql(&engine);
+    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
+
+    let output = engine.dispatch(&doc(tables.docs, 1, 7)).unwrap();
+    assert_eq!(output.notifications().inserted(), &[1]);
+
+    let output = engine
+        .dispatch(&team(tables.teams, 7, true, false))
+        .unwrap();
+    assert_eq!(output.notifications().narrowings(), []);
+    assert_eq!(
+        seed_rereads(output.triggers()),
+        [(subscription, 0, seed_sql)]
+    );
+
+    for (id, team) in [(2, 7), (3, 9)] {
+        let output = engine.dispatch(&doc(tables.docs, id, team)).unwrap();
+        assert_eq!(output.notifications().inserted(), &[] as &[u64]);
+        let unanswered: Vec<_> = output
+            .notifications()
+            .unanswered()
+            .iter()
+            .map(|cell| cell.subscription_id)
+            .collect();
+        assert_eq!(unanswered, [subscription], "team {team}");
+    }
+
+    let installed = engine
+        .install(
+            subscription,
+            TermSeedInstall {
+                slot: 0,
+                rows: Vec::new(),
+                fence: None,
+            },
+        )
+        .unwrap();
+    assert!(installed.read_again.is_none());
+    let [narrowing] = installed.narrowings.as_slice() else {
+        panic!("team 7 leaves, got {:?}", installed.narrowings)
+    };
+    assert_eq!(narrowing.subscription, subscription);
+    assert_eq!(narrowing.values, [Value::Int(7)]);
+    assert!(!narrowing.entered);
+
+    let output = engine.dispatch(&doc(tables.docs, 4, 7)).unwrap();
+    assert_eq!(output.notifications().inserted(), &[] as &[u64]);
+    assert_eq!(output.notifications().unanswered(), []);
+    assert_eq!(seed_rereads(output.triggers()), []);
+}
+
+#[test]
+fn a_new_member_row_waits_for_the_reread_and_a_deleted_one_narrows_at_once() {
+    let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
+    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
+
+    let output = engine
+        .dispatch(&TestEvent::insert(tables.members, membership(9)))
+        .unwrap();
+    assert_eq!(output.notifications().narrowings(), []);
+    assert_eq!(seed_rereads(output.triggers()).len(), 1);
+
+    let installed = engine
+        .install(
+            subscription,
+            TermSeedInstall {
+                slot: 0,
+                rows: vec![seed_row(7), seed_row(9)],
+                fence: None,
+            },
+        )
+        .unwrap();
+    let [narrowing] = installed.narrowings.as_slice() else {
+        panic!("team 9 enters, got {:?}", installed.narrowings)
+    };
+    assert_eq!(narrowing.values, [Value::Int(9)]);
+    assert!(narrowing.entered);
+    let output = engine.dispatch(&doc(tables.docs, 1, 9)).unwrap();
+    assert_eq!(output.notifications().inserted(), &[1]);
+
+    let output = engine
+        .dispatch(&TestEvent::delete(tables.members, membership(9)))
+        .unwrap();
+    let [narrowing] = output.notifications().narrowings() else {
+        panic!("team 9 leaves, got {:?}", output.notifications())
+    };
+    assert!(!narrowing.entered);
+    assert_eq!(seed_rereads(output.triggers()), []);
+    let output = engine.dispatch(&doc(tables.docs, 2, 9)).unwrap();
+    assert_eq!(output.notifications().inserted(), &[] as &[u64]);
+    assert_eq!(output.notifications().unanswered(), []);
+}
+
+#[test]
+fn a_reread_missing_the_marking_change_asks_again() {
+    let (mut engine, tables) = (served::<PgLsn>(DEPENDENT_DDL), tables());
+    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
+    engine
+        .dispatch(&team(tables.teams, 7, true, false).with_checkpoint(PgLsn(10)))
+        .unwrap();
+
+    let installed = engine
+        .install(
+            subscription,
+            TermSeedInstall {
+                slot: 0,
+                rows: vec![seed_row(7)],
+                fence: Some(PgLsn(5)),
+            },
+        )
+        .unwrap();
+    assert_eq!(installed.narrowings, []);
+    let again = installed.read_again.expect("the read predates the change");
+    assert_eq!(again.subscription_id, subscription);
+    assert_eq!(again.checkpoint, Some(PgLsn(10)));
+    let output = engine.dispatch(&doc(tables.docs, 1, 7)).unwrap();
+    assert_eq!(output.notifications().unanswered().len(), 1);
+
+    let installed = engine
+        .install(
+            subscription,
+            TermSeedInstall {
+                slot: 0,
+                rows: Vec::new(),
+                fence: Some(PgLsn(10)),
+            },
+        )
+        .unwrap();
+    assert!(installed.read_again.is_none());
+    assert_eq!(installed.narrowings.len(), 1);
+    let output = engine.dispatch(&doc(tables.docs, 2, 7)).unwrap();
+    assert_eq!(output.notifications().inserted(), &[] as &[u64]);
+    assert_eq!(output.notifications().unanswered(), []);
+}
+
+#[test]
+fn a_seed_row_for_another_subject_is_refused() {
+    let mut engine = served::<NoCheckpoint>(DEPENDENT_DDL);
+    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
+    let refused = engine.install(
+        subscription,
+        TermSeedInstall {
+            slot: 0,
+            rows: vec![vec![Value::String("bob".into()), Value::Int(7)]],
+            fence: None,
+        },
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(subql::InstallError::TermSeedRow { slot: 0, .. })
+        ),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_restart_rereads_every_restated_term() {
+    let store = TempStore::new();
+    let database = deployment::db(DEPENDENT_DDL);
+    let docs = table_id(&database, "docs");
+    let mut engine = crate::common::store::StoredEngine::with_storage(
+        database,
+        PostgreSqlDialect {},
+        store.path(),
+    )
+    .unwrap()
+    .into_parts()
+    .0
+    .with_deployment(deployment());
+    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
+    engine.snapshot_table(docs).unwrap();
+    drop(engine);
+
+    let mut restored = store
+        .open(deployment::db(DEPENDENT_DDL))
+        .with_deployment(deployment());
+    let output = restored.dispatch(&doc(docs, 1, 7)).unwrap();
+    assert_eq!(output.notifications().inserted(), &[] as &[u64]);
+    assert_eq!(output.notifications().unanswered().len(), 1);
+    assert_eq!(
+        seed_rereads(output.triggers())
+            .into_iter()
+            .map(|(id, slot, _)| (id, slot))
+            .collect::<Vec<_>>(),
+        [(subscription, 0)]
+    );
+}
+
+#[test]
+fn clock_reading_member_policies_are_served_and_reread_on_demand() {
+    let mut engine = served::<NoCheckpoint>(CLOCK_DDL);
+    let seed_sql = seed_sql(&engine);
+    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
+    assert_eq!(
+        seed_rereads(&engine.clock_term_rereads()),
+        [(subscription, 0, seed_sql)]
+    );
+
+    let mut engine = served::<NoCheckpoint>(DEPENDENT_DDL);
+    engine.register(alice(&[7])).unwrap();
+    assert_eq!(seed_rereads(&engine.clock_term_rereads()), []);
+}
+
+type Rows = Vec<Vec<Value<Postgres>>>;
+
+struct Scripted(Arc<ScriptedReads>);
+
+struct ScriptedReads {
+    seed: parking_lot::Mutex<Rows>,
+    reads: parking_lot::Mutex<Vec<(String, String)>>,
+    cursors: parking_lot::Mutex<Vec<Option<Rows>>>,
+}
+
+impl ScriptedReads {
+    fn new(seed: Rows) -> Self {
+        Self {
+            seed: parking_lot::Mutex::new(seed),
+            reads: parking_lot::Mutex::default(),
+            cursors: parking_lot::Mutex::default(),
+        }
+    }
+}
+
+impl Connector for Scripted {
+    type AuthContext = String;
+    type Error = Infallible;
+    type Checkpoint = NoCheckpoint;
+    type Backend = Postgres;
+
+    fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
+        subql::reexec::FailureClass::Transient
+    }
+
+    fn execute_scalar(
+        &self,
+        _query: &subql::reexec::ReadQuery<'_, Postgres>,
+        _kind: ScalarFamily,
+        _auth: &Self::AuthContext,
+    ) -> Result<(Value<Postgres>, Option<Infallible>), Self::Error> {
+        unreachable!("no scalar is registered")
+    }
+
+    fn read_page(
+        &self,
+        _query: &subql::reexec::ReadQuery<'_, Postgres>,
+        _max_bytes: usize,
+        _auth: &Self::AuthContext,
+    ) -> Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, Self::Error> {
+        unreachable!("whole reads go through cursors")
+    }
+
+    fn open_cursor(
+        &self,
+        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        auth: &Self::AuthContext,
+    ) -> Result<CursorId, CursorError<Self::Error>> {
+        self.0
+            .reads
+            .lock()
+            .push((query.sql().to_string(), auth.clone()));
+        let rows = if query.sql().contains("team_members") {
+            self.0.seed.lock().clone()
+        } else {
+            Vec::new()
+        };
+        let mut cursors = self.0.cursors.lock();
+        cursors.push(Some(rows));
+        Ok(CursorId(u64::try_from(cursors.len() - 1).unwrap()))
+    }
+
+    fn fetch_cursor(
+        &self,
+        cursor: CursorId,
+        _max_bytes: usize,
+    ) -> Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, CursorError<Self::Error>> {
+        let rows = self.0.cursors.lock()[usize::try_from(cursor.0).unwrap()]
+            .take()
+            .unwrap_or_default();
+        Ok(Snapshot {
+            value: RowPage {
+                columns: vec!["user_id".into(), "team_id".into()],
+                rows,
+                more: false,
+            },
+            fence: None,
+        })
+    }
+
+    fn close_cursor(&self, _cursor: CursorId) -> Result<(), CursorError<Self::Error>> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_wrapper_reads_the_seed_as_the_subscriber_and_delivers_its_narrowings() {
+    let database = deployment::db(CLOCK_DDL);
+    let docs = table_id(&database, "docs");
+    let reads = Arc::new(ScriptedReads::new(vec![seed_row(7), seed_row(9)]));
+    let mut engine = AutoResolvingEngine::new(
+        SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
+            database,
+            PostgreSqlDialect {},
+        )
+        .with_deployment(deployment()),
+        SyncMode(Scripted(Arc::clone(&reads))),
+    );
+    let seed_sql = {
+        let described = engine.describe_terms(&alice(&[])).unwrap();
+        let [TermDescription::Membership(membership)] = described.as_slice() else {
+            panic!("one membership seed read, got {described:?}")
+        };
+        membership.seed_sql.clone()
+    };
+    let subscription = engine
+        .register(alice(&[7]), "alice".to_string())
+        .unwrap()
+        .subscription_id;
+
+    assert_eq!(engine.requeue_clock_terms(), 1);
+    let resolved = engine.resolve_collect().unwrap();
+    assert_eq!(
+        reads.reads.lock().as_slice(),
+        [(seed_sql, "alice".to_string())]
+    );
+    let [narrowing] = resolved.narrowings.as_slice() else {
+        panic!("team 9 enters, got {:?}", resolved.narrowings)
+    };
+    assert_eq!(narrowing.subscription, subscription);
+    assert_eq!(narrowing.values, [Value::Int(9)]);
+    assert!(narrowing.entered);
+
+    let dispatched = engine.apply_leaving_reads_queued(&doc(docs, 1, 9)).unwrap();
+    assert_eq!(dispatched.engine.inserted(), &[1]);
+}

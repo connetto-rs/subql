@@ -290,6 +290,9 @@ where
                 },
             );
         }
+        for trigger in engine.inner.take_term_restatements() {
+            engine.enqueue_read(trigger);
+        }
         engine
     }
 
@@ -445,14 +448,32 @@ where
         self.inner.snapshot_table(table_id)
     }
 
+    /// Queue a seed reread for every subscription holding a membership term
+    /// whose member policies may read the clock, so the sets time moved catch
+    /// up at the next `resolve`, and answer how many reads that queued.
+    ///
+    /// Time moves those sets with no change to any table, so nothing else
+    /// queues these. Call it on the period a set may lag the clock by.
+    pub fn requeue_clock_terms(&mut self) -> usize {
+        let rereads = self.inner.clock_term_rereads();
+        let queued = rereads.len();
+        for trigger in rereads {
+            self.enqueue_read(trigger);
+        }
+        queued
+    }
+
     pub(super) fn debounce_skip(
         &self,
         subscription_id: SubscriptionId,
         read: &super::ReExecutionRead<E::Backend>,
     ) -> bool {
-        // A fence read is the cheap trim, so it never sits out a debounce
-        // window.
-        if matches!(read, super::ReExecutionRead::Fence) {
+        // A fence read is the cheap trim, and a term seed read is what ends a
+        // wait no later change would end, so neither sits out a window.
+        if matches!(
+            read,
+            super::ReExecutionRead::Fence | super::ReExecutionRead::TermSeed { .. }
+        ) {
             return false;
         }
         let (Some(clock), Some(window)) = (self.clock.as_ref(), self.debounce) else {

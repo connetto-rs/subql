@@ -776,7 +776,9 @@ fn one_update_displacing_two_groups_keeps_both_reads() {
         .iter()
         .filter_map(|trigger| match &trigger.read {
             ReExecutionRead::GroupedScalar { group, .. } => Some(group.clone()),
-            ReExecutionRead::Subscription | ReExecutionRead::Fence => None,
+            ReExecutionRead::Subscription
+            | ReExecutionRead::Fence
+            | ReExecutionRead::TermSeed { .. } => None,
         })
         .collect();
     groups.sort_unstable();

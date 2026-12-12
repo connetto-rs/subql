@@ -369,6 +369,44 @@ impl<I: IdTypes, B: Backend> PartitionTxn<'_, I, B> {
         changed
     }
 
+    /// Mark `ordinals` as awaiting a reread of one term's seed.
+    pub fn await_term_restatement(
+        &mut self,
+        pred_id: PredicateId,
+        slot: u16,
+        ordinals: &RoaringBitmap,
+    ) {
+        if !self.store().term_members.contains_key(&(pred_id, slot)) {
+            return;
+        }
+        if let Some(members) = self.store_mut().term_members_mut(pred_id, slot) {
+            members.await_restatement(ordinals);
+            self.dirty = true;
+        }
+    }
+
+    /// Replace what `ordinal` holds through one term with `rows`, per
+    /// [`TermMembers::restate`](crate::runtime::predicate::TermMembers::restate).
+    ///
+    /// # Errors
+    ///
+    /// The first subject of `rows` that `ordinal` does not claim.
+    pub fn restate_term_members(
+        &mut self,
+        pred_id: PredicateId,
+        slot: u16,
+        ordinal: ConsumerOrdinal,
+        rows: &[(TermKey<B>, crate::term::TermRow<B>)],
+        settled: bool,
+    ) -> Result<crate::term::TermRestated<B>, TermKey<B>> {
+        let Some(members) = self.store_mut().term_members_mut(pred_id, slot) else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let restated = members.restate(ordinal, rows, settled)?;
+        self.dirty = true;
+        Ok(restated)
+    }
+
     /// Withdraw every value one term admits, and report what was withdrawn.
     ///
     /// Used when the table carrying the memberships is truncated: the values
