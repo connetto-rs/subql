@@ -58,6 +58,7 @@ impl Backend for ForeignCarriers {
     const NULL_SAFE_EQUALITY: NullSafeEquality = NullSafeEquality::DistinctFrom;
     const READS_IS_UNKNOWN: bool = true;
     const HAS_INTERVAL: bool = true;
+    const HAS_ENUM_TYPES: bool = false;
     const RANGE_WITH_NULL_BOUND_COMPARES_DOUBLES: bool = false;
     const NULL_ARITHMETIC_IS_AMBIGUOUS: bool = true;
     const FLOAT_SUM_OVERFLOW: FloatSumOverflow = FloatSumOverflow::Raises;

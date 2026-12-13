@@ -106,6 +106,9 @@ pub fn structural_equality<B: Backend>(
 /// cross-scalar pair, a variant with no order at all (`Json`, `Jsonb`), or
 /// a NaN operand.
 ///
+/// Text read from an enumerated type orders by the type's declared label
+/// order, and a value that is no label has no order.
+///
 /// `Bool` orders by its carrier: `false` below `true` for a real boolean,
 /// and integer order where the boolean is an integer, as SQLite's is. SQL
 /// orders booleans, so collapsing the pair to `Tri::Unknown` answered
@@ -119,6 +122,12 @@ pub fn structural_ordering<B: Backend>(
         return Ok(None);
     }
     if let (Value::String(x), Value::String(y)) = (lhs, rhs) {
+        if let Some(labels) = comparison.labels() {
+            let rank = |label: &str| labels.iter().position(|held| held == label);
+            return Ok(rank(x.as_ref())
+                .zip(rank(y.as_ref()))
+                .map(|(left, right)| left.cmp(&right)));
+        }
         return Ok(Some(
             comparison
                 .text

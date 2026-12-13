@@ -84,6 +84,11 @@ pub(super) fn binary_to_pg_value_by_kind(
 ) -> Value<Postgres> {
     use crate::diesel_decode::{pg_canonical, SpellCanonical};
 
+    // `enum_send` writes the label's text, under the type's own OID.
+    if kind == DeclaredType::Enum {
+        return core::str::from_utf8(bytes)
+            .map_or(Value::Missing, |label| Value::String(label.to_string()));
+    }
     let Ok(canonical) = pg_canonical(Some(bytes), reader_oid) else {
         return Value::Missing;
     };

@@ -771,6 +771,7 @@ mod canonical_group_key_tests {
             kind: kind.into(),
             declared_type: String::from("test"),
             collation,
+            labels: None,
         }
     }
 

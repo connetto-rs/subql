@@ -118,6 +118,6 @@ const fn pg_type_oid_for(declared: Option<DeclaredType>) -> Oid {
         DeclaredType::Json => 114,
         DeclaredType::Jsonb => 3802,
         DeclaredType::Interval => 1186,
-        DeclaredType::Text(_) => 25,
+        DeclaredType::Text(_) | DeclaredType::Enum => 25,
     }
 }

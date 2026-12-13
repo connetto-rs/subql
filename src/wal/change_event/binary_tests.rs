@@ -476,6 +476,56 @@ fn vector_send(element: u32, items: &[Option<&[u8]>]) -> Vec<u8> {
     crate::wal::pg_array::array_send(element, &[(length, 1)], items)
 }
 
+/// `enum_send` writes a label's text, so an enumerated cell, alone or as an
+/// array element, reads as its label from either format.
+#[test]
+fn an_enumerated_cell_reads_its_label_from_text_and_binary() {
+    let db = ParserDB::parse::<PostgreSqlDialect>(
+        "CREATE TYPE mood AS ENUM ('sad', 'ok');
+         CREATE TABLE kinds (id INT PRIMARY KEY, mood mood, moods mood[]);",
+    )
+    .expect("parse DDL");
+    let (mood, moods) = (16_800, 16_801);
+    let announce = || relation(&[("id", 23), ("mood", mood), ("moods", moods)]);
+    let text = deliver(
+        PgOutputOrder::new(),
+        announce(),
+        RowData::from_pairs(vec![
+            ("id", ColumnValue::text("7")),
+            ("mood", ColumnValue::text("ok")),
+            ("moods", ColumnValue::text("{sad,NULL}")),
+        ]),
+    );
+    let registry = PgTypeRegistry::builtin()
+        .with_type(mood, true, None, [])
+        .with_type(moods, true, None, [mood]);
+    let binary = deliver(
+        PgOutputOrder::binary(registry),
+        announce(),
+        RowData::from_pairs(vec![
+            ("id", int4(7)),
+            ("mood", ColumnValue::binary_bytes(Bytes::from_static(b"ok"))),
+            (
+                "moods",
+                ColumnValue::binary_bytes(Bytes::from(vector_send(mood, &[Some(b"sad"), None]))),
+            ),
+        ]),
+    );
+    for event in [&text, &binary] {
+        assert_eq!(
+            event.value_at(&db, RowKind::New, 1),
+            Ok(Value::String("ok".into()))
+        );
+        assert_eq!(
+            event.list_at(&db, RowKind::New, 2),
+            Ok(ArrayCell::Elements(vec![
+                Value::String("sad".into()),
+                Value::Null
+            ]))
+        );
+    }
+}
+
 fn lists() -> ParserDB {
     ParserDB::parse::<PostgreSqlDialect>(
         "CREATE TABLE kinds (id INT PRIMARY KEY, editors TEXT[], scores INT[]);",

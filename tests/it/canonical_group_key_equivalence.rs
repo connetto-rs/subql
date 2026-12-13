@@ -71,6 +71,7 @@ fn column(
         kind: kind.into(),
         declared_type: String::from("test"),
         collation,
+        labels: None,
     }
 }
 

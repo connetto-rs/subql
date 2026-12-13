@@ -887,6 +887,7 @@ where
                 )?,
                 None => ComparisonRef::new(out.intern_comparison(expr, table_id, database), None),
             };
+            out.check_enumerated_items(comparison, list)?;
             out.push(Instruction::In {
                 literals,
                 comparison,
