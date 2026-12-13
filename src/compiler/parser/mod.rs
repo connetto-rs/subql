@@ -1172,13 +1172,9 @@ mod tests {
                 "{text} spelled {sql:?}"
             );
             let read = B::parse_literal(&sql, ScalarFamily::Decimal.into()).unwrap();
-            let (Value::Decimal(read), Value::Decimal(bound)) = (&read, &bound) else {
-                panic!("{text} read back as {read:?}");
-            };
-            assert_eq!(
-                read.as_bigint_and_exponent(),
-                bound.as_bigint_and_exponent()
-            );
+            assert_eq!(read, bound, "{text}");
+            // The numeral carries the scale, which decimal equality ignores.
+            assert_eq!(value_to_sql_value(&read).unwrap(), sql, "{text}");
         }
         for text in [
             "0",
