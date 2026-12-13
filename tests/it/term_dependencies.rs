@@ -15,8 +15,8 @@ use subql::term::TermDescription;
 use subql::testing::{deployment, TestEvent};
 use subql::{
     catalog_helpers, Checkpoint, DefaultIds, Install, InstallError, NoCheckpoint, PgLsn,
-    RegisterError, SubscriptionEngine, SubscriptionId, SubscriptionRequest, TableId,
-    TermSeedInstall,
+    RegisterError, SubscriptionEngine, SubscriptionId, SubscriptionRequest, SubscriptionScope,
+    TableId, TermSeedInstall,
 };
 
 use crate::common::store::TempStore;
@@ -417,6 +417,75 @@ fn each_subscriber_awaiting_a_dependency_change_settles_on_its_own_reread() {
     let output = engine.dispatch(&doc(tables.docs, 2, 8)).unwrap();
     assert_eq!(output.notifications().inserted(), &[2]);
     assert_eq!(output.notifications().unanswered(), []);
+}
+
+#[test]
+fn a_session_registered_while_its_consumer_awaits_rereads_its_own_seed() {
+    for batch in [false, true] {
+        session_joining_an_awaiting_consumer(batch);
+    }
+}
+
+fn session_joining_an_awaiting_consumer(batch: bool) {
+    let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
+    let first = engine
+        .register(alice(&[7]).scope(SubscriptionScope::Session(1)))
+        .unwrap()
+        .subscription_id;
+    let output = engine
+        .dispatch(&team(tables.teams, 7, true, false))
+        .unwrap();
+    assert_eq!(seed_rereads(output.triggers()).len(), 1);
+    let joining = alice(&[7]).scope(SubscriptionScope::Session(2));
+    let second = if batch {
+        let [registered] = <[_; 1]>::try_from(engine.register_batch(vec![joining])).unwrap();
+        registered.unwrap().subscription_id
+    } else {
+        engine.register(joining).unwrap().subscription_id
+    };
+    assert!(engine.unregister_subscription(first));
+
+    let output = engine.dispatch(&doc(tables.docs, 1, 7)).unwrap();
+    assert_eq!(
+        seed_rereads(output.triggers())
+            .into_iter()
+            .map(|(id, slot, _)| (id, slot))
+            .collect::<Vec<_>>(),
+        [(second, 0)]
+    );
+    let installed = engine
+        .install(
+            second,
+            TermSeedInstall {
+                slot: 0,
+                rows: Vec::new(),
+                fence: None,
+            },
+        )
+        .unwrap();
+    assert!(installed.read_again.is_none());
+    let output = engine.dispatch(&doc(tables.docs, 2, 7)).unwrap();
+    assert_eq!(output.notifications().unanswered(), []);
+}
+
+#[test]
+fn a_change_handed_through_consumers_keeps_its_reread_for_the_next_dispatch() {
+    let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
+    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
+    for active in [false, true] {
+        engine
+            .consumers(&team(tables.teams, 7, !active, active))
+            .unwrap();
+    }
+
+    let output = engine.dispatch(&doc(tables.docs, 1, 7)).unwrap();
+    assert_eq!(
+        seed_rereads(output.triggers())
+            .into_iter()
+            .map(|(id, slot, _)| (id, slot))
+            .collect::<Vec<_>>(),
+        [(subscription, 0)]
+    );
 }
 
 #[test]
@@ -825,6 +894,34 @@ async fn the_async_wrapper_reads_again_when_its_answer_predates_the_change() {
     assert_eq!(resolved.narrowings, []);
     assert_eq!(engine.resolve_collect().await.unwrap().narrowings, []);
     assert_eq!(reads.reads.lock().len(), 2);
+}
+
+#[test]
+fn the_wrapper_reads_the_seed_of_a_session_registered_while_its_consumer_awaits() {
+    let (reads, engine, change) = team_change_read_early();
+    let mut engine = AutoResolvingEngine::new(engine, SyncMode(Scripted(Arc::clone(&reads))));
+    engine
+        .register(
+            alice(&[7]).scope(SubscriptionScope::Session(1)),
+            "alice".to_string(),
+        )
+        .unwrap();
+    engine.apply_leaving_reads_queued(&change).unwrap();
+    let second = engine
+        .register(
+            alice(&[7]).scope(SubscriptionScope::Session(2)),
+            "alice".to_string(),
+        )
+        .unwrap()
+        .subscription_id;
+    engine.unregister_session(1);
+
+    let resolved = engine.resolve_collect().unwrap();
+    let [narrowing] = resolved.narrowings.as_slice() else {
+        panic!("team 7 leaves, got {:?}", resolved.narrowings)
+    };
+    assert_eq!(narrowing.subscription, second);
+    assert!(!narrowing.entered);
 }
 
 #[test]

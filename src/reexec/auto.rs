@@ -823,6 +823,9 @@ where
                 );
             }
         }
+        for trigger in self.inner.take_term_restatements() {
+            self.enqueue_read(trigger);
+        }
         Ok(result)
     }
 

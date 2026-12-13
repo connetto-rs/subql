@@ -403,8 +403,12 @@ where
     /// arrives on another table entirely.
     ///
     term_watch: HashMap<TableId, Vec<TermWatch>>,
-    /// Seed rereads marked since the last dispatch handed them out.
-    term_restatements: Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>>,
+    /// Seed rereads marked since the last dispatch handed them out, one per
+    /// subscription and term slot.
+    term_restatements: alloc::collections::BTreeMap<
+        (SubscriptionId, u16),
+        crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
+    >,
     /// The newest change that left each subscription's term awaiting a
     /// reread, which the reread's fence has to hold before the wait ends.
     term_marks: HashMap<(SubscriptionId, u16), Option<E::Checkpoint>>,
@@ -1264,11 +1268,13 @@ where
     pub(crate) fn take_term_restatements(
         &mut self,
     ) -> Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>> {
-        let mut taken = core::mem::take(&mut self.term_restatements);
-        taken.retain(|trigger| {
-            self.subscription_to_table
-                .contains_key(&trigger.subscription_id)
-        });
+        let taken = core::mem::take(&mut self.term_restatements)
+            .into_values()
+            .filter(|trigger| {
+                self.subscription_to_table
+                    .contains_key(&trigger.subscription_id)
+            })
+            .collect();
         self.term_marks
             .retain(|(subscription, _), _| self.subscription_to_table.contains_key(subscription));
         taken
@@ -1340,13 +1346,13 @@ where
         &mut self,
         restatements: Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>>,
     ) {
-        for trigger in &restatements {
+        for trigger in restatements {
             if let crate::reexec::ReExecutionRead::TermSeed { slot, .. } = trigger.read {
-                self.term_marks
-                    .insert((trigger.subscription_id, slot), trigger.checkpoint.clone());
+                let key = (trigger.subscription_id, slot);
+                self.term_marks.insert(key, trigger.checkpoint.clone());
+                self.term_restatements.insert(key, trigger);
             }
         }
-        self.term_restatements.extend(restatements);
     }
 
     /// The restated term `slot` of the predicate `predicate` on `table`.
@@ -1649,7 +1655,7 @@ where
             folded_rules: HashMap::new(),
             division_increment: None,
             term_watch: HashMap::new(),
-            term_restatements: Vec::new(),
+            term_restatements: alloc::collections::BTreeMap::new(),
             term_marks: HashMap::new(),
             aggregates: HashMap::new(),
             grouped_aggregates: HashMap::new(),
@@ -2075,7 +2081,7 @@ where
 
         // 6 and 7: dedup the predicate, bind, and seed, as one mutation of the
         // partition publishing one snapshot.
-        let (created_new, watches) = partition.mutate(|txn| {
+        let (created_new, watches, rereads) = partition.mutate(|txn| {
             let existing = txn.store().find_by_hash_and_sql(hash, &compiled.normalized);
             let (pred_id, created_new) = existing.map_or_else(
                 || {
@@ -2086,11 +2092,20 @@ where
             );
             let binding =
                 Self::make_binding(&compiled.spec, subscription_id, pred_id, consumer_ord);
+            let consumer_id = binding.consumer_id;
             txn.add_binding(binding, pred_id);
             let watches = Self::seed_terms(txn, &compiled, pred_id, consumer_ord);
-            (created_new, watches)
+            let rereads = Self::awaited_rereads(
+                txn.store(),
+                &watches,
+                subscription_id,
+                consumer_id,
+                consumer_ord,
+            );
+            (created_new, watches, rereads)
         });
         self.watch_terms(watches);
+        self.queue_restatements(rereads);
 
         // 8. Index subscription for O(1) unregister/upsert lookups.
         self.subscription_to_table.insert(subscription_id, table_id);
@@ -4136,6 +4151,7 @@ where
         // final. Each seeding reads its own binding back, so a subscription whose
         // table failed phase 3 simply has none and is skipped.
         let mut watches = Vec::new();
+        let mut rereads = Vec::new();
         for pending in pending_seeds {
             let Some(partition) = self.partitions.get_mut(&pending.table) else {
                 continue;
@@ -4149,28 +4165,41 @@ where
             else {
                 continue;
             };
+            let seeded: Vec<TermWatch> = pending
+                .plans
+                .iter()
+                .filter_map(|plan| {
+                    let movement = plan.moved_by.as_ref()?;
+                    Some(TermWatch {
+                        subscribed: pending.table,
+                        member_table: movement.member_table,
+                        predicate: binding.predicate_id,
+                        slot: plan.slot,
+                        columns: plan.columns.clone(),
+                        member_keys: movement.member_keys.clone(),
+                        member_subject: movement.member_subject,
+                        restated: movement.restated.clone(),
+                    })
+                })
+                .collect();
             partition.mutate(|txn| {
                 txn.seed_terms(
                     binding.predicate_id,
                     binding.consumer_ordinal,
                     &pending.seeds,
                 );
+                rereads.extend(Self::awaited_rereads(
+                    txn.store(),
+                    &seeded,
+                    pending.subscription,
+                    binding.consumer_id,
+                    binding.consumer_ordinal,
+                ));
             });
-            watches.extend(pending.plans.iter().filter_map(|plan| {
-                let movement = plan.moved_by.as_ref()?;
-                Some(TermWatch {
-                    subscribed: pending.table,
-                    member_table: movement.member_table,
-                    predicate: binding.predicate_id,
-                    slot: plan.slot,
-                    columns: plan.columns.clone(),
-                    member_keys: movement.member_keys.clone(),
-                    member_subject: movement.member_subject,
-                    restated: movement.restated.clone(),
-                })
-            }));
+            watches.extend(seeded);
         }
         self.watch_terms(watches);
+        self.queue_restatements(rereads);
 
         // Keep every statement before the durability sweep below, so a
         // snapshot it forces carries this batch rather than missing it.
@@ -4639,10 +4668,7 @@ where
         event: &E,
     ) -> Result<crate::ConsumerNotifications<I, E::Checkpoint, E::Backend>, DispatchError> {
         let event = crate::backend::ResolvedEvent::new(event, &self.database);
-        let notifications = self.consumers_resolved(&event);
-        // Nothing here hands reads out, so the subscribers they would settle stay unanswered.
-        self.term_restatements.clear();
-        notifications
+        self.consumers_resolved(&event)
     }
 
     /// Match only `consumer_id`'s row subscriptions against current admissions without moving memberships or activity.
@@ -4945,17 +4971,62 @@ where
             let Some(binding) = store.bindings.get(&subscription_id) else {
                 continue;
             };
-            out.push(crate::reexec::ReExecutionTrigger {
+            out.push(Self::seed_reread(
+                watch.slot,
+                restated,
                 subscription_id,
-                consumer_id: binding.consumer_id,
-                read: crate::reexec::ReExecutionRead::TermSeed {
-                    slot: watch.slot,
-                    query: crate::reexec::BoundQuery::new(restated.seed_sql.clone(), Vec::new()),
-                },
-                checkpoint: checkpoint.cloned(),
-            });
+                binding.consumer_id,
+                checkpoint.cloned(),
+            ));
         }
         ordinals
+    }
+
+    /// The seed rereads `subscription_id` needs on joining a consumer whose
+    /// set through a restated term of `watches` already awaits one, since the
+    /// rereads queued for the consumer's other subscriptions may never land.
+    ///
+    /// They carry no marking change, because a read started after the
+    /// registration holds every change dispatched before it.
+    fn awaited_rereads(
+        store: &super::predicate::PredicateStore<I, E::Backend>,
+        watches: &[TermWatch],
+        subscription_id: SubscriptionId,
+        consumer_id: I::ConsumerId,
+        ordinal: ConsumerOrdinal,
+    ) -> Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>> {
+        watches
+            .iter()
+            .filter_map(|watch| {
+                let restated = watch.restated.as_ref()?;
+                store
+                    .term_members(watch.predicate, watch.slot)?
+                    .awaiting()
+                    .contains(ordinal.get())
+                    .then(|| {
+                        Self::seed_reread(watch.slot, restated, subscription_id, consumer_id, None)
+                    })
+            })
+            .collect()
+    }
+
+    /// The reread of the seed of term `slot` for `subscription_id`.
+    fn seed_reread(
+        slot: u16,
+        restated: &crate::term::TermRestatement,
+        subscription_id: SubscriptionId,
+        consumer_id: I::ConsumerId,
+        checkpoint: Option<E::Checkpoint>,
+    ) -> crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend> {
+        crate::reexec::ReExecutionTrigger {
+            subscription_id,
+            consumer_id,
+            read: crate::reexec::ReExecutionRead::TermSeed {
+                slot,
+                query: crate::reexec::BoundQuery::new(restated.seed_sql.clone(), Vec::new()),
+            },
+            checkpoint,
+        }
     }
 
     /// The value row and the subscriber one membership row names, or [`None`]
