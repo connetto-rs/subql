@@ -879,6 +879,55 @@ mod tests {
             );
         }
     }
+
+    fn unresolved_row<B: crate::backend::Backend>(bytes: &[u8]) -> DynamicRow<B> {
+        DynamicRow {
+            columns: alloc::vec!["role".into()],
+            values: alloc::vec![Value::Missing],
+            unresolved: alloc::vec![UnresolvedCell {
+                index: 0,
+                type_oid: 70_000,
+                bytes: bytes.to_vec(),
+            }],
+        }
+    }
+
+    /// A cell of an enumerated type reads as its label, and one whose label
+    /// is not UTF-8 is refused naming its type.
+    #[test]
+    fn an_enumerated_cell_reads_as_its_label() {
+        let mut rows = [unresolved_row::<crate::backend::Postgres>(b"admin")];
+        resolve_rows(&mut rows, &[70_000]).unwrap();
+        assert_eq!(rows[0].values, [Value::String("admin".into())]);
+        assert_eq!(rows[0].unresolved, []);
+
+        let mut rows = [unresolved_row::<crate::backend::Postgres>(&[0xff, 0xfe])];
+        let refusal = resolve_rows(&mut rows, &[70_000]).unwrap_err().to_string();
+        assert!(refusal.contains("OID 70000 is not UTF-8"), "got {refusal}");
+    }
+
+    /// SQLite names no enumerated type, so a cell left unresolved stays
+    /// refused.
+    #[cfg(feature = "diesel-typed-sqlite")]
+    #[test]
+    fn sqlite_resolves_no_cell() {
+        use diesel::Connection;
+
+        let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+        let enumerated = <diesel::sqlite::Sqlite as RowFieldDecode>::enumerated_types(
+            &mut connection,
+            alloc::vec![70_000],
+        )
+        .unwrap();
+        let mut rows = [unresolved_row::<crate::backend::SQLite>(b"admin")];
+        let refusal = resolve_rows(&mut rows, &enumerated)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("OID 70000 is no enumerated type"),
+            "got {refusal}"
+        );
+    }
 }
 
 /// A field's value in its canonical Rust spelling, before any backend spells it.
@@ -946,16 +995,20 @@ pub trait RowFieldDecode: Backend {
     }
 
     /// Which of `oids`, the types of cells [`Self::read_field`] left
-    /// unresolved, name enumerated types, read off `connection`.
+    /// unresolved, name enumerated types, read off `connection`. The default
+    /// names none, which fits the default [`Self::read_field`].
     ///
     /// # Errors
     /// The connection's error when the catalog read fails.
     fn enumerated_types<C>(
-        connection: &mut C,
-        oids: alloc::vec::Vec<u32>,
+        _connection: &mut C,
+        _oids: alloc::vec::Vec<u32>,
     ) -> diesel::QueryResult<alloc::vec::Vec<u32>>
     where
-        C: diesel::connection::LoadConnection<Backend = Self>;
+        C: diesel::connection::LoadConnection<Backend = Self>,
+    {
+        Ok(alloc::vec::Vec::new())
+    }
 }
 
 /// Spell a [`Canonical`] as this backend's own [`Value`].
@@ -1107,17 +1160,6 @@ impl RowFieldDecode for diesel::sqlite::Sqlite {
             Some(SqliteType::Binary) => Canonical::Bytes(v.read_blob().to_vec()),
         })
     }
-
-    /// SQLite has no enumerated type, and every field it reports is read.
-    fn enumerated_types<C>(
-        _connection: &mut C,
-        _oids: alloc::vec::Vec<u32>,
-    ) -> diesel::QueryResult<alloc::vec::Vec<u32>>
-    where
-        C: diesel::connection::LoadConnection<Backend = Self>,
-    {
-        Ok(alloc::vec::Vec::new())
-    }
 }
 
 #[cfg(any(
@@ -1130,16 +1172,5 @@ impl RowFieldDecode for diesel::mysql::Mysql {
         value.map_or(Ok(Canonical::Null), |v| {
             mysql_canonical(Some(v.as_bytes()), v.value_type())
         })
-    }
-
-    /// MySQL reports an `ENUM` column as a string, which is read.
-    fn enumerated_types<C>(
-        _connection: &mut C,
-        _oids: alloc::vec::Vec<u32>,
-    ) -> diesel::QueryResult<alloc::vec::Vec<u32>>
-    where
-        C: diesel::connection::LoadConnection<Backend = Self>,
-    {
-        Ok(alloc::vec::Vec::new())
     }
 }
