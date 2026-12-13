@@ -99,7 +99,7 @@ pub(super) fn load_scalar<C, B>(
     kind: ScalarFamily,
 ) -> QueryResult<Value<B>>
 where
-    C: Connection,
+    C: diesel::connection::LoadConnection,
     C::Backend: super::ScalarSqlBackend + crate::diesel_decode::RowFieldDecode,
     B: DieselBackend + crate::diesel_decode::SpellCanonical,
     bool: diesel::serialize::ToSql<Bool, C::Backend>,
@@ -131,7 +131,7 @@ pub(super) fn load_scalar_row<C, B>(
     kinds: &[ScalarFamily],
 ) -> QueryResult<alloc::vec::Vec<Value<B>>>
 where
-    C: Connection,
+    C: diesel::connection::LoadConnection,
     C::Backend: super::ScalarSqlBackend + crate::diesel_decode::RowFieldDecode,
     B: DieselBackend + crate::diesel_decode::SpellCanonical,
     bool: diesel::serialize::ToSql<Bool, C::Backend>,
@@ -147,8 +147,9 @@ where
     for<'q> BoxedSqlQuery<'q, C::Backend, SqlQuery>:
         LoadQuery<'q, C, crate::diesel_decode::DynamicRow<B>>,
 {
-    let row = boxed_read_query::<C::Backend, B>(query)?
+    let mut row = boxed_read_query::<C::Backend, B>(query)?
         .get_result::<crate::diesel_decode::DynamicRow<B>>(conn)?;
+    resolve_unresolved(conn, core::slice::from_mut(&mut row))?;
     if row.values.len() != kinds.len() {
         return Err(diesel::result::Error::DeserializationError(Box::new(
             ReadShapeError::ColumnCount {
@@ -322,46 +323,96 @@ where
     for<'q> BoxedSqlQuery<'q, C::Backend, SqlQuery>:
         LoadQuery<'q, C, crate::diesel_decode::DynamicRow<B>>,
 {
-    collect_page(conn, boxed_read_query::<C::Backend, B>(query)?, max_bytes)
+    let (mut rows, more) = collect_page(
+        &mut *conn,
+        boxed_read_query::<C::Backend, B>(query)?,
+        max_bytes,
+    )?;
+    resolve_unresolved(conn, &mut rows)?;
+    Ok(page_of(rows, more))
 }
 
+/// Reads the cells of `rows` the row decoder left to the database's
+/// catalog.
+#[cfg(feature = "executor-diesel")]
+fn resolve_unresolved<C, B>(
+    conn: &mut C,
+    rows: &mut [crate::diesel_decode::DynamicRow<B>],
+) -> QueryResult<()>
+where
+    C: diesel::connection::LoadConnection,
+    C::Backend: crate::diesel_decode::RowFieldDecode,
+    B: crate::diesel_decode::SpellCanonical,
+{
+    let oids = crate::diesel_decode::unresolved_oids(rows);
+    if oids.is_empty() {
+        return Ok(());
+    }
+    let enumerated =
+        <C::Backend as crate::diesel_decode::RowFieldDecode>::enumerated_types(conn, oids)?;
+    crate::diesel_decode::resolve_rows(rows, &enumerated)
+}
+
+/// The rows of one page, read until the next would pass `max_bytes`, and
+/// whether the result went on.
+///
+/// An unresolved cell costs its binary form, which for an enumerated type
+/// is the label it resolves to.
 #[cfg(feature = "executor-diesel")]
 fn collect_page<'conn, C, B, Q>(
     conn: &'conn mut C,
     query: Q,
     max_bytes: usize,
-) -> QueryResult<RowPage<B>>
+) -> QueryResult<(alloc::vec::Vec<crate::diesel_decode::DynamicRow<B>>, bool)>
 where
     C: diesel::connection::LoadConnection<diesel::connection::DefaultLoadingMode>,
     B: crate::diesel_decode::SpellCanonical,
     Q: LoadQuery<'conn, C, crate::diesel_decode::DynamicRow<B>>,
 {
-    let mut columns = alloc::vec::Vec::new();
-    let mut rows: alloc::vec::Vec<alloc::vec::Vec<Value<B>>> = alloc::vec::Vec::new();
+    let mut rows = alloc::vec::Vec::new();
     let mut spent = 0_usize;
-    let mut more = false;
     let iter = diesel::query_dsl::LoadQuery::<'conn, C, crate::diesel_decode::DynamicRow<B>>::internal_load(
         query,
         conn,
     )?;
     for row in iter {
         let row = row?;
-        if columns.is_empty() {
-            columns = row.columns;
-        }
-        let cost = RowPage::<B>::row_bytes_of(&row.values);
+        let cost = RowPage::<B>::row_bytes_of(&row.values)
+            + row
+                .unresolved
+                .iter()
+                .map(|cell| cell.bytes.len())
+                .sum::<usize>();
         if !rows.is_empty() && spent + cost > max_bytes {
-            more = true;
-            break;
+            return Ok((rows, true));
         }
         spent += cost;
-        rows.push(row.values);
+        rows.push(row);
     }
-    Ok(RowPage {
+    Ok((rows, false))
+}
+
+/// The page `rows` make, named by the first row's columns.
+#[cfg(feature = "executor-diesel")]
+fn page_of<B: crate::backend::Backend>(
+    rows: alloc::vec::Vec<crate::diesel_decode::DynamicRow<B>>,
+    more: bool,
+) -> RowPage<B> {
+    let mut columns = alloc::vec::Vec::new();
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            if columns.is_empty() {
+                columns = row.columns;
+            }
+            row.values
+        })
+        .collect();
+    RowPage {
         columns,
         rows,
         more,
-    })
+    }
 }
 
 /// Read one bounded page using the Postgres-specific boxed query builder,
@@ -378,5 +429,7 @@ where
     for<'q> BoxedSqlQuery<'q, diesel::pg::Pg, SqlQuery>:
         LoadQuery<'q, C, crate::diesel_decode::DynamicRow<crate::backend::Postgres>>,
 {
-    collect_page(conn, boxed_postgres_read_query(query)?, max_bytes)
+    let (mut rows, more) = collect_page(&mut *conn, boxed_postgres_read_query(query)?, max_bytes)?;
+    resolve_unresolved(conn, &mut rows)?;
+    Ok(page_of(rows, more))
 }

@@ -344,6 +344,8 @@ mod reexec_mysql_async;
 mod reexec_postgres;
 
 #[cfg(feature = "executor-diesel-postgres")]
+mod enum_postgres_e2e;
+#[cfg(feature = "executor-diesel-postgres")]
 mod interval_postgres_e2e;
 
 // Docker-backed integration test for AsyncAutoResolvingEngine +

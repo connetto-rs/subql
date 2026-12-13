@@ -133,10 +133,30 @@ pub(super) async fn load_scalar_row_postgres_async(
     query: &ReadQuery<'_, crate::backend::Postgres>,
     kinds: &[ScalarFamily],
 ) -> diesel::QueryResult<Vec<Value<crate::backend::Postgres>>> {
-    let row = boxed_postgres_read_query_owned(query)?
+    let mut row = boxed_postgres_read_query_owned(query)?
         .get_result::<crate::diesel_decode::DynamicRow<crate::backend::Postgres>>(conn)
         .await?;
+    resolve_unresolved_postgres_async(conn, core::slice::from_mut(&mut row)).await?;
     seed_row_values(row, kinds)
+}
+
+/// Reads the cells of `rows` the row decoder left to the database's
+/// catalog, the async peer of the sync connector's resolution.
+#[cfg(feature = "executor-diesel-async-postgres")]
+async fn resolve_unresolved_postgres_async(
+    conn: &mut diesel_async::AsyncPgConnection,
+    rows: &mut [crate::diesel_decode::DynamicRow<crate::backend::Postgres>],
+) -> diesel::QueryResult<()> {
+    use diesel_async::RunQueryDsl;
+
+    let oids = crate::diesel_decode::unresolved_oids(rows);
+    if oids.is_empty() {
+        return Ok(());
+    }
+    let enumerated: Vec<u32> = crate::diesel_decode::enumerated_types_query(oids)
+        .load(conn)
+        .await?;
+    crate::diesel_decode::resolve_rows(rows, &enumerated)
 }
 
 #[cfg(feature = "executor-diesel-async-mysql")]
@@ -409,8 +429,9 @@ pub(super) async fn load_page_postgres_async(
 ) -> diesel::QueryResult<crate::reexec::RowPage<crate::backend::Postgres>> {
     use diesel_async::RunQueryDsl;
 
-    let decoded: Vec<crate::diesel_decode::DynamicRow<crate::backend::Postgres>> =
+    let mut decoded: Vec<crate::diesel_decode::DynamicRow<crate::backend::Postgres>> =
         boxed_postgres_read_query_owned(query)?.load(conn).await?;
+    resolve_unresolved_postgres_async(conn, &mut decoded).await?;
     Ok(finish_page(decoded, max_bytes))
 }
 
@@ -467,6 +488,7 @@ mod shared_loader_helpers_tests {
         let row = DynamicRow::<Postgres> {
             columns: vec!["id".to_string(), "note".to_string()],
             values: vec![Value::Int(7), Value::String("x".into())],
+            unresolved: vec![],
         };
         let values = seed_row_values(row, &[ScalarFamily::Int, ScalarFamily::String])
             .expect("arity matches");
@@ -478,6 +500,7 @@ mod shared_loader_helpers_tests {
         let row = DynamicRow::<Postgres> {
             columns: vec!["id".to_string()],
             values: vec![Value::Int(7)],
+            unresolved: vec![],
         };
         let error = seed_row_values(row, &[ScalarFamily::Int, ScalarFamily::String])
             .expect_err("one column cannot answer two kinds");
@@ -502,6 +525,7 @@ mod finish_page_tests {
         DynamicRow {
             columns: vec!["id".to_string()],
             values: vec![Value::Int(id)],
+            unresolved: Vec::new(),
         }
     }
 
