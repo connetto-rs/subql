@@ -1218,6 +1218,10 @@ mod describe_terms {
             "declared in no explicit schema"
         );
         assert_eq!(term.member_table.name, "project_members");
+        assert!(
+            term.dependencies.is_empty() && !term.reads_clock,
+            "a member row alone says whom it admits"
+        );
         assert_eq!(pair.member_key, "project_id");
         assert_eq!(term.member_subject, "user_id");
         assert_eq!(
