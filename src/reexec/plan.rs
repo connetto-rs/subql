@@ -851,7 +851,8 @@ const fn key_kind_has_literal_spelling(kind: Option<crate::backend::ScalarFamily
         // `{f:?}` renders them as bare tokens no backend parses as numerics,
         // so a scoped read on such a key would be broken SQL. (NaN equality is
         // no argument: Postgres documents `'NaN'::float8 = 'NaN'::float8` as
-        // TRUE.) Bool has no uniform spelling across backends, and the rest
+        // TRUE.) Bool has no uniform spelling across backends. A Uuid or Decimal
+        // literal misses a row stored as a blob or as minor units, and the rest
         // render through typed constructors rather than literals. An unknown
         // column type is not a licence to guess, so `None` joins them.
         Some(
