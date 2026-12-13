@@ -56,6 +56,11 @@ pub enum ResolveJob<B: Backend> {
     },
     /// The database's current fence, read with no query behind it.
     Fence,
+    /// A restated term's seed, read whole.
+    TermSeed {
+        slot: u16,
+        query: crate::reexec::BoundQuery<B>,
+    },
 }
 
 /// The keyed tier's read, as planned.
@@ -92,6 +97,13 @@ pub enum Resolved<B: Backend, C: crate::Checkpoint> {
     /// A fence read's answer, ready to install with
     /// [`FenceInstall`](crate::FenceInstall). Nothing is delivered for it.
     Fence { fence: Option<C::Fence> },
+    /// A term seed reread's rows, ready to install with
+    /// [`TermSeedInstall`](crate::TermSeedInstall).
+    TermSeed {
+        slot: u16,
+        rows: Vec<Vec<Value<B>>>,
+        fence: Option<C::Fence>,
+    },
 }
 /// One page of a whole re-read buffered for a snapshot answer, which returns
 /// the whole result by contract.

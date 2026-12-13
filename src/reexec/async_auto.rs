@@ -240,7 +240,7 @@ where
                             fence,
                         }));
                     }
-                    super::ReExecutionRead::Fence => {
+                    super::ReExecutionRead::Fence | super::ReExecutionRead::TermSeed { .. } => {
                         unreachable!(
                             "a grouped seed's install asks for grouped and whole reads only"
                         )
@@ -662,6 +662,19 @@ where
                     crate::FenceInstall { fence },
                 )?;
             }
+            Resolved::TermSeed { slot, rows, fence } => {
+                let installed = crate::Install::install(
+                    &mut self.inner,
+                    trigger.subscription_id,
+                    crate::TermSeedInstall { slot, rows, fence },
+                )?;
+                for narrowing in installed.narrowings {
+                    sink(super::ReadDelivery::Narrowing(narrowing));
+                }
+                if let Some(again) = installed.read_again {
+                    self.enqueue_followup(trigger, again);
+                }
+            }
         }
         Ok(())
     }
@@ -688,6 +701,12 @@ where
         }
         if matches!(trigger.read, super::ReExecutionRead::Fence) {
             return Ok(Some(ResolveJob::Fence));
+        }
+        if let super::ReExecutionRead::TermSeed { slot, query } = &trigger.read {
+            return Ok(Some(ResolveJob::TermSeed {
+                slot: *slot,
+                query: query.clone(),
+            }));
         }
         let Some(ctx) = self.contexts.get(&subscription_id) else {
             return Err(ReExecError::Unadopted {
@@ -784,6 +803,16 @@ where
                             error,
                         })?;
                 Ok(Resolved::Fence {
+                    fence: reconcile_fence::<X::Checkpoint, E::Checkpoint>(fence.as_ref()),
+                })
+            }
+            ResolveJob::TermSeed { slot, query } => {
+                let (pages, fence) =
+                    Self::read_whole_with(connector, subscription, &query, max_page_bytes, auth)
+                        .await?;
+                Ok(Resolved::TermSeed {
+                    slot,
+                    rows: pages.into_iter().flat_map(|page| page.rows).collect(),
                     fence: reconcile_fence::<X::Checkpoint, E::Checkpoint>(fence.as_ref()),
                 })
             }

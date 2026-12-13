@@ -298,6 +298,7 @@ where
         .map(|(slot, _)| slot)
         .collect();
 
+    let awaiting = awaiting_slots(pred, store, facts.len());
     let mut truths = alloc::vec![Tri::Unknown; facts.len()];
     let mut matched = RoaringBitmap::new();
     // The subscribers some assignment was refused for, and the cause. Every
@@ -350,14 +351,12 @@ where
             let TermFacts::Admits(admits) = facts[slot] else {
                 continue;
             };
-            match (assignment & (1 << bit) == 0, admits) {
-                // Out of a term is out of nothing when the term admits nobody,
-                // and in it describes nobody at all.
-                (true, Some(admits)) => described -= admits,
-                (true, None) => {}
-                (false, Some(admits)) => described &= admits,
-                (false, None) => described.clear(),
-            }
+            describe_term(
+                &mut described,
+                assignment & (1 << bit) == 0,
+                admits,
+                awaiting[slot],
+            );
             if described.is_empty() {
                 break;
             }
@@ -372,6 +371,8 @@ where
             matched |= &described;
         }
     }
+    let withheld = withhold(pred, &varying, &awaiting, &mut matched, &mut unanswered);
+    absent = absent.or(withheld);
 
     Ok(RowVerdict {
         matched: Matched::Narrowed(matched),
@@ -382,6 +383,69 @@ where
             .filter(|_| !unanswered.is_empty())
             .map(|column| (unanswered, column)),
     })
+}
+
+/// Each term slot's subscribers awaiting a reread of their set, [`None`] where
+/// nobody does.
+fn awaiting_slots<'a, I: IdTypes, B: crate::backend::Backend>(
+    pred: &Predicate<B>,
+    store: &'a PredicateStore<I, B>,
+    slots: usize,
+) -> Vec<Option<&'a RoaringBitmap>> {
+    (0..slots)
+        .map(|slot| {
+            u16::try_from(slot)
+                .ok()
+                .and_then(|slot| store.term_members(pred.id, slot))
+                .map(super::predicate::TermMembers::awaiting)
+                .filter(|awaiting| !awaiting.is_empty())
+        })
+        .collect()
+}
+
+/// Move every match through a set awaiting its reread to `unanswered`, since
+/// only the reread can confirm it, and answer the column it is reported on.
+fn withhold<B: crate::backend::Backend>(
+    pred: &Predicate<B>,
+    varying: &[usize],
+    awaiting: &[Option<&RoaringBitmap>],
+    matched: &mut RoaringBitmap,
+    unanswered: &mut RoaringBitmap,
+) -> Option<crate::ColumnId> {
+    let mut column = None;
+    for &slot in varying {
+        let Some(awaiting) = awaiting[slot] else {
+            continue;
+        };
+        let held = &*matched & awaiting;
+        if !held.is_empty() {
+            *matched -= &held;
+            *unanswered |= held;
+            column = column.or_else(|| pred.bytecode.term_columns[slot].first().copied());
+        }
+    }
+    column
+}
+
+/// Keep in `described` the subscribers out of a term set when `out`, else
+/// those in it, counting a subscriber awaiting a reread as both.
+fn describe_term(
+    described: &mut RoaringBitmap,
+    out: bool,
+    admits: Option<&RoaringBitmap>,
+    awaiting: Option<&RoaringBitmap>,
+) {
+    match (out, admits, awaiting) {
+        // Out of a term is out of nothing when the term admits nobody,
+        // and in it describes nobody at all.
+        (true, Some(admits), None) => *described -= admits,
+        (true, Some(admits), Some(awaiting)) => *described -= &(admits - awaiting),
+        (true, None, _) => {}
+        (false, Some(admits), None) => *described &= admits,
+        (false, Some(admits), Some(awaiting)) => *described &= &(admits | awaiting),
+        (false, None, None) => described.clear(),
+        (false, None, Some(awaiting)) => *described &= awaiting,
+    }
 }
 
 /// What every membership term of `pred` says about one row version, and the

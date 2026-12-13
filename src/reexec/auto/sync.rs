@@ -122,10 +122,9 @@ where
                             fence,
                         }));
                     }
-                    crate::reexec::ReExecutionRead::Fence => {
-                        unreachable!(
-                            "a grouped seed's install asks for grouped and whole reads only"
-                        )
+                    crate::reexec::ReExecutionRead::Fence
+                    | crate::reexec::ReExecutionRead::TermSeed { .. } => {
+                        unreachable!("a grouped seed asks for grouped and whole reads only")
                     }
                 }
             }
@@ -323,6 +322,42 @@ where
         Ok(collected)
     }
 
+    /// Reread one term's seed as the subscriber and deliver how its set moved.
+    fn resolve_term_seed<S>(
+        &mut self,
+        trigger: &crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
+        slot: u16,
+        query: &crate::reexec::BoundQuery<E::Backend>,
+        sink: &mut S,
+    ) -> Result<(), ReExecError<X::Error>>
+    where
+        S: FnMut(crate::reexec::ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>),
+    {
+        if !self.contexts.contains_key(&trigger.subscription_id) {
+            return Err(ReExecError::Unadopted {
+                subscription: trigger.subscription_id,
+            });
+        }
+        let (_, rows, fence) = self.read_whole(query, trigger.subscription_id)?;
+        let installed = crate::Install::install(
+            &mut self.inner,
+            trigger.subscription_id,
+            crate::TermSeedInstall {
+                slot,
+                rows,
+                fence: reconcile_fence::<X::Checkpoint, E::Checkpoint>(fence.as_ref()),
+            },
+        )
+        .map_err(ReExecError::<X::Error>::from)?;
+        for narrowing in installed.narrowings {
+            sink(crate::reexec::ReadDelivery::Narrowing(narrowing));
+        }
+        if let Some(again) = installed.read_again {
+            self.enqueue_followup(trigger, again);
+        }
+        Ok(())
+    }
+
     /// Resolve one queued read and deliver its answers.
     fn resolve_one<S>(
         &mut self,
@@ -352,6 +387,9 @@ where
             return Ok(());
         }
 
+        if let crate::reexec::ReExecutionRead::TermSeed { slot, query } = &trigger.read {
+            return self.resolve_term_seed(trigger, *slot, query, sink);
+        }
         if matches!(trigger.read, crate::reexec::ReExecutionRead::Fence) {
             let Some(ctx) = self.contexts.get(&trigger.subscription_id) else {
                 return Err(ReExecError::Unadopted {

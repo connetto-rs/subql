@@ -27,6 +27,12 @@ use crate::{catalog_helpers, ColumnId, RegisterError, TableId};
 /// One-wide for the ordinary single-column term.
 pub type TermRow<B> = Vec<TermKey<B>>;
 
+/// A value row beside the subject granting it.
+pub type TermGrant<B> = (TermKey<B>, TermRow<B>);
+
+/// The value rows a restatement admitted and withdrew, in that order.
+pub type TermRestated<B> = (Vec<TermRow<B>>, Vec<TermRow<B>>);
+
 /// One membership term the compiler lifted out of a filter.
 ///
 /// The compiled program carries only the slot, because that is all the VM
@@ -120,6 +126,23 @@ pub struct TermMovement {
     pub member_keys: Vec<ColumnId>,
     /// The column of `member_table` naming the subscriber a row admits.
     pub member_subject: ColumnId,
+    /// How the set moves when the member table's read policy reads other
+    /// tables or the clock, absent when a member row alone says whom it admits.
+    pub restated: Option<TermRestatement>,
+}
+
+/// A term whose member rows a subscriber reads depend on other tables or the
+/// clock, so its set moves by rereading the seed as the subscriber.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TermRestatement {
+    /// The tables the member policies read, whose changes may move any
+    /// subscriber's member rows.
+    pub dependencies: Vec<TableId>,
+    /// Whether the member policies may read the clock, which moves the set
+    /// with no change to any table.
+    pub reads_clock: bool,
+    /// The seed read, as [`MembershipTermDescription::seed_sql`] names it.
+    pub seed_sql: String,
 }
 
 /// What one subscription seeds one term with.
@@ -285,38 +308,7 @@ impl TermDescription {
         // since an unseeded term admits nobody in silence.
         let member_subject =
             name::<B, DB>(database, movement.member_table, movement.member_subject)?;
-        let seed_sql = match &term.expr {
-            Expr::In {
-                target: InTarget::Subquery(subquery),
-                ..
-            } => {
-                crate::compiler::sql_shape::subquery_seed_select(subquery, &member_subject, dialect)
-                    .ok_or_else(|| {
-                        RegisterError::MembershipTermRefused(
-                            "this membership term's subquery lost its recognized shape, so SubQL \
-                             cannot say which read seeds it"
-                                .into(),
-                        )
-                    })?
-            }
-            Expr::Exists { subquery, .. } => {
-                crate::compiler::sql_shape::exists_seed_select::<B, DB>(subquery, table, database)
-                    .ok_or_else(|| {
-                    RegisterError::MembershipTermRefused(
-                        "this membership term's EXISTS lost its recognized shape, so SubQL \
-                             cannot say which read seeds it"
-                            .into(),
-                    )
-                })?
-            }
-            _ => {
-                return Err(RegisterError::MembershipTermRefused(
-                    "this membership term was not lifted from an IN (SELECT ...) or a bounded \
-                     EXISTS, so SubQL cannot say which read seeds it"
-                        .into(),
-                ))
-            }
-        };
+        let seed_sql = seed_sql::<B, DB>(term, table, database, &member_subject, dialect)?;
 
         let subject = kind::<B, DB>(database, movement.member_table, movement.member_subject)?;
         let mut pairs = Vec::with_capacity(plan.columns.len());
@@ -342,6 +334,49 @@ impl TermDescription {
             subject_custom: custom_name::<B>(subject),
             seed_sql,
         }))
+    }
+}
+
+/// The seed read of `term` on `table`, projecting `member_subject` first.
+///
+/// # Errors
+///
+/// [`RegisterError::MembershipTermRefused`] when the term was lifted from a
+/// shape whose seed read cannot be named.
+pub(crate) fn seed_sql<B: Backend, DB: DatabaseLike>(
+    term: &CompiledTerm,
+    table: TableId,
+    database: &DB,
+    member_subject: &str,
+    dialect: &dyn sqlparser::dialect::Dialect,
+) -> Result<String, RegisterError> {
+    match &term.expr {
+        Expr::In {
+            target: InTarget::Subquery(subquery),
+            ..
+        } => crate::compiler::sql_shape::subquery_seed_select(subquery, member_subject, dialect)
+            .ok_or_else(|| {
+                RegisterError::MembershipTermRefused(
+                    "this membership term's subquery lost its recognized shape, so SubQL cannot \
+                     say which read seeds it"
+                        .into(),
+                )
+            }),
+        Expr::Exists { subquery, .. } => {
+            crate::compiler::sql_shape::exists_seed_select::<B, DB>(subquery, table, database)
+                .ok_or_else(|| {
+                    RegisterError::MembershipTermRefused(
+                        "this membership term's EXISTS lost its recognized shape, so SubQL cannot \
+                         say which read seeds it"
+                            .into(),
+                    )
+                })
+        }
+        _ => Err(RegisterError::MembershipTermRefused(
+            "this membership term was not lifted from an IN (SELECT ...) or a bounded EXISTS, so \
+             SubQL cannot say which read seeds it"
+                .into(),
+        )),
     }
 }
 

@@ -165,7 +165,10 @@ impl<R: DatabaseLike> FollowedRules for Followed<R> {
                 pairs,
                 subject,
                 caller,
+                dependencies,
+                reads_clock,
             } => Ok(TermShape::Membership {
+                reads_clock,
                 member_table: *self.served_ids.get(&member_table).ok_or_else(|| {
                     RegisterError::MembershipTermRefused(
                         "the membership subquery reads a table the served catalog does not hold"
@@ -175,6 +178,18 @@ impl<R: DatabaseLike> FollowedRules for Followed<R> {
                 pairs,
                 subject,
                 caller,
+                dependencies: dependencies
+                    .iter()
+                    .map(|table| {
+                        self.served_ids.get(table).copied().ok_or_else(|| {
+                            RegisterError::MembershipTermRefused(
+                                "the member table's policies read a table the served catalog \
+                                 does not hold, so no change to it would reach SubQL"
+                                    .to_string(),
+                            )
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
             }),
             caller @ TermShape::Caller { .. } => Ok(caller),
         }

@@ -12,6 +12,65 @@ where
     I: IdTypes,
     DB: DatabaseLike + 'static,
 {
+    /// A term seed reread's rows as subject and value keys, at the kinds the
+    /// member subject and the compared columns hold, skipping a row with a null.
+    ///
+    /// # Errors
+    ///
+    /// Why a row cannot be held.
+    fn decode_term_seed(
+        &self,
+        table: crate::TableId,
+        watch: &super::TermWatch,
+        rows: Vec<Vec<crate::backend::Value<E::Backend>>>,
+    ) -> Result<Vec<crate::term::TermGrant<E::Backend>>, String> {
+        let kind_of = |table, column| {
+            crate::catalog_helpers::column_scalar_kind::<E::Backend, _>(
+                &self.database,
+                table,
+                column,
+            )
+            .map(|kind| kind.value_kind())
+        };
+        let mut kinds = Vec::with_capacity(1 + watch.columns.len());
+        kinds.push(kind_of(watch.member_table, watch.member_subject));
+        kinds.extend(watch.columns.iter().map(|column| kind_of(table, *column)));
+        let mut decoded = Vec::with_capacity(rows.len());
+        'rows: for row in rows {
+            if row.len() != kinds.len() {
+                return Err(alloc::format!(
+                    "it carries {got} cells where the subject and {columns} compared values \
+                     were expected",
+                    got = row.len(),
+                    columns = watch.columns.len(),
+                ));
+            }
+            let mut keys = Vec::with_capacity(kinds.len());
+            for (cell, kind) in row.into_iter().zip(&kinds) {
+                let cell = match kind {
+                    Some(kind) => {
+                        <E::Backend as crate::backend::Backend>::decode_group_value(*kind, cell)
+                            .unwrap_or(crate::backend::Value::Missing)
+                    }
+                    None => cell,
+                };
+                match crate::term::TermLookup::of(cell) {
+                    crate::term::TermLookup::Key(key) => keys.push(key),
+                    // A null admits nobody, as `IN` never matches through one.
+                    crate::term::TermLookup::Nobody => continue 'rows,
+                    crate::term::TermLookup::Unknown => {
+                        return Err(
+                            "one of its cells is missing or of a kind SubQL cannot look up".into(),
+                        );
+                    }
+                }
+            }
+            let subject = keys.remove(0);
+            decoded.push((subject, keys));
+        }
+        Ok(decoded)
+    }
+
     /// Remember the fence an install brings as the engine's latest, and
     /// answer the stamp a read asked from this install on carries.
     fn record_fence(&mut self, fence: Option<&<E::Checkpoint as crate::Checkpoint>::Fence>) -> u64 {
@@ -20,6 +79,39 @@ where
             None => self.latest_fence.now(),
         }
     }
+}
+
+/// One narrowing per subscription sharing a restated set, per value row
+/// that entered or left it.
+fn restated_narrowings<B: crate::backend::Backend>(
+    watch: &super::TermWatch,
+    subscriptions: &[SubscriptionId],
+    entered: Vec<crate::term::TermRow<B>>,
+    left: Vec<crate::term::TermRow<B>>,
+) -> Vec<crate::TermNarrowing<B>> {
+    let mut narrowings = Vec::new();
+    for (values, entered) in entered
+        .into_iter()
+        .map(|values| (values, true))
+        .chain(left.into_iter().map(|values| (values, false)))
+    {
+        let values: Vec<_> = values
+            .into_iter()
+            .map(crate::term::TermKey::into_value)
+            .collect();
+        narrowings.extend(
+            subscriptions
+                .iter()
+                .map(|subscription| crate::TermNarrowing {
+                    subscription: *subscription,
+                    table: watch.subscribed,
+                    columns: watch.columns.clone(),
+                    values: values.clone(),
+                    entered,
+                }),
+        );
+    }
+    narrowings
 }
 
 /// The answer a grouped-scalar install gives: every group whose value moved,
@@ -93,6 +185,120 @@ where
             total.forget_seen(&self.latest_fence);
         }
         Ok(())
+    }
+}
+
+impl<E, I, DB> crate::Install<crate::TermSeedInstall<E::Backend, E::Checkpoint>>
+    for SubscriptionEngine<E, I, DB>
+where
+    E: CdcEvent,
+    E::Backend: SqlLiteralParse,
+    I: IdTypes,
+    DB: DatabaseLike + 'static,
+{
+    type Output = crate::reexec::TermSeedInstalled<I, E::Backend, E::Checkpoint>;
+    type Error = crate::InstallError;
+
+    /// Replace what the subscription's set holds through the term with the
+    /// reread's rows, and end its wait when the read holds the newest change
+    /// that started it.
+    fn install(
+        &mut self,
+        subscription_id: SubscriptionId,
+        input: crate::TermSeedInstall<E::Backend, E::Checkpoint>,
+    ) -> Result<Self::Output, Self::Error> {
+        let slot = input.slot;
+        let unknown = crate::InstallError::UnknownSubscription(subscription_id);
+        let refused = |reason: String| crate::InstallError::TermSeedRow {
+            subscription: subscription_id,
+            slot,
+            reason,
+        };
+        let table = *self
+            .subscription_to_table
+            .get(&subscription_id)
+            .ok_or_else(|| unknown.clone())?;
+        let binding = self
+            .partitions
+            .get(&table)
+            .and_then(|partition| {
+                partition
+                    .load_snapshot()
+                    .predicates
+                    .bindings
+                    .get(&subscription_id)
+                    .copied()
+            })
+            .ok_or(unknown)?;
+        let watch = self
+            .restated_watch(table, binding.predicate_id, slot)
+            .ok_or(crate::InstallError::WrongTier {
+                subscription: subscription_id,
+                input: "TermSeedInstall",
+            })?
+            .clone();
+        let restated = watch
+            .restated
+            .as_ref()
+            .expect("restated_watch answers restated terms only");
+
+        let rows = self
+            .decode_term_seed(table, &watch, input.rows)
+            .map_err(refused)?;
+        let mark = self
+            .term_marks
+            .get(&(subscription_id, slot))
+            .cloned()
+            .flatten();
+        let settled = match (&mark, &input.fence) {
+            (Some(position), Some(fence)) => {
+                crate::Checkpoint::seen_by(position, fence) == crate::checkpoint::Seen::Held
+            }
+            _ => true,
+        };
+        self.record_fence(input.fence.as_ref());
+
+        let partition = self
+            .partitions
+            .get_mut(&table)
+            .expect("the binding was read from this partition");
+        let (entered, left, subscriptions) = partition.mutate(|txn| {
+            let (entered, left) = txn
+                .restate_term_members(
+                    binding.predicate_id,
+                    slot,
+                    binding.consumer_ordinal,
+                    &rows,
+                    settled,
+                )
+                .map_err(|_| {
+                    refused("its subject is not one this subscription names the caller by".into())
+                })?;
+            let ordinal = roaring::RoaringBitmap::from_iter([binding.consumer_ordinal.get()]);
+            let subscriptions =
+                super::subscriptions_for(txn.store(), binding.predicate_id, &ordinal);
+            Ok::<_, crate::InstallError>((entered, left, subscriptions))
+        })?;
+
+        let narrowings = restated_narrowings(&watch, &subscriptions, entered, left);
+        let read_again = if settled {
+            self.term_marks.remove(&(subscription_id, slot));
+            None
+        } else {
+            Some(crate::reexec::ReExecutionTrigger {
+                subscription_id,
+                consumer_id: binding.consumer_id,
+                read: crate::reexec::ReExecutionRead::TermSeed {
+                    slot,
+                    query: crate::reexec::BoundQuery::new(restated.seed_sql.clone(), Vec::new()),
+                },
+                checkpoint: mark,
+            })
+        };
+        Ok(crate::reexec::TermSeedInstalled {
+            narrowings,
+            read_again,
+        })
     }
 }
 

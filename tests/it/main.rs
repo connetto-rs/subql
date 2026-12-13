@@ -200,6 +200,9 @@ mod membership_term;
 mod membership_term_seed_e2e;
 
 #[cfg(feature = "membership-term")]
+mod term_dependencies;
+
+#[cfg(feature = "membership-term")]
 mod proptest_membership_subjects;
 
 mod one_identity;

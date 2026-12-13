@@ -161,6 +161,9 @@ pub struct TermMembers<B: Backend> {
     /// Which subjects of a several-subject ordinal grant a value row, keyed by
     /// ordinal first so a withdrawal reaches them through the row it holds.
     granted_by: HashTrieMapSync<ConsumerOrdinal, TermGrants<B>>,
+    /// Ordinals whose member rows may have moved since their set was last
+    /// stated, until a reread of their seed restates it.
+    awaiting: RoaringBitmap,
 }
 
 /// Which ordinals each compared value row admits.
@@ -180,6 +183,7 @@ impl<B: Backend> Clone for TermMembers<B> {
             claimed: self.claimed.clone(),
             several: self.several.clone(),
             granted_by: self.granted_by.clone(),
+            awaiting: self.awaiting.clone(),
         }
     }
 }
@@ -192,6 +196,7 @@ impl<B: Backend> core::fmt::Debug for TermMembers<B> {
             .field("claimed", &self.claimed)
             .field("several", &self.several)
             .field("granted_by", &self.granted_by)
+            .field("awaiting", &self.awaiting)
             .finish()
     }
 }
@@ -204,6 +209,7 @@ impl<B: Backend> Default for TermMembers<B> {
             claimed: RoaringBitmap::new(),
             several: RoaringBitmap::new(),
             granted_by: HashTrieMapSync::new_sync(),
+            awaiting: RoaringBitmap::new(),
         }
     }
 }
@@ -302,6 +308,88 @@ impl<B: Backend> TermMembers<B> {
     #[must_use]
     pub fn claimed_by(&self, subscriber: &TermKey<B>) -> Option<&RoaringBitmap> {
         self.by_subscriber.get(subscriber)
+    }
+
+    /// The ordinals holding at least one subject claim.
+    #[must_use]
+    pub const fn claimed(&self) -> &RoaringBitmap {
+        &self.claimed
+    }
+
+    /// The ordinals whose set awaits a reread of their seed.
+    #[must_use]
+    pub const fn awaiting(&self) -> &RoaringBitmap {
+        &self.awaiting
+    }
+
+    /// Mark `ordinals` as awaiting a reread of their seed.
+    pub fn await_restatement(&mut self, ordinals: &RoaringBitmap) {
+        self.awaiting |= ordinals;
+    }
+
+    /// Replace what `ordinal` holds with `rows`, each value row beside the
+    /// subject granting it, and report the value rows that entered and left.
+    ///
+    /// `settled` ends the wait for a reread.
+    ///
+    /// # Errors
+    ///
+    /// The first subject of `rows` that `ordinal` does not claim, with nothing
+    /// changed.
+    pub fn restate(
+        &mut self,
+        ordinal: ConsumerOrdinal,
+        rows: &[(TermKey<B>, TermRow<B>)],
+        settled: bool,
+    ) -> Result<crate::term::TermRestated<B>, TermKey<B>> {
+        let subjects = self.subjects_of(ordinal);
+        if let Some((unclaimed, _)) = rows.iter().find(|(subject, _)| !subjects.contains(subject)) {
+            return Err(unclaimed.clone());
+        }
+        let only = RoaringBitmap::from_iter([ordinal.get()]);
+        let mut held: Vec<(TermKey<B>, TermRow<B>)> = Vec::new();
+        for (values, admitted) in &self.by_value {
+            if !admitted.contains(ordinal.get()) {
+                continue;
+            }
+            match self.granted_by.get(&ordinal) {
+                Some(grants) => {
+                    for subject in grants.get(values).into_iter().flatten() {
+                        held.push((subject.clone(), values.clone()));
+                    }
+                }
+                None => held.extend(
+                    subjects
+                        .first()
+                        .map(|subject| (subject.clone(), values.clone())),
+                ),
+            }
+        }
+        let mut entered = Vec::new();
+        for (subject, values) in rows {
+            if !held
+                .iter()
+                .any(|pair| pair.0 == *subject && pair.1 == *values)
+                && !self.widen(values.clone(), subject, &only).is_empty()
+                && !entered.contains(values)
+            {
+                entered.push(values.clone());
+            }
+        }
+        let mut left = Vec::new();
+        for (subject, values) in &held {
+            if !rows
+                .iter()
+                .any(|pair| pair.0 == *subject && pair.1 == *values)
+                && !self.narrow(values, subject, &only).is_empty()
+            {
+                left.push(values.clone());
+            }
+        }
+        if settled {
+            self.awaiting.remove(ordinal.get());
+        }
+        Ok((entered, left))
     }
 
     /// One seed per ordinal holding a subject claim, pairing its claimed subjects with the value rows it admits today, each row under the subject granting it.
@@ -435,6 +523,7 @@ impl<B: Backend> TermMembers<B> {
         self.granted_by.remove_mut(&ordinal);
         self.claimed.remove(ordinal.get());
         self.several.remove(ordinal.get());
+        self.awaiting.remove(ordinal.get());
     }
 }
 
