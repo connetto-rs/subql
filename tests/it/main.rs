@@ -233,6 +233,7 @@ mod pg_sqlite_emu_smoke;
 mod pg_streaming_e2e;
 
 mod placeholder_bytes_bind;
+mod placeholder_uuid_decimal_bind;
 
 // Smoke test for the polling-based PG CDC source. Run with:
 // cargo nextest run -E 'test(polling_smoke::)' --features pg-streaming --run-ignored ignored-only --no-capture

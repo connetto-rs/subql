@@ -17,7 +17,7 @@ use super::{
     prefilter::build_prefilter_plan,
     sql_shape, BytecodeProgram, Instruction, PredicateHash, PrefilterPlan,
 };
-use crate::backend::{Backend, ScalarFamily, ScalarTruth, Value};
+use crate::backend::{Backend, ScalarFamily, ScalarText, ScalarTruth, Value};
 use crate::compiler::bytecode::ComparisonRef;
 use crate::compiler::sql_shape::{AggSpec, QueryProjection};
 use crate::compiler::ColumnsRead;
@@ -717,8 +717,9 @@ fn resolve_table_id<B: Backend, DB: DatabaseLike>(
 ///
 /// Handles the scalars commonly bound through placeholders (Int, Float,
 /// String, Bool, Null) plus Bytes, whose canonical `X'...'` hex spelling round
-/// trips through [`SqlLiteralParse::parse_literal`], and Interval, whose
-/// printed text reads back field for field. Every other scalar returns
+/// trips through [`SqlLiteralParse::parse_literal`], Interval, whose printed
+/// text reads back field for field, Uuid, as its quoted text, and Decimal, as
+/// a numeral that reads back digit for digit. Every other scalar returns
 /// [`RegisterError::BindResolution`] until a downstream test exercises it and
 /// pins a canonical round-trip format.
 pub(crate) fn value_to_sql_value<B: Backend>(v: &Value<B>) -> Result<SqlValue, RegisterError> {
@@ -740,12 +741,14 @@ pub(crate) fn value_to_sql_value<B: Backend>(v: &Value<B>) -> Result<SqlValue, R
         // so `parse_literal(value_to_sql_value(Bytes(v))) == Bytes(v)`.
         Value::Bytes(b) => Ok(SqlValue::HexStringLiteral(hex_upper(b.as_ref()))),
         Value::Interval(interval) => Ok(SqlValue::SingleQuotedString(interval.to_string())),
-        Value::Uuid(_)
-        | Value::Timestamp(_)
+        Value::Uuid(uuid) => Ok(SqlValue::SingleQuotedString(
+            uuid.scalar_text().into_owned(),
+        )),
+        Value::Decimal(decimal) => Ok(SqlValue::Number(decimal.scalar_text().into_owned(), false)),
+        Value::Timestamp(_)
         | Value::TimestampTz(_)
         | Value::Date(_)
         | Value::Time(_)
-        | Value::Decimal(_)
         | Value::Json(_)
         | Value::Jsonb(_) => Err(RegisterError::BindResolution(format!(
             "bind value of {kind:?} scalar not yet supported through placeholder resolution",
@@ -1017,8 +1020,8 @@ pub fn derive_update_follow_select_with_set_binds<D: Dialect>(
 mod tests {
     //! Bind-placeholder resolution tests, and the conditions only a foreign
     //! dialect parses. The broad parser suite is not here yet. The bind tests
-    //! pin the `Value::Bytes` placeholder path added alongside the existing
-    //! `SqlLiteralParse::parse_literal` decode leg.
+    //! pin each bind's spelling against the `SqlLiteralParse::parse_literal`
+    //! decode leg.
     use super::{value_to_sql_value, SqlLiteralParse};
     use crate::backend::{Backend, MySql, Postgres, SQLite, ScalarFamily, Value};
     use crate::RegisterError;
@@ -1063,6 +1066,69 @@ mod tests {
     fn bytes_round_trip_mysql() {
         assert_bytes_round_trip::<MySql>(vec![0xde, 0xad, 0xbe, 0xef]);
         assert_bytes_round_trip::<MySql>(vec![]);
+    }
+
+    /// A uuid bind spells as the quoted text each backend's `parse_literal`
+    /// reads back as the same uuid, whether the backend carries a uuid or its
+    /// text.
+    #[test]
+    fn uuid_round_trips_on_every_backend() {
+        const TEXT: &str = "550e8400-e29b-41d4-a716-446655440000";
+        let uuid: uuid::Uuid = TEXT.parse().unwrap();
+        let sql = value_to_sql_value(&Value::<Postgres>::Uuid(uuid)).unwrap();
+        assert_eq!(sql, SqlValue::SingleQuotedString(TEXT.into()));
+        assert_eq!(
+            Postgres::parse_literal(&sql, ScalarFamily::Uuid.into()).unwrap(),
+            Value::<Postgres>::Uuid(uuid)
+        );
+        for text in [TEXT, "550E8400-E29B-41D4-A716-446655440000"] {
+            let sql = value_to_sql_value(&Value::<SQLite>::Uuid(text.into())).unwrap();
+            assert_eq!(
+                SQLite::parse_literal(&sql, ScalarFamily::Uuid.into()).unwrap(),
+                Value::<SQLite>::Uuid(text.into())
+            );
+            let sql = value_to_sql_value(&Value::<MySql>::Uuid(text.into())).unwrap();
+            assert_eq!(
+                MySql::parse_literal(&sql, ScalarFamily::Uuid.into()).unwrap(),
+                Value::<MySql>::Uuid(text.into())
+            );
+        }
+    }
+
+    /// A decimal bind spells as a numeral that reads back digit for digit,
+    /// scale included, so no bind passes through a float.
+    #[test]
+    fn decimal_round_trips_exactly_on_every_backend() {
+        fn assert_round_trip<B: Backend<Decimal = bigdecimal::BigDecimal> + SqlLiteralParse>(
+            text: &str,
+        ) {
+            let bound = Value::<B>::Decimal(text.parse().unwrap());
+            let sql = value_to_sql_value(&bound).unwrap();
+            assert!(
+                matches!(sql, SqlValue::Number(..)),
+                "{text} spelled {sql:?}"
+            );
+            let read = B::parse_literal(&sql, ScalarFamily::Decimal.into()).unwrap();
+            let (Value::Decimal(read), Value::Decimal(bound)) = (&read, &bound) else {
+                panic!("{text} read back as {read:?}");
+            };
+            assert_eq!(
+                read.as_bigint_and_exponent(),
+                bound.as_bigint_and_exponent()
+            );
+        }
+        for text in [
+            "0",
+            "1.50",
+            "-12.3400",
+            "12345678901234567890.123456789",
+            "0.0000000001",
+            "1E+30",
+        ] {
+            assert_round_trip::<Postgres>(text);
+            assert_round_trip::<SQLite>(text);
+            assert_round_trip::<MySql>(text);
+        }
     }
 
     /// `X'...'` renders uppercase to match sqlparser's own spelling.
