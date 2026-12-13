@@ -244,7 +244,34 @@ pub fn pg_canonical(bytes: Option<&[u8]>, type_oid: u32) -> Result<Canonical, Re
     let Some(b) = bytes else {
         return Ok(Canonical::Null);
     };
-    let value = match type_oid {
+    pg_builtin_canonical(b, type_oid)?.ok_or_else(|| unsupported_pg_type(type_oid))
+}
+
+/// The refusal of a value of `type_oid`, a type with no `Value` variant.
+#[cfg(any(
+    feature = "diesel-typed",
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres",
+    feature = "pgoutput-binary"
+))]
+fn unsupported_pg_type(type_oid: u32) -> RegisterError {
+    RegisterError::UnsupportedSql(format!(
+        "unsupported diesel bind type (Postgres OID {type_oid}); SubQL reads the scalar types \
+         its own `Value` carries, so an array, a range, or a user-declared enum, domain or \
+         composite has no `Value` variant to become"
+    ))
+}
+
+/// The non-NULL value `b` of the builtin type `type_oid`, or `None` when
+/// `type_oid` names no builtin type subql reads.
+#[cfg(any(
+    feature = "diesel-typed",
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres",
+    feature = "pgoutput-binary"
+))]
+fn pg_builtin_canonical(b: &[u8], type_oid: u32) -> Result<Option<Canonical>, RegisterError> {
+    Ok(Some(match type_oid {
         oid::BOOL => Canonical::Bool(pg_from_sql::<sql_types::Bool, bool>(b, type_oid, "bool")?),
         oid::INT2 => Canonical::Int(i64::from(pg_from_sql::<sql_types::SmallInt, i16>(
             b, type_oid, "int2",
@@ -302,15 +329,8 @@ pub fn pg_canonical(bytes: Option<&[u8]>, type_oid: u32) -> Result<Canonical, Re
                 microseconds: interval.microseconds,
             }))
         }
-        other => {
-            return Err(RegisterError::UnsupportedSql(format!(
-                "unsupported diesel bind type (Postgres OID {other}); SubQL reads the scalar \
-                 types its own `Value` carries, so an array, a range, or a user-declared enum, \
-                 domain or composite has no `Value` variant to become"
-            )))
-        }
-    };
-    Ok(value)
+        _ => return Ok(None),
+    }))
 }
 
 /// Read one Postgres binary bind through diesel's `FromSql` for `T`.
@@ -441,6 +461,125 @@ pub struct DynamicRow<B: crate::backend::Backend> {
     pub columns: alloc::vec::Vec<String>,
     /// Column values, in the same order as [`Self::columns`].
     pub values: alloc::vec::Vec<Value<B>>,
+    /// The cells of a type no builtin decoder reads, each
+    /// [`Value::Missing`] in [`Self::values`] until [`Self::resolve`]
+    /// reads it.
+    pub unresolved: alloc::vec::Vec<UnresolvedCell>,
+}
+
+/// A non-NULL cell of a type the connection names only by its OID, a
+/// user-declared type whose kind only the database's catalog answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedCell {
+    /// The cell's position in its row.
+    pub index: usize,
+    /// The OID the database reported for the cell's type.
+    pub type_oid: u32,
+    /// The cell's binary form.
+    pub bytes: alloc::vec::Vec<u8>,
+}
+
+/// One read field, or the cell a catalog lookup has to resolve.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldRead {
+    /// A field read into its canonical spelling.
+    Read(Canonical),
+    /// A non-NULL field of a type no builtin decoder reads.
+    Unresolved {
+        /// The OID the database reported for the field's type.
+        type_oid: u32,
+        /// The field's binary form.
+        bytes: alloc::vec::Vec<u8>,
+    },
+}
+
+/// Reads every unresolved cell of `rows` whose type is one of
+/// `enumerated`, an enumerated type's binary form being its label's text.
+///
+/// # Errors
+/// [`diesel::result::Error::DeserializationError`] for a cell of any other
+/// type, which has no `Value` variant, or of a label that is not UTF-8.
+pub fn resolve_rows<B: SpellCanonical>(
+    rows: &mut [DynamicRow<B>],
+    enumerated: &[u32],
+) -> diesel::QueryResult<()> {
+    for row in rows {
+        row.resolve(enumerated).map_err(|error| {
+            diesel::result::Error::DeserializationError(alloc::boxed::Box::new(error))
+        })?;
+    }
+    Ok(())
+}
+
+/// The type OIDs of the unresolved cells of `rows`, each once.
+#[must_use]
+pub fn unresolved_oids<B: crate::backend::Backend>(rows: &[DynamicRow<B>]) -> alloc::vec::Vec<u32> {
+    let oids: alloc::collections::BTreeSet<u32> = rows
+        .iter()
+        .flat_map(|row| row.unresolved.iter().map(|cell| cell.type_oid))
+        .collect();
+    oids.into_iter().collect()
+}
+
+#[cfg(any(
+    feature = "diesel-typed",
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres",
+    feature = "pgoutput-binary"
+))]
+mod pg_catalog {
+    diesel::table! {
+        /// The columns of PostgreSQL's type catalog naming an enumerated type.
+        pg_catalog.pg_type (oid) {
+            oid -> diesel::sql_types::Oid,
+            typtype -> diesel::sql_types::CChar,
+        }
+    }
+}
+
+/// The query answering which of `oids` name enumerated types.
+#[cfg(any(
+    feature = "diesel-typed",
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres",
+    feature = "pgoutput-binary"
+))]
+#[must_use]
+pub fn enumerated_types_query(
+    oids: alloc::vec::Vec<u32>,
+) -> pg_catalog::pg_type::BoxedQuery<'static, Pg, diesel::sql_types::Oid> {
+    use diesel::{ExpressionMethods, QueryDsl};
+    use pg_catalog::pg_type;
+
+    pg_type::table
+        .filter(pg_type::typtype.eq(b'e'))
+        .filter(pg_type::oid.eq_any(oids))
+        .select(pg_type::oid)
+        .into_boxed()
+}
+
+impl<B: SpellCanonical> DynamicRow<B> {
+    fn resolve(&mut self, enumerated: &[u32]) -> Result<(), RegisterError> {
+        for cell in core::mem::take(&mut self.unresolved) {
+            if !enumerated.contains(&cell.type_oid) {
+                return Err(RegisterError::UnsupportedSql(format!(
+                    "the type with OID {} is no enumerated type, and subql carries no `Value` \
+                     for an array, a range, or a user-declared domain or composite",
+                    cell.type_oid
+                )));
+            }
+            let label = String::from_utf8(cell.bytes).map_err(|_| {
+                RegisterError::UnsupportedSql(format!(
+                    "a label of the enumerated type with OID {} is not UTF-8",
+                    cell.type_oid
+                ))
+            })?;
+            if let Some(value) = self.values.get_mut(cell.index) {
+                *value = B::value_from_canonical(Canonical::Text(label));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<DB, B> diesel::deserialize::QueryableByName<DB> for DynamicRow<B>
@@ -454,6 +593,7 @@ where
         let count = row.field_count();
         let mut columns = alloc::vec::Vec::with_capacity(count);
         let mut values = alloc::vec::Vec::with_capacity(count);
+        let mut unresolved = alloc::vec::Vec::new();
         for index in 0..count {
             let field = Row::get(row, index).ok_or_else(|| {
                 alloc::boxed::Box::<dyn core::error::Error + Send + Sync>::from(alloc::format!(
@@ -463,14 +603,28 @@ where
             columns.push(field.field_name().unwrap_or_default().to_string());
             // Reading is the connection's job, spelling is the declared
             // backend's, which is what lets the two differ.
-            let canonical = DB::field_to_canonical(field.value()).map_err(|e| {
+            let read = DB::read_field(field.value()).map_err(|e| {
                 alloc::boxed::Box::<dyn core::error::Error + Send + Sync>::from(alloc::format!(
                     "{e}"
                 ))
             })?;
-            values.push(B::value_from_canonical(canonical));
+            match read {
+                FieldRead::Read(canonical) => values.push(B::value_from_canonical(canonical)),
+                FieldRead::Unresolved { type_oid, bytes } => {
+                    unresolved.push(UnresolvedCell {
+                        index,
+                        type_oid,
+                        bytes,
+                    });
+                    values.push(Value::Missing);
+                }
+            }
         }
-        Ok(Self { columns, values })
+        Ok(Self {
+            columns,
+            values,
+            unresolved,
+        })
     }
 }
 
@@ -780,6 +934,28 @@ pub trait RowFieldDecode: Backend {
     /// [`RegisterError::UnsupportedSql`] when the column's type has no
     /// canonical spelling, which means subql carries no payload for it.
     fn field_to_canonical(value: Option<Self::RawValue<'_>>) -> Result<Canonical, RegisterError>;
+
+    /// Read one field like [`Self::field_to_canonical`], answering a
+    /// non-NULL field of a type only the database's catalog describes as
+    /// [`FieldRead::Unresolved`] rather than refusing it.
+    ///
+    /// # Errors
+    /// As [`Self::field_to_canonical`] for a type it reads.
+    fn read_field(value: Option<Self::RawValue<'_>>) -> Result<FieldRead, RegisterError> {
+        Self::field_to_canonical(value).map(FieldRead::Read)
+    }
+
+    /// Which of `oids`, the types of cells [`Self::read_field`] left
+    /// unresolved, name enumerated types, read off `connection`.
+    ///
+    /// # Errors
+    /// The connection's error when the catalog read fails.
+    fn enumerated_types<C>(
+        connection: &mut C,
+        oids: alloc::vec::Vec<u32>,
+    ) -> diesel::QueryResult<alloc::vec::Vec<u32>>
+    where
+        C: diesel::connection::LoadConnection<Backend = Self>;
 }
 
 /// Spell a [`Canonical`] as this backend's own [`Value`].
@@ -883,6 +1059,32 @@ impl RowFieldDecode for Pg {
             pg_canonical(Some(v.as_bytes()), v.get_oid().get())
         })
     }
+
+    fn read_field(value: Option<PgValue<'_>>) -> Result<FieldRead, RegisterError> {
+        let Some(v) = value else {
+            return Ok(FieldRead::Read(Canonical::Null));
+        };
+        let type_oid = v.get_oid().get();
+        Ok(pg_builtin_canonical(v.as_bytes(), type_oid)?.map_or_else(
+            || FieldRead::Unresolved {
+                type_oid,
+                bytes: v.as_bytes().to_vec(),
+            },
+            FieldRead::Read,
+        ))
+    }
+
+    fn enumerated_types<C>(
+        connection: &mut C,
+        oids: alloc::vec::Vec<u32>,
+    ) -> diesel::QueryResult<alloc::vec::Vec<u32>>
+    where
+        C: diesel::connection::LoadConnection<Backend = Self>,
+    {
+        use diesel::RunQueryDsl;
+
+        enumerated_types_query(oids).load(connection)
+    }
 }
 
 // The emulator reads rows of runtime-known shape through this too, and it
@@ -905,6 +1107,17 @@ impl RowFieldDecode for diesel::sqlite::Sqlite {
             Some(SqliteType::Binary) => Canonical::Bytes(v.read_blob().to_vec()),
         })
     }
+
+    /// SQLite has no enumerated type, and every field it reports is read.
+    fn enumerated_types<C>(
+        _connection: &mut C,
+        _oids: alloc::vec::Vec<u32>,
+    ) -> diesel::QueryResult<alloc::vec::Vec<u32>>
+    where
+        C: diesel::connection::LoadConnection<Backend = Self>,
+    {
+        Ok(alloc::vec::Vec::new())
+    }
 }
 
 #[cfg(any(
@@ -917,5 +1130,16 @@ impl RowFieldDecode for diesel::mysql::Mysql {
         value.map_or(Ok(Canonical::Null), |v| {
             mysql_canonical(Some(v.as_bytes()), v.value_type())
         })
+    }
+
+    /// MySQL reports an `ENUM` column as a string, which is read.
+    fn enumerated_types<C>(
+        _connection: &mut C,
+        _oids: alloc::vec::Vec<u32>,
+    ) -> diesel::QueryResult<alloc::vec::Vec<u32>>
+    where
+        C: diesel::connection::LoadConnection<Backend = Self>,
+    {
+        Ok(alloc::vec::Vec::new())
     }
 }
