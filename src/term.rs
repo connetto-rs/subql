@@ -189,6 +189,19 @@ pub struct MembershipTermDescription {
     /// [`stored_table_id`](catalog_helpers::stored_table_id) resolves back to
     /// the table [`seed_sql`](Self::seed_sql) reads.
     pub member_table: catalog_helpers::StoredTableName<'static>,
+    /// The other tables the member table's read policies read, by the schema
+    /// and name the database stores, as [`member_table`](Self::member_table)
+    /// is named. Empty when a member row alone says whom it admits.
+    ///
+    /// A change to one of them moves the set too, by a reread of
+    /// [`seed_sql`](Self::seed_sql) as the subscriber, which the engine
+    /// queues as [`ReExecutionRead::TermSeed`](crate::reexec::ReExecutionRead::TermSeed).
+    pub dependencies: Vec<catalog_helpers::StoredTableName<'static>>,
+    /// Whether the member table's read policies may read the clock, which
+    /// moves the set with no change to any table, by the reread
+    /// [`SubscriptionEngine::clock_term_rereads`](crate::SubscriptionEngine::clock_term_rereads)
+    /// queues.
+    pub reads_clock: bool,
     /// The column of `member_table` naming the subscriber a row admits, as
     /// the database stores its name.
     pub member_subject: String,
@@ -321,6 +334,20 @@ impl TermDescription {
                 custom: custom_name::<B>(compared_kind),
             });
         }
+        let (dependencies, reads_clock) = match &movement.restated {
+            Some(restated) => (
+                restated
+                    .dependencies
+                    .iter()
+                    .map(|dependency| {
+                        catalog_helpers::stored_table_name::<B, DB>(database, *dependency)
+                            .map(catalog_helpers::StoredTableName::into_owned)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                restated.reads_clock,
+            ),
+            None => (Vec::new(), false),
+        };
         Ok(Self::Membership(MembershipTermDescription {
             pairs,
             member_table: catalog_helpers::stored_table_name::<B, DB>(
@@ -328,6 +355,8 @@ impl TermDescription {
                 movement.member_table,
             )?
             .into_owned(),
+            dependencies,
+            reads_clock,
             member_subject,
             caller: plan.caller,
             subject_kind: carrier_of::<B>(subject),

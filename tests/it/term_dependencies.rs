@@ -158,11 +158,35 @@ fn seed_rereads<C: Checkpoint>(
 }
 
 fn seed_sql<C: Checkpoint>(engine: &Engine<C>) -> String {
-    let described = engine.describe_terms(&alice(&[])).unwrap();
-    let [TermDescription::Membership(membership)] = described.as_slice() else {
-        panic!("one membership seed read, got {described:?}")
-    };
-    membership.seed_sql.clone()
+    described_term(engine).seed_sql
+}
+
+fn described_term<C: Checkpoint>(engine: &Engine<C>) -> subql::term::MembershipTermDescription {
+    match <[TermDescription; 1]>::try_from(engine.describe_terms(&alice(&[])).unwrap()) {
+        Ok([TermDescription::Membership(membership)]) => membership,
+        other => panic!("one membership seed read, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_described_term_names_what_its_member_policies_read() {
+    let catalog = deployment::db(DEPENDENT_DDL);
+    let described = described_term(&served::<NoCheckpoint>(DEPENDENT_DDL));
+    assert_eq!(
+        described
+            .dependencies
+            .iter()
+            .map(|table| catalog_helpers::stored_table_id::<Postgres, _>(&catalog, table))
+            .collect::<Vec<_>>(),
+        [Some(table_id(&catalog, "teams"))],
+        "{:?}",
+        described.dependencies
+    );
+    assert!(!described.reads_clock);
+
+    let described = described_term(&served::<NoCheckpoint>(CLOCK_DDL));
+    assert!(described.dependencies.is_empty(), "{described:?}");
+    assert!(described.reads_clock);
 }
 
 #[test]
