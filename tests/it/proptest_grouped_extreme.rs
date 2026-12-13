@@ -37,6 +37,7 @@ fn text_group_key(name: &str) -> Vec<u8> {
         kind: ScalarFamily::String.into(),
         declared_type: String::from("TEXT"),
         collation: ColumnCollation::DatabaseDefault,
+        labels: None,
     }])
     .expect("Postgres default text has a canonical key");
     encoder

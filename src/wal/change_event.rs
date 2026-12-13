@@ -1210,6 +1210,70 @@ mod tests {
         assert_eq!(transitions_of(&ev, &db), Ok(vec![Transition::Withdraw]));
     }
 
+    fn team_members() -> ParserDB {
+        ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE SCHEMA authz;
+             CREATE TYPE authz.team_role AS ENUM ('member', 'admin');
+             CREATE TABLE team_members (team_id INT, user_id INT, team_role authz.team_role NOT NULL, PRIMARY KEY (team_id, user_id));",
+        )
+        .expect("parse DDL")
+    }
+
+    /// A membership row of user 3 in team 9 holding `role`.
+    fn membership(role: &str) -> RowData {
+        row(vec![
+            ("team_id", ColumnValue::text("9")),
+            ("user_id", ColumnValue::text("3")),
+            ("team_role", ColumnValue::text(role)),
+        ])
+    }
+
+    /// An enumerated column is the only one outside the key, so its cell is
+    /// what tells a complete previous image from a key-only one.
+    #[test]
+    fn a_full_image_whose_only_non_key_column_is_enumerated_is_judged() {
+        let db = team_members();
+        let keys = || vec!["team_id".into(), "user_id".into()];
+        let update = at(ChangeEvent {
+            event_type: EventType::Update {
+                schema: "public".into(),
+                table: "team_members".into(),
+                relation_oid: 1,
+                old_data: Some(membership("member")),
+                new_data: membership("admin"),
+                replica_identity: ReplicaIdentity::Full,
+                key_columns: keys(),
+            },
+            lsn: Lsn::new(0),
+            metadata: None,
+            xid: None,
+        });
+        assert_eq!(
+            update.value_at(&db, RowKind::Old, 2).unwrap(),
+            Value::String("member".into())
+        );
+        assert_eq!(
+            update.value_at(&db, RowKind::New, 2).unwrap(),
+            Value::String("admin".into())
+        );
+        assert_eq!(transitions_of(&update, &db), Ok(vec![Transition::Deliver]));
+
+        let delete = at(ChangeEvent {
+            event_type: EventType::Delete {
+                schema: "public".into(),
+                table: "team_members".into(),
+                relation_oid: 1,
+                old_data: membership("admin"),
+                replica_identity: ReplicaIdentity::Full,
+                key_columns: keys(),
+            },
+            lsn: Lsn::new(0),
+            metadata: None,
+            xid: None,
+        });
+        assert_eq!(transitions_of(&delete, &db), Ok(vec![Transition::Withdraw]));
+    }
+
     #[test]
     fn null_is_distinct_from_missing() {
         let db = orders();

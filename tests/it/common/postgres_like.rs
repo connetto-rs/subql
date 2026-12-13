@@ -129,6 +129,8 @@ macro_rules! postgres_like_backend {
 
             const HAS_INTERVAL: bool = true;
 
+            const HAS_ENUM_TYPES: bool = false;
+
             const RANGE_WITH_NULL_BOUND_COMPARES_DOUBLES: bool = false;
 
             const NULL_ARITHMETIC_IS_AMBIGUOUS: bool = true;

@@ -187,6 +187,7 @@ fn mysql_binary_collation_padding_is_per_collation() {
             collation, false,
         )))
         .into_owned(),
+        labels: None,
     };
     let padded = Value::<MySql>::String("ab   ".to_string());
     let bare = Value::<MySql>::String("ab".to_string());
@@ -300,6 +301,7 @@ fn a_pattern_keeps_trailing_spaces_whatever_the_collation_pads() {
             collation, false,
         )))
         .into_owned(),
+        labels: None,
     };
 
     let rule_for = |collation: &str, operation| {
@@ -333,6 +335,7 @@ fn a_pattern_keeps_trailing_spaces_whatever_the_collation_pads() {
                 collation, false,
             )))
             .into_owned(),
+            labels: None,
         };
         let context = ComparisonContext::<SQLite> {
             left: Some(&facts),

@@ -562,6 +562,14 @@ pub trait Backend: 'static {
     /// compares as that text, so it classifies as no builtin and re-executes.
     const HAS_INTERVAL: bool;
 
+    /// Whether a column of an enumerated type classifies as
+    /// [`DeclaredType::Enum`](super::scalar_value::DeclaredType::Enum), a
+    /// label compared exactly and ordered by declaration.
+    ///
+    /// Required, and per backend, because MySQL compares an `ENUM` with a
+    /// string under the column's collation.
+    const HAS_ENUM_TYPES: bool;
+
     /// Whether a `BETWEEN` whose bound has the type `NULL`, a bare `NULL` or
     /// arithmetic over one, compares all three operands as doubles.
     ///

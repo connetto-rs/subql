@@ -16,7 +16,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use sql_traits::{
-    prelude::{ColumnLike, DataTypeLike, DatabaseLike, TableLike},
+    prelude::{ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, TableLike},
     structs::{FingerprintError, SchemaFingerprint, TargetName},
     utils::scalar_family::scalar_family,
 };
@@ -620,7 +620,7 @@ pub fn column_scalar_kind<B: crate::backend::Backend, DB: DatabaseLike>(
     let column = table
         .column_by_id(usize::from(column_id), database)
         .ok()??;
-    classify_scalar_kind::<B>(&column.data_type(database).name(database))
+    classify_data_type::<B, DB>(database, column.data_type(database))
 }
 
 /// Resolve an array column's declared element type into its runtime
@@ -641,7 +641,7 @@ pub fn column_array_element_kind<B: crate::backend::Backend, DB: DatabaseLike>(
         .column_by_id(usize::from(column_id), database)
         .ok()??;
     let element = column.data_type(database).array_element(database)?;
-    classify_scalar_kind::<B>(&element.name(database))
+    classify_data_type::<B, DB>(database, element)
 }
 
 /// The width a fixed-length binary column pads its values to with zero
@@ -671,14 +671,49 @@ pub fn column_comparison<B: crate::backend::Backend, DB: DatabaseLike>(
     let column = table
         .column_by_id(usize::from(column_id), database)
         .ok()??;
-    let declared_type = column.data_type(database).name(database).into_owned();
-    let kind = classify_scalar_kind::<B>(&declared_type)?;
+    let data_type = column.data_type(database);
+    let kind = classify_data_type::<B, DB>(database, data_type)?;
+    let labels = (kind == ScalarKind::Builtin(crate::backend::DeclaredType::Enum))
+        .then(|| enumerated_labels(database, data_type))
+        .flatten();
     let collation = column.collation(database).ok()?.into_owned();
     Some(ColumnComparison {
         kind,
-        declared_type,
+        declared_type: data_type.name(database).into_owned(),
         collation,
+        labels,
     })
+}
+
+/// Classify `data_type` into its runtime [`ScalarKind`]: an enumerated type
+/// where the backend has them, otherwise by name through
+/// [`classify_scalar_kind`].
+fn classify_data_type<B: crate::backend::Backend, DB: DatabaseLike>(
+    database: &DB,
+    data_type: &DB::DataType,
+) -> Option<ScalarKindOf<B>> {
+    if B::HAS_ENUM_TYPES
+        && data_type
+            .enumeration(database)
+            .is_some_and(|enumeration| enumeration.kind() == EnumerationKind::Enum)
+    {
+        return Some(ScalarKind::Builtin(crate::backend::DeclaredType::Enum));
+    }
+    classify_scalar_kind::<B>(&data_type.name(database))
+}
+
+/// The labels of the enumerated type `data_type` names, in declared order.
+fn enumerated_labels<DB: DatabaseLike>(
+    database: &DB,
+    data_type: &DB::DataType,
+) -> Option<Vec<String>> {
+    Some(
+        data_type
+            .enumeration(database)?
+            .into_members()
+            .map(|member| String::from(member.label()))
+            .collect(),
+    )
 }
 
 /// Classify a declared SQL type into its runtime [`ScalarKind`], builtins
@@ -896,6 +931,7 @@ pub(crate) fn rls_of<DB: DatabaseLike>(
 mod tests {
     use super::*;
     use crate::backend::{Postgres, ScalarFamily};
+    use alloc::string::ToString;
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::GenericDialect;
 
@@ -1683,6 +1719,44 @@ mod tests {
         assert_eq!(
             column_scalar_kind::<Postgres, _>(&my, tid, 5),
             Some(ScalarFamily::Int.into())
+        );
+    }
+
+    #[test]
+    fn an_enumerated_column_classifies_as_its_labels_in_declared_order() {
+        use crate::backend::{ColumnComparisonOf, DeclaredType, ScalarKind};
+
+        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+            "CREATE SCHEMA authz;
+             CREATE TYPE authz.team_role AS ENUM ('member', 'admin');
+             CREATE TABLE team_members (team_id INT, user_id INT, team_role authz.team_role NOT NULL, roles authz.team_role[], PRIMARY KEY (team_id, user_id));",
+        )
+        .unwrap();
+        let table = table_id::<Postgres, _>(&db, "team_members").unwrap();
+        let role = column_id::<Postgres, _>(&db, table, "team_role").unwrap();
+        let roles = column_id::<Postgres, _>(&db, table, "roles").unwrap();
+
+        let enumerated = Some(ScalarKind::Builtin(DeclaredType::Enum));
+        assert_eq!(
+            column_scalar_kind::<Postgres, _>(&db, table, role),
+            enumerated
+        );
+        assert_eq!(
+            column_array_element_kind::<Postgres, _>(&db, table, roles),
+            enumerated
+        );
+        let comparison: ColumnComparisonOf<Postgres> =
+            column_comparison::<Postgres, _>(&db, table, role).unwrap();
+        assert_eq!(
+            comparison.labels.as_deref(),
+            Some(&["member".to_string(), "admin".to_string()][..])
+        );
+
+        // MySQL compares an `ENUM` with a string under the column's
+        // collation, which a label comparison does not reproduce.
+        assert_eq!(
+            column_scalar_kind::<crate::backend::MySql, _>(&db, table, role),
+            None
         );
     }
 

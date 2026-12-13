@@ -116,6 +116,10 @@ pub enum DeclaredType {
     Jsonb,
     /// Time interval.
     Interval,
+    /// A value of an enumerated type, carried as its label. It compares by
+    /// label and orders by the type's declared label order, which
+    /// [`ColumnComparison::labels`] holds.
+    Enum,
 }
 
 impl DeclaredType {
@@ -138,6 +142,7 @@ impl DeclaredType {
             Self::Json => ScalarFamily::Json,
             Self::Jsonb => ScalarFamily::Jsonb,
             Self::Interval => ScalarFamily::Interval,
+            Self::Enum => ScalarFamily::String,
         }
     }
 
@@ -310,6 +315,7 @@ mod declared_type_serde {
             DeclaredType::Text(TextWidth::Fixed) => 14,
             DeclaredType::Int(IntWidth::UpToThirtyTwo) => 15,
             DeclaredType::Interval => 16,
+            DeclaredType::Enum => 17,
         }
     }
 
@@ -332,6 +338,7 @@ mod declared_type_serde {
             14 => DeclaredType::Text(TextWidth::Fixed),
             15 => DeclaredType::Int(IntWidth::UpToThirtyTwo),
             16 => DeclaredType::Interval,
+            17 => DeclaredType::Enum,
             _ => return None,
         })
     }
@@ -354,7 +361,7 @@ mod declared_type_serde {
         untag(tag).ok_or_else(|| {
             serde::de::Error::invalid_value(
                 serde::de::Unexpected::Unsigned(u64::from(tag)),
-                &"a builtin type tag from 0 through 15",
+                &"a builtin type tag from 0 through 17",
             )
         })
     }
@@ -456,6 +463,7 @@ mod scalar_kind_serde_tests {
             (14, DeclaredType::Text(TextWidth::Fixed)),
             (15, DeclaredType::Int(IntWidth::UpToThirtyTwo)),
             (16, DeclaredType::Interval),
+            (17, DeclaredType::Enum),
         ] {
             let stored = ScalarKind::<TestCustom>::Builtin(kind);
             let encoded = postcard::to_allocvec(&stored).unwrap();
@@ -469,7 +477,7 @@ mod scalar_kind_serde_tests {
 
     #[test]
     fn scalar_kind_rejects_an_unknown_builtin_tag() {
-        assert!(postcard::from_bytes::<ScalarKind<TestCustom>>(&[0, 17]).is_err());
+        assert!(postcard::from_bytes::<ScalarKind<TestCustom>>(&[0, 18]).is_err());
     }
 
     /// An interval names the interval kind, and the exact group value of a
@@ -515,6 +523,7 @@ mod scalar_kind_serde_tests {
             kind: ScalarKind::Builtin(DeclaredType::Text(TextWidth::Varying)),
             declared_type: alloc::string::String::from("TEXT"),
             collation: named_collation("und-x-icu", true, Some("app"), false),
+            labels: None,
         };
 
         let mut expected = alloc::vec::Vec::new();
@@ -532,6 +541,8 @@ mod scalar_kind_serde_tests {
         // The schema was unquoted, neither catalog fact is known, and no
         // PostgreSQL collation is resolved.
         expected.extend_from_slice(&[0, 0, 0, 0]);
+        // No enumerated labels.
+        expected.push(0);
 
         let encoded = postcard::to_allocvec(&comparison).unwrap();
         assert_eq!(encoded, expected);
@@ -562,6 +573,10 @@ pub struct ColumnComparison<C> {
     /// because a reader refuses only a format version it was told about and
     /// an upstream field would otherwise change the bytes silently.
     pub collation: ColumnCollation<'static>,
+    /// The labels of the column's enumerated type in their declared order,
+    /// which is the order the type sorts in, or `None` for a column of any
+    /// other type.
+    pub labels: Option<alloc::vec::Vec<alloc::string::String>>,
 }
 
 impl<C> ColumnComparison<C> {
@@ -1211,6 +1226,19 @@ impl<'a, B: Backend> ComparisonContext<'a, B> {
         }
     }
 
+    /// The declared label order of the enumerated type either side reads,
+    /// or `None` when neither side is a column of one.
+    ///
+    /// One side's labels serve both, because the compiler refuses a
+    /// comparison between two different enumerated types, as the engine
+    /// does.
+    #[must_use]
+    pub fn labels(&self) -> Option<&'a [alloc::string::String]> {
+        self.left
+            .and_then(|facts| facts.labels.as_deref())
+            .or_else(|| self.right.and_then(|facts| facts.labels.as_deref()))
+    }
+
     /// The facts both sides agree on, or `None` when they differ or either
     /// side is unknown. The one honest single-sided answer.
     #[must_use]
@@ -1520,6 +1548,43 @@ pub(super) fn postgres_reproduces(
         (ColumnCollation::Named(collation), _) => collation.postgres_deterministic() == Some(true),
         (ColumnCollation::Unknown | ColumnCollation::Absent, _) => false,
     }
+}
+
+/// How PostgreSQL answers a comparison either side of which reads an
+/// enumerated type, or `None` when neither does.
+///
+/// Measured on 16.15: labels compare exactly, and `LIKE`, `ILIKE`, and a
+/// comparison with `text` or with another enumerated type all answer
+/// `operator does not exist`.
+pub(super) fn postgres_enumerated_rule<B: super::Backend>(
+    comparison: &ComparisonContext<'_, B>,
+    operation: TextOperation,
+) -> Option<TextResolution> {
+    comparison.labels()?;
+    if let (Some(left), Some(right)) = (comparison.left, comparison.right) {
+        if left.labels.is_none() || right.labels.is_none() {
+            return Some(TextResolution::Refused {
+                reason: "an enumerated type is compared with another type, and PostgreSQL \
+                         answers `operator does not exist`",
+            });
+        }
+        if left.declared_type != right.declared_type || left.labels != right.labels {
+            return Some(TextResolution::Refused {
+                reason: "two different enumerated types are compared, and PostgreSQL answers \
+                         `operator does not exist`",
+            });
+        }
+    }
+    if matches!(
+        operation,
+        TextOperation::Pattern | TextOperation::CaseInsensitivePattern
+    ) {
+        return Some(TextResolution::Refused {
+            reason: "an enumerated type is matched against a pattern, and PostgreSQL answers \
+                     `operator does not exist`",
+        });
+    }
+    Some(TextResolution::Rule(TextRule::EXACT))
 }
 
 /// The in-process comparison for a MySQL column, or `None` when none

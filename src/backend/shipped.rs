@@ -172,6 +172,8 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
 
     const HAS_INTERVAL: bool = true;
 
+    const HAS_ENUM_TYPES: bool = true;
+
     /// Measured: `b BETWEEN NULL AND (b - 1)` is false with `b` a `bigint`
     /// holding 9007199254740993, since the `NULL` takes the type of `b`.
     const RANGE_WITH_NULL_BOUND_COMPARES_DOUBLES: bool = false;
@@ -251,6 +253,11 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     ) -> crate::backend::TextResolution {
         use crate::backend::{TextOperation, TextResolution, TextRule};
 
+        if let Some(resolution) =
+            super::scalar_value::postgres_enumerated_rule(comparison, operation)
+        {
+            return resolution;
+        }
         // Two columns naming different collations is a statement the
         // server will not run: measured, `c ("C") = p ("POSIX")` answers
         // `ERROR: could not determine which collation to use for string
@@ -624,6 +631,8 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
     /// MySQL has no interval type, only `INTERVAL` as date arithmetic syntax.
     const HAS_INTERVAL: bool = false;
 
+    const HAS_ENUM_TYPES: bool = false;
+
     /// Measured on 8.0.46: `b BETWEEN NULL AND (b - 1)` is `NULL` with `b` a
     /// `BIGINT` holding 9007199254740993, and so is the range with the bound
     /// `NULL + 0`, while `b BETWEEN 0 AND (b - 1)` is `0`.
@@ -907,6 +916,8 @@ impl Backend for SQLite {
 
     /// SQLite stores an `INTERVAL` column's text and compares it as text.
     const HAS_INTERVAL: bool = false;
+
+    const HAS_ENUM_TYPES: bool = false;
 
     /// Measured on 3.51: `b BETWEEN NULL AND (b - 1)` is `0` with `b` an
     /// `INTEGER` holding 9007199254740993, since SQLite compares by value.

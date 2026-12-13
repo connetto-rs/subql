@@ -130,8 +130,8 @@ fn carried(event: &PgChangeEvent, name: &str) -> Option<&'static str> {
 }
 
 /// The rows of `plain` emit the same patchset and changeset bytes from
-/// either stream. The enum column of `kinds` arrives binary and travels as
-/// its text output, which its send bytes cannot become, so the binary
+/// either stream. The domain column of `kinds` arrives binary and travels
+/// as its text output, which its send bytes cannot become, so the binary
 /// stream refuses to emit it.
 #[cfg(feature = "pgoutput-emit")]
 fn emits_alike(catalog: &ParserDB, text: &[PgChangeEvent], binary: &[PgChangeEvent]) {
@@ -163,11 +163,11 @@ fn emits_alike(catalog: &ParserDB, text: &[PgChangeEvent], binary: &[PgChangeEve
         pgoutput_changeset(catalog, &text_plain).expect("text emits"),
     );
 
-    pgoutput_patchset(catalog, &changes(text, "kinds")).expect("text emits an enum");
+    pgoutput_patchset(catalog, &changes(text, "kinds")).expect("text emits a domain");
     assert_eq!(
         pgoutput_patchset(catalog, &changes(binary, "kinds")[..1]),
         Err(ConversionError::Decode(DecodeError::NoDecoderForType {
-            column: "feel".into()
+            column: "n".into()
         }))
     );
 }

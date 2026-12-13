@@ -43,7 +43,9 @@ use alloc::vec::Vec;
 use alloc::sync::Arc;
 use hashbrown::HashMap;
 use maxwell_cdc::Message as MaxwellMessage;
-use sql_traits::prelude::{ColumnLike, DataTypeLike, DatabaseLike, TableLike, VectorKind};
+use sql_traits::prelude::{
+    ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, TableLike, VectorKind,
+};
 use sqlite_diff_rs::maxwell::{ConversionError as MaxwellConversionError, Maxwell};
 #[cfg(feature = "pgoutput-emit")]
 use sqlite_diff_rs::pg_walstream::{
@@ -262,6 +264,14 @@ fn column_wire_type<DB: DatabaseLike>(database: &DB, column: &DB::Column) -> Opt
         return (vector.kind() == VectorKind::Vector).then(|| WireType::Vector {
             dimensions: vector.dimensions(),
         });
+    }
+    // A label travels as text in both pgoutput formats, `enum_send` writing
+    // the label's own text.
+    if data_type
+        .enumeration(database)
+        .is_some_and(|enumeration| enumeration.kind() == EnumerationKind::Enum)
+    {
+        return Some(WireType::Text);
     }
     data_type
         .scalar_family(database)
@@ -1448,6 +1458,31 @@ mod tests {
         assert_eq!(
             only_insert_values(&bytes),
             vec![WireValue::Blob(uuid_bytes.to_vec()), WireValue::Integer(42)]
+        );
+    }
+
+    /// `enum_send` writes a label's text, so the snapshot stores an
+    /// enumerated cell as that label.
+    #[test]
+    fn pgbinary_patchset_stores_an_enumerated_cell_as_its_label() {
+        let db = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE SCHEMA authz;
+             CREATE TYPE authz.team_role AS ENUM ('member', 'admin');
+             CREATE TABLE team_members (id BIGINT PRIMARY KEY, team_role authz.team_role NOT NULL);",
+        )
+        .unwrap();
+        let id = 7i64.to_be_bytes();
+        let rows = vec![vec![Some(id.as_slice()), Some(b"admin".as_slice())]];
+        let bytes = pgbinary_patchset::<crate::backend::Postgres, _>(
+            &db,
+            "team_members",
+            &["id", "team_role"],
+            &rows,
+        )
+        .unwrap();
+        assert_eq!(
+            only_insert_values(&bytes),
+            vec![WireValue::Integer(7), WireValue::Text("admin".into())]
         );
     }
 

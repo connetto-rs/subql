@@ -233,7 +233,9 @@ fn replica_element(item: &Json, declared: DeclaredType) -> Value<Postgres> {
             })
         }),
         DeclaredType::Decimal => decimal_element(item).map(Value::Decimal),
-        DeclaredType::Text(_) => text_element(item).map(|text| Value::String(text.into())),
+        DeclaredType::Text(_) | DeclaredType::Enum => {
+            text_element(item).map(|text| Value::String(text.into()))
+        }
         DeclaredType::Date => date_element(item).map(Value::Date),
         DeclaredType::Time => time_element(item).map(Value::Time),
         DeclaredType::Timestamp => timestamp_element(item).map(Value::Timestamp),

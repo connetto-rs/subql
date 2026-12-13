@@ -169,7 +169,7 @@ impl<B: Backend> Compiling<B> {
                 }
                 continue;
             };
-            let kind = crate::catalog_helpers::column_scalar_family(database, table_id, column);
+            let kind = Self::compared_family(database, table_id, column);
             columns.push((column, kind));
             kinds.extend(kind);
             match kind {
@@ -267,7 +267,69 @@ impl<B: Backend> Compiling<B> {
                 ));
             }
         };
+        Self::check_labels(context.labels(), [left, right])?;
         Ok(reference.with_text(Some(rule)))
+    }
+
+    /// Refuses an item of `items` that is none of the labels of the
+    /// enumerated type `comparison` reads, as [`Self::comparison_for`]
+    /// refuses one compared item.
+    pub(super) fn check_enumerated_items(
+        &self,
+        comparison: ComparisonRef,
+        items: &[Expr],
+    ) -> Result<(), RegisterError> {
+        let labels = [comparison.left, comparison.right]
+            .into_iter()
+            .flatten()
+            .filter_map(|slot| self.comparisons.get(usize::from(slot)))
+            .find_map(|facts| facts.labels.as_deref());
+        Self::check_labels(labels, items)
+    }
+
+    /// The family `column` compares in. sql-traits gives an enumerated
+    /// type no family, and its label compares as text.
+    fn compared_family<DB: DatabaseLike>(
+        database: &DB,
+        table_id: TableId,
+        column: ColumnId,
+    ) -> Option<crate::backend::ScalarFamily> {
+        crate::catalog_helpers::column_scalar_family(database, table_id, column).or_else(|| {
+            crate::catalog_helpers::column_scalar_kind::<B, DB>(database, table_id, column)
+                .and_then(|kind| kind.declared_type())
+                .filter(|declared| *declared == crate::backend::DeclaredType::Enum)
+                .map(crate::backend::DeclaredType::family)
+        })
+    }
+
+    /// Refuses a string literal among `sides` that is none of an
+    /// enumerated type's `labels`, a statement the engine answers with
+    /// `invalid input value for enum`.
+    fn check_labels<'side>(
+        labels: Option<&[alloc::string::String]>,
+        sides: impl IntoIterator<Item = &'side Expr>,
+    ) -> Result<(), RegisterError> {
+        let Some(labels) = labels else {
+            return Ok(());
+        };
+        for side in sides {
+            if let Expr::Value(sqlparser::ast::ValueWithSpan {
+                value: sqlparser::ast::Value::SingleQuotedString(literal),
+                ..
+            }) = crate::compiler::literals::value_column(side)
+            {
+                if !labels.iter().any(|label| label == literal) {
+                    return Err(RegisterError::RefusedByEngine {
+                        engine: core::any::type_name::<B>(),
+                        reason: format!(
+                            "'{literal}' is no label of the enumerated type, and the engine \
+                             answers `invalid input value for enum`"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Two strings with no column between them compare under the database
@@ -297,6 +359,7 @@ impl<B: Backend> Compiling<B> {
             )),
             declared_type: alloc::string::String::from("text"),
             collation: crate::backend::ColumnCollation::DatabaseDefault,
+            labels: None,
         };
         let context = crate::backend::ComparisonContext {
             left: Some(&default_text),
