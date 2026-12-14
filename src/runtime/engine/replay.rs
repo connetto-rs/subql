@@ -471,6 +471,87 @@ impl<B: Backend> InputBag<B> {
         self.keys = RedBlackTreeMap::new_sync();
         self.bytes = 0;
     }
+
+    /// The position of the row whose primary key holds `values`, if any.
+    fn key_position(&self, values: &[Value<B>]) -> Result<Option<usize>, ReplayError> {
+        let key = self
+            .encoder
+            .as_ref()
+            .expect("the input has a primary key")
+            .encode(values)
+            .ok_or_else(|| {
+                ReplayError::IncompleteInput("the event key cannot be encoded".into())
+            })?;
+        Ok(self.keys.get(&key).copied())
+    }
+
+    /// Undoes `event` on rows that stand just after it.
+    fn rewind<E2, DB2>(
+        &mut self,
+        event: &E2,
+        db: &DB2,
+        pk: &[ColumnId],
+        arity: usize,
+    ) -> Result<(), ReplayError>
+    where
+        E2: CdcEvent<Backend = B>,
+        DB2: DatabaseLike,
+    {
+        match event.kind() {
+            EventKind::Insert => {
+                let new = read_complete(event, db, RowKind::New, arity)?;
+                let position = match self.row_key(pk, &new)? {
+                    Some(key) => self
+                        .keys
+                        .get(&key)
+                        .copied()
+                        .filter(|position| rows_match(&self.rows[*position], &new)),
+                    None => no_pk_position(&self.rows, &new),
+                }
+                .ok_or_else(|| {
+                    ReplayError::InputConflict("the inserted row is not captured".into())
+                })?;
+                self.remove(position, pk)?;
+            }
+            EventKind::Update => {
+                let (position, previous) = if pk.is_empty() {
+                    let previous = read_complete(event, db, RowKind::Old, arity)?;
+                    let current = merge_image(event, db, RowKind::New, &previous, arity)?;
+                    let position = no_pk_position(&self.rows, &current).ok_or_else(|| {
+                        ReplayError::InputConflict("the updated row is not captured".into())
+                    })?;
+                    (position, previous)
+                } else {
+                    let key = pk_key(event, db, pk, &[RowKind::New, RowKind::Old, RowKind::Pk])?;
+                    let position = self.key_position(&key)?.ok_or_else(|| {
+                        ReplayError::InputConflict("the updated primary key is not captured".into())
+                    })?;
+                    let current = &self.rows[position];
+                    let previous = previous_image(event, db, current, arity)?;
+                    if !rows_match(
+                        &merge_image(event, db, RowKind::New, &previous, arity)?,
+                        current,
+                    ) {
+                        return Err(ReplayError::InputConflict(
+                            "the new image contradicts its captured row".into(),
+                        ));
+                    }
+                    (position, previous)
+                };
+                self.replace(position, Arc::new(previous), pk, usize::MAX)?;
+            }
+            EventKind::Delete => {
+                let old = read_complete(event, db, RowKind::Old, arity)?;
+                self.insert(Arc::new(old), pk, usize::MAX)?;
+            }
+            EventKind::Truncate => {
+                return Err(ReplayError::IncompleteInput(
+                    "a truncate carries no rows to put back".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn encoded_row_size<B: Backend>(row: &[Value<B>], budget: usize) -> Result<usize, ReplayError> {
@@ -1500,6 +1581,58 @@ pub(crate) fn captured_inputs<B: Backend, DB2: DatabaseLike>(
         .collect())
 }
 
+/// `tables`, captured after `events`, as their rows stood before the first of them.
+///
+/// Events of a table outside `tables` are skipped.
+pub(crate) fn rewind_capture<E2, DB2>(
+    database: &DB2,
+    tables: Vec<ReplayTable<E2::Backend>>,
+    events: &[E2],
+) -> Result<Vec<ReplayTable<E2::Backend>>, ReplayError>
+where
+    E2: CdcEvent,
+    DB2: DatabaseLike,
+{
+    let arity = check_rows(database, &tables)?;
+    let ids: Vec<TableId> = tables.iter().map(|table| table.table_id).collect();
+    let pks = primary_keys(database, &ids)?;
+    let mut bags = tables
+        .into_iter()
+        .zip(&pks)
+        .map(|(table, pk)| {
+            InputBag::new(
+                table.rows.into_iter().map(Arc::new).collect(),
+                pk,
+                table.table_id,
+                database,
+                usize::MAX,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for event in events.iter().rev() {
+        let table = event.table_id(database);
+        if let Some(index) = ids.iter().position(|id| *id == table) {
+            bags[index].rewind(event, database, &pks[index], arity[index])?;
+        }
+    }
+    Ok(ids
+        .into_iter()
+        .zip(bags)
+        .map(|(table_id, bag)| {
+            #[expect(
+                clippy::needless_collect,
+                reason = "dropping the bag first leaves each row one handle to unwrap without a copy"
+            )]
+            let rows: Vec<CkRow<E2::Backend>> = bag.rows.iter().cloned().collect();
+            drop(bag);
+            ReplayTable {
+                table_id,
+                rows: rows.into_iter().map(Arc::unwrap_or_clone).collect(),
+            }
+        })
+        .collect())
+}
+
 /// Where the rows one dependency of a new detector start from come from.
 enum DependencyRows<B: Backend, R> {
     /// A complete capture at the boundary, its rows checked by [`check_inputs`].
@@ -1572,16 +1705,32 @@ fn check_inputs<B: Backend, DB2: DatabaseLike>(
     deps: &[TableId],
     tables: &[ReplayTable<B>],
 ) -> Result<(), ReplayError> {
+    if tables.iter().any(|input| !deps.contains(&input.table_id)) {
+        return Err(ReplayError::InvalidState(
+            "an input table is not a dependency".into(),
+        ));
+    }
+    check_rows(database, tables)?;
+    if tables.len() != deps.len() {
+        return Err(ReplayError::InvalidState(
+            "a dependency table has no input".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The width of each of `tables`, refused unless no table is supplied twice and every row is
+/// as wide as its table with no cell missing.
+fn check_rows<B: Backend, DB2: DatabaseLike>(
+    database: &DB2,
+    tables: &[ReplayTable<B>],
+) -> Result<Vec<usize>, ReplayError> {
     let mut seen = HashSet::new();
+    let mut widths = Vec::with_capacity(tables.len());
     for input in tables {
         if !seen.insert(input.table_id) {
             return Err(ReplayError::InvalidState(
-                "a dependency table is supplied twice".into(),
-            ));
-        }
-        if !deps.contains(&input.table_id) {
-            return Err(ReplayError::InvalidState(
-                "an input table is not a dependency".into(),
+                "a table is supplied twice".into(),
             ));
         }
         let width = catalog_helpers::table_arity(database, input.table_id)
@@ -1598,13 +1747,9 @@ fn check_inputs<B: Backend, DB2: DatabaseLike>(
                 ));
             }
         }
+        widths.push(width);
     }
-    if tables.len() != deps.len() {
-        return Err(ReplayError::InvalidState(
-            "a dependency table has no input".into(),
-        ));
-    }
-    Ok(())
+    Ok(widths)
 }
 
 fn term_subjects<I: IdTypes, B: Backend>(
@@ -2285,18 +2430,12 @@ impl<B: Backend> ReplayDetector<B> {
             EventKind::Update | EventKind::Delete => {
                 let position = if pk.is_empty() {
                     let old = read_complete(event, db, RowKind::Old, arity)?;
-                    no_pk_position(&bag.rows, &old)?
+                    no_pk_position(&bag.rows, &old).ok_or_else(|| {
+                        ReplayError::InputConflict("the old image is not retained".into())
+                    })?
                 } else {
-                    let values = pk_key(event, db, pk)?;
-                    let key = bag
-                        .encoder
-                        .as_ref()
-                        .expect("the input has a primary key")
-                        .encode(&values)
-                        .ok_or_else(|| {
-                            ReplayError::IncompleteInput("the event key cannot be encoded".into())
-                        })?;
-                    *bag.keys.get(&key).ok_or_else(|| {
+                    let values = pk_key(event, db, pk, &[RowKind::Old, RowKind::Pk])?;
+                    bag.key_position(&values)?.ok_or_else(|| {
                         ReplayError::InputConflict(
                             "the previous primary key is not retained".into(),
                         )
@@ -3121,7 +3260,7 @@ fn merge_image<E2, B, DB2>(
     event: &E2,
     db: &DB2,
     row: RowKind,
-    retained: &CkRow<B>,
+    retained: &[Value<B>],
     arity: usize,
 ) -> Result<Vec<Value<B>>, ReplayError>
 where
@@ -3145,7 +3284,13 @@ where
         .collect()
 }
 
-fn pk_key<E2, B, DB2>(event: &E2, db: &DB2, pk: &[ColumnId]) -> Result<Vec<Value<B>>, ReplayError>
+/// The primary key of `event`, each cell from the first of `images` that carries it.
+fn pk_key<E2, B, DB2>(
+    event: &E2,
+    db: &DB2,
+    pk: &[ColumnId],
+    images: &[RowKind],
+) -> Result<Vec<Value<B>>, ReplayError>
 where
     E2: CdcEvent<Backend = B>,
     B: Backend,
@@ -3153,16 +3298,15 @@ where
 {
     let mut key = Vec::with_capacity(pk.len());
     for column in pk {
-        let previous = event
-            .value_at(db, RowKind::Old, *column)
-            .map_err(|error| ReplayError::IncompleteInput(error.to_string()))?;
-        let cell = if previous.is_missing() {
-            event
-                .value_at(db, RowKind::Pk, *column)
-                .map_err(|error| ReplayError::IncompleteInput(error.to_string()))?
-        } else {
-            previous
-        };
+        let mut cell = Value::Missing;
+        for image in images {
+            cell = event
+                .value_at(db, *image, *column)
+                .map_err(|error| ReplayError::IncompleteInput(error.to_string()))?;
+            if !cell.is_missing() {
+                break;
+            }
+        }
         if cell.is_missing() {
             return Err(ReplayError::IncompleteInput(
                 "a primary-key cell is missing from the event".into(),
@@ -3173,16 +3317,40 @@ where
     Ok(key)
 }
 
-fn no_pk_position<B: Backend>(
-    bag: &VectorSync<CkRow<B>>,
-    old: &[Value<B>],
-) -> Result<usize, ReplayError> {
-    for (position, row) in bag.iter().enumerate() {
-        if rows_match(row, old) {
-            return Ok(position);
-        }
-    }
-    Err(ReplayError::InputConflict(
-        "the old image is not retained".into(),
-    ))
+/// The row an update replaced, its cells from the previous image and, where the new image
+/// leaves a cell missing as unchanged, from `current`.
+fn previous_image<E2, B, DB2>(
+    event: &E2,
+    db: &DB2,
+    current: &[Value<B>],
+    arity: usize,
+) -> Result<Vec<Value<B>>, ReplayError>
+where
+    E2: CdcEvent<Backend = B>,
+    B: Backend,
+    DB2: DatabaseLike,
+{
+    (0..arity)
+        .map(|index| {
+            let column = u16::try_from(index).map_err(|_| {
+                ReplayError::InvalidState("the table is wider than a column id".into())
+            })?;
+            let read = |row| {
+                event
+                    .value_at(db, row, column)
+                    .map_err(|error| ReplayError::IncompleteInput(error.to_string()))
+            };
+            match read(RowKind::Old)? {
+                Value::Missing if read(RowKind::New)?.is_missing() => Ok(current[index].clone()),
+                Value::Missing => Err(ReplayError::IncompleteInput(
+                    "a changed cell is missing from the previous image".into(),
+                )),
+                cell => Ok(cell),
+            }
+        })
+        .collect()
+}
+
+fn no_pk_position<B: Backend>(bag: &VectorSync<CkRow<B>>, row: &[Value<B>]) -> Option<usize> {
+    bag.iter().position(|retained| rows_match(retained, row))
 }

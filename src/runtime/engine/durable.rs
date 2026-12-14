@@ -1,7 +1,8 @@
 #![doc = include_str!("../../../DURABLE_REPLAY.md")]
 
 use super::replay::{
-    captured_inputs, CapturedTable, ReplayAnswer, ReplayDetector, ReplayError, ReplayTable,
+    captured_inputs, rewind_capture, CapturedTable, ReplayAnswer, ReplayDetector, ReplayError,
+    ReplayTable,
 };
 use super::state_codec;
 use super::{CdcEvent, DatabaseLike, IdTypes, SqlLiteralParse, SubscriptionEngine};
@@ -398,7 +399,7 @@ where
     E::Backend: SqlLiteralParse,
 {
     /// The tables [`Self::prepare`] takes one [`ReplayTable`] each for, captured at the engine's
-    /// published boundary, in id order.
+    /// published boundary or rewound to it by [`DurableEngine::rewind_capture`], in id order.
     ///
     /// They are the tables a healthy instance's declaration reads under the followed rules
     /// that its operator does not retain, such as a membership table only the new read rule
@@ -641,6 +642,48 @@ where
         }
     }
 
+    /// `tables`, captured at the commit boundary `at`, as their rows stood at the engine's
+    /// boundary, given `events`, every source event committed between the two in commit order.
+    ///
+    /// [`DurableFollow::prepare`] and [`Self::prepare_register`] take captures at the engine's
+    /// boundary, while a live capture stands at a later commit whose events the engine folds
+    /// afterwards. Events are undone newest first, each row located as a transaction locates it,
+    /// and events of a table outside `tables` are skipped.
+    ///
+    /// # Errors
+    /// [`DurableError::BootstrapBoundary`] for an `at` before the engine's boundary,
+    /// [`DurableError::EventBoundary`] for an `at` that is not a transaction boundary or for an
+    /// event out of commit order or outside the commits after the engine's boundary up to `at`.
+    /// [`ReplayError::InputConflict`] for an event the captured rows contradict and
+    /// [`ReplayError::IncompleteInput`] for a truncate of a captured table or a previous image
+    /// missing a cell the rewind puts back, and the refusals [`DurableFollow::prepare`] gives a
+    /// malformed capture.
+    pub fn rewind_capture(
+        &self,
+        tables: Vec<ReplayTable<E::Backend>>,
+        at: &E::Checkpoint,
+        events: &[E],
+    ) -> Result<Vec<ReplayTable<E::Backend>>, DurableError> {
+        if at.transaction_boundary().as_ref() != Some(at) {
+            return Err(DurableError::EventBoundary);
+        }
+        if *at < self.state.at {
+            return Err(DurableError::BootstrapBoundary);
+        }
+        let mut previous = self.state.at.clone();
+        for event in events {
+            let boundary = event
+                .checkpoint()
+                .and_then(|position| position.transaction_boundary())
+                .ok_or(DurableError::EventBoundary)?;
+            if boundary <= self.state.at || boundary < previous || boundary > *at {
+                return Err(DurableError::EventBoundary);
+            }
+            previous = boundary;
+        }
+        Ok(rewind_capture(self.compiler.database(), tables, events)?)
+    }
+
     /// The tables [`Self::prepare_register`] takes one [`ReplayTable`] each for, in the order
     /// the admitted detector reports them, answered without any input.
     ///
@@ -658,7 +701,8 @@ where
         Ok(self.compiler.replay_dependencies(spec)?)
     }
 
-    /// Prepares admission from complete dependency inputs at the acknowledged boundary.
+    /// Prepares admission from complete dependency inputs at the acknowledged boundary, as
+    /// captured there or rewound to it by [`Self::rewind_capture`].
     ///
     /// # Errors
     /// Rejects unauthorized, duplicate, unsupported, incomplete or over-quota admissions.
