@@ -346,5 +346,5 @@ fn a_rewind_takes_row_positions_up_to_the_capture_commit() {
         Err(DurableError::EventBoundary)
     ));
     let rewound = rewind(PgCommitPosition::at_commit(PgLsn(2), PgXid(2))).expect("the rewind");
-    assert!(rewound[0].rows.is_empty());
+    assert_eq!(rewound[0].rows, [] as [Row; 0]);
 }
