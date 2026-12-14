@@ -1525,18 +1525,21 @@ fn dependency_bags<B: Backend, DB2: DatabaseLike, R: IntoIterator<Item = CkRow<B
             .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
         arity.push(width);
         let bag = match rows_of(*dep)? {
-            DependencyRows::Retained(bag) if bag.bytes > remaining => {
-                return Err(ReplayError::Capacity(budget));
-            }
             DependencyRows::Retained(bag) => bag,
             DependencyRows::Captured(rows) => {
                 let mut bag = InputBag::new(VectorSync::new_sync(), pk, *dep, database, remaining)?;
                 for row in rows {
-                    bag.insert(row, pk, remaining)?;
+                    if bag.bytes > remaining {
+                        break;
+                    }
+                    bag.insert(row, pk, budget)?;
                 }
                 bag
             }
         };
+        if bag.bytes > remaining {
+            return Err(ReplayError::Capacity(budget));
+        }
         remaining -= bag.bytes;
         bags.push(bag);
     }
