@@ -12,6 +12,7 @@ mod common;
 mod differential;
 
 mod durable_evidence;
+mod durable_follow;
 
 #[cfg(feature = "executor-diesel-postgres")]
 mod durable_postgres;

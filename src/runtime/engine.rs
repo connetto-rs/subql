@@ -1746,9 +1746,18 @@ where
     /// assert!(matches!(refused, Err(RegisterError::AggregatorOnRlsTable { .. })));
     /// ```
     pub fn follow_access_rules<R: DatabaseLike + 'static>(&mut self, rules: Arc<R>) {
-        self.followed_rules = Some(Box::new(
-            crate::access_rules::Followed::new::<E::Backend, DB>(&self.database, rules),
-        ));
+        self.followed_rules = Some(self.followed(rules));
+    }
+
+    /// The access rules `rules` declares, its tables matched to the served catalog's.
+    pub(crate) fn followed<R: DatabaseLike + 'static>(
+        &self,
+        rules: Arc<R>,
+    ) -> Box<dyn crate::access_rules::FollowedRules> {
+        Box::new(crate::access_rules::Followed::new::<E::Backend, DB>(
+            &self.database,
+            rules,
+        ))
     }
 
     /// The access rules the engine judges reads by.

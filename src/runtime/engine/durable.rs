@@ -1,10 +1,15 @@
 #![doc = include_str!("../../../DURABLE_REPLAY.md")]
 
-use super::replay::{ReplayAnswer, ReplayDetector, ReplayError, ReplayTable};
+use super::replay::{
+    captured_inputs, CapturedTable, ReplayAnswer, ReplayDetector, ReplayError, ReplayTable,
+};
 use super::state_codec;
 use super::{CdcEvent, DatabaseLike, IdTypes, SqlLiteralParse, SubscriptionEngine};
+use crate::access_rules::FollowedRules;
 use crate::backend::Backend;
 use crate::{Checkpoint, SubscriptionRequest, SubscriptionScope, TableId};
+use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -73,6 +78,19 @@ pub enum DurablePersistError<T, P> {
     Callback { error: P, preparation: T },
 }
 
+/// What a fresh authorization and then `verify` decide for one stored instance, the cause of
+/// its refusal when either turns it down.
+fn readmit<T>(
+    authorized: Result<(), DurableAuthorizationError>,
+    verify: impl FnOnce() -> Result<T, ReplayError>,
+) -> Result<Result<T, DurableRefusalCause>, DurableError> {
+    match authorized {
+        Ok(()) => Ok(verify().map_err(DurableRefusalCause::Operator)),
+        Err(DurableAuthorizationError::Denied) => Ok(Err(DurableRefusalCause::Denied)),
+        Err(error @ DurableAuthorizationError::Unavailable) => Err(error.into()),
+    }
+}
+
 fn admission_replay_error(error: ReplayError, quota: usize) -> DurableError {
     match error {
         ReplayError::Capacity(_) => DurableError::Capacity {
@@ -119,6 +137,7 @@ pub enum DurableOperation<C: Checkpoint> {
     Register { instance: u64 },
     Acknowledge { instance: u64, unread: Option<C> },
     Remove { instance: u64 },
+    Follow,
 }
 
 /// Persist every field atomically with a compare-and-swap of the storage revision.
@@ -130,6 +149,7 @@ pub struct DurableCommit<I: IdTypes, C: Checkpoint> {
     pub checkpoint: Vec<u8>,
     pub changed: Vec<DurableChange<I, C>>,
     pub failures: Vec<DurableFailure<C>>,
+    pub refused: Vec<DurableRefusal<I>>,
     pub operation: DurableOperation<C>,
 }
 
@@ -139,7 +159,8 @@ pub enum DurableRefusalCause {
     /// The caller denied the declaration's fresh authorization.
     #[error("the declaration is no longer authorized")]
     Denied,
-    /// The stored operator no longer verifies against the configured plan and catalog.
+    /// The operator no longer verifies against, or cannot be rebuilt under, the configured
+    /// plan and catalog.
     #[error(transparent)]
     Operator(ReplayError),
 }
@@ -226,6 +247,51 @@ where
     engine: &'a mut DurableEngine<E, I, DB>,
     state: Snapshot<I, E::Backend, E::Checkpoint>,
     commit: DurableCommit<I, E::Checkpoint>,
+    /// The access rules the compiler follows once the receipt persists, `None` to keep its own.
+    rules: Option<Box<dyn FollowedRules>>,
+}
+
+/// A durable engine about to follow other access rules, which it judges by once the receipt
+/// [`Self::prepare`] stages persists.
+#[must_use = "the engine follows the rules only once the prepared receipt persists"]
+pub struct DurableFollow<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike>
+where
+    E::Backend: SqlLiteralParse,
+{
+    engine: &'a mut DurableEngine<E, I, DB>,
+    rules: Option<Box<dyn FollowedRules>>,
+}
+
+/// A compiler judging reads by the rules it was handed until dropped, when it takes its own
+/// back, on an early return or a panic too.
+struct Judging<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike>
+where
+    E::Backend: SqlLiteralParse,
+{
+    compiler: &'a mut SubscriptionEngine<E, I, DB>,
+    rules: &'a mut Option<Box<dyn FollowedRules>>,
+}
+
+impl<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> Judging<'a, E, I, DB>
+where
+    E::Backend: SqlLiteralParse,
+{
+    fn new(
+        compiler: &'a mut SubscriptionEngine<E, I, DB>,
+        rules: &'a mut Option<Box<dyn FollowedRules>>,
+    ) -> Self {
+        core::mem::swap(&mut compiler.followed_rules, rules);
+        Self { compiler, rules }
+    }
+}
+
+impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> Drop for Judging<'_, E, I, DB>
+where
+    E::Backend: SqlLiteralParse,
+{
+    fn drop(&mut self) {
+        core::mem::swap(&mut self.compiler.followed_rules, self.rules);
+    }
 }
 
 /// A restored engine and the stored instances it left out.
@@ -247,6 +313,170 @@ where
             .field("revision", &self.commit.revision)
             .field("at", &self.commit.at)
             .finish_non_exhaustive()
+    }
+}
+
+impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> core::fmt::Debug for DurableFollow<'_, E, I, DB>
+where
+    E::Backend: SqlLiteralParse,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DurableFollow")
+            .field("revision", &self.engine.state.revision)
+            .field("at", &self.engine.state.at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Every table a healthy instance's declaration reads under the rules `compiler` judges by
+/// that its operator does not retain, in id order.
+fn uncaptured<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static>(
+    compiler: &SubscriptionEngine<E, I, DB>,
+    instances: &RedBlackTreeMapSync<u64, Arc<Instance<I, E::Backend, E::Checkpoint>>>,
+) -> Result<Vec<TableId>, DurableError>
+where
+    E::Backend: SqlLiteralParse,
+{
+    let mut tables = BTreeSet::new();
+    for instance in instances.values() {
+        if instance.failure.is_some() {
+            continue;
+        }
+        let request = instance.request.as_ref().ok_or(DurableError::State)?;
+        let retained = instance
+            .detector
+            .as_ref()
+            .ok_or(DurableError::State)?
+            .dependencies();
+        // A declaration the rules refuse reads nothing and is refused when the follow is prepared.
+        if let Ok(dependencies) = compiler.replay_dependencies(request) {
+            tables.extend(
+                dependencies
+                    .into_iter()
+                    .filter(|table| !retained.contains(table)),
+            );
+        }
+    }
+    Ok(tables.into_iter().collect())
+}
+
+/// `instance` with its operator rebuilt under the rules `compiler` judges by, or [`None`] when
+/// they leave its plan unchanged.
+///
+/// A failed instance retains its rows at its last valid boundary, so it takes no capture.
+fn refolded<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static>(
+    compiler: &SubscriptionEngine<E, I, DB>,
+    instance: &Instance<I, E::Backend, E::Checkpoint>,
+    captured: &[CapturedTable<E::Backend>],
+) -> Result<Option<Instance<I, E::Backend, E::Checkpoint>>, ReplayError>
+where
+    E::Backend: SqlLiteralParse,
+{
+    let (Some(request), Some(detector)) = (&instance.request, &instance.detector) else {
+        return Err(ReplayError::InvalidState(
+            "the instance holds no admitted operator".into(),
+        ));
+    };
+    let captured: &[CapturedTable<E::Backend>] = if instance.failure.is_none() {
+        captured
+    } else {
+        &[]
+    };
+    let Some(detector) =
+        compiler.refold_replay_detector(request, detector, captured, instance.quota)?
+    else {
+        return Ok(None);
+    };
+    let mut record = instance.clone();
+    record.operator = Arc::new(detector.checkpoint_limited(instance.quota)?);
+    record.detector = Some(Arc::new(detector));
+    Ok(Some(record))
+}
+
+impl<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableFollow<'a, E, I, DB>
+where
+    E::Backend: SqlLiteralParse,
+{
+    /// The tables [`Self::prepare`] takes one [`ReplayTable`] each for, captured at the engine's
+    /// published boundary, in id order.
+    ///
+    /// They are the tables a healthy instance's declaration reads under the followed rules
+    /// that its operator does not retain, such as a membership table only the new read rule
+    /// reads.
+    ///
+    /// # Errors
+    /// Rejects an instance record that holds no admitted declaration.
+    pub fn dependencies(&mut self) -> Result<Vec<TableId>, DurableError> {
+        let judging = Judging::new(&mut self.engine.compiler, &mut self.rules);
+        uncaptured(judging.compiler, &self.engine.state.instances)
+    }
+
+    /// Stages the receipt that refolds every instance under the followed rules.
+    ///
+    /// An instance whose plan the rules leave unchanged keeps its operator. Every other one is
+    /// rebuilt from the rows it retains and from `tables`, keeping its id, its unread evidence
+    /// and its last valid boundary, and the answer the new rules change records no evidence.
+    /// A failed instance is rebuilt from its rows at its last valid boundary and takes nothing
+    /// from `tables`.
+    ///
+    /// `authorize` is asked once per instance with its id and declaration, as
+    /// [`DurableEngine::restore`] asks it. An instance it denies, whose declaration the rules
+    /// refuse, or whose rebuilt record exceeds its quota leaves the engine with this receipt and
+    /// is reported in [`DurableCommit::refused`].
+    ///
+    /// # Errors
+    /// Rejects `tables` other than one per table [`Self::dependencies`] names, an
+    /// authorization service that cannot answer, and an inconsistent instance record.
+    pub fn prepare(
+        self,
+        tables: Vec<ReplayTable<E::Backend>>,
+        mut authorize: impl FnMut(
+            u64,
+            &SubscriptionRequest<I, E::Backend>,
+        ) -> Result<(), DurableAuthorizationError>,
+    ) -> Result<PreparedDurable<'a, E, I, DB>, DurableError> {
+        let Self { engine, mut rules } = self;
+        let mut state = engine.state.clone();
+        let mut refused = Vec::new();
+        {
+            let judging = Judging::new(&mut engine.compiler, &mut rules);
+            let captured = captured_inputs(
+                &uncaptured(judging.compiler, &engine.state.instances)?,
+                tables,
+            )?;
+            for (&id, instance) in &engine.state.instances {
+                let request = instance.request.as_ref().ok_or(DurableError::State)?;
+                let cause = match readmit(authorize(id, request), || {
+                    refolded(judging.compiler, instance, &captured)
+                })? {
+                    Ok(None) => continue,
+                    Ok(Some(record))
+                        if record.failure.is_none() && instance_bytes(&record)? > record.quota =>
+                    {
+                        DurableRefusalCause::Operator(ReplayError::Capacity(record.quota))
+                    }
+                    Ok(Some(record)) => {
+                        state.instances.insert_mut(id, Arc::new(record));
+                        continue;
+                    }
+                    Err(cause) => cause,
+                };
+                refused.push(DurableRefusal {
+                    instance: id,
+                    consumer: request.consumer_id,
+                    cause,
+                });
+                state.instances.remove_mut(&id);
+            }
+        }
+        engine.prepare(
+            state,
+            Vec::new(),
+            Vec::new(),
+            refused,
+            DurableOperation::Follow,
+            rules,
+        )
     }
 }
 
@@ -366,23 +596,20 @@ where
             {
                 return Err(DurableError::State);
             }
-            let cause = match authorize(id, &request) {
-                Ok(()) => match engine
+            let cause = match readmit(authorize(id, &request), || {
+                engine
                     .compiler
                     .restore_replay_detector(&request, record.operator.as_slice())
-                {
-                    Ok(detector) => {
-                        if record.failure.is_none() && instance_bytes(record)? > record.quota {
-                            return Err(DurableError::State);
-                        }
-                        record.detector = Some(Arc::new(detector));
-                        record.request = Some(Arc::new(request));
-                        continue;
+            })? {
+                Ok(detector) => {
+                    if record.failure.is_none() && instance_bytes(record)? > record.quota {
+                        return Err(DurableError::State);
                     }
-                    Err(error) => DurableRefusalCause::Operator(error),
-                },
-                Err(DurableAuthorizationError::Denied) => DurableRefusalCause::Denied,
-                Err(error @ DurableAuthorizationError::Unavailable) => return Err(error.into()),
+                    record.detector = Some(Arc::new(detector));
+                    record.request = Some(Arc::new(request));
+                    continue;
+                }
+                Err(cause) => cause,
             };
             refused.push(DurableRefusal {
                 instance: id,
@@ -393,6 +620,23 @@ where
         }
         engine.state = state;
         Ok(DurableRestore { engine, refused })
+    }
+
+    /// Starts following the access rules `rules` declares, as
+    /// [`SubscriptionEngine::follow_access_rules`] does, for the instances admitted so far and
+    /// every admission after.
+    ///
+    /// The engine judges by its earlier rules until the receipt [`DurableFollow::prepare`]
+    /// stages persists, and dropping the follow or its preparation keeps them.
+    pub fn follow_access_rules<R: DatabaseLike + 'static>(
+        &mut self,
+        rules: Arc<R>,
+    ) -> DurableFollow<'_, E, I, DB> {
+        let rules = Some(self.compiler.followed(rules));
+        DurableFollow {
+            engine: self,
+            rules,
+        }
     }
 
     /// The tables [`Self::prepare_register`] takes one [`ReplayTable`] each for, in the order
@@ -478,7 +722,9 @@ where
             state,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             DurableOperation::Register { instance },
+            None,
         )
     }
 
@@ -601,8 +847,15 @@ where
             }
         }
         state.at = at;
-        self.prepare(state, changed, failures, DurableOperation::Source)
-            .map(Some)
+        self.prepare(
+            state,
+            changed,
+            failures,
+            Vec::new(),
+            DurableOperation::Source,
+            None,
+        )
+        .map(Some)
     }
 
     /// Clears only evidence covered by a freshly authorized catch-up boundary.
@@ -636,7 +889,7 @@ where
         };
         let mut state = self.state.clone();
         state.instances.insert_mut(instance, Arc::new(staged));
-        self.prepare(state, Vec::new(), Vec::new(), operation)
+        self.prepare(state, Vec::new(), Vec::new(), Vec::new(), operation, None)
     }
 
     /// Prepares an authorized removal without moving source progress.
@@ -662,7 +915,9 @@ where
             state,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             DurableOperation::Remove { instance },
+            None,
         )
     }
 
@@ -671,7 +926,9 @@ where
         mut state: Snapshot<I, E::Backend, E::Checkpoint>,
         changed: Vec<DurableChange<I, E::Checkpoint>>,
         failures: Vec<DurableFailure<E::Checkpoint>>,
+        refused: Vec<DurableRefusal<I>>,
         operation: DurableOperation<E::Checkpoint>,
+        rules: Option<Box<dyn FollowedRules>>,
     ) -> Result<PreparedDurable<'_, E, I, DB>, DurableError> {
         state.revision = self
             .state
@@ -686,12 +943,14 @@ where
             checkpoint: postcard::to_allocvec(&state)?,
             changed,
             failures,
+            refused,
             operation,
         };
         Ok(PreparedDurable {
             engine: self,
             state,
             commit,
+            rules,
         })
     }
 
@@ -787,7 +1046,7 @@ where
                 preparation: self,
             });
         }
-        self.engine.state = self.state;
+        self.publish();
         Ok(())
     }
 
@@ -807,7 +1066,14 @@ where
                 preparation: self,
             });
         }
-        self.engine.state = self.state;
+        self.publish();
         Ok(())
+    }
+
+    fn publish(self) {
+        self.engine.state = self.state;
+        if let Some(rules) = self.rules {
+            self.engine.compiler.followed_rules = Some(rules);
+        }
     }
 }
