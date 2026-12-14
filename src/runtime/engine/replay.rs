@@ -1527,8 +1527,11 @@ fn dependency_bags<B: Backend, DB2: DatabaseLike, R: IntoIterator<Item = CkRow<B
         let bag = match rows_of(*dep)? {
             DependencyRows::Retained(bag) => bag,
             DependencyRows::Captured(rows) => {
-                let mut bag = InputBag::new(VectorSync::new_sync(), pk, *dep, database, budget)?;
+                let mut bag = InputBag::new(VectorSync::new_sync(), pk, *dep, database, remaining)?;
                 for row in rows {
+                    if bag.bytes > remaining {
+                        break;
+                    }
                     bag.insert(row, pk, budget)?;
                 }
                 bag

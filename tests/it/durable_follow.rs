@@ -167,7 +167,7 @@ fn following_rules_refuses_what_they_no_longer_admit_in_its_own_receipt() {
 mod read_rules {
     use super::{context, persist_follow, restored, table, Compiler, Engine, Event, QUOTA, SOURCE};
     use std::sync::Arc;
-    use subql::DurableRefusalCause;
+    use subql::{DurableRefusalCause, PreparedDurable};
 
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
@@ -534,6 +534,47 @@ mod read_rules {
         assert_eq!(ids(restored.answer(42)), [10]);
     }
 
+    /// Stages a follow taking `rows` as the membership capture, checking that it refuses failed
+    /// instance 43 for the capture it cannot take and instance 44 for its quota `tight`.
+    fn stage_refusing(
+        engine: &mut Engine,
+        members: TableId,
+        rows: Vec<Vec<Value<Postgres>>>,
+        tight: usize,
+    ) -> PreparedDurable<'_, Event, DefaultIds, ParserDB> {
+        let prepared = engine
+            .follow_access_rules(teams_members_read())
+            .prepare(
+                vec![ReplayTable {
+                    table_id: members,
+                    rows,
+                }],
+                |_, _| Ok(()),
+            )
+            .expect("the follow stages");
+        let refused = &prepared.commit().refused;
+        assert_eq!(
+            refused
+                .iter()
+                .map(|refusal| refusal.instance)
+                .collect::<Vec<_>>(),
+            [43, 44]
+        );
+        assert!(matches!(
+            refused[0].cause,
+            DurableRefusalCause::Operator(ReplayError::IncompleteInput(_))
+        ));
+        assert!(
+            matches!(
+                refused[1].cause,
+                DurableRefusalCause::Operator(ReplayError::Capacity(quota)) if quota == tight
+            ),
+            "{:?}",
+            refused[1].cause
+        );
+        prepared
+    }
+
     /// A follow refuses a failed instance whose new rule reads a table it does not retain at its
     /// last valid boundary, and an instance the membership capture takes past its quota.
     #[test]
@@ -579,40 +620,24 @@ mod read_rules {
         );
         assert!(engine.failure(43).is_some(), "dividing by zero fails 43");
 
-        let mut follow = engine.follow_access_rules(teams_members_read());
-        assert_eq!(follow.dependencies().expect("dependencies"), [members]);
+        assert_eq!(
+            engine
+                .follow_access_rules(teams_members_read())
+                .dependencies()
+                .expect("dependencies"),
+            [members]
+        );
+        {
+            let _never_persisted = stage_refusing(
+                &mut engine,
+                members,
+                vec![vec![Value::Int(9), text(&"x".repeat(tight))]],
+                tight,
+            );
+        }
         let mut rows = vec![vec![Value::Int(9), text("alice")]];
         rows.extend((100..300).map(|team| vec![Value::Int(team), text("someone else")]));
-        let prepared = follow
-            .prepare(
-                vec![ReplayTable {
-                    table_id: members,
-                    rows,
-                }],
-                |_, _| Ok(()),
-            )
-            .expect("the follow stages");
-        let refused = &prepared.commit().refused;
-        assert_eq!(
-            refused
-                .iter()
-                .map(|refusal| refusal.instance)
-                .collect::<Vec<_>>(),
-            [43, 44]
-        );
-        assert!(matches!(
-            refused[0].cause,
-            DurableRefusalCause::Operator(ReplayError::IncompleteInput(_))
-        ));
-        assert!(
-            matches!(
-                refused[1].cause,
-                DurableRefusalCause::Operator(ReplayError::Capacity(quota)) if quota == tight
-            ),
-            "{:?}",
-            refused[1].cause
-        );
-        persist_follow(prepared);
+        persist_follow(stage_refusing(&mut engine, members, rows, tight));
         assert!(engine.answer(43).is_none() && engine.answer(44).is_none());
         assert_eq!(
             count(&engine, 42),
