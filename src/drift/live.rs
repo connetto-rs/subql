@@ -7,7 +7,7 @@ use sql_traits::errors::LookupError;
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::TargetName;
 
-use super::guard::{LiveShapeReader, RulesLoad};
+use super::guard::{LiveLoad, LiveShapeReader};
 use super::rules::TableRules;
 use super::shape::TableShape;
 use crate::backend::Backend;
@@ -69,49 +69,28 @@ pub trait LiveCatalog {
     }
 }
 
-/// The live shape of `table`, or `None` when the database lacks it.
-fn read_shape<C: LiveCatalog>(
-    connection: &mut C,
-    table: TargetName<'_>,
-) -> Result<Option<TableShape>, C::Error> {
-    let database = connection.load_tables(core::slice::from_ref(&table))?;
-    let shape = C::find_table(&database, table)?
-        .map(|found| connection.table_shape(&database, found))
-        .transpose();
-    shape
-}
-
-/// The live shape and rules of `table` from one load, or `None` when the
-/// database lacks it.
-fn read_shape_and_rules<C: LiveCatalog>(
-    connection: &mut C,
-    table: TargetName<'_>,
-) -> Result<Option<(TableShape, TableRules)>, C::Error> {
-    let database = connection.load_tables(core::slice::from_ref(&table))?;
-    let read = C::find_table(&database, table)?
-        .map(|found| {
-            let shape = connection.table_shape(&database, found);
-            shape.map(|shape| (shape, TableRules::of(found, &database)))
-        })
-        .transpose();
-    read
-}
-
-/// One load of `tables`, with the rules of each in order, `None` for a
+/// One load of `tables`, with each one's live shape and rules, `None` for a
 /// table the database lacks.
-fn read_rules<C: LiveCatalog>(
+fn read_load<C: LiveCatalog>(
     connection: &mut C,
-    tables: &[TargetName<'_>],
-) -> Result<RulesLoad<C::Database>, C::Error> {
+    tables: &[TargetName<'static>],
+) -> Result<LiveLoad<C::Database>, C::Error> {
     let database = connection.load_tables(tables)?;
-    let rules = tables
+    let live = tables
         .iter()
         .map(|table| {
-            let found = C::find_table(&database, table.clone());
-            found.map(|found| found.map(|found| TableRules::of(found, &database)))
+            let found = C::find_table(&database, table.clone())?;
+            found
+                .map(|found| {
+                    let rules = TableRules::of(found, &database);
+                    connection
+                        .table_shape(&database, found)
+                        .map(|shape| (shape, rules))
+                })
+                .transpose()
         })
         .collect::<Result<Vec<_>, C::Error>>()?;
-    Ok((database, rules))
+    Ok((database, live))
 }
 
 /// A [`LiveShapeReader`] that loads on the task awaiting the read.
@@ -138,29 +117,12 @@ impl<C: LiveCatalog + Send> LiveShapeReader for InlineLiveReader<C> {
     type Error = C::Error;
     type Database = C::Database;
 
-    fn shape<'r>(
-        &'r mut self,
-        table: TargetName<'r>,
-    ) -> impl core::future::Future<Output = Result<Option<TableShape>, Self::Error>> + Send + 'r
-    {
-        core::future::ready(read_shape(&mut self.connection, table))
-    }
-
-    fn shape_and_rules<'r>(
-        &'r mut self,
-        table: TargetName<'r>,
-    ) -> impl core::future::Future<Output = Result<Option<(TableShape, TableRules)>, Self::Error>>
-           + Send
-           + 'r {
-        core::future::ready(read_shape_and_rules(&mut self.connection, table))
-    }
-
-    fn rules(
+    fn load(
         &mut self,
         tables: Vec<TargetName<'static>>,
-    ) -> impl core::future::Future<Output = Result<RulesLoad<Self::Database>, Self::Error>> + Send + '_
+    ) -> impl core::future::Future<Output = Result<LiveLoad<Self::Database>, Self::Error>> + Send + '_
     {
-        core::future::ready(read_rules(&mut self.connection, &tables))
+        core::future::ready(read_load(&mut self.connection, &tables))
     }
 }
 
@@ -237,31 +199,12 @@ where
     type Error = BlockingReadError<C::Error>;
     type Database = C::Database;
 
-    fn shape<'r>(
-        &'r mut self,
-        table: TargetName<'r>,
-    ) -> impl core::future::Future<Output = Result<Option<TableShape>, Self::Error>> + Send + 'r
-    {
-        let table = table.into_owned();
-        self.on_blocking_pool(move |connection| read_shape(connection, table))
-    }
-
-    fn shape_and_rules<'r>(
-        &'r mut self,
-        table: TargetName<'r>,
-    ) -> impl core::future::Future<Output = Result<Option<(TableShape, TableRules)>, Self::Error>>
-           + Send
-           + 'r {
-        let table = table.into_owned();
-        self.on_blocking_pool(move |connection| read_shape_and_rules(connection, table))
-    }
-
-    fn rules(
+    fn load(
         &mut self,
         tables: Vec<TargetName<'static>>,
-    ) -> impl core::future::Future<Output = Result<RulesLoad<Self::Database>, Self::Error>> + Send + '_
+    ) -> impl core::future::Future<Output = Result<LiveLoad<Self::Database>, Self::Error>> + Send + '_
     {
-        self.on_blocking_pool(move |connection| read_rules(connection, &tables))
+        self.on_blocking_pool(move |connection| read_load(connection, &tables))
     }
 }
 
@@ -367,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rules_read_answers_each_named_table_from_one_load() {
+    fn a_load_answers_each_named_table_from_one_load() {
         let mut reader = InlineLiveReader::new(FakeCatalog::new(DDL, []));
         let (shape, rules) = block_on(reader.shape_and_rules(named("orders")))
             .unwrap()
@@ -377,8 +320,8 @@ mod tests {
             block_on(reader.shape_and_rules(named("ledger"))).unwrap(),
             None
         );
-        let (_, loaded) = block_on(reader.rules(vec![named("orders"), named("ledger")])).unwrap();
-        assert_eq!(loaded, [Some(rules), None]);
+        let (_, loaded) = block_on(reader.load(vec![named("orders"), named("ledger")])).unwrap();
+        assert_eq!(loaded, [Some((shape, rules)), None]);
         assert_eq!(
             reader.connection().loads,
             [vec!["orders"], vec!["ledger"], vec!["orders", "ledger"]]
@@ -396,7 +339,7 @@ mod tests {
             refused
         );
         assert_eq!(
-            block_on(reader.rules(vec![named("orders")]))
+            block_on(reader.load(vec![named("orders")]))
                 .unwrap_err()
                 .to_string(),
             refused
@@ -461,7 +404,7 @@ mod tests {
             lookup
         );
         assert_eq!(
-            block_on(reader.rules(vec![named("orders")]))
+            block_on(reader.load(vec![named("orders")]))
                 .unwrap_err()
                 .to_string(),
             lookup
@@ -507,9 +450,9 @@ mod tests {
                 .unwrap();
             assert_eq!(read_shape, shape);
             let (_, loaded) = runtime
-                .block_on(reader.rules(vec![named("orders"), named("ledger")]))
+                .block_on(reader.load(vec![named("orders"), named("ledger")]))
                 .unwrap();
-            assert_eq!(loaded, [Some(rules), None]);
+            assert_eq!(loaded, [Some((shape, rules)), None]);
         }
 
         #[test]

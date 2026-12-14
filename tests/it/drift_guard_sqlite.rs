@@ -79,7 +79,7 @@ fn live_db_with_source_catalog(
         catalog,
         None,
         InlineLiveReader::new(reader_connection),
-        INTERVAL,
+        Some(INTERVAL),
         ManualClock::new(0),
         None,
     ))
@@ -606,7 +606,7 @@ fn locked_live_shape_reads_surface_errors_without_refusing_tables() {
         catalog,
         None,
         InlineLiveReader::new(reader_connection),
-        INTERVAL,
+        Some(INTERVAL),
         ManualClock::new(0),
         None,
     ));
