@@ -14,6 +14,8 @@ mod differential;
 mod durable_evidence;
 mod durable_follow;
 
+mod durable_rewind;
+
 #[cfg(feature = "executor-diesel-postgres")]
 mod durable_postgres;
 

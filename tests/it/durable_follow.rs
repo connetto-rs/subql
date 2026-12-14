@@ -378,6 +378,53 @@ mod read_rules {
         assert_eq!(count(&engine, 42), 3);
     }
 
+    /// A membership capture taken after a commit the engine has not folded rewinds to the
+    /// engine's boundary, so the follow judges that commit by the followed rule.
+    #[test]
+    fn a_capture_past_the_boundary_follows_from_its_rewind() {
+        let served = teams_owner_reads();
+        let notes = table(&served, "team_notes");
+        let members = table(&served, "team_members");
+        let mut engine = Engine::new(compiler(served), context(), PgLsn(1)).expect("engine");
+        admit_notes(
+            &mut engine,
+            notes,
+            42,
+            reader("alice", "SELECT COUNT(*) FROM team_notes"),
+            QUOTA,
+        );
+        let joins = [
+            TestEvent::insert(members, vec![Value::Int(7), text("alice")])
+                .with_checkpoint(PgLsn(2)),
+        ];
+        let captured = ReplayTable {
+            table_id: members,
+            rows: vec![
+                vec![Value::Int(9), text("alice")],
+                vec![Value::Int(7), text("alice")],
+            ],
+        };
+
+        let rewound = engine
+            .rewind_capture(vec![captured], &PgLsn(2), &joins)
+            .expect("the rewind");
+        persist_follow(
+            engine
+                .follow_access_rules(teams_members_read())
+                .prepare(rewound, |_, _| Ok(()))
+                .expect("follow"),
+        );
+        assert_eq!(count(&engine, 42), 2, "alice reads team 9's notes");
+
+        assert_eq!(
+            commit(&mut engine, 1, 2, joins.to_vec()),
+            [42],
+            "joining team 7 after the boundary wakes alice under the followed rule"
+        );
+        assert_eq!(engine.failure(42), None);
+        assert_eq!(count(&engine, 42), 3);
+    }
+
     const TEAMS: &str = "CREATE TABLE team_members (team_id INT, member_id TEXT,
             PRIMARY KEY (team_id, member_id));
         CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT, owner TEXT);
