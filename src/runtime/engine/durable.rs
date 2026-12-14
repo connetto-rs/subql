@@ -427,8 +427,8 @@ where
     ///
     /// # Errors
     /// Rejects `tables` other than one per table [`Self::dependencies`] names, a captured row
-    /// of the wrong width or with a missing cell, an authorization service that cannot answer,
-    /// and an inconsistent instance record.
+    /// of the wrong width or with a missing cell, a primary key captured twice, an
+    /// authorization service that cannot answer, and an inconsistent instance record.
     pub fn prepare(
         self,
         tables: Vec<ReplayTable<E::Backend>>,
