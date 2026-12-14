@@ -258,6 +258,73 @@ fn a_rewind_refuses_what_it_cannot_undo() {
     );
 }
 
+/// An update without its new key falls back to the previous one, and an image missing a cell
+/// the rewind reads or a previous key another captured row holds is refused.
+#[test]
+fn a_rewind_reads_keys_from_every_image() {
+    let items = table("items");
+    let tags = table("tags");
+    let undo = |table_id, rows, event: Event| rewind(&engine(), table_id, rows, 2, &[at(event, 2)]);
+    let refusal = |table_id, rows, event| match undo(table_id, rows, event) {
+        Err(DurableError::Replay(error)) => error,
+        other => panic!("a replay refusal, got {other:?}"),
+    };
+
+    assert_eq!(
+        undo(
+            items,
+            vec![item(1, 11, "a")],
+            Event::update(
+                items,
+                item(1, 10, "a"),
+                vec![Value::Missing, Value::Int(11), Value::String("a".into())]
+            )
+        )
+        .expect("the previous key locates the row"),
+        [item(1, 10, "a")]
+    );
+    assert!(matches!(
+        refusal(
+            items,
+            vec![item(1, 11, "a")],
+            Event::update(
+                items,
+                vec![Value::Missing; 3],
+                vec![Value::Missing, Value::Int(11), Value::String("a".into())]
+            )
+        ),
+        ReplayError::IncompleteInput(_)
+    ));
+    assert!(matches!(
+        refusal(
+            items,
+            vec![item(1, 11, "a")],
+            Event::insert(items, vec![Value::Int(1), Value::Int(11), Value::Missing])
+        ),
+        ReplayError::IncompleteInput(_)
+    ));
+    assert!(matches!(
+        refusal(
+            tags,
+            vec![tag("b", 5)],
+            Event::update(
+                tags,
+                vec![Value::String("b".into()), Value::Missing],
+                tag("b", 5)
+            )
+        ),
+        ReplayError::IncompleteInput(_)
+    ));
+    assert!(matches!(
+        refusal(
+            items,
+            vec![item(1, 10, "a"), item(2, 20, "b")],
+            Event::update(items, item(1, 10, "a"), item(2, 20, "b"))
+        ),
+        ReplayError::InputConflict(_)
+    ));
+}
+
 /// A capture holding a primary key twice or naming a table twice is refused.
 #[test]
 fn a_malformed_capture_is_refused() {
