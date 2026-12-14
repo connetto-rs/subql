@@ -20,7 +20,7 @@ pub use drift::{
 #[cfg(feature = "std")]
 pub use drift::{
     read_live_rules, DriftGuard, DriftGuardError, DriftSignal, DriftTableSignal, InlineLiveReader,
-    LiveCatalog, LiveRules, LiveShapeReader, RefusedTables, RulesFollowing, RulesLoad,
+    LiveCatalog, LiveLoad, LiveRules, LiveShapeReader, LiveTable, RefusedTables, RulesFollowing,
 };
 #[cfg(feature = "pg-streaming")]
 pub use drift::{BlockingLiveReader, BlockingReadError};

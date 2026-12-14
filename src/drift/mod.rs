@@ -45,8 +45,8 @@ pub mod verdict;
 
 #[cfg(feature = "std")]
 pub use guard::{
-    read_live_rules, DriftGuard, DriftGuardError, DriftSignal, DriftTableSignal, LiveRules,
-    LiveShapeReader, RefusedTables, RulesFollowing, RulesLoad,
+    read_live_rules, DriftGuard, DriftGuardError, DriftSignal, DriftTableSignal, LiveLoad,
+    LiveRules, LiveShapeReader, LiveTable, RefusedTables, RulesFollowing,
 };
 #[cfg(feature = "pg-streaming")]
 pub use live::{BlockingLiveReader, BlockingReadError};

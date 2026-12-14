@@ -452,19 +452,19 @@ const RULES: &str = "
 ";
 
 /// The live rules of `docs`, asserting a load of `docs` alone and a load
-/// of every table answer the same rules.
+/// of every table answer the same shape and rules.
 fn docs_rules(reader: &mut InlineLiveReader<PgLiveCatalog>) -> TableRules {
     let docs = TargetName::parse("docs").unwrap();
-    let (_, alone) = block_on(reader.shape_and_rules(docs.clone()))
+    let alone = block_on(reader.shape_and_rules(docs.clone()))
         .unwrap()
         .unwrap();
     let tables = vec![
         docs.into_owned(),
         TargetName::parse("members").unwrap().into_owned(),
     ];
-    let (_, every) = block_on(reader.rules(tables)).unwrap();
+    let (_, every) = block_on(reader.load(tables)).unwrap();
     assert_eq!(every[0].as_ref(), Some(&alone));
-    alone
+    alone.1
 }
 
 #[test]
