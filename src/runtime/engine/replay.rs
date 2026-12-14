@@ -1484,12 +1484,13 @@ pub(crate) struct CapturedTable<B: Backend> {
 }
 
 /// `tables` as shared captures, refused unless they name each of `deps` exactly once and
-/// nothing else.
-pub(crate) fn captured_inputs<B: Backend>(
+/// nothing else, with every row as wide as its table and no cell missing.
+pub(crate) fn captured_inputs<B: Backend, DB2: DatabaseLike>(
+    database: &DB2,
     deps: &[TableId],
     tables: Vec<ReplayTable<B>>,
 ) -> Result<Vec<CapturedTable<B>>, ReplayError> {
-    check_inputs(deps, &tables)?;
+    check_inputs(database, deps, &tables)?;
     Ok(tables
         .into_iter()
         .map(|table| CapturedTable {
@@ -1501,7 +1502,7 @@ pub(crate) fn captured_inputs<B: Backend>(
 
 /// Where the rows one dependency of a new detector start from come from.
 enum DependencyRows<B: Backend, R> {
-    /// A complete capture at the boundary, each row checked and charged.
+    /// A complete capture at the boundary, its rows checked by [`check_inputs`].
     Captured(R),
     /// The rows an earlier detector retains for the same table at the same boundary.
     Retained(InputBag<B>),
@@ -1531,16 +1532,6 @@ fn dependency_bags<B: Backend, DB2: DatabaseLike, R: IntoIterator<Item = CkRow<B
             DependencyRows::Captured(rows) => {
                 let mut bag = InputBag::new(VectorSync::new_sync(), pk, *dep, database, remaining)?;
                 for row in rows {
-                    if row.len() != width {
-                        return Err(ReplayError::IncompleteInput(
-                            "an input row has the wrong width".into(),
-                        ));
-                    }
-                    if row.iter().any(Value::is_missing) {
-                        return Err(ReplayError::IncompleteInput(
-                            "an input row omits a cell".into(),
-                        ));
-                    }
                     bag.insert(row, pk, remaining)?;
                 }
                 bag
@@ -1559,7 +1550,7 @@ fn validate_inputs<B: Backend, DB2: DatabaseLike>(
     mut tables: Vec<ReplayTable<B>>,
     budget: usize,
 ) -> Result<(Vec<InputBag<B>>, Vec<usize>), ReplayError> {
-    check_inputs(deps, &tables)?;
+    check_inputs(database, deps, &tables)?;
     dependency_bags(database, deps, pks, budget, |dep| {
         let position = tables
             .iter()
@@ -1571,8 +1562,10 @@ fn validate_inputs<B: Backend, DB2: DatabaseLike>(
     })
 }
 
-/// Refuses `tables` unless they name each of `deps` exactly once and nothing else.
-fn check_inputs<B: Backend>(
+/// Refuses `tables` unless they name each of `deps` exactly once and nothing else, with every
+/// row as wide as its table and no cell missing.
+fn check_inputs<B: Backend, DB2: DatabaseLike>(
+    database: &DB2,
     deps: &[TableId],
     tables: &[ReplayTable<B>],
 ) -> Result<(), ReplayError> {
@@ -1587,6 +1580,20 @@ fn check_inputs<B: Backend>(
             return Err(ReplayError::InvalidState(
                 "an input table is not a dependency".into(),
             ));
+        }
+        let width = catalog_helpers::table_arity(database, input.table_id)
+            .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
+        for row in &input.rows {
+            if row.len() != width {
+                return Err(ReplayError::IncompleteInput(
+                    "an input row has the wrong width".into(),
+                ));
+            }
+            if row.iter().any(Value::is_missing) {
+                return Err(ReplayError::IncompleteInput(
+                    "an input row omits a cell".into(),
+                ));
+            }
         }
     }
     if tables.len() != deps.len() {

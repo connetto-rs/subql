@@ -425,8 +425,9 @@ where
     /// is reported in [`DurableCommit::refused`].
     ///
     /// # Errors
-    /// Rejects `tables` other than one per table [`Self::dependencies`] names, an
-    /// authorization service that cannot answer, and an inconsistent instance record.
+    /// Rejects `tables` other than one per table [`Self::dependencies`] names, a captured row
+    /// of the wrong width or with a missing cell, an authorization service that cannot answer,
+    /// and an inconsistent instance record.
     pub fn prepare(
         self,
         tables: Vec<ReplayTable<E::Backend>>,
@@ -441,6 +442,7 @@ where
         {
             let judging = Judging::new(&mut engine.compiler, &mut rules);
             let captured = captured_inputs(
+                &judging.compiler.database,
                 &uncaptured(judging.compiler, &engine.state.instances)?,
                 tables,
             )?;

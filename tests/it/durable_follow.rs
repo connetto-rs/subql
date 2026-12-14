@@ -167,6 +167,7 @@ fn following_rules_refuses_what_they_no_longer_admit_in_its_own_receipt() {
 mod read_rules {
     use super::{context, persist_follow, restored, table, Compiler, Engine, Event, QUOTA, SOURCE};
     use std::sync::Arc;
+    use subql::DurableRefusalCause;
 
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
@@ -322,54 +323,15 @@ mod read_rules {
     /// capture, and the engine keeps judging by its own rules until a follow persists.
     #[test]
     fn a_followed_rule_reading_a_membership_table_takes_its_capture() {
-        const TEAMS: &str = "CREATE TABLE team_members (team_id INT, member_id TEXT,
-                PRIMARY KEY (team_id, member_id));
-            CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT, owner TEXT);
-            ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;";
-        let teams = |policy: &str| deployment::db(&format!("{TEAMS} {policy}"));
-        let owner_reads = || {
-            teams(
-                "CREATE POLICY team_notes_p ON team_notes FOR ALL
-                USING (owner = current_setting('app.user_id', true));",
-            )
-        };
-        let members_read = || {
-            Arc::new(teams(
-                "CREATE POLICY team_notes_p ON team_notes FOR ALL USING (team_id IN (
-                SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)));",
-            ))
-        };
-        let served = owner_reads();
+        let served = teams_owner_reads();
         let notes = table(&served, "team_notes");
         let members = table(&served, "team_members");
         let alice = reader("alice", "SELECT COUNT(*) FROM team_notes");
         let mut engine = Engine::new(compiler(served), context(), PgLsn(1)).expect("engine");
-        engine
-            .prepare_register(
-                42,
-                alice.clone(),
-                PgLsn(1),
-                vec![ReplayTable {
-                    table_id: notes,
-                    rows: vec![
-                        vec![Value::Int(1), Value::Int(7), text("alice")],
-                        vec![Value::Int(2), Value::Int(9), text("bob")],
-                        vec![Value::Int(3), Value::Int(9), text("bob")],
-                    ],
-                }],
-                QUOTA,
-                |_| Ok(()),
-            )
-            .expect("admission")
-            .persist(|_| Ok::<_, ()>(()))
-            .expect("persist admission");
-        let count = |engine: &Engine| match engine.answer(42) {
-            Some(ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::CountStar(count)))) => *count,
-            other => panic!("a count, got {other:?}"),
-        };
-        assert_eq!(count(&engine), 1);
+        admit_notes(&mut engine, notes, 42, alice.clone(), QUOTA);
+        assert_eq!(count(&engine, 42), 1);
 
-        let mut follow = engine.follow_access_rules(members_read());
+        let mut follow = engine.follow_access_rules(teams_members_read());
         assert_eq!(follow.dependencies().expect("dependencies"), [members]);
         assert!(matches!(
             follow.prepare(Vec::new(), |_, _| Ok(())),
@@ -383,7 +345,7 @@ mod read_rules {
 
         persist_follow(
             engine
-                .follow_access_rules(members_read())
+                .follow_access_rules(teams_members_read())
                 .prepare(
                     vec![ReplayTable {
                         table_id: members,
@@ -393,7 +355,7 @@ mod read_rules {
                 )
                 .expect("follow"),
         );
-        assert_eq!(count(&engine), 2, "alice reads team 9's notes");
+        assert_eq!(count(&engine, 42), 2, "alice reads team 9's notes");
         assert_eq!(engine.unread(42), None, "a follow records no evidence");
         assert_eq!(
             engine.dependencies(&alice).expect("dependencies"),
@@ -413,6 +375,249 @@ mod read_rules {
             [42],
             "joining team 7 moves alice's count"
         );
-        assert_eq!(count(&engine), 3);
+        assert_eq!(count(&engine, 42), 3);
+    }
+
+    const TEAMS: &str = "CREATE TABLE team_members (team_id INT, member_id TEXT,
+            PRIMARY KEY (team_id, member_id));
+        CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT, owner TEXT);
+        ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;";
+
+    fn teams_owner_reads() -> ParserDB {
+        deployment::db(&format!(
+            "{TEAMS} CREATE POLICY team_notes_p ON team_notes FOR ALL
+                USING (owner = current_setting('app.user_id', true));"
+        ))
+    }
+
+    fn teams_members_read() -> Arc<ParserDB> {
+        Arc::new(deployment::db(&format!(
+            "{TEAMS} CREATE POLICY team_notes_p ON team_notes FOR ALL USING (team_id IN (
+                SELECT team_id FROM team_members
+                WHERE member_id = current_setting('app.user_id', true)));"
+        )))
+    }
+
+    /// The count `instance` answers.
+    fn count(engine: &Engine, instance: u64) -> i64 {
+        match engine.answer(instance) {
+            Some(ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::CountStar(count)))) => *count,
+            other => panic!("a count, got {other:?}"),
+        }
+    }
+
+    /// Admits `request` as `instance` over alice's note 1 in team 7 and bob's notes 2 and 3 in
+    /// team 9.
+    fn admit_notes(
+        engine: &mut Engine,
+        notes: TableId,
+        instance: u64,
+        request: Request,
+        quota: usize,
+    ) {
+        engine
+            .prepare_register(
+                instance,
+                request,
+                PgLsn(1),
+                vec![ReplayTable {
+                    table_id: notes,
+                    rows: vec![
+                        vec![Value::Int(1), Value::Int(7), text("alice")],
+                        vec![Value::Int(2), Value::Int(9), text("bob")],
+                        vec![Value::Int(3), Value::Int(9), text("bob")],
+                    ],
+                }],
+                quota,
+                |_| Ok(()),
+            )
+            .expect("admission")
+            .persist(|_| Ok::<_, ()>(()))
+            .expect("persist admission");
+    }
+
+    /// A malformed membership capture rejects the follow and refuses no instance.
+    #[test]
+    fn a_malformed_capture_rejects_the_follow() {
+        let served = teams_owner_reads();
+        let notes = table(&served, "team_notes");
+        let members = table(&served, "team_members");
+        let mut engine = Engine::new(compiler(served), context(), PgLsn(1)).expect("engine");
+        admit_notes(
+            &mut engine,
+            notes,
+            42,
+            reader("alice", "SELECT COUNT(*) FROM team_notes"),
+            QUOTA,
+        );
+        let revision = engine.revision();
+        for row in [vec![Value::Int(9)], vec![Value::Int(9), Value::Missing]] {
+            assert!(matches!(
+                engine.follow_access_rules(teams_members_read()).prepare(
+                    vec![ReplayTable {
+                        table_id: members,
+                        rows: vec![row],
+                    }],
+                    |_, _| Ok(()),
+                ),
+                Err(DurableError::Replay(ReplayError::IncompleteInput(_)))
+            ));
+        }
+        assert_eq!(
+            engine.revision(),
+            revision,
+            "a rejected follow stages nothing"
+        );
+        assert!(engine.answer(42).is_some());
+    }
+
+    /// A failed instance follows from the rows it retains at its last valid boundary, keeping
+    /// its failure, and restores under the followed rules.
+    #[test]
+    fn a_failed_instance_follows_from_the_rows_it_retains() {
+        let served = owned(OWNER_READS);
+        let owned_table = table(&served, "owned");
+        let mut engine = Engine::new(compiler(served), context(), PgLsn(1)).expect("engine");
+        for (instance, sql) in [
+            (42, "SELECT id, body FROM owned WHERE 100 / id > 0"),
+            (43, "SELECT id, body FROM owned WHERE id >= 0"),
+        ] {
+            engine
+                .prepare_register(
+                    instance,
+                    reader("berlin", sql),
+                    PgLsn(1),
+                    vec![ReplayTable {
+                        table_id: owned_table,
+                        rows: vec![row(10, "berlin", "plain"), row(11, "berlin", "secret")],
+                    }],
+                    QUOTA,
+                    |_| Ok(()),
+                )
+                .expect("admission")
+                .persist(|_| Ok::<_, ()>(()))
+                .expect("persist admission");
+        }
+        assert_eq!(
+            commit(
+                &mut engine,
+                1,
+                2,
+                vec![TestEvent::insert(owned_table, row(0, "berlin", "plain"))]
+            ),
+            [43]
+        );
+        let failure = engine
+            .failure(42)
+            .expect("dividing by zero fails 42")
+            .clone();
+
+        let mut follow = engine.follow_access_rules(Arc::new(owned(TIGHTENED)));
+        assert_eq!(
+            follow.dependencies().expect("dependencies"),
+            Vec::<TableId>::new()
+        );
+        persist_follow(follow.prepare(Vec::new(), |_, _| Ok(())).expect("follow"));
+        assert_eq!(engine.failure(42), Some(&failure));
+        assert_eq!(engine.last_valid(42), Some(&PgLsn(1)));
+        assert_eq!(
+            ids(engine.answer(42)),
+            [10],
+            "the tightened policy hides the secret row retained at the last valid boundary"
+        );
+        assert_eq!(ids(engine.answer(43)), [0, 10]);
+
+        let mut restart = compiler(owned(OWNER_READS));
+        restart.follow_access_rules(Arc::new(owned(TIGHTENED)));
+        let restored = restored(&engine, restart);
+        assert_eq!(restored.failure(42), Some(&failure));
+        assert_eq!(ids(restored.answer(42)), [10]);
+    }
+
+    /// A follow refuses a failed instance whose new rule reads a table it does not retain at its
+    /// last valid boundary, and an instance the membership capture takes past its quota.
+    #[test]
+    fn a_follow_refuses_what_it_cannot_rebuild() {
+        let served = teams_owner_reads();
+        let notes = table(&served, "team_notes");
+        let members = table(&served, "team_members");
+        let alice = || reader("alice", "SELECT COUNT(*) FROM team_notes");
+        let tight = {
+            let mut measured =
+                Engine::new(compiler(teams_owner_reads()), context(), PgLsn(1)).expect("engine");
+            admit_notes(&mut measured, notes, 44, alice(), QUOTA);
+            measured
+                .state_bytes(44)
+                .expect("state size")
+                .expect("instance")
+                + 256
+        };
+        let mut engine = Engine::new(compiler(served), context(), PgLsn(1)).expect("engine");
+        admit_notes(&mut engine, notes, 42, alice(), QUOTA);
+        admit_notes(
+            &mut engine,
+            notes,
+            43,
+            reader(
+                "alice",
+                "SELECT COUNT(*) FROM team_notes WHERE 100 / id > 0",
+            ),
+            QUOTA,
+        );
+        admit_notes(&mut engine, notes, 44, alice(), tight);
+        assert_eq!(
+            commit(
+                &mut engine,
+                1,
+                2,
+                vec![TestEvent::insert(
+                    notes,
+                    vec![Value::Int(0), Value::Int(9), text("alice")]
+                )]
+            ),
+            [42, 44]
+        );
+        assert!(engine.failure(43).is_some(), "dividing by zero fails 43");
+
+        let mut follow = engine.follow_access_rules(teams_members_read());
+        assert_eq!(follow.dependencies().expect("dependencies"), [members]);
+        let mut rows = vec![vec![Value::Int(9), text("alice")]];
+        rows.extend((100..300).map(|team| vec![Value::Int(team), text("someone else")]));
+        let prepared = follow
+            .prepare(
+                vec![ReplayTable {
+                    table_id: members,
+                    rows,
+                }],
+                |_, _| Ok(()),
+            )
+            .expect("the follow stages");
+        let refused = &prepared.commit().refused;
+        assert_eq!(
+            refused
+                .iter()
+                .map(|refusal| refusal.instance)
+                .collect::<Vec<_>>(),
+            [43, 44]
+        );
+        assert!(matches!(
+            refused[0].cause,
+            DurableRefusalCause::Operator(ReplayError::IncompleteInput(_))
+        ));
+        assert!(
+            matches!(
+                refused[1].cause,
+                DurableRefusalCause::Operator(ReplayError::Capacity(_))
+            ),
+            "{:?}",
+            refused[1].cause
+        );
+        persist_follow(prepared);
+        assert!(engine.answer(43).is_none() && engine.answer(44).is_none());
+        assert_eq!(
+            count(&engine, 42),
+            3,
+            "alice reads team 9's notes 0, 2 and 3"
+        );
     }
 }
