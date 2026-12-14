@@ -2532,6 +2532,40 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_that_refused_every_table_reads_nothing_for_a_run_or_a_marker_event() {
+        let catalog = parse(RULES);
+        let marker = table(&catalog, "policy_changes");
+        let commit = commit_at(950);
+        let probe = LiveProbe::new(parse("CREATE TABLE other (id INTEGER PRIMARY KEY);"));
+        let source = transaction(vec![insert_at(marker, 950), SourceItem::Commit(commit)]);
+        let clock = Arc::new(ManualClock::new(0));
+        let mut guard = following_guard(source, &probe, &clock);
+        clock.advance(INTERVAL);
+
+        let mut refused = Vec::new();
+        loop {
+            let item = block_on(guard.next_item()).unwrap().unwrap();
+            match item {
+                SourceItem::Relation(DriftSignal::Refused { table, .. }) => refused.push(table),
+                SourceItem::Commit(reached) => {
+                    assert_eq!(reached, commit);
+                    break;
+                }
+                _ => panic!("only refusals precede the commit"),
+            }
+        }
+        refused.sort_unstable();
+        let mut every = ["docs", "notes", "policy_changes"].map(|name| table(&catalog, name));
+        every.sort_unstable();
+        assert_eq!(refused, every);
+        assert_eq!(
+            probe.reads(),
+            [EVERY_TABLE],
+            "the baseline load is the only read"
+        );
+    }
+
+    #[test]
     fn a_guard_built_without_an_interval_runs_no_timed_run() {
         let catalog = orders_and_ledger();
         let ledger = table(&catalog, "ledger");
