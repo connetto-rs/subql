@@ -1164,6 +1164,10 @@ fn duplicate_rows_without_a_primary_key_keep_multiplicity() {
         .apply_transaction(&[Event::delete(table, row)], &db)
         .expect("the final duplicate leaves"));
     assert_eq!(rows_of(restored.answer()), []);
+    assert!(matches!(
+        restored.apply_transaction(&[Event::delete(table, vec![Value::Int(7)])], &db),
+        Err(ReplayError::InputConflict(_))
+    ));
 }
 
 #[test]

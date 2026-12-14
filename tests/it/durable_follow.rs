@@ -510,6 +510,16 @@ mod read_rules {
                 Err(DurableError::Replay(ReplayError::IncompleteInput(_)))
             ));
         }
+        assert!(matches!(
+            engine.follow_access_rules(teams_members_read()).prepare(
+                vec![ReplayTable {
+                    table_id: notes,
+                    rows: Vec::new(),
+                }],
+                |_, _| Ok(()),
+            ),
+            Err(DurableError::Replay(ReplayError::InvalidState(_)))
+        ));
         assert_eq!(
             engine.revision(),
             revision,

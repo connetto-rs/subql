@@ -218,33 +218,18 @@ fn a_rewind_refuses_what_it_cannot_undo() {
         Event::update(items, item(2, 20, "b"), item(3, 20, "b")),
         2
     )])));
-    assert!(matches!(
-        rewind(
-            &engine(),
+    assert!(incomplete(refusal(&[at(
+        Event::update(
             items,
-            vec![item(1, 11, "a"), item(1, 12, "b")],
-            1,
-            &[]
-        ),
-        Err(DurableError::Replay(ReplayError::InputConflict(_)))
-    ));
-    assert!(matches!(
-        engine().rewind_capture(
+            item(1, 10, "a"),
             vec![
-                ReplayTable {
-                    table_id: items,
-                    rows: captured()
-                },
-                ReplayTable {
-                    table_id: items,
-                    rows: captured()
-                },
-            ],
-            &PgLsn(1),
-            &[],
+                Value::String("1".into()),
+                Value::Int(11),
+                Value::String("a".into())
+            ]
         ),
-        Err(DurableError::Replay(ReplayError::InvalidState(_)))
-    ));
+        2
+    )])));
     let tags = table("tags");
     assert!(matches!(
         rewind(
@@ -271,6 +256,30 @@ fn a_rewind_refuses_what_it_cannot_undo() {
         .expect("the rewind"),
         captured()
     );
+}
+
+/// A capture holding a primary key twice or naming a table twice is refused.
+#[test]
+fn a_malformed_capture_is_refused() {
+    let items = table("items");
+    assert!(matches!(
+        rewind(
+            &engine(),
+            items,
+            vec![item(1, 11, "a"), item(1, 12, "b")],
+            1,
+            &[]
+        ),
+        Err(DurableError::Replay(ReplayError::InputConflict(_)))
+    ));
+    let capture = || ReplayTable {
+        table_id: items,
+        rows: vec![item(1, 11, "a")],
+    };
+    assert!(matches!(
+        engine().rewind_capture(vec![capture(), capture()], &PgLsn(1), &[]),
+        Err(DurableError::Replay(ReplayError::InvalidState(_)))
+    ));
 }
 
 /// Events at or before the engine's boundary, past the capture, out of commit order or without
