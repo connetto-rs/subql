@@ -270,17 +270,11 @@ impl Store {
                         .execute(tx)?;
                     }
                 },
-                DurableOperation::Remove { instance } => {
-                    diesel::delete(
-                        durable_evidence::table
-                            .find(i64::try_from(*instance).expect("the instance fits")),
-                    )
-                    .execute(tx)?;
-                    diesel::delete(
-                        durable_failure::table
-                            .find(i64::try_from(*instance).expect("the instance fits")),
-                    )
-                    .execute(tx)?;
+                DurableOperation::Remove { instance } => retire(tx, *instance)?,
+                DurableOperation::Follow => {
+                    for refusal in &receipt.refused {
+                        retire(tx, refusal.instance)?;
+                    }
                 }
                 DurableOperation::Register { .. } => {}
             }
@@ -321,6 +315,14 @@ impl Store {
             .optional()
             .expect("the failure read runs")
     }
+}
+
+/// Deletes the evidence and the failure the store keeps for `instance`.
+fn retire(tx: &mut PgConnection, instance: u64) -> Result<(), StoreError> {
+    let instance = i64::try_from(instance).expect("the instance fits");
+    diesel::delete(durable_evidence::table.find(instance)).execute(tx)?;
+    diesel::delete(durable_failure::table.find(instance)).execute(tx)?;
+    Ok(())
 }
 
 /// The receipt facts the assertions need, captured while persisting.
