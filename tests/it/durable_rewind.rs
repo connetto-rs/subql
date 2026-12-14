@@ -5,8 +5,9 @@ use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
-    catalog_helpers, DefaultIds, DurableContext, DurableEngine, DurableError, PgLsn, ReplayAnswer,
-    ReplayError, ReplayTable, SubscriptionEngine, SubscriptionRequest, TableId,
+    catalog_helpers, DefaultIds, DurableContext, DurableEngine, DurableError, PgCommitPosition,
+    PgLsn, PgXid, ReplayAnswer, ReplayError, ReplayTable, SubscriptionEngine, SubscriptionRequest,
+    TableId,
 };
 
 type Event = TestEvent<Postgres, PgLsn>;
@@ -213,6 +214,48 @@ fn a_rewind_refuses_what_it_cannot_undo() {
         2
     )])));
     assert!(incomplete(refusal(&[at(Event::truncate(items), 2)])));
+    assert!(conflict(refusal(&[at(
+        Event::update(items, item(2, 20, "b"), item(3, 20, "b")),
+        2
+    )])));
+    assert!(matches!(
+        rewind(
+            &engine(),
+            items,
+            vec![item(1, 11, "a"), item(1, 12, "b")],
+            1,
+            &[]
+        ),
+        Err(DurableError::Replay(ReplayError::InputConflict(_)))
+    ));
+    assert!(matches!(
+        engine().rewind_capture(
+            vec![
+                ReplayTable {
+                    table_id: items,
+                    rows: captured()
+                },
+                ReplayTable {
+                    table_id: items,
+                    rows: captured()
+                },
+            ],
+            &PgLsn(1),
+            &[],
+        ),
+        Err(DurableError::Replay(ReplayError::InvalidState(_)))
+    ));
+    let tags = table("tags");
+    assert!(matches!(
+        rewind(
+            &engine(),
+            tags,
+            vec![tag("a", 1)],
+            2,
+            &[at(Event::update(tags, tag("b", 2), tag("b", 5)), 2)],
+        ),
+        Err(DurableError::Replay(ReplayError::InputConflict(_)))
+    ));
 
     assert_eq!(
         rewind(
@@ -263,4 +306,45 @@ fn a_rewind_refuses_events_outside_the_commits_it_spans() {
         refused(1, &[]).expect("a capture at the boundary"),
         [item(2, 20, "b")]
     );
+}
+
+/// A capture position inside a transaction is refused, and the row positions of the commit a
+/// capture stands at rewind.
+#[test]
+fn a_rewind_takes_row_positions_up_to_the_capture_commit() {
+    type RowEvent = TestEvent<Postgres, PgCommitPosition>;
+    let items = table("items");
+    let engine = DurableEngine::<RowEvent, DefaultIds, ParserDB>::new(
+        SubscriptionEngine::new(catalog(), PostgreSqlDialect {}),
+        DurableContext {
+            source: SOURCE.to_vec(),
+            authority: b"policy-1".to_vec(),
+        },
+        PgCommitPosition::at_commit(PgLsn(1), PgXid(1)),
+    )
+    .expect("durable engine");
+    let events = [1, 2].map(|ordinal| {
+        RowEvent::insert(items, item(ordinal, 10, "a")).with_checkpoint(PgCommitPosition::new(
+            PgLsn(2),
+            PgXid(2),
+            ordinal.cast_unsigned(),
+        ))
+    });
+    let rewind = |at| {
+        engine.rewind_capture(
+            vec![ReplayTable {
+                table_id: items,
+                rows: vec![item(1, 10, "a"), item(2, 10, "a")],
+            }],
+            &at,
+            &events,
+        )
+    };
+
+    assert!(matches!(
+        rewind(PgCommitPosition::new(PgLsn(2), PgXid(2), 2)),
+        Err(DurableError::EventBoundary)
+    ));
+    let rewound = rewind(PgCommitPosition::at_commit(PgLsn(2), PgXid(2))).expect("the rewind");
+    assert!(rewound[0].rows.is_empty());
 }
