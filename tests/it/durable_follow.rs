@@ -498,17 +498,31 @@ mod read_rules {
             QUOTA,
         );
         let revision = engine.revision();
-        for row in [vec![Value::Int(9)], vec![Value::Int(9), Value::Missing]] {
-            assert!(matches!(
-                engine.follow_access_rules(teams_members_read()).prepare(
-                    vec![ReplayTable {
-                        table_id: members,
-                        rows: vec![row],
-                    }],
-                    |_, _| Ok(()),
+        for rows in [
+            vec![vec![Value::Int(9)]],
+            vec![vec![Value::Int(9), Value::Missing]],
+            vec![
+                vec![Value::Int(9), text("alice")],
+                vec![Value::Int(9), text("alice")],
+            ],
+        ] {
+            let staged = engine.follow_access_rules(teams_members_read()).prepare(
+                vec![ReplayTable {
+                    table_id: members,
+                    rows: rows.clone(),
+                }],
+                |_, _| Ok(()),
+            );
+            assert!(
+                matches!(
+                    staged,
+                    Err(DurableError::Replay(
+                        ReplayError::IncompleteInput(_) | ReplayError::InputConflict(_)
+                    ))
                 ),
-                Err(DurableError::Replay(ReplayError::IncompleteInput(_)))
-            ));
+                "{rows:?} is rejected, got {:?}",
+                staged.map(|prepared| prepared.commit().refused.len())
+            );
         }
         assert!(matches!(
             engine.follow_access_rules(teams_members_read()).prepare(

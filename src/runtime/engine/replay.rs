@@ -1078,12 +1078,12 @@ where
         let (bags, arity) =
             dependency_bags(&self.database, &plan.deps, &plan.pks, budget, |dep| {
                 if let Some(position) = detector.plan.deps.iter().position(|table| *table == dep) {
-                    return Ok(DependencyRows::Retained(detector.bags[position].clone()));
+                    return Ok(DependencyRows::Bag(detector.bags[position].clone()));
                 }
                 captured
                     .iter()
                     .find(|table| table.table_id == dep)
-                    .map(|table| DependencyRows::Captured(table.rows.iter().map(Arc::clone)))
+                    .map(|table| DependencyRows::Bag(table.bag.clone()))
                     .ok_or_else(|| {
                         ReplayError::IncompleteInput(
                             "a dependency of the refolded plan has no input".into(),
@@ -1558,27 +1558,38 @@ fn fingerprints_of<DB2: DatabaseLike>(
         .collect()
 }
 
-/// One complete captured dependency input, its rows shared by every detector built from it.
+/// One complete captured dependency input, its bag shared by every detector built from it.
 pub(crate) struct CapturedTable<B: Backend> {
     table_id: TableId,
-    rows: Vec<CkRow<B>>,
+    bag: InputBag<B>,
 }
 
 /// `tables` as shared captures, refused unless they name each of `deps` exactly once and
-/// nothing else, with every row as wide as its table and no cell missing.
+/// nothing else, with every row as wide as its table, no cell missing and no primary key
+/// supplied twice.
 pub(crate) fn captured_inputs<B: Backend, DB2: DatabaseLike>(
     database: &DB2,
     deps: &[TableId],
     tables: Vec<ReplayTable<B>>,
 ) -> Result<Vec<CapturedTable<B>>, ReplayError> {
     check_inputs(database, deps, &tables)?;
-    Ok(tables
+    tables
         .into_iter()
-        .map(|table| CapturedTable {
-            table_id: table.table_id,
-            rows: table.rows.into_iter().map(Arc::new).collect(),
+        .map(|table| {
+            let pk = catalog_helpers::primary_key_columns(database, table.table_id)
+                .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
+            Ok(CapturedTable {
+                table_id: table.table_id,
+                bag: InputBag::new(
+                    table.rows.into_iter().map(Arc::new).collect(),
+                    &pk,
+                    table.table_id,
+                    database,
+                    usize::MAX,
+                )?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// `tables`, captured after `events`, as their rows stood before the first of them.
@@ -1634,21 +1645,22 @@ where
 }
 
 /// Where the rows one dependency of a new detector start from come from.
-enum DependencyRows<B: Backend, R> {
+enum DependencyRows<B: Backend> {
     /// A complete capture at the boundary, its rows checked by [`check_inputs`].
-    Captured(R),
-    /// The rows an earlier detector retains for the same table at the same boundary.
-    Retained(InputBag<B>),
+    Captured(Vec<CkRow<B>>),
+    /// Rows already in a bag at the same boundary, retained by an earlier detector or
+    /// captured by [`captured_inputs`].
+    Bag(InputBag<B>),
 }
 
 /// One bag and one width per table of `deps`, filled from what `rows_of` answers for it,
 /// within a `budget` the bags share.
-fn dependency_bags<B: Backend, DB2: DatabaseLike, R: IntoIterator<Item = CkRow<B>>>(
+fn dependency_bags<B: Backend, DB2: DatabaseLike>(
     database: &DB2,
     deps: &[TableId],
     pks: &[Vec<ColumnId>],
     budget: usize,
-    mut rows_of: impl FnMut(TableId) -> Result<DependencyRows<B, R>, ReplayError>,
+    mut rows_of: impl FnMut(TableId) -> Result<DependencyRows<B>, ReplayError>,
 ) -> Result<(Vec<InputBag<B>>, Vec<usize>), ReplayError> {
     let mut bags = Vec::with_capacity(deps.len());
     let mut arity = Vec::with_capacity(deps.len());
@@ -1658,7 +1670,7 @@ fn dependency_bags<B: Backend, DB2: DatabaseLike, R: IntoIterator<Item = CkRow<B
             .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
         arity.push(width);
         let bag = match rows_of(*dep)? {
-            DependencyRows::Retained(bag) => bag,
+            DependencyRows::Bag(bag) => bag,
             DependencyRows::Captured(rows) => {
                 let mut bag = InputBag::new(VectorSync::new_sync(), pk, *dep, database, remaining)?;
                 for row in rows {
@@ -1693,7 +1705,12 @@ fn validate_inputs<B: Backend, DB2: DatabaseLike>(
             .position(|table| table.table_id == dep)
             .expect("the input set was checked complete above");
         Ok(DependencyRows::Captured(
-            tables.swap_remove(position).rows.into_iter().map(Arc::new),
+            tables
+                .swap_remove(position)
+                .rows
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
         ))
     })
 }
