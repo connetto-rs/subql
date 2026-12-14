@@ -1520,6 +1520,11 @@ fn dependency_bags<B: Backend, DB2: DatabaseLike, R: IntoIterator<Item = CkRow<B
     let mut bags = Vec::with_capacity(deps.len());
     let mut arity = Vec::with_capacity(deps.len());
     let mut remaining = budget;
+    // A bag reports the share of `budget` it was given, and the caller's limit is `budget`.
+    let over_budget = |error| match error {
+        ReplayError::Capacity(_) => ReplayError::Capacity(budget),
+        error => error,
+    };
     for (dep, pk) in deps.iter().zip(pks) {
         let width = catalog_helpers::table_arity(database, *dep)
             .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
@@ -1530,9 +1535,10 @@ fn dependency_bags<B: Backend, DB2: DatabaseLike, R: IntoIterator<Item = CkRow<B
             }
             DependencyRows::Retained(bag) => bag,
             DependencyRows::Captured(rows) => {
-                let mut bag = InputBag::new(VectorSync::new_sync(), pk, *dep, database, remaining)?;
+                let mut bag = InputBag::new(VectorSync::new_sync(), pk, *dep, database, remaining)
+                    .map_err(over_budget)?;
                 for row in rows {
-                    bag.insert(row, pk, remaining)?;
+                    bag.insert(row, pk, remaining).map_err(over_budget)?;
                 }
                 bag
             }

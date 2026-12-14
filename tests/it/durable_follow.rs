@@ -607,7 +607,7 @@ mod read_rules {
         assert!(
             matches!(
                 refused[1].cause,
-                DurableRefusalCause::Operator(ReplayError::Capacity(_))
+                DurableRefusalCause::Operator(ReplayError::Capacity(quota)) if quota == tight
             ),
             "{:?}",
             refused[1].cause
