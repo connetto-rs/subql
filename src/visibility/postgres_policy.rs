@@ -8,7 +8,7 @@ use core::marker::PhantomData;
 use diesel::sql_types::{Array, Bool, Nullable, Text};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl as _, TransactionManager as _};
-use futures_util::future::try_join_all;
+use futures_util::future::{try_join, try_join_all};
 use hashbrown::HashMap;
 use parking_lot::Mutex;
 use rlsish::{Answer, Request, Residual, ResidualGate, SetResidual};
@@ -25,6 +25,8 @@ type PgTransaction = <AsyncPgConnection as AsyncConnection>::TransactionManager;
 
 const SAVEPOINT: &str = "SAVEPOINT subql_visibility";
 const ROLLBACK_TO_SAVEPOINT: &str = "ROLLBACK TO SAVEPOINT subql_visibility";
+const PLANNING_SAVEPOINT: &str = "SAVEPOINT subql_planning";
+const ROLLBACK_TO_PLANNING_SAVEPOINT: &str = "ROLLBACK TO SAVEPOINT subql_planning";
 
 diesel::define_sql_function! {
     /// PostgreSQL's `set_config`, which sets `role` as `SET ROLE` does.
@@ -59,17 +61,20 @@ impl From<diesel::result::Error> for PostgresPolicyError {
 /// policies on PostgreSQL itself.
 ///
 /// The undecided watchers of one role asking one question run as
-/// `rlsish::set_residual` renders their policies, one statement per gate
-/// answering one boolean per watcher, with the row bound as `$1` and the
-/// watchers' settings as `text[]` after it. `SetGates::groups` splits them
-/// where PostgreSQL reads a setting on its own, and each group runs under
-/// its role and shared settings (`set_config('role', …, true)` and
+/// `rlsish::set_residual` renders their policies, one statement per clause
+/// of each gate answering one boolean per watcher, with the row bound as `$1`
+/// and the watchers' settings as `text[]` after it. `SetGates::groups` splits
+/// them where PostgreSQL reads a setting on its own, and each group runs
+/// under its role and shared settings (`set_config('role', …, true)` and
 /// `set_config(…, true)`). The groups of one event share one read-only
-/// transaction, which is rolled back, each behind a savepoint under which its
-/// gate statements are pipelined. A group whose statement PostgreSQL refuses
-/// is asked again watcher by watcher with `rlsish::residual`, so a refusal
-/// denies only the watchers it belongs to. Each residual is built once per
-/// table, statement and role.
+/// transaction, which is rolled back, each behind a savepoint under which the
+/// planning `EXPLAIN` runs once per distinct settings of its watchers and its
+/// clause statements are pipelined. A group whose statement PostgreSQL
+/// refuses is asked again watcher by watcher with `rlsish::residual`, so a
+/// refusal denies only the watchers it belongs to. A watcher one of whose
+/// statements raises is denied, since a raising clause leaves the read
+/// raising or plan-dependent. Each residual is built once per table,
+/// statement and role.
 ///
 /// A connection or transaction failure returns
 /// [`PostgresPolicyError::Database`], which leaves every watcher not yet
@@ -92,7 +97,7 @@ struct ResidualKey {
     role: String,
 }
 
-/// The watchers one statement per gate answers together, each with where
+/// The watchers one statement per clause answers together, each with where
 /// its verdict goes.
 struct SetGroup<'a> {
     question: Question,
@@ -260,7 +265,7 @@ impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
             let residual = self.set_residual(table_id, &question, &request.role)?;
             match &*residual {
                 SetResidual::Exempt => record(verdicts, position, &Answer::Allowed),
-                SetResidual::Raised(_) => {}
+                SetResidual::Raised(_) | SetResidual::Planned(_) => {}
                 SetResidual::Gates(_) => asked.push(SetGroup {
                     question,
                     residual,
@@ -364,8 +369,8 @@ async fn rollback_to_savepoint(
     Ok(())
 }
 
-/// Every answer `group`'s gates give, one per member, its gate statements
-/// pipelined after its role and shared settings.
+/// Every answer `group`'s gates give, one per member, its clause statements
+/// pipelined after its role, shared settings and planning.
 async fn ask_set(
     connection: &AsyncPgConnection,
     group: &SetGroup<'_>,
@@ -385,37 +390,104 @@ async fn ask_set(
             .await?;
     }
     let requests: Vec<&Request> = group.members.iter().map(|(_, request)| *request).collect();
-    let bindings = gates.bindings(&requests);
-    let mut statements = Vec::with_capacity(gates.gates().len());
-    for gate in gates.gates() {
-        // The gate is rlsish's SQL for a policy, which no typed query can
-        // stand for.
-        let mut statement = diesel::sql_query(gate.sql.as_str())
-            .into_boxed()
-            .bind::<Text, _>(literals.of(gate));
-        for binding in &bindings {
-            statement = statement.bind::<Array<Nullable<Text>>, _>(binding);
+    let mut planned: Vec<Result<(), String>> = Vec::with_capacity(requests.len());
+    if let Some(planning) = gates.planning() {
+        // The position of the first watcher of each distinct settings.
+        let mut asked: Vec<usize> = Vec::new();
+        for (position, request) in requests.iter().enumerate() {
+            let answer = if let Some(&first) = asked
+                .iter()
+                .find(|&&first| requests[first].settings == request.settings)
+            {
+                planned[first].clone()
+            } else {
+                asked.push(position);
+                plan(connection, planning, request)
+                    .await?
+                    .map_or(Ok(()), Err)
+            };
+            planned.push(answer);
         }
-        statements.push(statement.load::<Pass>(&mut shared));
+    } else {
+        planned.resize(requests.len(), Ok(()));
     }
-    let passes: Vec<Vec<bool>> = try_join_all(statements)
+    let bindings = gates.bindings(&requests);
+    let mut statements = Vec::new();
+    for gate in gates.gates() {
+        for clause in &gate.clauses {
+            // The clause is rlsish's SQL for a part of a policy, which no
+            // typed query can stand for.
+            let mut statement = diesel::sql_query(clause.as_str())
+                .into_boxed()
+                .bind::<Text, _>(literals.of(gate));
+            for binding in &bindings {
+                statement = statement.bind::<Array<Nullable<Text>>, _>(binding);
+            }
+            statements.push(statement.load::<Pass>(&mut shared));
+        }
+    }
+    let mut clauses = try_join_all(statements)
         .await?
         .into_iter()
-        .map(|rows| rows.into_iter().map(|row| row.passes).collect())
+        .map(|rows| rows.into_iter().map(|row| row.passes).collect());
+    let passes: Vec<Vec<Vec<bool>>> = gates
+        .gates()
+        .iter()
+        .map(|gate| clauses.by_ref().take(gate.clauses.len()).collect())
         .collect();
-    Ok(gates.answers(&passes))
+    Ok(gates.answers(&planned, &passes))
 }
 
-/// The answer `residual`'s gates give `request` alone, its gate statements
-/// pipelined after its role and settings.
+/// The SQLSTATE `planning` raises when `request` runs it with its settings
+/// set, [`None`] where it plans.
+async fn plan(
+    connection: &AsyncPgConnection,
+    planning: &str,
+    request: &Request,
+) -> Result<Option<String>, diesel::result::Error> {
+    let mut shared = connection;
+    // Transaction control, which the query DSL does not express.
+    diesel::sql_query(PLANNING_SAVEPOINT)
+        .execute(&mut shared)
+        .await?;
+    let ran = async {
+        for (name, value) in &request.settings {
+            diesel::select(set_config(name, value, true))
+                .execute(&mut shared)
+                .await?;
+        }
+        // rlsish's `EXPLAIN` of the statement, which no typed query can
+        // stand for.
+        diesel::sql_query(planning).execute(&mut shared).await
+    }
+    .await;
+    // Transaction control, which the query DSL does not express.
+    diesel::sql_query(ROLLBACK_TO_PLANNING_SAVEPOINT)
+        .execute(&mut shared)
+        .await?;
+    match ran {
+        Ok(_) => Ok(None),
+        Err(diesel::result::Error::DatabaseError(_, information)) => {
+            Ok(Some(information.sqlstate().map_or_else(
+                || String::from("XX000"),
+                |state| String::from(state.as_str()),
+            )))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The answer `residual`'s gates give `request` alone, its planning and
+/// clause statements pipelined after its role and settings, any of them
+/// raising refusing the whole.
 async fn ask(
     connection: &AsyncPgConnection,
     request: &Request,
     residual: &Residual,
     literals: &Literals,
 ) -> Result<Answer, diesel::result::Error> {
-    let Residual::Gates(gates) = residual else {
-        return Ok(residual.answer(&[]));
+    let Residual::Gates { planning, gates } = residual else {
+        return Ok(residual.answer(Ok(()), &[]));
     };
     let mut shared = connection;
     diesel::select(set_config("role", &request.role, true))
@@ -426,22 +498,39 @@ async fn ask(
             .execute(&mut shared)
             .await?;
     }
-    let mut statements = Vec::with_capacity(gates.len());
+    // rlsish's `EXPLAIN` of the statement, which no typed query can stand
+    // for.
+    let planned = planning
+        .as_deref()
+        .map(|planning| diesel::sql_query(planning).execute(&mut shared));
+    let mut statements = Vec::new();
     for gate in gates {
-        // The gate is rlsish's SQL for a policy, which no typed query can
-        // stand for.
-        statements.push(
-            diesel::sql_query(format!("SELECT passes FROM ({}) AS gate(passes)", gate.sql))
-                .bind::<Text, _>(literals.of(gate))
-                .get_result::<Pass>(&mut shared),
-        );
+        for clause in &gate.clauses {
+            // The clause is rlsish's SQL for a part of a policy, which no
+            // typed query can stand for.
+            statements.push(
+                diesel::sql_query(format!("SELECT passes FROM ({clause}) AS clause(passes)"))
+                    .bind::<Text, _>(literals.of(gate))
+                    .get_result::<Pass>(&mut shared),
+            );
+        }
     }
-    let passes: Vec<bool> = try_join_all(statements)
-        .await?
-        .into_iter()
-        .map(|row| row.passes)
+    let ((), passes) = try_join(
+        async {
+            if let Some(planned) = planned {
+                planned.await?;
+            }
+            Ok(())
+        },
+        try_join_all(statements),
+    )
+    .await?;
+    let mut passes = passes.into_iter().map(|row| Ok(row.passes));
+    let clauses: Vec<Vec<Result<bool, String>>> = gates
+        .iter()
+        .map(|gate| passes.by_ref().take(gate.clauses.len()).collect())
         .collect();
-    Ok(residual.answer(&passes))
+    Ok(residual.answer(Ok(()), &clauses))
 }
 
 impl<DB, W, V> VisibilityPolicy for PostgresPolicy<DB, W, V>

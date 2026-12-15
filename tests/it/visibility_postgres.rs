@@ -308,6 +308,140 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
             ]),
             "bob's cast fails his own read only, as PostgreSQL raises it for him alone"
         );
+        let twice: Vec<Request> = [0, 1, 0, 1]
+            .into_iter()
+            .map(|position| watchers[position].clone())
+            .collect();
+        let card = TestEvent::<Postgres>::insert(cards, rows[0].1.clone()).with_pk_columns([0u16]);
+        let row = EventRow::current(&card, &*database).expect("an insert carries a post-image");
+        let mut verdicts = Vec::new();
+        Verdict::reset(&mut verdicts, twice.len());
+        looped
+            .may_see(&row, &twice, &mut verdicts)
+            .await
+            .expect("the row is judged");
+        assert_eq!(
+            verdicts,
+            [Verdict::Allow, Verdict::Deny, Verdict::Allow, Verdict::Deny],
+            "a watcher repeated in one group is answered as its first copy"
+        );
+    });
+}
+
+/// `tickets_open` and `tickets_filed` cast `code`, which raises on a row
+/// whose code is no number unless the owner arm is evaluated first and
+/// passes.
+fn tickets_schema(role: &str) -> String {
+    format!(
+        "CREATE ROLE {role};
+         CREATE TABLE tickets(id INT PRIMARY KEY, owner TEXT NOT NULL, code TEXT NOT NULL);
+         GRANT SELECT, INSERT ON tickets TO {role};
+         ALTER TABLE tickets ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY tickets_open ON tickets FOR SELECT
+           USING (owner = current_setting('app.user_id', true) OR code::int > 0);
+         CREATE POLICY tickets_filed ON tickets FOR INSERT
+           WITH CHECK (owner = current_setting('app.user_id', true) OR code::int > 0);"
+    )
+}
+
+/// An insert plans no statement, so the loop-back asks only its check.
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn an_insert_whose_check_raises_is_denied_as_postgres_refuses_it() {
+    common::assert_docker_available();
+    let server = common::stock_pg_database(18);
+    let role = format!("filing_{}", server.name());
+    let ddl = tickets_schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&ddl).expect("the schema loads");
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let tickets = catalog_helpers::table_id::<Postgres, _>(&*database, "tickets").expect("tickets");
+    let inserts = [(4, "alice", "x"), (5, "bob", "x"), (6, "bob", "5")];
+    let postgres: Vec<bool> = inserts
+        .iter()
+        .map(|(id, owner, code)| {
+            let statement = format!("INSERT INTO tickets VALUES ({id}, '{owner}', '{code}')");
+            applied(&mut pg, &role, "alice", &statement)
+        })
+        .collect();
+    assert_eq!(postgres, [true, false, true]);
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        )
+        .expect("the policies walk");
+        let watcher = reading(&role, "alice");
+        let mut verdicts = Vec::new();
+        for (id, owner, code) in inserts {
+            let event = TestEvent::<Postgres>::insert(
+                tickets,
+                vec![
+                    Value::Int(id.into()),
+                    Value::String(owner.into()),
+                    Value::String(code.into()),
+                ],
+            )
+            .with_pk_columns([0u16]);
+            let row = EventRow::current(&event, &*database).expect("a post-image");
+            let write = RowWrite::Insert {
+                new: &row,
+                assigned: &[0, 1, 2],
+            };
+            verdicts
+                .push(looped.may_write(write, &watcher).await.expect("judged") == Verdict::Allow);
+        }
+        assert_eq!(
+            verdicts, postgres,
+            "alice files as PostgreSQL checks her inserts"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn a_row_the_plan_may_return_or_raise_on_is_denied() {
+    common::assert_docker_available();
+    let server = common::stock_pg_database(18);
+    let role = format!("tickets_{}", server.name());
+    let ddl = tickets_schema(&role);
+    server
+        .connect()
+        .batch_execute(&ddl)
+        .expect("the schema loads");
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let tickets = catalog_helpers::table_id::<Postgres, _>(&*database, "tickets").expect("tickets");
+    let rows: Rows = [(1, "alice", "x"), (2, "bob", "7"), (3, "carol", "0")]
+        .into_iter()
+        .map(|(id, owner, code)| {
+            let values = vec![
+                Value::Int(id.into()),
+                Value::String(owner.into()),
+                Value::String(code.into()),
+            ];
+            (id, values)
+        })
+        .collect();
+    let watchers: Vec<Request> = USERS.iter().map(|user| reading(&role, user)).collect();
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        )
+        .expect("the policies walk");
+        assert_eq!(
+            granted(&looped, &database, tickets, &rows, &watchers).await,
+            BTreeMap::from([
+                ("alice", BTreeSet::from([2])),
+                ("bob", BTreeSet::from([2])),
+                ("carol", BTreeSet::from([2, 3])),
+            ]),
+            "alice's own ticket 1 is returned or raises as the plan orders the arms"
+        );
     });
 }
 
