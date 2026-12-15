@@ -16,8 +16,7 @@ use subql::compiler::vm::refusal::{ArithmeticOp, EvaluationRefusal, IntegerOverf
 use subql::compiler::SqlLiteralParse;
 use subql::testing::TestEvent;
 use subql::{
-    catalog_helpers, ConsumerNotifications, DefaultIds, RegisterError, SubscriptionEngine,
-    SubscriptionRequest,
+    catalog_helpers, ConsumerNotifications, DefaultIds, SubscriptionEngine, SubscriptionRequest,
 };
 
 /// PostgreSQL's rules, with SQLite's promotion of an overflowed integer.
@@ -39,7 +38,7 @@ impl SqlLiteralParse for Promoting {
     fn parse_literal(
         sql: &SqlValue,
         target: ValueKindOf<Self>,
-    ) -> Result<Value<Self>, RegisterError> {
+    ) -> Result<Value<Self>, subql::compiler::CompileError> {
         let builtin = target.family().expect("no custom kinds");
         Ok(Self::from_postgres(Postgres::<Pg18>::parse_literal(
             sql,

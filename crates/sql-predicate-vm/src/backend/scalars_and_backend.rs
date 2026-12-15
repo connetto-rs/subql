@@ -2,7 +2,8 @@
 //! rather than a banner comment.
 
 use super::scalar_value::default_group_key_encoder;
-use super::{ColumnComparisonOf, Cow, CustomScalars, GroupKeyEncoder, Value};
+use super::{ColumnComparisonOf, CustomScalars, GroupKeyEncoder, Value};
+use alloc::borrow::Cow;
 use alloc::string::ToString;
 
 /// Trait bounds every [`Backend`] associated scalar type must satisfy.
@@ -313,7 +314,7 @@ pub trait Backend: 'static {
     /// PostgreSQL raises once the matcher reaches it with input left, and
     /// MySQL and SQLite answer no-match. Separate from the default escape
     /// because an engine with none still has the rule once a clause names one.
-    const LIKE_DANGLING_ESCAPE: crate::compiler::vm::refusal::DanglingEscape;
+    const LIKE_DANGLING_ESCAPE: crate::vm::refusal::DanglingEscape;
 
     /// The escape a written `ESCAPE 'x'` names, `None` for no escape.
     ///
@@ -477,13 +478,13 @@ pub trait Backend: 'static {
     ///
     /// # Errors
     ///
-    /// [`crate::EvaluationRefusal`] when the engine raises rather than
+    /// [`crate::vm::refusal::EvaluationRefusal`] when the engine raises rather than
     /// answering. The standard widening raises when an exact operand has
     /// no `double precision` to be cast to.
     fn compare_cross_kind_numeric(
         _left: &Value<Self>,
         _right: &Value<Self>,
-    ) -> Result<Option<core::cmp::Ordering>, crate::EvaluationRefusal>
+    ) -> Result<Option<core::cmp::Ordering>, crate::vm::refusal::EvaluationRefusal>
     where
         Self: Sized,
     {
@@ -496,7 +497,7 @@ pub trait Backend: 'static {
     /// Every shipped engine computes `1 + 2.5` as a double, and SQLite reaches
     /// the pair on its own when an overflowed integer is promoted to a real.
     /// Defaults to `None`, which refuses such arithmetic as
-    /// [`EvaluationRefusal::OperandKinds`](crate::compiler::vm::refusal::EvaluationRefusal::OperandKinds),
+    /// [`EvaluationRefusal::OperandKinds`](crate::vm::refusal::EvaluationRefusal::OperandKinds),
     /// for a backend whose carriers this crate cannot convert.
     fn int_as_float(_value: &Self::Int) -> Option<Self::Float>
     where
@@ -523,7 +524,7 @@ pub trait Backend: 'static {
     /// Required, and per backend, because the engines disagree: measured,
     /// PostgreSQL raises `division by zero` for `/` and `%` alike and for
     /// every numeric type, while MySQL and SQLite answer `NULL`.
-    const DIVISION_BY_ZERO: crate::compiler::vm::refusal::DivisionByZero;
+    const DIVISION_BY_ZERO: crate::vm::refusal::DivisionByZero;
 
     /// What this backend answers when an integer result does not fit.
     ///
@@ -531,7 +532,7 @@ pub trait Backend: 'static {
     /// PostgreSQL and MySQL raise `out of range` while SQLite promotes the
     /// result to a real. Read by both [`Backend::integer_binary`] and
     /// [`Backend::integer_negate`], so the two cannot state different rules.
-    const INTEGER_OVERFLOW: crate::compiler::vm::refusal::IntegerOverflow;
+    const INTEGER_OVERFLOW: crate::vm::refusal::IntegerOverflow;
 
     /// What `/` answers on this backend: whether two integers divide to an
     /// integer, and what scale a decimal quotient carries.
@@ -642,12 +643,12 @@ pub trait Backend: 'static {
     /// [`Backend::hold_float_at_single`] is: a default would let the rule
     /// and the arithmetic disagree in silence. A backend on the standard
     /// `bigdecimal` carrier delegates to
-    /// [`crate::compiler::vm::arithmetic::quotient_by_rule`].
+    /// [`crate::vm::arithmetic::quotient_by_rule`].
     #[must_use]
     fn decimal_quotient(
         dividend: Self::Decimal,
         divisor: Self::Decimal,
-        quotient: crate::compiler::bytecode::Quotient,
+        quotient: crate::bytecode::Quotient,
     ) -> Self::Decimal
     where
         Self: Sized;
@@ -659,7 +660,7 @@ pub trait Backend: 'static {
     /// [`DivisionRule::QuotientsAreDecimalInWords`](super::scalar_value::DivisionRule::QuotientsAreDecimalInWords),
     /// where `7 / 2` is `3.5000` rather than `3`. A backend on the standard
     /// carriers delegates to
-    /// [`crate::compiler::vm::arithmetic::integer_quotient_in_words`].
+    /// [`crate::vm::arithmetic::integer_quotient_in_words`].
     #[must_use]
     fn integer_quotient(
         dividend: Self::Int,
@@ -674,17 +675,17 @@ pub trait Backend: 'static {
     ///
     /// Required, and per backend, because `Self::Int` is an associated type
     /// with no `checked_add`. A backend on the standard `i64` carrier
-    /// delegates to [`crate::compiler::vm::arithmetic::checked_integer_binary`].
+    /// delegates to [`crate::vm::arithmetic::checked_integer_binary`].
     ///
     /// # Errors
     ///
     /// The failure this backend's engine raises, which the caller reports
     /// per subscription rather than folding into `Value::Null`.
     fn integer_binary(
-        operation: crate::compiler::vm::refusal::ArithmeticOp,
+        operation: crate::vm::refusal::ArithmeticOp,
         left: Self::Int,
         right: Self::Int,
-    ) -> Result<Value<Self>, crate::compiler::vm::refusal::EvaluationRefusal>
+    ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal>
     where
         Self: Sized;
 
@@ -695,7 +696,7 @@ pub trait Backend: 'static {
     /// The failure this backend's engine raises.
     fn integer_negate(
         value: Self::Int,
-    ) -> Result<Value<Self>, crate::compiler::vm::refusal::EvaluationRefusal>
+    ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal>
     where
         Self: Sized;
 
@@ -710,17 +711,17 @@ pub trait Backend: 'static {
     ///
     /// # Errors
     ///
-    /// [`crate::EvaluationRefusal`] when the engine raises for this pair
+    /// [`crate::vm::refusal::EvaluationRefusal`] when the engine raises for this pair
     /// rather than answering it.
     fn scalars_equal(
         comparison: super::scalar_value::ComparisonContext<'_, Self>,
         left: &Value<Self>,
         right: &Value<Self>,
-    ) -> Result<bool, crate::EvaluationRefusal>
+    ) -> Result<bool, crate::vm::refusal::EvaluationRefusal>
     where
         Self: Sized,
     {
-        crate::compiler::value_cmp::structural_equality(comparison, left, right)
+        crate::value_cmp::structural_equality(comparison, left, right)
     }
 
     /// How two scalars order for this backend, or `None` when the pair has
@@ -735,11 +736,11 @@ pub trait Backend: 'static {
         comparison: super::scalar_value::ComparisonContext<'_, Self>,
         left: &Value<Self>,
         right: &Value<Self>,
-    ) -> Result<Option<core::cmp::Ordering>, crate::EvaluationRefusal>
+    ) -> Result<Option<core::cmp::Ordering>, crate::vm::refusal::EvaluationRefusal>
     where
         Self: Sized,
     {
-        crate::compiler::value_cmp::structural_ordering(comparison, left, right)
+        crate::value_cmp::structural_ordering(comparison, left, right)
     }
 
     /// SQL parser dialect for this backend.

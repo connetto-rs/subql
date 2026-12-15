@@ -886,7 +886,7 @@ where
         // to a re-read tier carrying the reason.
         if projection_computes_a_mean(&projection) {
             crate::compiler::bytecode::Quotient::resolve::<E::Backend>(self.division_increment)
-                .map_err(RegisterError::NotServedInProcess)?;
+                .map_err(|cause| RegisterError::NotServedInProcess(cause.into()))?;
         }
 
         let term_seeds = self.settle_term_seeds(&terms, &term_plans, table_id, &spec)?;
@@ -1771,7 +1771,7 @@ where
     /// Supply MySQL's `div_precision_increment`, which its `/` needs.
     ///
     /// Without this, a MySQL predicate using `/` is refused with
-    /// [`crate::errors::Refusal::DivisionPrecisionNotDeclared`]
+    /// [`sql_predicate_vm::NotServed::DivisionPrecisionNotDeclared`]
     /// and answered by re-executing the query, because the setting decides
     /// the answer and no default may be assumed: measured on MySQL 8.4.11,
     /// `1 / 3` compares equal to `0` at increment 0 and to
@@ -2273,27 +2273,32 @@ where
                 kind: kind.into(),
                 function,
             },
-            Refusal::OrderNotReproducible { column, kind } => {
-                crate::NotServed::OrderNotReproducible {
-                    column,
-                    kind: kind.into(),
-                }
+            Refusal::InProcess(sql_predicate_vm::NotServed::OrderNotReproducible {
+                column,
+                kind,
+            }) => crate::NotServed::OrderNotReproducible {
+                column,
+                kind: kind.into(),
+            },
+            Refusal::InProcess(sql_predicate_vm::NotServed::CollationNotReproducible {
+                column,
+                collation,
+            }) => crate::NotServed::CollationNotReproducible { column, collation },
+            Refusal::InProcess(sql_predicate_vm::NotServed::DivisionPrecisionNotDeclared) => {
+                crate::NotServed::DivisionPrecisionNotDeclared
             }
-            Refusal::CollationNotReproducible { column, collation } => {
-                crate::NotServed::CollationNotReproducible { column, collation }
-            }
-            Refusal::DivisionPrecisionNotDeclared => crate::NotServed::DivisionPrecisionNotDeclared,
-            Refusal::CrossKindComparison {
+            Refusal::InProcess(sql_predicate_vm::NotServed::CrossKindComparison {
                 left,
                 left_kind,
                 right,
                 right_kind,
-            } => crate::NotServed::CrossKindComparison {
+            }) => crate::NotServed::CrossKindComparison {
                 left,
                 left_kind: left_kind.into(),
                 right,
                 right_kind: right_kind.into(),
             },
+            Refusal::InProcess(other) => crate::NotServed::UnsupportedSql(other.to_string()),
             Refusal::Unsupported(prose) => crate::NotServed::UnsupportedSql(prose),
         }
     }

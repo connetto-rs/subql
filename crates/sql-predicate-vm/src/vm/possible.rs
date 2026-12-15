@@ -1,6 +1,6 @@
-//! The truths a condition may still take once every cell the event omitted is known.
+//! The truths a condition may still take once every cell the row omitted is known.
 
-use crate::compiler::Tri;
+use crate::Tri;
 
 const TRUE: u8 = 1;
 const FALSE: u8 = 2;
@@ -12,14 +12,15 @@ const UNKNOWN: u8 = 4;
 /// cell may have several, and combining sets truth by truth keeps a `NULL`
 /// that settles the answer apart from an omitted cell that might not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Possible(u8);
+pub struct Possible(u8);
 
 impl Possible {
-    /// Every truth, for a condition the event's omitted cells leave open.
-    pub(super) const ANY: Self = Self(TRUE | FALSE | UNKNOWN);
+    /// A condition the row's omitted cells leave open.
+    pub const ANY: Self = Self(TRUE | FALSE | UNKNOWN);
 
     /// The one truth a condition over carried cells has.
-    pub(super) const fn of(truth: Tri) -> Self {
+    #[must_use]
+    pub const fn of(truth: Tri) -> Self {
         Self(match truth {
             Tri::True => TRUE,
             Tri::False => FALSE,
@@ -27,8 +28,9 @@ impl Possible {
         })
     }
 
-    /// The truth evaluation reports: the only one possible, or unknown.
-    pub(super) const fn tri(self) -> Tri {
+    /// The only truth possible, or unknown when several are.
+    #[must_use]
+    pub const fn tri(self) -> Tri {
         match self.0 {
             TRUE => Tri::True,
             FALSE => Tri::False,
@@ -37,8 +39,15 @@ impl Possible {
     }
 
     /// Whether the omitted cells decide between a match and none.
-    pub(super) const fn undecided(self) -> bool {
+    #[must_use]
+    pub const fn undecided(self) -> bool {
         self.0 & TRUE != 0 && self.0 != TRUE
+    }
+
+    /// Whether more than one truth is possible.
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        self.0.count_ones() > 1
     }
 
     /// `self AND other`, for every pair of truths the two may take.

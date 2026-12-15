@@ -55,7 +55,7 @@ pub fn hash_sql(normalized: &str) -> PredicateHash {
     sqlparser_canonicalize::hash_canonical(normalized)
 }
 
-fn map_error(error: CanonicalizeError) -> RegisterError {
+pub(crate) fn map_error(error: CanonicalizeError) -> RegisterError {
     match error {
         // subql's own parse errors carry the same placeholder position, see `sql_shape`.
         CanonicalizeError::Parse(message) => RegisterError::ParseError {

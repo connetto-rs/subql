@@ -17,7 +17,7 @@
 //! # Ordered-comparison support
 //!
 //! [`compare_ordered_values`] is defined for the ten scalar variants whose
-//! [`Backend`](crate::backend::Backend) associated types carry a
+//! [`Backend`] associated types carry a
 //! [`PartialOrd`] bound (`Int`, `Float`, `String`, `Bytes`, `Uuid`,
 //! `Timestamp`, `TimestampTz`, `Date`, `Time`, `Decimal`, `Bool`). SQL
 //! orders booleans, so `flag > false` is a row rather than an unknown, and
@@ -32,12 +32,12 @@
 //! whose engine disagrees overrides it: PostgreSQL orders NaN equal to
 //! itself and above every non-NaN value, so both helpers below are only the
 //! structural starting point, never the answer. Ask through
-//! [`Backend::scalars_equal`](crate::backend::Backend::scalars_equal) and
-//! [`Backend::compare_scalars`](crate::backend::Backend::compare_scalars).
+//! [`Backend::scalars_equal`] and
+//! [`Backend::compare_scalars`].
 
 use crate::backend::{Backend, ComparisonContext, Value};
-use crate::compiler::vm::refusal::EvaluationRefusal;
-use crate::compiler::Tri;
+use crate::vm::refusal::EvaluationRefusal;
+use crate::Tri;
 
 /// Structural equality between two same-scalar [`Value`]s: the default a
 /// backend inherits from [`Backend::scalars_equal`].
@@ -346,11 +346,11 @@ mod comparison_descriptor_tests {
 
     fn comparison(ddl: &str, column: &str) -> ColumnComparisonOf<Postgres> {
         let db = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the DDL parses");
-        let table = crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "t")
+        let table = crate::catalog::table_id::<crate::backend::Postgres, _>(&db, "t")
             .expect("t is cataloged");
-        let column_id = crate::catalog_helpers::column_id::<Postgres, _>(&db, table, column)
-            .expect("the column");
-        crate::catalog_helpers::column_comparison::<Postgres, _>(&db, table, column_id)
+        let column_id =
+            crate::catalog::column_id::<Postgres, _>(&db, table, column).expect("the column");
+        crate::catalog::column_comparison::<Postgres, _>(&db, table, column_id)
             .expect("the column classifies")
     }
 
@@ -501,21 +501,22 @@ mod comparison_descriptor_tests {
         );
     }
 
-    /// Compile `sql` against `ddl` and return the program.
-    fn compiled(ddl: &str, sql: &str) -> crate::compiler::BytecodeProgram<Postgres> {
+    /// Compile `condition` over `t` of `ddl` and return the program.
+    fn compiled(ddl: &str, condition: &str) -> crate::BytecodeProgram<Postgres> {
         let db = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the DDL parses");
-        crate::compiler::parse_compile_normalize_and_prefilter::<Postgres, _>(
-            sql,
-            &PostgreSqlDialect {},
-            &db,
-        )
-        .expect("the query compiles")
-        .program
+        let table = crate::catalog::table_id::<Postgres, _>(&db, "t").expect("t is cataloged");
+        let expr = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(condition)
+            .and_then(|mut parser| parser.parse_expr())
+            .expect("the condition parses");
+        crate::compile::<Postgres, _>(&expr, table, &db, &PostgreSqlDialect {}, None)
+            .expect("the condition compiles")
+            .program
     }
 
     /// The declared type at one interned slot.
     fn declared_at(
-        program: &crate::compiler::BytecodeProgram<Postgres>,
+        program: &crate::BytecodeProgram<Postgres>,
         slot: Option<u16>,
     ) -> Option<alloc::string::String> {
         Some(
@@ -531,12 +532,12 @@ mod comparison_descriptor_tests {
     fn a_column_to_column_comparison_interns_both_sides_in_order() {
         let program = compiled(
             "CREATE TABLE t (id INT PRIMARY KEY, small INT, wide BIGINT);",
-            "SELECT * FROM t WHERE small = wide",
+            "small = wide",
         );
-        let Some(crate::compiler::Instruction::Equal(reference)) = program
+        let Some(crate::Instruction::Equal(reference)) = program
             .instructions
             .iter()
-            .find(|instruction| matches!(instruction, crate::compiler::Instruction::Equal(_)))
+            .find(|instruction| matches!(instruction, crate::Instruction::Equal(_)))
         else {
             panic!("the comparison compiled to an Equal instruction");
         };
@@ -555,12 +556,12 @@ mod comparison_descriptor_tests {
     fn between_interns_the_value_against_each_bound() {
         let program = compiled(
             "CREATE TABLE t (id INT PRIMARY KEY, v INT, lo BIGINT, hi SMALLINT);",
-            "SELECT * FROM t WHERE v BETWEEN lo AND hi",
+            "v BETWEEN lo AND hi",
         );
-        let Some(crate::compiler::Instruction::Between { lower, upper }) =
-            program.instructions.iter().find(|instruction| {
-                matches!(instruction, crate::compiler::Instruction::Between { .. })
-            })
+        let Some(crate::Instruction::Between { lower, upper }) = program
+            .instructions
+            .iter()
+            .find(|instruction| matches!(instruction, crate::Instruction::Between { .. }))
         else {
             panic!("the range compiled to a Between instruction");
         };
@@ -584,12 +585,12 @@ mod comparison_descriptor_tests {
     fn like_interns_the_string_and_the_pattern() {
         let program = compiled(
             "CREATE TABLE t (id INT PRIMARY KEY, body TEXT, needle VARCHAR(8));",
-            "SELECT * FROM t WHERE body LIKE needle",
+            "body LIKE needle",
         );
-        let Some(crate::compiler::Instruction::Like { comparison, .. }) = program
+        let Some(crate::Instruction::Like { comparison, .. }) = program
             .instructions
             .iter()
-            .find(|instruction| matches!(instruction, crate::compiler::Instruction::Like { .. }))
+            .find(|instruction| matches!(instruction, crate::Instruction::Like { .. }))
         else {
             panic!("the pattern match compiled to a Like instruction");
         };
@@ -608,12 +609,12 @@ mod comparison_descriptor_tests {
     fn an_in_list_interns_only_the_tested_operand() {
         let program = compiled(
             "CREATE TABLE t (id INT PRIMARY KEY, status TEXT);",
-            "SELECT * FROM t WHERE status IN ('a', 'b')",
+            "status IN ('a', 'b')",
         );
-        let Some(crate::compiler::Instruction::In { comparison, .. }) = program
+        let Some(crate::Instruction::In { comparison, .. }) = program
             .instructions
             .iter()
-            .find(|instruction| matches!(instruction, crate::compiler::Instruction::In { .. }))
+            .find(|instruction| matches!(instruction, crate::Instruction::In { .. }))
         else {
             panic!("the set test compiled to an In instruction");
         };
@@ -631,7 +632,7 @@ mod comparison_descriptor_tests {
     fn arithmetic_operands_intern_nothing() {
         let program = compiled(
             "CREATE TABLE t (id INT PRIMARY KEY, amount INT, quantity INT);",
-            "SELECT * FROM t WHERE amount + quantity > 100",
+            "amount + quantity > 100",
         );
         assert!(
             program.column_comparisons.is_empty(),
@@ -644,11 +645,8 @@ mod comparison_descriptor_tests {
     #[test]
     fn a_comparison_naming_a_slot_the_program_lacks_is_refused() {
         use crate::backend::Value;
-        use crate::compiler::{bytecode::ComparisonRef, BytecodeProgram, Instruction, Vm};
-        use crate::testing::TestEvent;
+        use crate::{bytecode::ComparisonRef, BytecodeProgram, Instruction, Vm};
 
-        let db = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT PRIMARY KEY);")
-            .expect("the DDL parses");
         // A program carrying no facts, whose comparison names slot 0 anyway:
         // what a truncated or corrupt stored program looks like.
         let program: BytecodeProgram<Postgres> = BytecodeProgram::new(alloc::vec![
@@ -656,37 +654,29 @@ mod comparison_descriptor_tests {
             Instruction::PushLiteral(Value::Int(1)),
             Instruction::Equal(ComparisonRef::new(Some(0), None)),
         ]);
-        let event =
-            TestEvent::<Postgres>::insert(0, alloc::vec![Value::Int(1)]).with_pk_columns([0u16]);
+        let row = [Value::<Postgres>::Int(1)];
         let mut vm: Vm<Postgres> = Vm::new();
         assert_eq!(
-            vm.eval(&program, &event, crate::backend::RowKind::New, &db),
-            Err(crate::compiler::VmError::MalformedProgram),
+            vm.eval(&program, &row[..]),
+            Err(crate::VmError::MalformedProgram),
             "a dangling slot must refuse, not compare as though the column had no facts"
         );
     }
 
     #[test]
     fn bytecode_carries_the_resolved_descriptor() {
-        let db =
-            ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT PRIMARY KEY, name TEXT);")
-                .expect("the DDL parses");
-        let compiled = crate::compiler::parse_compile_normalize_and_prefilter::<Postgres, _>(
-            "SELECT * FROM t WHERE name = 'x'",
-            &PostgreSqlDialect {},
-            &db,
-        )
-        .expect("the query compiles");
-        let Some(crate::compiler::Instruction::Equal(reference)) = compiled
-            .program
+        let program = compiled(
+            "CREATE TABLE t (id INT PRIMARY KEY, name TEXT);",
+            "name = 'x'",
+        );
+        let Some(crate::Instruction::Equal(reference)) = program
             .instructions
             .iter()
-            .find(|instruction| matches!(instruction, crate::compiler::Instruction::Equal(_)))
+            .find(|instruction| matches!(instruction, crate::Instruction::Equal(_)))
         else {
             panic!("the comparison compiled to an Equal instruction");
         };
-        let carried = compiled
-            .program
+        let carried = program
             .comparison_at(reference.left)
             .expect("the interned slot exists")
             .expect("the compiler interned the compared column's descriptor");

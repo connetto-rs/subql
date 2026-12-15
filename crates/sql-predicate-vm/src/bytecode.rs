@@ -1,11 +1,8 @@
 //! VM bytecode instruction set for predicate evaluation.
 //!
-//! [`Instruction`] and [`BytecodeProgram`] are parameterised on the observed
-//! [`Backend`] rather than on any specific event type. A compiled program is
-//! reusable across every `E: CdcEvent<Backend = B>` — the coupling between
-//! bytecode and event lives on the VM's `eval` method, not on this storage
-//! shape. See `src/backend.rs` and `docs/refactor-cdc-event-handoff.md`
-//! for the wider trait design.
+//! [`Instruction`] and [`BytecodeProgram`] are parameterised on the
+//! [`Backend`] whose rules they compute by. A compiled program runs against
+//! any [`Row`](crate::Row) of that backend.
 //!
 //! # Same-scalar arithmetic
 //!
@@ -17,7 +14,7 @@
 //! independent Rust types with independent arithmetic surfaces.
 
 use crate::backend::{Backend, Value};
-use crate::types::ColumnId;
+use crate::ColumnId;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
@@ -55,18 +52,18 @@ impl Quotient {
     ///
     /// # Errors
     ///
-    /// [`crate::errors::Refusal::DivisionPrecisionNotDeclared`] when the
+    /// [`crate::compile::NotServed::DivisionPrecisionNotDeclared`] when the
     /// engine's rule wants a session setting this engine was not given.
     /// Both callers refuse rather than assume: the `/` operator at
     /// compile time and a mean at registration.
     pub fn resolve<B: crate::backend::Backend>(
         increment: Option<crate::backend::DivisionPrecisionIncrement>,
-    ) -> Result<Self, crate::errors::Refusal> {
+    ) -> Result<Self, crate::compile::NotServed> {
         match B::DIVISION {
             crate::backend::DivisionRule::IntegersTruncate => Ok(Self::FromTheOperands),
             crate::backend::DivisionRule::QuotientsAreDecimalInWords => increment
                 .map(Self::InWordsAt)
-                .ok_or(crate::errors::Refusal::DivisionPrecisionNotDeclared),
+                .ok_or(crate::compile::NotServed::DivisionPrecisionNotDeclared),
         }
     }
 }
@@ -149,11 +146,9 @@ pub enum Instruction<B: Backend> {
     /// Stack: `[...] -> [..., Value]`.
     PushLiteral(Value<B>),
 
-    /// Read a cell from the current CDC event and push it onto the stack.
+    /// Read a cell of the row and push it onto the stack.
     ///
-    /// The VM reads the cell through
-    /// [`CdcEvent::value_at`](crate::backend::CdcEvent::value_at), which
-    /// decodes it against the catalog and returns an owned [`Value`].
+    /// The VM reads the cell through [`Row::cell`](crate::Row::cell).
     ///
     /// Stack: `[...] -> [..., Value]`.
     LoadColumn(ColumnId),
@@ -332,7 +327,7 @@ pub enum Instruction<B: Backend> {
     ///
     /// The TOS is peeked, not popped, so the `False` remains as the result
     /// of the enclosing `AND`. `offset == 0` is a compiler bug (would loop);
-    /// the VM rejects it as [`crate::compiler::VmError::BadJump`].
+    /// the VM rejects it as [`crate::VmError::BadJump`].
     ///
     /// Stack: `[..., tri] -> [..., tri]` (no change).
     JumpIfFalse(usize),
@@ -358,8 +353,8 @@ pub enum Instruction<B: Backend> {
     ///
     /// Stack: `[...] -> [..., Tri]`.
     ///
-    /// [`Vm::eval_with_terms`]: crate::compiler::Vm::eval_with_terms
-    /// [`VmError::MissingTermTruth`]: crate::compiler::VmError::MissingTermTruth
+    /// [`Vm::eval_with_terms`]: crate::Vm::eval_with_terms
+    /// [`VmError::MissingTermTruth`]: crate::VmError::MissingTermTruth
     TermTruth(u16),
 
     // Null-safe comparison (pop 2 values, push Tri)
@@ -385,7 +380,7 @@ pub enum Instruction<B: Backend> {
     /// Stack: `[..., tri] -> [..., Tri]`.
     IsTruth {
         /// The value the condition is tested for.
-        value: crate::compiler::Tri,
+        value: crate::Tri,
         /// Whether `NOT` was written, which flips a present answer.
         negated: bool,
     },
@@ -414,9 +409,8 @@ pub enum Instruction<B: Backend> {
 
 /// A compiled bytecode program.
 ///
-/// Parameterised on the observed [`Backend`]; reusable across any
-/// `E: CdcEvent<Backend = B>`. The compiler builds one program per
-/// subscription predicate; the runtime interprets it per incoming event.
+/// Parameterised on the [`Backend`] whose rules it computes by. Compiled
+/// once per condition and run against each [`Row`](crate::Row).
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct BytecodeProgram<B: Backend> {
@@ -433,8 +427,7 @@ pub struct BytecodeProgram<B: Backend> {
 
     /// The column each membership term slot compares, indexed by slot.
     ///
-    /// Empty for a filter carrying no term, which is every filter the
-    /// `membership-term` feature does not compile. Dispatch reads the columns at
+    /// Empty for a filter carrying no term. The caller reads the columns at
     /// `term_columns[slot]` off the changed row to learn which subscribers the
     /// row admits through that term, so it travels with the program rather than
     /// beside it: the program is what persistence stores and reloads, and a
@@ -813,7 +806,7 @@ mod tests {
             (Instruction::NotDistinct(r), 25),
             (
                 Instruction::IsTruth {
-                    value: crate::compiler::Tri::Unknown,
+                    value: crate::Tri::Unknown,
                     negated: false,
                 },
                 26,

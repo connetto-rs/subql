@@ -2,6 +2,7 @@
 # Resolver 3 resolves under `rust-version`, so a dependency raising its MSRV
 # in a patch release is not selected and needs no hand-written upper bound.
 resolver = "3"
+members = [".", "crates/sql-predicate-vm"]
 # `fuzz/` is its own workspace because ASAN needs `lto = false`, which a per-package profile cannot set.
 exclude = ["fuzz"]
 
@@ -102,6 +103,9 @@ sqlparser = { version = "0.64", default-features = false, features = ["visitor"]
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["serde", "canonicalize"] }
 
 sql-values = { version = "0.3", features = ["decimal", "serde"] }
+
+# The predicate bytecode compiler and VM, with each engine's value comparison rules.
+sql-predicate-vm = { path = "crates/sql-predicate-vm", default-features = false }
 
 # Compressed bitmaps for predicate/user sets. 0.11.4 is the first release whose `RoaringBitmap` is `Eq`.
 roaring = "0.11.4"
@@ -264,8 +268,9 @@ tempfile = "3"
 # built without that cfg. So a fixture-only item gated on
 # `any(test, feature = "testing")` is reachable from `src/**/mod tests` and
 # unreachable from `tests/`, which is how the family-to-type conversion in
-# `src/backend/scalar_value.rs` compiled under `--all-features` and failed
-# under the default set. This makes the gate mean what it says while
+# `crates/sql-predicate-vm/src/backend/scalar_value.rs`, gated on that crate's
+# `testing` feature which subql's `testing` turns on, compiled under
+# `--all-features` and failed under the default set. This makes the gate mean what it says while
 # keeping the item out of any build a downstream crate produces.
 subql = { path = ".", features = ["testing"] }
 
@@ -332,9 +337,10 @@ std = [
     "dep:lz4",
     "dep:toml",
     "rlsish/std",
+    "sql-predicate-vm/std",
 ]
 # `std` because the harnesses replay persisted shards, which is std-only I/O.
-testing = ["std", "dep:arbitrary", "dep:tempfile"]
+testing = ["std", "dep:arbitrary", "dep:tempfile", "sql-predicate-vm/testing"]
 observability = ["dep:tracing", "tracing/std"]
 # Opt-in: ship `DieselConnector` plus the auto-resolving engine's diesel
 # bindings. Does NOT imply `std`: diesel's core is `no_std` and carries no

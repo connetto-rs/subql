@@ -1,16 +1,15 @@
-//! Stack-based VM interpreting [`BytecodeProgram`] against a CDC event.
+//! Stack-based VM interpreting [`BytecodeProgram`] against one row.
 //!
 //! # Type shape
 //!
-//! [`Vm`] is parameterised on the observed [`Backend`] `B`; the stack holds
+//! [`Vm`] is parameterised on the [`Backend`] `B`; the stack holds
 //! `Value<B>` and `Tri` slots via `StackValue`. Evaluation is generic over
-//! the concrete event: [`Vm::eval`] takes any `E: CdcEvent<Backend = B>`
-//! and a [`RowKind`] selecting which row view to read column loads from.
+//! the row: [`Vm::eval`] takes any [`Row<B>`].
 //!
 //! # Contract
 //!
 //! * A compiled program is Backend-scoped and reusable across every
-//!   `E: CdcEvent<Backend = B>`.
+//!   [`Row<B>`].
 //! * The final instruction of a well-formed program leaves exactly one
 //!   `StackValue::Truth` on the stack, or exactly one
 //!   `StackValue::Value` carrying `Value::Null` / `Value::Missing` (both
@@ -23,8 +22,8 @@
 //!   A `Null` operand answers `Null`, and otherwise a `Missing` one answers
 //!   `Missing`, so a null test over the result stays unanswered.
 //! * A `LoadColumn` instruction reads its cell through
-//!   [`CdcEvent::cell_at`], which lends the decoded [`Value`] when the event
-//!   caches it and hands an owned one over otherwise. Boolean predicates on a bare column
+//!   [`Row::cell`], which lends the decoded [`Value`] when the row
+//!   holds it and hands an owned one over otherwise. Boolean predicates on a bare column
 //!   MUST be lowered by the compiler as an explicit comparison
 //!   (`LoadColumn(col)` + `PushLiteral(Bool(true))` + `Equal`)
 //!   because the VM does not lift a bare `Value::Bool` on the stack to
@@ -36,27 +35,24 @@ mod possible;
 pub mod refusal;
 mod temporal;
 
-use super::{
-    bytecode::{ComparisonRef, FloatResult},
-    value_cmp::{compare_ordered_values, values_equal},
-    BytecodeProgram, Instruction, Tri,
-};
-use crate::backend::{Backend, CdcEvent, ComparisonContext, RowKind, Value};
+use crate::backend::{Backend, ComparisonContext, Value};
+use crate::bytecode::{ComparisonRef, FloatResult};
+use crate::value_cmp::{compare_ordered_values, values_equal};
+use crate::{BytecodeProgram, Instruction, Row, Tri};
 use alloc::{borrow::Cow, vec::Vec};
 use arithmetic::{
     arithmetic_add, arithmetic_divide, arithmetic_modulo, arithmetic_multiply, arithmetic_negate,
     arithmetic_subtract,
 };
-use possible::Possible;
+pub use possible::Possible;
 use refusal::{DanglingEscape, EvaluationRefusal};
-use sql_traits::prelude::DatabaseLike;
 
 /// One fallible unary arithmetic operation, as the VM dispatches it.
 type FallibleUnaryOp<B> = fn(Value<B>) -> Result<Value<B>, EvaluationRefusal>;
 
-/// VM evaluation error.
+/// VM evaluation error, `E` being why the row could not lend a cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VmError {
+pub enum VmError<E> {
     /// The target engine refuses this evaluation. Not a program defect:
     /// the caller reports it against the subscription whose predicate
     /// asked, and every other subscription on the same event is
@@ -94,9 +90,8 @@ pub enum VmError {
     /// for.
     MissingTermTruth(u16),
 
-    /// A carried cell could not be decoded to its declared type, surfaced
-    /// from [`crate::backend::CdcEvent::value_at`].
-    Value(crate::ValueError),
+    /// A carried cell could not be read, surfaced from [`Row::cell`].
+    Cell(E),
 }
 
 /// Slot on the VM's evaluation stack.
@@ -193,34 +188,32 @@ impl<B: Backend> Vm<B> {
         }
     }
 
-    /// Evaluate `program` against `event`, reading column loads from the
-    /// `row` view of the event.
+    /// Evaluate `program` against `row`.
     ///
-    /// Returns [`Tri::True`] when the predicate holds, [`Tri::False`] when
-    /// it does not, [`Tri::Unknown`] when SQL three-valued logic collapses
-    /// the result (`NULL` / `Missing` operands, NaN, cross-scalar
-    /// comparisons).
+    /// Returns the truths the predicate may take: exactly one when every
+    /// cell it read was carried, [`Tri::Unknown`] when SQL three-valued logic
+    /// collapses the result (`NULL` operands, NaN, cross-scalar comparisons),
+    /// and several when a cell the row omitted decides it. [`Possible::tri`]
+    /// folds them to one truth.
     ///
     /// # Errors
     ///
-    /// Returns [`VmError`] variants only on malformed bytecode. A
-    /// well-formed program never errors here.
-    pub fn eval<E, DB>(
+    /// [`VmError::Cell`] when the row cannot lend a carried cell,
+    /// [`VmError::Refused`] when the engine refuses the evaluation, and the
+    /// other variants only on malformed bytecode.
+    pub fn eval<R>(
         &mut self,
         program: &BytecodeProgram<B>,
-        event: &E,
-        row: RowKind,
-        db: &DB,
-    ) -> Result<Tri, VmError>
+        row: &R,
+    ) -> Result<Possible, VmError<R::Error>>
     where
-        E: CdcEvent<Backend = B>,
-        DB: DatabaseLike,
+        R: Row<B> + ?Sized,
     {
-        self.eval_with_terms(program, event, row, db, &[], None)
+        self.eval_with_terms(program, row, &[], None)
     }
 
-    /// The column the last evaluation read and the event did not carry,
-    /// when the cells the event omitted decide between a match and none.
+    /// The column the last evaluation read and the row did not carry,
+    /// when the cells the row omitted decide between a match and none.
     ///
     /// `None` when every cell it read was there, and also when the carried
     /// cells settle the answer regardless, as in `body = 'x' AND tag = 'no'`
@@ -237,34 +230,29 @@ impl<B: Backend> Vm<B> {
         }
     }
 
-    /// Evaluate `program` with one truth per membership term slot.
+    /// Evaluate `program` with the truths each membership term slot may take.
     ///
-    /// A membership term answers differently for different subscribers, so its
-    /// truth cannot be computed from the row. The caller enumerates the
-    /// assignments over the program's `term_columns` and evaluates once per
-    /// assignment, taking the union of the subscriber sets the accepting
-    /// assignments describe.
+    /// A membership term's truth is not computed from the row, so the caller
+    /// supplies it: one truth for a term it can answer, [`Possible::ANY`] for
+    /// one it cannot.
     ///
     /// # Errors
     ///
     /// As [`Vm::eval`], plus [`VmError::MissingTermTruth`] when the program
     /// names a slot outside `truths`.
     ///
-    /// An unknown truth stands for a term whose compared cell the event
-    /// omitted, named by `omitted_term`, so [`Vm::absent_column`] reports it
-    /// when that term is what leaves the answer open.
-    pub fn eval_with_terms<E, DB>(
+    /// An open truth stands for a term whose compared cell the row omitted,
+    /// named by `omitted_term`, so [`Vm::absent_column`] reports it when that
+    /// term is what leaves the answer open.
+    pub fn eval_with_terms<R>(
         &mut self,
         program: &BytecodeProgram<B>,
-        event: &E,
-        row: RowKind,
-        db: &DB,
-        truths: &[Tri],
+        row: &R,
+        truths: &[Possible],
         omitted_term: Option<crate::ColumnId>,
-    ) -> Result<Tri, VmError>
+    ) -> Result<Possible, VmError<R::Error>>
     where
-        E: CdcEvent<Backend = B>,
-        DB: DatabaseLike,
+        R: Row<B> + ?Sized,
     {
         self.stack.clear();
         self.absent_column = None;
@@ -273,12 +261,7 @@ impl<B: Backend> Vm<B> {
         let instructions = &program.instructions;
         let len = instructions.len();
         let mut ip = 0;
-        let src = Operands {
-            program,
-            event,
-            row,
-            db,
-        };
+        let src = Operands { program, row };
         let terms = Terms {
             truths,
             omitted: omitted_term,
@@ -326,20 +309,24 @@ impl<B: Backend> Vm<B> {
             Some(StackValue::Truth(result)) => {
                 if self.stack.is_empty() {
                     self.undecided = result.undecided();
-                    Ok(result.tri())
+                    Ok(result)
                 } else {
                     Err(VmError::MalformedProgram)
                 }
             }
             Some(StackValue::Value(v)) => {
                 // Bare `Null` / `Missing` at TOS is a legitimate `WHERE NULL`
-                // (or a `value_at` that returned `Value::Missing` fed
+                // (or a `Row::cell` that answered `Value::Missing` fed
                 // straight into the WHERE): both collapse to `Unknown`.
                 // Any other bare `Value` is a compiler bug: boolean
                 // columns must be lowered with an explicit comparison.
                 if self.stack.is_empty() && v.is_absent() {
                     self.undecided = v.is_missing();
-                    Ok(Tri::Unknown)
+                    Ok(if v.is_missing() {
+                        Possible::ANY
+                    } else {
+                        Possible::of(Tri::Unknown)
+                    })
                 } else {
                     Err(VmError::MalformedProgram)
                 }
@@ -351,16 +338,15 @@ impl<B: Backend> Vm<B> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn execute<E, DB>(
+    fn execute<R>(
         &mut self,
         ip: usize,
         instruction: &Instruction<B>,
-        src: &Operands<'_, B, E, DB>,
+        src: &Operands<'_, B, R>,
         terms: &Terms<'_>,
-    ) -> Result<(), VmError>
+    ) -> Result<(), VmError<R::Error>>
     where
-        E: CdcEvent<Backend = B>,
-        DB: DatabaseLike,
+        R: Row<B> + ?Sized,
     {
         let program = src.program;
         match instruction {
@@ -373,10 +359,7 @@ impl<B: Backend> Vm<B> {
             }
 
             Instruction::LoadColumn(col_id) => {
-                let cell = src
-                    .event
-                    .cell_at(src.db, src.row, *col_id)
-                    .map_err(VmError::Value)?;
+                let cell = src.row.cell(*col_id).map_err(VmError::Cell)?;
                 if cell.is_missing() && self.absent_column.is_none() {
                     self.absent_column = Some(*col_id);
                 }
@@ -625,19 +608,14 @@ impl<B: Backend> Vm<B> {
             Instruction::JumpIfFalse(_) | Instruction::JumpIfTrue(_) => {}
 
             Instruction::TermTruth(slot) => {
-                let truth = terms
+                let possible = terms
                     .truths
                     .get(usize::from(*slot))
                     .copied()
                     .ok_or(VmError::MissingTermTruth(*slot))?;
-                let possible = if truth == Tri::Unknown {
-                    if self.absent_column.is_none() {
-                        self.absent_column = terms.omitted;
-                    }
-                    Possible::ANY
-                } else {
-                    Possible::of(truth)
-                };
+                if possible.is_open() && self.absent_column.is_none() {
+                    self.absent_column = terms.omitted;
+                }
                 self.stack.push(StackValue::Truth(possible));
             }
         }
@@ -645,12 +623,12 @@ impl<B: Backend> Vm<B> {
         Ok(())
     }
 
-    fn execute_binary_value_op<E: CdcEvent<Backend = B>, DB: DatabaseLike>(
+    fn execute_binary_value_op<R: Row<B> + ?Sized>(
         &mut self,
-        src: &Operands<'_, B, E, DB>,
+        src: &Operands<'_, B, R>,
         op: impl FnOnce(Value<B>, Value<B>) -> Result<Value<B>, EvaluationRefusal>,
         width: FloatResult,
-    ) -> Result<(), VmError> {
+    ) -> Result<(), VmError<R::Error>> {
         let b = self.pop_owned(src)?;
         let a = self.pop_owned(src)?;
         let value = op(a, b).map_err(VmError::Refused)?;
@@ -660,12 +638,12 @@ impl<B: Backend> Vm<B> {
     }
 
     /// The same for a fallible unary operation.
-    fn execute_unary_value_op<E: CdcEvent<Backend = B>, DB: DatabaseLike>(
+    fn execute_unary_value_op<R: Row<B> + ?Sized>(
         &mut self,
-        src: &Operands<'_, B, E, DB>,
+        src: &Operands<'_, B, R>,
         op: FallibleUnaryOp<B>,
         width: FloatResult,
-    ) -> Result<(), VmError> {
+    ) -> Result<(), VmError<R::Error>> {
         let a = self.pop_owned(src)?;
         let value = op(a).map_err(VmError::Refused)?;
         self.stack
@@ -674,10 +652,10 @@ impl<B: Backend> Vm<B> {
     }
 
     /// The value on top of the stack, owned, for an operation that consumes it.
-    fn pop_owned<E: CdcEvent<Backend = B>, DB: DatabaseLike>(
+    fn pop_owned<R: Row<B> + ?Sized>(
         &mut self,
-        src: &Operands<'_, B, E, DB>,
-    ) -> Result<Value<B>, VmError> {
+        src: &Operands<'_, B, R>,
+    ) -> Result<Value<B>, VmError<R::Error>> {
         match self.stack.pop() {
             Some(StackValue::Value(v)) => Ok(v),
             Some(referring) => referred(&referring, src).cloned().map_err(Into::into),
@@ -687,11 +665,11 @@ impl<B: Backend> Vm<B> {
 
     /// Replace the top `count` slots with the first whose value is not `Null`,
     /// a `Missing` one ahead of it standing for the answer.
-    fn coalesce<E: CdcEvent<Backend = B>, DB: DatabaseLike>(
+    fn coalesce<R: Row<B> + ?Sized>(
         &mut self,
         count: usize,
-        src: &Operands<'_, B, E, DB>,
-    ) -> Result<(), VmError> {
+        src: &Operands<'_, B, R>,
+    ) -> Result<(), VmError<R::Error>> {
         let base = self
             .stack
             .len()
@@ -774,30 +752,30 @@ impl<B: Backend> Vm<B> {
             .any(|slot| matches!(slot, StackValue::Value(value) if value.is_null()))
     }
 
-    fn pop_possible(&mut self) -> Result<Possible, VmError> {
+    fn pop_possible<E>(&mut self) -> Result<Possible, VmError<E>> {
         self.stack
             .pop()
             .map_or(Err(VmError::StackUnderflow), |slot| truths_of(&slot))
     }
 
-    fn peek_possible(&self) -> Result<Possible, VmError> {
+    fn peek_possible<E>(&self) -> Result<Possible, VmError<E>> {
         self.stack
             .last()
             .map_or(Err(VmError::StackUnderflow), truths_of)
     }
 
-    fn compare_values<E: CdcEvent<Backend = B>, DB: DatabaseLike, F>(
+    fn compare_values<R: Row<B> + ?Sized, F>(
         &self,
-        src: &Operands<'_, B, E, DB>,
+        src: &Operands<'_, B, R>,
         comparison: ComparisonRef,
         f: F,
-    ) -> Result<Tri, VmError>
+    ) -> Result<Tri, VmError<R::Error>>
     where
         F: FnOnce(
             ComparisonContext<'_, B>,
             &Value<B>,
             &Value<B>,
-        ) -> Result<bool, crate::compiler::vm::refusal::EvaluationRefusal>,
+        ) -> Result<bool, crate::vm::refusal::EvaluationRefusal>,
     {
         let a = peek(&self.stack, 1, src)?;
         let b = peek(&self.stack, 0, src)?;
@@ -810,12 +788,12 @@ impl<B: Backend> Vm<B> {
         })
     }
 
-    fn compare_ordered<E: CdcEvent<Backend = B>, DB: DatabaseLike, F>(
+    fn compare_ordered<R: Row<B> + ?Sized, F>(
         &self,
-        src: &Operands<'_, B, E, DB>,
+        src: &Operands<'_, B, R>,
         comparison: ComparisonRef,
         f: F,
-    ) -> Result<Tri, VmError>
+    ) -> Result<Tri, VmError<R::Error>>
     where
         F: FnOnce(core::cmp::Ordering) -> bool,
     {
@@ -835,7 +813,7 @@ enum BadOperand {
     Malformed,
 }
 
-impl From<BadOperand> for VmError {
+impl<E> From<BadOperand> for VmError<E> {
     fn from(bad: BadOperand) -> Self {
         match bad {
             BadOperand::Underflow => Self::StackUnderflow,
@@ -854,10 +832,10 @@ impl From<BadOperand> for VmError {
     reason = "measured under cachegrind: the per-operator operand path costs more instructions when left to the heuristic"
 )]
 #[inline(always)]
-fn peek<'s, B: Backend, E: CdcEvent<Backend = B>, DB: DatabaseLike>(
+fn peek<'s, B: Backend, R: Row<B> + ?Sized>(
     stack: &'s [StackValue<B>],
     depth: usize,
-    src: &'s Operands<'_, B, E, DB>,
+    src: &'s Operands<'_, B, R>,
 ) -> Result<&'s Value<B>, BadOperand> {
     let slot = stack
         .len()
@@ -873,9 +851,9 @@ fn peek<'s, B: Backend, E: CdcEvent<Backend = B>, DB: DatabaseLike>(
 /// The value a referring slot names, in the program's literals or the
 /// event's lent cells. Out of line so the held-value path stays small.
 #[inline(never)]
-fn referred<'s, B: Backend, E: CdcEvent<Backend = B>, DB: DatabaseLike>(
+fn referred<'s, B: Backend, R: Row<B> + ?Sized>(
     slot: &StackValue<B>,
-    src: &'s Operands<'_, B, E, DB>,
+    src: &'s Operands<'_, B, R>,
 ) -> Result<&'s Value<B>, BadOperand> {
     match *slot {
         StackValue::Literal(ip) => match src.program.instructions.get(ip) {
@@ -883,7 +861,7 @@ fn referred<'s, B: Backend, E: CdcEvent<Backend = B>, DB: DatabaseLike>(
             _ => Err(BadOperand::Malformed),
         },
         // `LoadColumn` refers only to a cell it read lent, and a lent cell stays lent.
-        StackValue::Cell(col) => match src.event.cell_at(src.db, src.row, col) {
+        StackValue::Cell(col) => match src.row.cell(col) {
             Ok(Cow::Borrowed(value)) => Ok(value),
             _ => Err(BadOperand::Malformed),
         },
@@ -894,11 +872,11 @@ fn referred<'s, B: Backend, E: CdcEvent<Backend = B>, DB: DatabaseLike>(
 /// `a IS NOT DISTINCT FROM b`: `Null` is a value here and `Missing` is still
 /// no answer, since the row may hold anything in a cell the source did not
 /// carry.
-fn not_distinct<B: Backend>(
+fn not_distinct<B: Backend, E>(
     context: ComparisonContext<'_, B>,
     a: &Value<B>,
     b: &Value<B>,
-) -> Result<Tri, VmError> {
+) -> Result<Tri, VmError<E>> {
     Ok(if a.is_missing() || b.is_missing() {
         Tri::Unknown
     } else if a.is_null() || b.is_null() {
@@ -915,7 +893,7 @@ fn not_distinct<B: Backend>(
 }
 
 /// A boolean value's truth where a condition is read, unknown when absent.
-fn value_truth<B: Backend>(value: &Value<B>) -> Result<Tri, VmError> {
+fn value_truth<B: Backend, E>(value: &Value<B>) -> Result<Tri, VmError<E>> {
     match value {
         Value::Bool(flag) => Ok(if crate::backend::ScalarTruth::scalar_truth(flag) {
             Tri::True
@@ -936,7 +914,7 @@ fn value_truth<B: Backend>(value: &Value<B>) -> Result<Tri, VmError> {
 /// (`NULL AND true` = `Unknown`), a `Missing` one open to every truth.
 /// Concrete scalar values are NOT, the compiler must lower boolean columns
 /// via an explicit comparison. `Bool` on the stack is a compiler bug.
-const fn truths_of<B: Backend>(slot: &StackValue<B>) -> Result<Possible, VmError> {
+const fn truths_of<B: Backend, E>(slot: &StackValue<B>) -> Result<Possible, VmError<E>> {
     match slot {
         StackValue::Truth(possible) => Ok(*possible),
         StackValue::Value(value) if value.is_missing() => Ok(Possible::ANY),
@@ -951,18 +929,16 @@ const fn truths_of<B: Backend>(slot: &StackValue<B>) -> Result<Possible, VmError
 }
 
 /// Where a referring stack slot's value lives: the program's literals and
-/// the cells the event lends for the evaluated row image.
-struct Operands<'a, B: Backend, E, DB> {
+/// the cells the row lends.
+struct Operands<'a, B: Backend, R: ?Sized> {
     program: &'a BytecodeProgram<B>,
-    event: &'a E,
-    row: RowKind,
-    db: &'a DB,
+    row: &'a R,
 }
 
 /// The truths an evaluation's membership terms take, and the column whose
-/// omission leaves a term unknown.
+/// omission leaves a term open.
 struct Terms<'a> {
-    truths: &'a [Tri],
+    truths: &'a [Possible],
     omitted: Option<crate::ColumnId>,
 }
 
@@ -999,10 +975,10 @@ fn hold_float_at<B: Backend>(value: Value<B>, width: FloatResult) -> Value<B> {
 ///
 /// [`VmError::MalformedProgram`] when either side names a slot the program
 /// does not carry.
-fn comparison_context<B: Backend>(
+fn comparison_context<B: Backend, E>(
     program: &BytecodeProgram<B>,
     comparison: ComparisonRef,
-) -> Result<ComparisonContext<'_, B>, VmError> {
+) -> Result<ComparisonContext<'_, B>, VmError<E>> {
     Ok(ComparisonContext {
         left: program
             .comparison_at(comparison.left)
@@ -1326,31 +1302,27 @@ const fn same_character(left: char, right: char, case: crate::backend::TextCase)
 mod tests {
     //! Behavioural tests for the Backend-generic VM.
     //!
-    //! Every test builds a concrete [`TestEvent`] carrying a row image,
+    //! Every test builds a row image as a slice of cells,
     //! wires it through [`Vm::eval`], and asserts the resulting [`Tri`].
     //! The tests are pinned to `Postgres` because it has the widest scalar
     //! coverage; cross-backend behaviour is verified separately in
     //! `backend.rs` and the parser tests once Phase 4 lands.
 
     use super::arithmetic::is_zero_scalar;
-    use super::{ComparisonRef, LikeScratch, PatternError, Vm, VmError};
-    use crate::backend::{Postgres, RowKind, Value};
-    use crate::compiler::{BytecodeProgram, Instruction, Tri};
-    use crate::testing::TestEvent;
-    use crate::types::EventKind;
+    use super::{ComparisonRef, LikeScratch, PatternError, Possible, Vm, VmError};
+    use crate::backend::{Postgres, Value};
+    use crate::{BytecodeProgram, Instruction, Tri};
     use alloc::vec::Vec;
-    use sql_traits::structs::ParserDB;
 
-    /// Trivial catalog for [`Vm::eval`]. `TestEvent` decodes from its own
-    /// stored `Value`s and never consults the schema, so any catalog works.
-    pub(super) fn pg_catalog() -> ParserDB {
-        ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>("CREATE TABLE t (a INT);")
-            .expect("catalog parses")
-    }
-
-    /// Convenience: make an Insert event with a `Postgres`-typed row image.
-    pub(super) fn insert_pg(cells: Vec<Value<Postgres>>) -> TestEvent<Postgres> {
-        TestEvent::insert(0, cells)
+    /// The term truths dispatch supplies, an unknown one standing for an open term.
+    fn truths(supplied: &[Tri]) -> Vec<Possible> {
+        supplied
+            .iter()
+            .map(|truth| match truth {
+                Tri::Unknown => Possible::ANY,
+                known => Possible::of(*known),
+            })
+            .collect()
     }
 
     // Smoke coverage: a minimal set of tests guarding the VM contract.
@@ -1366,21 +1338,21 @@ mod tests {
             Instruction::GreaterThan(ComparisonRef::NONE),
         ]);
 
-        let e = insert_pg(vec![Value::Int(25)]);
+        let e = [Value::Int(25)];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::True
         );
 
-        let e = insert_pg(vec![Value::Int(15)]);
+        let e = [Value::Int(15)];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::False
         );
 
-        let e = insert_pg(vec![Value::Int(18)]);
+        let e = [Value::Int(18)];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::False
         );
     }
@@ -1394,9 +1366,9 @@ mod tests {
             Instruction::GreaterThan(ComparisonRef::NONE),
         ]);
 
-        let e = insert_pg(vec![Value::Null]);
+        let e = [Value::Null];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::Unknown
         );
     }
@@ -1410,9 +1382,9 @@ mod tests {
             Instruction::GreaterThan(ComparisonRef::NONE),
         ]);
 
-        let e = insert_pg(vec![Value::Int(25)]);
+        let e = [Value::Int(25)];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::Unknown
         );
     }
@@ -1427,9 +1399,9 @@ mod tests {
             Instruction::Equal(ComparisonRef::NONE),
         ]);
 
-        let e = insert_pg(vec![Value::Int(5)]);
+        let e = [Value::Int(5)];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::False
         );
     }
@@ -1440,15 +1412,15 @@ mod tests {
         let program: BytecodeProgram<Postgres> =
             BytecodeProgram::new(vec![Instruction::LoadColumn(0), Instruction::IsNull]);
 
-        let e = insert_pg(vec![Value::Null]);
+        let e = [Value::Null];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::True
         );
 
-        let e = insert_pg(vec![Value::String("hi".into())]);
+        let e = [Value::String("hi".into())];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::False
         );
     }
@@ -1467,15 +1439,15 @@ mod tests {
             },
         ]);
 
-        let e = insert_pg(vec![Value::String("pending".into())]);
+        let e = [Value::String("pending".into())];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::True
         );
 
-        let e = insert_pg(vec![Value::String("completed".into())]);
+        let e = [Value::String("completed".into())];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::False
         );
     }
@@ -1492,15 +1464,15 @@ mod tests {
             Instruction::GreaterThan(ComparisonRef::NONE),
         ]);
 
-        let e = insert_pg(vec![Value::Int(8)]);
+        let e = [Value::Int(8)];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::True
         );
 
-        let e = insert_pg(vec![Value::Int(5)]);
+        let e = [Value::Int(5)];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::False
         );
     }
@@ -1516,14 +1488,14 @@ mod tests {
         let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
             Instruction::LoadColumn(0),
             Instruction::PushLiteral(Value::Int(0)),
-            Instruction::Divide(None, crate::compiler::bytecode::Quotient::FromTheOperands),
+            Instruction::Divide(None, crate::bytecode::Quotient::FromTheOperands),
             Instruction::PushLiteral(Value::Int(1)),
             Instruction::GreaterThan(ComparisonRef::NONE),
         ]);
 
-        let e = insert_pg(vec![Value::Int(10)]);
+        let e = [Value::Int(10)];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()),
+            vm.eval(&program, &e[..]).map(Possible::tri),
             Err(VmError::Refused(
                 super::refusal::EvaluationRefusal::DivisionByZero {
                     operation: super::refusal::ArithmeticOp::Divide,
@@ -1546,9 +1518,9 @@ mod tests {
             )),
             Instruction::Add(None),
         ]);
-        let e = insert_pg(vec![Value::Int(1)]);
+        let e = [Value::Int(1)];
         assert_eq!(
-            vm.eval(&add, &e, RowKind::New, &pg_catalog()),
+            vm.eval(&add, &e[..]).map(Possible::tri),
             Err(VmError::Refused(
                 super::refusal::EvaluationRefusal::OperandKinds {
                     operation: super::refusal::ArithmeticOp::Add,
@@ -1563,42 +1535,16 @@ mod tests {
             Instruction::PushLiteral(Value::String("a".into())),
             Instruction::Multiply(None),
         ]);
-        let e = insert_pg(vec![Value::Interval(
+        let e = [Value::Interval(
             crate::backend::Interval::parse("1 day").unwrap(),
-        )]);
+        )];
         assert_eq!(
-            vm.eval(&multiply, &e, RowKind::New, &pg_catalog()),
+            vm.eval(&multiply, &e[..]).map(Possible::tri),
             Err(VmError::Refused(
                 super::refusal::EvaluationRefusal::OperandKinds {
                     operation: super::refusal::ArithmeticOp::Multiply,
                 }
             ))
-        );
-    }
-
-    #[test]
-    fn pk_kind_rejects_non_pk_column() {
-        let mut vm: Vm<Postgres> = Vm::new();
-        // Predicate: col0 == 1
-        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
-            Instruction::LoadColumn(0),
-            Instruction::PushLiteral(Value::Int(1)),
-            Instruction::Equal(ComparisonRef::NONE),
-        ]);
-        // Event has one PK column at index 1 (not 0), so RowKind::Pk lookup
-        // on column 0 returns Missing per handoff design gotcha 3.
-        let e = TestEvent::<Postgres> {
-            kind: EventKind::Update,
-            table_id: 0,
-            pk_columns: vec![1],
-            changed_columns: Vec::new(),
-            new_row: vec![Value::Int(1), Value::Int(42)],
-            old_row: Vec::new(),
-            checkpoint: None,
-        };
-        assert_eq!(
-            vm.eval(&program, &e, RowKind::Pk, &pg_catalog()).unwrap(),
-            Tri::Unknown
         );
     }
 
@@ -1614,15 +1560,15 @@ mod tests {
             },
         ]);
 
-        let e = insert_pg(vec![Value::String("hello".into())]);
+        let e = [Value::String("hello".into())];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::True
         );
 
-        let e = insert_pg(vec![Value::String("world".into())]);
+        let e = [Value::String("world".into())];
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()).unwrap(),
+            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
             Tri::False
         );
     }
@@ -1644,11 +1590,12 @@ mod tests {
         let mut vm: Vm<Postgres> = Vm::new();
         let program: BytecodeProgram<Postgres> =
             BytecodeProgram::with_terms(vec![Instruction::TermTruth(0)], vec![vec![0]]);
-        let e = insert_pg(vec![Value::Int(1)]);
+        let e = [Value::Int(1)];
 
         for truth in [Tri::True, Tri::False, Tri::Unknown] {
             assert_eq!(
-                vm.eval_with_terms(&program, &e, RowKind::New, &pg_catalog(), &[truth], None)
+                vm.eval_with_terms(&program, &e[..], &truths(&[truth]), None)
+                    .map(Possible::tri)
                     .unwrap(),
                 truth,
                 "slot 0 answers with exactly the truth it was handed"
@@ -1671,10 +1618,11 @@ mod tests {
             ],
             vec![vec![0], vec![1]],
         );
-        let e = insert_pg(vec![Value::Int(1)]);
+        let e = [Value::Int(1)];
 
-        let eval = |vm: &mut Vm<Postgres>, truths: &[Tri]| {
-            vm.eval_with_terms(&program, &e, RowKind::New, &pg_catalog(), truths, None)
+        let eval = |vm: &mut Vm<Postgres>, supplied: &[Tri]| {
+            vm.eval_with_terms(&program, &e[..], &truths(supplied), None)
+                .map(Possible::tri)
                 .unwrap()
         };
 
@@ -1702,45 +1650,27 @@ mod tests {
             vec![vec![1]],
         );
 
-        let matching = insert_pg(vec![Value::Int(25)]);
-        let failing = insert_pg(vec![Value::Int(5)]);
+        let matching = [Value::Int(25)];
+        let failing = [Value::Int(5)];
 
         assert_eq!(
-            vm.eval_with_terms(
-                &program,
-                &matching,
-                RowKind::New,
-                &pg_catalog(),
-                &[Tri::True],
-                None
-            )
-            .unwrap(),
+            vm.eval_with_terms(&program, &matching[..], &truths(&[Tri::True]), None)
+                .map(Possible::tri)
+                .unwrap(),
             Tri::True,
             "row test holds and the term admits: the filter holds"
         );
         assert_eq!(
-            vm.eval_with_terms(
-                &program,
-                &matching,
-                RowKind::New,
-                &pg_catalog(),
-                &[Tri::False],
-                None
-            )
-            .unwrap(),
+            vm.eval_with_terms(&program, &matching[..], &truths(&[Tri::False]), None)
+                .map(Possible::tri)
+                .unwrap(),
             Tri::False,
             "row test holds and the term does not admit: the filter does not hold"
         );
         assert_eq!(
-            vm.eval_with_terms(
-                &program,
-                &failing,
-                RowKind::New,
-                &pg_catalog(),
-                &[Tri::True],
-                None
-            )
-            .unwrap(),
+            vm.eval_with_terms(&program, &failing[..], &truths(&[Tri::True]), None)
+                .map(Possible::tri)
+                .unwrap(),
             Tri::False,
             "the row test alone can still refuse the row"
         );
@@ -1754,22 +1684,16 @@ mod tests {
         let mut vm: Vm<Postgres> = Vm::new();
         let program: BytecodeProgram<Postgres> =
             BytecodeProgram::with_terms(vec![Instruction::TermTruth(1)], vec![vec![0], vec![1]]);
-        let e = insert_pg(vec![Value::Int(1)]);
+        let e = [Value::Int(1)];
 
         assert_eq!(
-            vm.eval_with_terms(
-                &program,
-                &e,
-                RowKind::New,
-                &pg_catalog(),
-                &[Tri::True],
-                None
-            ),
+            vm.eval_with_terms(&program, &e[..], &truths(&[Tri::True]), None)
+                .map(Possible::tri),
             Err(VmError::MissingTermTruth(1)),
             "one truth supplied, slot 1 asked for: the caller is told, not answered"
         );
         assert_eq!(
-            vm.eval(&program, &e, RowKind::New, &pg_catalog()),
+            vm.eval(&program, &e[..]).map(Possible::tri),
             Err(VmError::MissingTermTruth(1)),
             "plain eval supplies no truths at all, so any slot is missing"
         );

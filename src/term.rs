@@ -33,41 +33,7 @@ pub type TermGrant<B> = (TermKey<B>, TermRow<B>);
 /// The value rows a restatement admitted and withdrew, in that order.
 pub type TermRestated<B> = (Vec<TermRow<B>>, Vec<TermRow<B>>);
 
-/// One membership term the compiler lifted out of a filter.
-///
-/// The compiled program carries only the slot, because that is all the VM
-/// needs. Registration needs the expression, to ask whether the relationship
-/// can be served at all, and the columns, to group the subscriber's own
-/// starting values and to read the changed row later.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompiledTerm {
-    /// The slot [`Instruction::TermTruth`] names, and the index into the
-    /// program's `term_columns`.
-    ///
-    /// [`Instruction::TermTruth`]: crate::compiler::Instruction::TermTruth
-    pub slot: u16,
-    /// The columns of the subscribed table the term compares, in the order the
-    /// filter wrote them. One column for the ordinary `IN` term, one per pair
-    /// equality for the `EXISTS` spelling of a composite membership.
-    pub columns: Vec<ColumnId>,
-    /// The whole membership expression, `<column> IN (SELECT ...)` or the
-    /// bounded `EXISTS`, which is what decides whether the relationship it
-    /// names can be served.
-    pub expr: Expr,
-}
-
-impl CompiledTerm {
-    /// Whether this term compares the caller directly rather than through a
-    /// membership subquery.
-    ///
-    /// The distinction decides how the term seeds. A caller comparison admits
-    /// exactly the caller's values the request states, so it seeds itself and
-    /// takes no stated values, and nothing ever moves its set.
-    #[must_use]
-    pub fn compares_the_caller(&self) -> bool {
-        crate::compiler::sql_shape::is_caller_comparison(&self.expr)
-    }
-}
+pub use sql_predicate_vm::compile::{term_columns, CompiledTerm};
 
 /// What registration settled about one term, beyond what the compiler saw.
 ///
@@ -454,23 +420,6 @@ fn kind<B: Backend, DB: DatabaseLike>(
             "column {column} of table {table} holds a SQL type SubQL cannot read, {CANNOT_SAY}"
         ))
     })
-}
-
-/// The column tuples `terms` compare, indexed by slot.
-///
-/// The compiler assigns slots densely from zero in first-occurrence order, so
-/// this is a reindexing rather than a search, and it is the table dispatch
-/// reads a changed row through. Each entry lists the compared columns in the
-/// order the filter wrote them, one for the ordinary single-column term.
-#[must_use]
-pub fn term_columns(terms: &[CompiledTerm]) -> Vec<Vec<ColumnId>> {
-    let mut columns = alloc::vec![Vec::new(); terms.len()];
-    for term in terms {
-        if let Some(slot) = columns.get_mut(usize::from(term.slot)) {
-            slot.clone_from(&term.columns);
-        }
-    }
-    columns
 }
 
 /// A changed row's link value, in the form the subscriber lookup is keyed by.

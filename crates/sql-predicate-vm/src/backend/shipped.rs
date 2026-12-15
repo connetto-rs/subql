@@ -108,12 +108,12 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     }
 
     /// Measured: PostgreSQL raises `division by zero`.
-    const DIVISION_BY_ZERO: crate::compiler::vm::refusal::DivisionByZero =
-        crate::compiler::vm::refusal::DivisionByZero::Fails;
+    const DIVISION_BY_ZERO: crate::vm::refusal::DivisionByZero =
+        crate::vm::refusal::DivisionByZero::Fails;
 
     /// Measured: PostgreSQL raises `bigint out of range`.
-    const INTEGER_OVERFLOW: crate::compiler::vm::refusal::IntegerOverflow =
-        crate::compiler::vm::refusal::IntegerOverflow::Fails;
+    const INTEGER_OVERFLOW: crate::vm::refusal::IntegerOverflow =
+        crate::vm::refusal::IntegerOverflow::Fails;
 
     /// Measured: `var_pop(x) * count(x)` is `2` exactly over the three
     /// rows whose sum of squares loses the answer.
@@ -187,9 +187,9 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     fn decimal_quotient(
         dividend: bigdecimal::BigDecimal,
         divisor: bigdecimal::BigDecimal,
-        quotient: crate::compiler::bytecode::Quotient,
+        quotient: crate::bytecode::Quotient,
     ) -> bigdecimal::BigDecimal {
-        crate::compiler::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
+        crate::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
     }
 
     /// Never called: this engine's `/` truncates two integers rather than
@@ -200,7 +200,7 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         divisor: i64,
         increment: super::scalar_value::DivisionPrecisionIncrement,
     ) -> bigdecimal::BigDecimal {
-        crate::compiler::vm::arithmetic::integer_quotient_in_words(dividend, divisor, increment)
+        crate::vm::arithmetic::integer_quotient_in_words(dividend, divisor, increment)
     }
 
     type Custom = NoCustomScalars<Self>;
@@ -209,8 +209,8 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     const LIKE_DEFAULT_ESCAPE: Option<char> = Some('\\');
 
     /// Measured: refused once the matcher reaches it with input still to read.
-    const LIKE_DANGLING_ESCAPE: crate::compiler::vm::refusal::DanglingEscape =
-        crate::compiler::vm::refusal::DanglingEscape::Fails;
+    const LIKE_DANGLING_ESCAPE: crate::vm::refusal::DanglingEscape =
+        crate::vm::refusal::DanglingEscape::Fails;
 
     /// Measured: one character escapes, and `ESCAPE ''` is no escape.
     fn like_escape_clause(written: &str) -> Result<Option<char>, &'static str> {
@@ -293,11 +293,11 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     }
 
     fn integer_binary(
-        operation: crate::compiler::vm::refusal::ArithmeticOp,
+        operation: crate::vm::refusal::ArithmeticOp,
         left: i64,
         right: i64,
-    ) -> Result<Value<Self>, crate::compiler::vm::refusal::EvaluationRefusal> {
-        crate::compiler::vm::arithmetic::checked_integer_binary(
+    ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
+        crate::vm::arithmetic::checked_integer_binary(
             Self::INTEGER_OVERFLOW,
             operation,
             left,
@@ -305,10 +305,8 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         )
     }
 
-    fn integer_negate(
-        value: i64,
-    ) -> Result<Value<Self>, crate::compiler::vm::refusal::EvaluationRefusal> {
-        crate::compiler::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value)
+    fn integer_negate(value: i64) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
+        crate::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value)
     }
 
     /// Measured: a float operand puts the comparison at `double precision`
@@ -328,7 +326,7 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     fn compare_cross_kind_numeric(
         left: &Value<Self>,
         right: &Value<Self>,
-    ) -> Result<Option<core::cmp::Ordering>, crate::EvaluationRefusal> {
+    ) -> Result<Option<core::cmp::Ordering>, crate::vm::refusal::EvaluationRefusal> {
         crate::backend::cross_kind_numeric_ordering(left, right)
     }
 
@@ -347,7 +345,7 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         comparison: super::scalar_value::ComparisonContext<'_, Self>,
         left: &Value<Self>,
         right: &Value<Self>,
-    ) -> Result<bool, crate::EvaluationRefusal> {
+    ) -> Result<bool, crate::vm::refusal::EvaluationRefusal> {
         Ok(match (left, right) {
             (Value::Float(x), Value::Float(y)) if x.is_nan() || y.is_nan() => {
                 x.is_nan() && y.is_nan()
@@ -359,7 +357,7 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
             (Value::String(x), Value::String(y)) => {
                 comparison.text.unwrap_or(TextRule::EXACT).equal(x, y)
             }
-            _ => crate::compiler::value_cmp::structural_equality(comparison, left, right)?,
+            _ => crate::value_cmp::structural_equality(comparison, left, right)?,
         })
     }
 
@@ -371,10 +369,10 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         comparison: super::scalar_value::ComparisonContext<'_, Self>,
         left: &Value<Self>,
         right: &Value<Self>,
-    ) -> Result<Option<core::cmp::Ordering>, crate::EvaluationRefusal> {
+    ) -> Result<Option<core::cmp::Ordering>, crate::vm::refusal::EvaluationRefusal> {
         Ok(match (left, right) {
             (Value::Float(x), Value::Float(y)) => Self::FLOAT_ORDER.compare(*x, *y),
-            _ => crate::compiler::value_cmp::structural_ordering(comparison, left, right)?,
+            _ => crate::value_cmp::structural_ordering(comparison, left, right)?,
         })
     }
 
@@ -530,8 +528,8 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
     const LIKE_DEFAULT_ESCAPE: Option<char> = Some('\\');
 
     /// Measured: 0 whether or not input remains, so it never raises.
-    const LIKE_DANGLING_ESCAPE: crate::compiler::vm::refusal::DanglingEscape =
-        crate::compiler::vm::refusal::DanglingEscape::NoMatch;
+    const LIKE_DANGLING_ESCAPE: crate::vm::refusal::DanglingEscape =
+        crate::vm::refusal::DanglingEscape::NoMatch;
 
     /// Measured on 8.0.46: one ASCII character escapes, and a character
     /// outside ASCII is `ERROR 1210 Incorrect arguments to ESCAPE`. What
@@ -567,15 +565,15 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
 
     /// Measured: MySQL answers `NULL` with warning 1365, even with
     /// `ERROR_FOR_DIVISION_BY_ZERO` in `sql_mode`, which raises on writes.
-    const DIVISION_BY_ZERO: crate::compiler::vm::refusal::DivisionByZero =
-        crate::compiler::vm::refusal::DivisionByZero::IsNull;
+    const DIVISION_BY_ZERO: crate::vm::refusal::DivisionByZero =
+        crate::vm::refusal::DivisionByZero::IsNull;
 
     /// Measured: MySQL raises `BIGINT value is out of range`. Its unary
     /// minus on the smallest integer promotes past `i64` instead, which is
     /// reported as a failure here rather than answered from a number this
     /// carrier cannot hold.
-    const INTEGER_OVERFLOW: crate::compiler::vm::refusal::IntegerOverflow =
-        crate::compiler::vm::refusal::IntegerOverflow::Fails;
+    const INTEGER_OVERFLOW: crate::vm::refusal::IntegerOverflow =
+        crate::vm::refusal::IntegerOverflow::Fails;
 
     /// Measured: it answers `var_pop` and `stddev_pop` digit for digit
     /// with PostgreSQL, so it can hand back its own spread too.
@@ -646,9 +644,9 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
     fn decimal_quotient(
         dividend: bigdecimal::BigDecimal,
         divisor: bigdecimal::BigDecimal,
-        quotient: crate::compiler::bytecode::Quotient,
+        quotient: crate::bytecode::Quotient,
     ) -> bigdecimal::BigDecimal {
-        crate::compiler::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
+        crate::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
     }
 
     /// Two integers divide to a decimal here, so both widen and take the
@@ -658,15 +656,15 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
         divisor: i64,
         increment: super::scalar_value::DivisionPrecisionIncrement,
     ) -> bigdecimal::BigDecimal {
-        crate::compiler::vm::arithmetic::integer_quotient_in_words(dividend, divisor, increment)
+        crate::vm::arithmetic::integer_quotient_in_words(dividend, divisor, increment)
     }
 
     fn integer_binary(
-        operation: crate::compiler::vm::refusal::ArithmeticOp,
+        operation: crate::vm::refusal::ArithmeticOp,
         left: i64,
         right: i64,
-    ) -> Result<Value<Self>, crate::compiler::vm::refusal::EvaluationRefusal> {
-        crate::compiler::vm::arithmetic::checked_integer_binary(
+    ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
+        crate::vm::arithmetic::checked_integer_binary(
             Self::INTEGER_OVERFLOW,
             operation,
             left,
@@ -674,10 +672,8 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
         )
     }
 
-    fn integer_negate(
-        value: i64,
-    ) -> Result<Value<Self>, crate::compiler::vm::refusal::EvaluationRefusal> {
-        crate::compiler::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value)
+    fn integer_negate(value: i64) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
+        crate::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value)
     }
 
     /// Measured: a float operand puts the comparison at `double precision`
@@ -699,7 +695,7 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
     fn compare_cross_kind_numeric(
         left: &Value<Self>,
         right: &Value<Self>,
-    ) -> Result<Option<core::cmp::Ordering>, crate::EvaluationRefusal> {
+    ) -> Result<Option<core::cmp::Ordering>, crate::vm::refusal::EvaluationRefusal> {
         crate::backend::cross_kind_numeric_ordering(left, right)
     }
 
@@ -861,12 +857,12 @@ impl Backend for SQLite {
     type Custom = NoCustomScalars<Self>;
 
     /// Measured: SQLite answers `NULL`.
-    const DIVISION_BY_ZERO: crate::compiler::vm::refusal::DivisionByZero =
-        crate::compiler::vm::refusal::DivisionByZero::IsNull;
+    const DIVISION_BY_ZERO: crate::vm::refusal::DivisionByZero =
+        crate::vm::refusal::DivisionByZero::IsNull;
 
     /// Measured: SQLite carries an overflowed integer result as a real.
-    const INTEGER_OVERFLOW: crate::compiler::vm::refusal::IntegerOverflow =
-        crate::compiler::vm::refusal::IntegerOverflow::PromotesToFloat;
+    const INTEGER_OVERFLOW: crate::vm::refusal::IntegerOverflow =
+        crate::vm::refusal::IntegerOverflow::PromotesToFloat;
 
     /// Measured: `no such function: VAR_POP`. SQLite has no variance
     /// function, so a seed there can only ask for a sum of squares.
@@ -931,9 +927,9 @@ impl Backend for SQLite {
     fn decimal_quotient(
         dividend: bigdecimal::BigDecimal,
         divisor: bigdecimal::BigDecimal,
-        quotient: crate::compiler::bytecode::Quotient,
+        quotient: crate::bytecode::Quotient,
     ) -> bigdecimal::BigDecimal {
-        crate::compiler::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
+        crate::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
     }
 
     /// Never called: this engine's `/` truncates two integers.
@@ -942,15 +938,15 @@ impl Backend for SQLite {
         divisor: i64,
         increment: super::scalar_value::DivisionPrecisionIncrement,
     ) -> bigdecimal::BigDecimal {
-        crate::compiler::vm::arithmetic::integer_quotient_in_words(dividend, divisor, increment)
+        crate::vm::arithmetic::integer_quotient_in_words(dividend, divisor, increment)
     }
 
     fn integer_binary(
-        operation: crate::compiler::vm::refusal::ArithmeticOp,
+        operation: crate::vm::refusal::ArithmeticOp,
         left: i64,
         right: i64,
-    ) -> Result<Value<Self>, crate::compiler::vm::refusal::EvaluationRefusal> {
-        crate::compiler::vm::arithmetic::checked_integer_binary(
+    ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
+        crate::vm::arithmetic::checked_integer_binary(
             Self::INTEGER_OVERFLOW,
             operation,
             left,
@@ -958,10 +954,8 @@ impl Backend for SQLite {
         )
     }
 
-    fn integer_negate(
-        value: i64,
-    ) -> Result<Value<Self>, crate::compiler::vm::refusal::EvaluationRefusal> {
-        crate::compiler::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value)
+    fn integer_negate(value: i64) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
+        crate::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value)
     }
 
     /// SQLite compares an integer against a real without rounding either,
@@ -990,8 +984,8 @@ impl Backend for SQLite {
     const LIKE_DEFAULT_ESCAPE: Option<char> = None;
 
     /// Measured: a clause's escape ending the pattern answers 0.
-    const LIKE_DANGLING_ESCAPE: crate::compiler::vm::refusal::DanglingEscape =
-        crate::compiler::vm::refusal::DanglingEscape::NoMatch;
+    const LIKE_DANGLING_ESCAPE: crate::vm::refusal::DanglingEscape =
+        crate::vm::refusal::DanglingEscape::NoMatch;
 
     /// Measured: one character escapes, and anything else is `ESCAPE
     /// expression must be a single character`.
@@ -1020,7 +1014,7 @@ impl Backend for SQLite {
     fn compare_cross_kind_numeric(
         left: &Value<Self>,
         right: &Value<Self>,
-    ) -> Result<Option<core::cmp::Ordering>, crate::EvaluationRefusal> {
+    ) -> Result<Option<core::cmp::Ordering>, crate::vm::refusal::EvaluationRefusal> {
         crate::backend::cross_kind_numeric_ordering(left, right)
     }
 

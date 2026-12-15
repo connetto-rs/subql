@@ -1,0 +1,48 @@
+[package]
+name = "sql-predicate-vm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+authors = ["Luca"]
+license = "MIT"
+description = "Compile a SQL row predicate once and evaluate it per row with each engine's comparison rules"
+repository = "https://github.com/connetto-rs/subql"
+readme = "README.md"
+keywords = ["sql", "predicate", "bytecode", "postgres", "sqlite"]
+categories = ["database", "no-std"]
+
+[dependencies]
+sqlparser = { version = "0.64", default-features = false }
+sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["serde"] }
+sql-values = { version = "0.3", features = ["decimal", "serde"] }
+sqlparser-canonicalize = { git = "https://github.com/connetto-rs/sqlparser-canonicalize", branch = "main", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive", "rc", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc", "arbitrary_precision"] }
+postgres-jsonb-canonical = "0.1.0"
+chrono = { version = "0.4", default-features = false, features = ["alloc", "serde"] }
+bigdecimal = { version = "0.4", default-features = false, features = ["serde"] }
+uuid = { version = "1", default-features = false, features = ["serde"] }
+thiserror = { version = "2.0", default-features = false }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+proptest = "1"
+sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["serde", "std"] }
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
+
+[features]
+default = ["std"]
+std = [
+    "sqlparser/std",
+    "sqlparser-canonicalize/std",
+    "sql-traits/std",
+    "serde/std",
+    "serde_json/std",
+    "thiserror/std",
+    "postcard/use-std",
+]
+# Builds a `ScalarKind` from a bare `ScalarFamily`, which only fixtures want.
+testing = []
+
+[lints]
+workspace = true

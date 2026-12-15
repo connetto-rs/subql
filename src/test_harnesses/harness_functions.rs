@@ -14,7 +14,7 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-use crate::backend::{DivisionPrecisionIncrement, FloatWidth, Postgres, RowKind, Value};
+use crate::backend::{DivisionPrecisionIncrement, FloatWidth, Postgres, Value};
 use crate::compiler::bytecode::{
     BytecodeProgram, ComparisonRef, FloatResult, Instruction, Quotient,
 };
@@ -23,7 +23,6 @@ use crate::compiler::parser::{compile_filter, parse_and_compile};
 use crate::compiler::vm::Vm;
 use crate::persistence::codec;
 use crate::persistence::shard::{deserialize_shard, ShardPayload};
-use crate::testing::TestEvent;
 use crate::wal::{parse_maxwell, parse_wal2json_v1, Wal2JsonV2Reader};
 use crate::DefaultIds;
 
@@ -229,8 +228,13 @@ pub fn harness_vm_eval(data: &[u8]) {
     let Ok(n_truths) = u.int_in_range(0usize..=3) else {
         return;
     };
-    let truths: Vec<crate::compiler::Tri> = match (0..n_truths)
-        .map(|_| arb_tri(&mut u))
+    let truths: Vec<crate::compiler::Possible> = match (0..n_truths)
+        .map(|_| {
+            arb_tri(&mut u).map(|truth| match truth {
+                crate::compiler::Tri::Unknown => crate::compiler::Possible::ANY,
+                known => crate::compiler::Possible::of(known),
+            })
+        })
         .collect::<arbitrary::Result<_>>()
     {
         Ok(v) => v,
@@ -238,17 +242,9 @@ pub fn harness_vm_eval(data: &[u8]) {
     };
 
     let program = BytecodeProgram::new(instructions);
-    let event = TestEvent::<Postgres>::insert(0, cells);
 
     let mut vm = Vm::<Postgres>::new();
-    let _ = vm.eval_with_terms(
-        &program,
-        &event,
-        RowKind::New,
-        fuzz_catalog(),
-        &truths,
-        None,
-    );
+    let _ = vm.eval_with_terms(&program, &cells[..], &truths, None);
 }
 
 /// Feed raw bytes to shard deserialization.
@@ -291,30 +287,24 @@ pub fn harness_canonicalize(data: &[u8]) {
 
     let mut vm = Vm::<Postgres>::new();
     for cells in probe_rows(&written, table) {
-        let event = TestEvent::<Postgres>::insert(table, cells);
         // A canonical chain is sorted, so either program can stop on an
         // operand the other never reaches, as an engine refusal or as a
         // membership term the harness binds no truth for. Only the rows both
         // spellings answer carry a meaning to compare.
-        let mut answer = |program: &BytecodeProgram<Postgres>| match vm.eval(
-            program,
-            &event,
-            RowKind::New,
-            fuzz_catalog(),
-        ) {
-            Ok(tri) => Some(tri),
+        let mut answer = |program: &BytecodeProgram<Postgres>| match vm.eval(program, &cells[..]) {
+            Ok(possible) => Some(possible.tri()),
             Err(
                 crate::compiler::VmError::Refused(_)
                 | crate::compiler::VmError::MissingTermTruth(_),
             ) => None,
-            Err(other) => panic!("{sql} failed to evaluate on {event:?}: {other:?}"),
+            Err(other) => panic!("{sql} failed to evaluate on {cells:?}: {other:?}"),
         };
         let (Some(a), Some(b)) = (answer(&written), answer(&restated_program)) else {
             continue;
         };
         assert_eq!(
             a, b,
-            "{sql} and its canonical form {canonical} disagree on {event:?}"
+            "{sql} and its canonical form {canonical} disagree on {cells:?}"
         );
     }
 }

@@ -88,47 +88,9 @@ pub enum Refusal {
         /// The aggregate function, as the statement spelled it.
         function: String,
     },
-    /// The comparison orders a kind whose order this build cannot
-    /// reproduce, `jsonb` being the one such kind today.
-    #[error(
-        "ordered comparison on column {column} of type {kind:?} is not reproducible in process"
-    )]
-    OrderNotReproducible {
-        /// The compared column.
-        column: crate::ColumnId,
-        /// The column's builtin kind, which is what carries no order here.
-        kind: crate::backend::ScalarFamily,
-    },
-    /// The operands' collations describe a text comparison this build does
-    /// not reproduce.
-    #[error("column {column} compares under a collation that is not reproducible in process")]
-    CollationNotReproducible {
-        /// The compared column.
-        column: crate::ColumnId,
-        /// The collation as the catalog names it, or `None` for the
-        /// database default and for rules the catalog cannot name.
-        collation: Option<String>,
-    },
-    /// `/` on this engine answers a decimal whose scale depends on a
-    /// session setting the engine was not told.
-    #[error(
-        "division on this engine needs its declared div_precision_increment, which this engine \
-         was not given: pass it through with_division_precision_increment"
-    )]
-    DivisionPrecisionNotDeclared,
-    /// The comparison names two columns of different kinds and this
-    /// backend has no widening for the pair.
-    #[error("columns {left} and {right} have kinds {left_kind:?} and {right_kind:?}, which are not compared in process")]
-    CrossKindComparison {
-        /// Left operand column.
-        left: crate::ColumnId,
-        /// Left operand's builtin kind.
-        left_kind: crate::backend::ScalarFamily,
-        /// Right operand column.
-        right: crate::ColumnId,
-        /// Right operand's builtin kind.
-        right_kind: crate::backend::ScalarFamily,
-    },
+    /// The VM cannot reproduce the engine's answer to a comparison.
+    #[error(transparent)]
+    InProcess(#[from] sql_predicate_vm::NotServed),
     /// A form with no structured cause, carrying the compiler's own words.
     #[error("{0}")]
     Unsupported(String),
@@ -292,6 +254,32 @@ pub enum RegisterError {
     /// `rlsish` could not compose or settle the read rule for the request, such as for a role the schema never declares.
     #[error("Read rule refused: {0}")]
     ReadRuleRefused(String),
+}
+
+impl From<sql_predicate_vm::CompileError> for RegisterError {
+    fn from(error: sql_predicate_vm::CompileError) -> Self {
+        use alloc::string::ToString;
+        use sql_predicate_vm::CompileError;
+        match error {
+            CompileError::UnsupportedSql(message) => Self::UnsupportedSql(message),
+            CompileError::NotServedInProcess(cause) => {
+                Self::NotServedInProcess(Refusal::InProcess(cause))
+            }
+            CompileError::RefusedByEngine { engine, reason } => {
+                Self::RefusedByEngine { engine, reason }
+            }
+            CompileError::UnknownColumn { table_id, column } => {
+                Self::UnknownColumn { table_id, column }
+            }
+            CompileError::TypeError(message) => Self::TypeError(message),
+            CompileError::UnboundPlaceholder { placeholder } => {
+                Self::UnboundPlaceholder { placeholder }
+            }
+            CompileError::MembershipTermRefused(message) => Self::MembershipTermRefused(message),
+            CompileError::Canonicalize(error) => crate::compiler::canonicalize::map_error(error),
+            other => Self::UnsupportedSql(other.to_string()),
+        }
+    }
 }
 
 /// Error decoding a carried CDC cell into its typed [`crate::backend::Value`].

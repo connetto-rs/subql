@@ -16,8 +16,8 @@ use subql::backend::{
 use subql::compiler::vm::refusal::{
     ArithmeticOp, DanglingEscape, DivisionByZero, EvaluationRefusal, IntegerOverflow,
 };
+use subql::compiler::CompileError;
 use subql::compiler::SqlLiteralParse;
-use subql::RegisterError;
 
 /// PostgreSQL's rules with temporal and decimal carriers the `i64`, and a
 /// `/` whose quotient needs the declared `div_precision_increment`.
@@ -169,14 +169,14 @@ impl SqlLiteralParse for ForeignCarriers {
     fn parse_literal(
         sql: &SqlValue,
         target: ValueKindOf<Self>,
-    ) -> Result<Value<Self>, RegisterError> {
+    ) -> Result<Value<Self>, CompileError> {
         if matches!(sql, SqlValue::Null) {
             return Ok(Value::Null);
         }
         let family = match target {
             ValueKind::Builtin(family) => family,
             ValueKind::Custom(_) => {
-                return Err(RegisterError::TypeError(
+                return Err(CompileError::TypeError(
                     "the test backend carries no custom literals".to_string(),
                 ))
             }
@@ -184,16 +184,16 @@ impl SqlLiteralParse for ForeignCarriers {
         match (family, sql) {
             (ScalarFamily::Int, SqlValue::Number(digits, _)) => {
                 let int: i64 = digits.parse().map_err(|_| {
-                    RegisterError::TypeError(format!("cannot read {sql:?} as an integer"))
+                    CompileError::TypeError(format!("cannot read {sql:?} as an integer"))
                 })?;
                 Ok(Value::Int(int))
             }
             (ScalarFamily::Interval, SqlValue::SingleQuotedString(text)) => {
                 Interval::parse(text).map(Value::Interval).ok_or_else(|| {
-                    RegisterError::TypeError(format!("cannot read {sql:?} as an interval"))
+                    CompileError::TypeError(format!("cannot read {sql:?} as an interval"))
                 })
             }
-            _ => Err(RegisterError::TypeError(format!(
+            _ => Err(CompileError::TypeError(format!(
                 "the test backend refuses the literal {sql:?}"
             ))),
         }

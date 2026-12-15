@@ -16,13 +16,14 @@ mod column_ref;
 mod parse_helpers;
 
 use crate::backend::{Backend, CustomScalars, Value, ValueKind, ValueKindOf};
-use crate::RegisterError;
+use crate::CompileError;
 use alloc::format;
 use parse_helpers::err_shape;
 use sqlparser::ast::Value as SqlValue;
 
-pub(super) use column_ref::{coalesce_arguments, resolve_column_ref, value_column};
-pub(super) use parse_helpers::hex_upper;
+pub use column_ref::resolve_column_ref;
+pub(crate) use column_ref::{coalesce_arguments, value_column};
+pub use parse_helpers::hex_upper;
 
 /// Backend-aware parsing of sqlparser AST literals into typed [`Value`]s.
 ///
@@ -37,10 +38,10 @@ pub(super) use parse_helpers::hex_upper;
 ///   `target`.
 /// * When the sqlparser value's shape does not fit `target` (e.g.
 ///   `Boolean(true)` targeting [`crate::backend::ScalarFamily::Timestamp`]) the result is
-///   [`RegisterError::TypeError`] naming the mismatch.
+///   [`CompileError::TypeError`] naming the mismatch.
 /// * When the shape fits but the payload cannot be parsed
 ///   (e.g. `SingleQuotedString("not-a-uuid")` targeting
-///   [`crate::backend::ScalarFamily::Uuid`]) the result is [`RegisterError::TypeError`]
+///   [`crate::backend::ScalarFamily::Uuid`]) the result is [`CompileError::TypeError`]
 ///   with a message naming the underlying parse failure.
 pub trait SqlLiteralParse: Backend + Sized {
     /// Coerce a sqlparser AST literal into a [`Value`] typed to `Self`,
@@ -48,15 +49,15 @@ pub trait SqlLiteralParse: Backend + Sized {
     ///
     /// # Errors
     ///
-    /// Returns [`RegisterError::TypeError`] for shape / payload
-    /// mismatches. Returns [`RegisterError::UnsupportedSql`] for
+    /// Returns [`CompileError::TypeError`] for shape / payload
+    /// mismatches. Returns [`CompileError::UnsupportedSql`] for
     /// sqlparser variants outside the supported subset (currently
     /// `Placeholder`, `Interval`, `Time`, `Date`, `Boolean` in a
     /// non-boolean context, etc.).
     fn parse_literal(
         sql: &SqlValue,
         target: ValueKindOf<Self>,
-    ) -> Result<Value<Self>, RegisterError>;
+    ) -> Result<Value<Self>, CompileError>;
 }
 
 /// Parse a literal targeting a custom type: read it at the type's carrier
@@ -69,7 +70,7 @@ pub trait SqlLiteralParse: Backend + Sized {
 pub fn parse_custom_literal<B: SqlLiteralParse>(
     sql: &SqlValue,
     custom: <B::Custom as CustomScalars>::Kind,
-) -> Result<Value<B>, RegisterError> {
+) -> Result<Value<B>, CompileError> {
     let carrier = <B::Custom as CustomScalars>::carrier(custom);
     let raw = B::parse_literal(sql, carrier.into())?;
     let view = raw
@@ -78,7 +79,7 @@ pub fn parse_custom_literal<B: SqlLiteralParse>(
     <B::Custom as CustomScalars>::convert(custom, view)
         .map(Value::Custom)
         .ok_or_else(|| {
-            RegisterError::TypeError(format!(
+            CompileError::TypeError(format!(
                 "the custom type {custom:?} refused SQL literal {sql:?}"
             ))
         })
@@ -90,16 +91,16 @@ pub fn parse_custom_literal<B: SqlLiteralParse>(
 ///
 /// # Errors
 ///
-/// [`RegisterError::TypeError`] for text PostgreSQL refuses, for a field
+/// [`CompileError::TypeError`] for text PostgreSQL refuses, for a field
 /// list its grammar has no production for, or for a value that is not a
 /// quoted string.
-pub(crate) fn interval_literal(
+pub fn interval_literal(
     interval: &sqlparser::ast::Interval,
-) -> Result<crate::backend::Interval, RegisterError> {
+) -> Result<crate::backend::Interval, CompileError> {
     use sql_values::{IntervalFields, IntervalTypmod};
     use sqlparser::ast::DateTimeField as Field;
 
-    let refused = || RegisterError::TypeError(format!("cannot read {interval} as an interval"));
+    let refused = || CompileError::TypeError(format!("cannot read {interval} as an interval"));
     let sqlparser::ast::Expr::Value(value) = interval.value.as_ref() else {
         return Err(refused());
     };
@@ -144,7 +145,8 @@ pub(crate) fn interval_literal(
 mod tests {
     use super::SqlLiteralParse;
     use crate::backend::{MySql, Pg18, Postgres, SQLite, ScalarFamily, Value};
-    use crate::RegisterError;
+    use crate::CompileError;
+    use alloc::string::{String, ToString};
     use sqlparser::ast::Value as SqlValue;
 
     #[test]
@@ -228,7 +230,7 @@ mod tests {
         let sql = SqlValue::SingleQuotedString("{\"k\":1}".to_string());
         assert!(matches!(
             Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Json.into()),
-            Err(RegisterError::TypeError(_))
+            Err(CompileError::TypeError(_))
         ));
     }
 
@@ -243,14 +245,14 @@ mod tests {
     fn postgres_type_mismatch_returns_type_error() {
         let sql = SqlValue::Boolean(true);
         let err = Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Int.into()).unwrap_err();
-        assert!(matches!(err, RegisterError::TypeError(_)));
+        assert!(matches!(err, CompileError::TypeError(_)));
     }
 
     #[test]
     fn postgres_uuid_invalid_string_errors() {
         let sql = SqlValue::SingleQuotedString("not-a-uuid".to_string());
         let err = Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Uuid.into()).unwrap_err();
-        assert!(matches!(err, RegisterError::TypeError(_)));
+        assert!(matches!(err, CompileError::TypeError(_)));
     }
 
     #[test]
@@ -288,16 +290,16 @@ mod tests {
         let no_offset = SqlValue::SingleQuotedString("2026-01-01 00:00:00".to_string());
         assert!(matches!(
             Postgres::<Pg18>::parse_literal(&no_offset, ScalarFamily::TimestampTz.into()),
-            Err(RegisterError::TypeError(_))
+            Err(CompileError::TypeError(_))
         ));
         let with_offset = SqlValue::SingleQuotedString("2026-01-01 00:00:00+00".to_string());
         assert!(matches!(
             Postgres::<Pg18>::parse_literal(&with_offset, ScalarFamily::Timestamp.into()),
-            Err(RegisterError::TypeError(_))
+            Err(CompileError::TypeError(_))
         ));
     }
 
-    fn typed_interval(sql: &str) -> Result<alloc::string::String, RegisterError> {
+    fn typed_interval(sql: &str) -> Result<alloc::string::String, CompileError> {
         use alloc::string::ToString;
         let dialect = sqlparser::dialect::PostgreSqlDialect {};
         let expr = sqlparser::parser::Parser::new(&dialect)
@@ -308,7 +310,7 @@ mod tests {
         let interval = match expr {
             sqlparser::ast::Expr::Interval(interval) => interval,
             other => {
-                return Err(RegisterError::TypeError(format!(
+                return Err(CompileError::TypeError(format!(
                     "{sql} is not an interval literal, it reads as {other}"
                 )))
             }
@@ -358,7 +360,7 @@ mod tests {
             ("interval '1 day 02:03:04.5'", false),
         ] {
             assert_eq!(
-                matches!(typed_interval(sql), Err(RegisterError::TypeError(_))),
+                matches!(typed_interval(sql), Err(CompileError::TypeError(_))),
                 refused,
                 "{sql}"
             );
@@ -380,11 +382,11 @@ mod tests {
         );
         assert!(matches!(
             <MySql>::parse_literal(&invalid, ScalarFamily::Uuid.into()),
-            Err(RegisterError::TypeError(_))
+            Err(CompileError::TypeError(_))
         ));
         assert!(matches!(
             SQLite::parse_literal(&invalid, ScalarFamily::Uuid.into()),
-            Err(RegisterError::TypeError(_))
+            Err(CompileError::TypeError(_))
         ));
     }
 
@@ -418,7 +420,7 @@ mod tests {
         let broken = SqlValue::SingleQuotedString("{".to_string());
         assert!(matches!(
             SQLite::parse_literal(&broken, ScalarFamily::Json.into()),
-            Err(RegisterError::TypeError(_))
+            Err(CompileError::TypeError(_))
         ));
     }
 
@@ -442,7 +444,7 @@ mod tests {
             assert_eq!(
                 matches!(
                     super::interval_literal(&interval(field.clone())),
-                    Err(RegisterError::TypeError(_))
+                    Err(CompileError::TypeError(_))
                 ),
                 refused,
                 "{field:?}"
@@ -454,7 +456,7 @@ mod tests {
     #[test]
     fn a_malformed_number_token_is_a_type_error() {
         let sql = SqlValue::Number("1.2.3".to_string(), false);
-        let type_error = core::mem::discriminant(&RegisterError::TypeError(String::default()));
+        let type_error = core::mem::discriminant(&CompileError::TypeError(String::default()));
         for family in [
             ScalarFamily::Int,
             ScalarFamily::Float,

@@ -71,7 +71,7 @@ pub fn describe<DB: DatabaseLike>(
     let refused = |error: rlsish::Error| {
         RegisterError::MembershipTermRefused(format!("{error}, reading as role {role}"))
     };
-    if crate::compiler::sql_shape::is_caller_comparison(expr) {
+    if sql_predicate_vm::compile::shape::is_caller_comparison(expr) {
         let acting = database
             .role(role)
             .ok_or_else(|| refused(rlsish::Error::UndeclaredRole(role.into())))?;
@@ -218,7 +218,7 @@ fn member_rows_unfiltered<DB: DatabaseLike>(
         Rule::Condition(condition) => condition,
     };
     let mut conjuncts = Vec::new();
-    crate::compiler::sql_shape::conjuncts_of(&condition, &mut conjuncts);
+    sql_predicate_vm::compile::shape::conjuncts_of(&condition, &mut conjuncts);
     for conjunct in conjuncts {
         match conjunct {
             Expr::Value(value) if value.value == Value::Boolean(true) => {}
