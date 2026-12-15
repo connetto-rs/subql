@@ -23,6 +23,7 @@ pub use postgres_jsonb_canonical::{Pg14, Pg15, Pg16, Pg17, Pg18, PgVersion};
 
 pub mod chrono_bridge;
 mod interval;
+pub mod pg_text;
 mod scalar_value;
 mod scalars_and_backend;
 mod shipped;
