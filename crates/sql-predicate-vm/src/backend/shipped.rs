@@ -11,6 +11,7 @@ use super::{
     SqliteJson, TextRule, Value,
 };
 use alloc::string::ToString;
+use sql_values::postgres::PgNumeric;
 
 /// How PostgreSQL reads trailing spaces for one text comparison.
 ///
@@ -183,13 +184,18 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     /// `NULL + n` are answered.
     const NULL_ARITHMETIC_IS_AMBIGUOUS: bool = true;
 
-    /// The quotient's scale is the engine's, resolved at registration.
+    /// `numeric_div`, whose scale the operands decide.
     fn decimal_quotient(
-        dividend: bigdecimal::BigDecimal,
-        divisor: bigdecimal::BigDecimal,
-        quotient: crate::bytecode::Quotient,
-    ) -> bigdecimal::BigDecimal {
-        crate::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
+        dividend: PgNumeric,
+        divisor: PgNumeric,
+        _quotient: crate::bytecode::Quotient,
+    ) -> Result<PgNumeric, super::DecimalQuotientError> {
+        dividend.checked_div(&divisor).map_err(|error| match error {
+            sql_values::postgres::NumericError::DivisionByZero => {
+                super::DecimalQuotientError::DivisionByZero
+            }
+            _ => super::DecimalQuotientError::OutOfRange,
+        })
     }
 
     /// Never called: this engine's `/` truncates two integers rather than
@@ -198,9 +204,11 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     fn integer_quotient(
         dividend: i64,
         divisor: i64,
-        increment: super::scalar_value::DivisionPrecisionIncrement,
-    ) -> bigdecimal::BigDecimal {
-        crate::vm::arithmetic::integer_quotient_in_words(dividend, divisor, increment)
+        _increment: super::scalar_value::DivisionPrecisionIncrement,
+    ) -> Option<PgNumeric> {
+        PgNumeric::from(dividend)
+            .checked_div(&PgNumeric::from(divisor))
+            .ok()
     }
 
     type Custom = NoCustomScalars<Self>;
@@ -323,11 +331,30 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         }
     }
 
+    /// An integer against a `numeric` is exact, with `NaN` above every
+    /// number, and a float operand puts the pair at `double precision`.
     fn compare_cross_kind_numeric(
         left: &Value<Self>,
         right: &Value<Self>,
     ) -> Result<Option<core::cmp::Ordering>, crate::vm::refusal::EvaluationRefusal> {
-        crate::backend::cross_kind_numeric_ordering(left, right)
+        let double = |value: &Value<Self>| match value {
+            Value::Int(int) => Ok(Some(widen_i64_to_f64(*int))),
+            Value::Float(float) => Ok(Some(*float)),
+            Value::Decimal(decimal) => numeric_as_double(decimal).map(Some),
+            _ => Ok(None),
+        };
+        Ok(match (left, right) {
+            (Value::Int(int), Value::Decimal(decimal)) => Some(decimal.cmp_integer(*int).reverse()),
+            (Value::Decimal(decimal), Value::Int(int)) => Some(decimal.cmp_integer(*int)),
+            (Value::Float(_), Value::Int(_) | Value::Decimal(_))
+            | (Value::Int(_) | Value::Decimal(_), Value::Float(_)) => {
+                match (double(left)?, double(right)?) {
+                    (Some(left), Some(right)) => Self::FLOAT_ORDER.compare(left, right),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
     }
 
     fn int_as_float(value: &i64) -> Option<f64> {
@@ -336,11 +363,9 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
 
     /// PostgreSQL's own float rule: NaN equals NaN. IEEE, which is what
     /// `PartialOrd` on `f64` implements, says a NaN equals nothing, so
-    /// `WHERE value = value` skipped the row the server returns.
-    ///
-    /// Only the float variants differ. `numeric` also has a NaN in the
-    /// server, but [`Backend::Decimal`] is a `BigDecimal`, which cannot
-    /// represent one, so no such value reaches here.
+    /// `WHERE value = value` skipped the row the server returns. A
+    /// `numeric` `NaN` already equals itself under [`PgNumeric`]'s own
+    /// equality.
     fn scalars_equal(
         comparison: super::scalar_value::ComparisonContext<'_, Self>,
         left: &Value<Self>,
@@ -418,10 +443,25 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     type TimestampTz = chrono::DateTime<chrono::Utc>;
     type Date = chrono::NaiveDate;
     type Time = chrono::NaiveTime;
-    type Decimal = bigdecimal::BigDecimal;
+    type Decimal = PgNumeric;
     type Json = serde_json::Value;
     type Jsonb = serde_json::Value;
     type JsonbVersion = V;
+}
+
+/// `numeric_float8`, which reads the `numeric`'s text as a double.
+///
+/// # Errors
+///
+/// [`crate::vm::refusal::EvaluationRefusal::DecimalOutsideFloatRange`] for a
+/// finite value no double holds, which PostgreSQL raises on.
+fn numeric_as_double(decimal: &PgNumeric) -> Result<f64, crate::vm::refusal::EvaluationRefusal> {
+    decimal
+        .to_string()
+        .parse::<f64>()
+        .ok()
+        .filter(|double| double.is_finite() || decimal.is_infinite() || decimal.is_nan())
+        .ok_or(crate::vm::refusal::EvaluationRefusal::DecimalOutsideFloatRange)
 }
 
 /// How a MySQL server compares a table or database name, which is its
@@ -645,7 +685,7 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
         dividend: bigdecimal::BigDecimal,
         divisor: bigdecimal::BigDecimal,
         quotient: crate::bytecode::Quotient,
-    ) -> bigdecimal::BigDecimal {
+    ) -> Result<bigdecimal::BigDecimal, super::DecimalQuotientError> {
         crate::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
     }
 
@@ -655,8 +695,10 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
         dividend: i64,
         divisor: i64,
         increment: super::scalar_value::DivisionPrecisionIncrement,
-    ) -> bigdecimal::BigDecimal {
-        crate::vm::arithmetic::integer_quotient_in_words(dividend, divisor, increment)
+    ) -> Option<bigdecimal::BigDecimal> {
+        Some(crate::vm::arithmetic::integer_quotient_in_words(
+            dividend, divisor, increment,
+        ))
     }
 
     fn integer_binary(
@@ -928,7 +970,7 @@ impl Backend for SQLite {
         dividend: bigdecimal::BigDecimal,
         divisor: bigdecimal::BigDecimal,
         quotient: crate::bytecode::Quotient,
-    ) -> bigdecimal::BigDecimal {
+    ) -> Result<bigdecimal::BigDecimal, super::DecimalQuotientError> {
         crate::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
     }
 
@@ -937,8 +979,10 @@ impl Backend for SQLite {
         dividend: i64,
         divisor: i64,
         increment: super::scalar_value::DivisionPrecisionIncrement,
-    ) -> bigdecimal::BigDecimal {
-        crate::vm::arithmetic::integer_quotient_in_words(dividend, divisor, increment)
+    ) -> Option<bigdecimal::BigDecimal> {
+        Some(crate::vm::arithmetic::integer_quotient_in_words(
+            dividend, divisor, increment,
+        ))
     }
 
     fn integer_binary(
@@ -1148,16 +1192,16 @@ impl Backend for SQLite {
             (Some(ScalarFamily::Bool), Value::Int(value)) => Some(Value::Bool(value)),
             (Some(ScalarFamily::Uuid), Value::String(value)) => Some(Value::Uuid(value)),
             (Some(ScalarFamily::Timestamp), Value::String(value)) => {
-                sql_values::parse_timestamp(&value).map(Value::Timestamp)
+                super::chrono_bridge::parse_timestamp(&value).map(Value::Timestamp)
             }
             (Some(ScalarFamily::TimestampTz), Value::String(value)) => {
-                sql_values::parse_timestamp_tz(&value).map(Value::TimestampTz)
+                super::chrono_bridge::parse_timestamp_tz(&value).map(Value::TimestampTz)
             }
             (Some(ScalarFamily::Date), Value::String(value)) => {
-                sql_values::parse_date(&value).map(Value::Date)
+                super::chrono_bridge::parse_date(&value).map(Value::Date)
             }
             (Some(ScalarFamily::Time), Value::String(value)) => {
-                sql_values::parse_time(&value).map(Value::Time)
+                super::chrono_bridge::parse_time(&value).map(Value::Time)
             }
             (Some(ScalarFamily::Decimal), Value::String(value)) => {
                 sql_values::parse_decimal(&value).map(Value::Decimal)

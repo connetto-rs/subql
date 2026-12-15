@@ -1437,14 +1437,17 @@ pub(super) fn decode_widening_group_value<B>(
     value: Value<B>,
 ) -> Option<Value<B>>
 where
-    B: Backend<Int = i64, Float = f64, Decimal = bigdecimal::BigDecimal>,
+    B: Backend<Int = i64, Float = f64>,
 {
     match (kind.family(), value) {
         (Some(ScalarFamily::Float), Value::Int(value)) => {
             Some(Value::Float(widen_i64_to_f64(value)))
         }
         (Some(ScalarFamily::Float), Value::Decimal(value)) => {
-            value.to_string().parse().ok().map(Value::Float)
+            super::ScalarText::scalar_text(&value)
+                .parse()
+                .ok()
+                .map(Value::Float)
         }
         (_, value) => (!value.is_missing()).then_some(value),
     }

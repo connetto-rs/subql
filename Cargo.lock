@@ -1094,7 +1094,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2447,7 +2447,7 @@ dependencies = [
  "diesel",
  "pg2sqlite-runtime",
  "sql-traits",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
@@ -2462,7 +2462,7 @@ source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#de15122f04fd8
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
- "sql-values 0.9.0",
+ "sql-values",
 ]
 
 [[package]]
@@ -2488,7 +2488,7 @@ dependencies = [
  "diesel",
  "ipnetwork",
  "sql-traits",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "thiserror",
@@ -3121,7 +3121,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3499,7 +3499,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sql-traits",
- "sql-values 0.3.1",
+ "sql-values",
  "sqlparser",
  "sqlparser-canonicalize",
  "thiserror",
@@ -3517,7 +3517,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-canonicalize",
  "sqlparser-expr-eval",
@@ -3534,22 +3534,12 @@ dependencies = [
 
 [[package]]
 name = "sql-values"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8bbf2d07684ce25780c030f5a27a0a99b21fc1e599ebac3096d9f1fcf0318a3"
+version = "0.9.0"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#9723eb4a84a26cf2ea02629e2b626174fc4fb2d6"
 dependencies = [
  "bigdecimal",
- "chrono",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "sql-values"
-version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#9f7607310fa5d2907c48bd2dfa8af51e3322de58"
-dependencies = [
  "jiff 0.2.46",
+ "serde",
  "thiserror",
 ]
 
@@ -3597,7 +3587,7 @@ source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#
 dependencies = [
  "recursive",
  "seahash",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "thiserror",
@@ -3606,12 +3596,12 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#a02b341cf4d285947c3f70203723eb3f9b52870a"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#e0a95f282acef2c2464eebf69079e8cb63567505"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
  "rpds",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-walk",
 ]
@@ -3765,7 +3755,7 @@ dependencies = [
  "slab",
  "sql-predicate-vm",
  "sql-traits",
- "sql-values 0.3.1",
+ "sql-values",
  "sqlite-diff-rs",
  "sqlparser",
  "sqlparser-canonicalize",
@@ -3833,10 +3823,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4526,7 +4516,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

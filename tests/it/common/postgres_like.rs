@@ -139,7 +139,7 @@ macro_rules! postgres_like_backend {
                 dividend: bigdecimal::BigDecimal,
                 divisor: bigdecimal::BigDecimal,
                 quotient: subql::compiler::bytecode::Quotient,
-            ) -> bigdecimal::BigDecimal {
+            ) -> Result<bigdecimal::BigDecimal, subql::backend::DecimalQuotientError> {
                 subql::compiler::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
             }
 
@@ -148,10 +148,10 @@ macro_rules! postgres_like_backend {
                 dividend: i64,
                 divisor: i64,
                 increment: subql::backend::DivisionPrecisionIncrement,
-            ) -> bigdecimal::BigDecimal {
-                subql::compiler::vm::arithmetic::integer_quotient_in_words(
+            ) -> Option<bigdecimal::BigDecimal> {
+                Some(subql::compiler::vm::arithmetic::integer_quotient_in_words(
                     dividend, divisor, increment,
-                )
+                ))
             }
 
             /// On the standard carrier, so the shared narrowing serves even
@@ -231,7 +231,8 @@ macro_rules! postgres_like_backend {
                     Value::TimestampTz(v) => Value::TimestampTz(v),
                     Value::Date(v) => Value::Date(v),
                     Value::Time(v) => Value::Time(v),
-                    Value::Decimal(v) => Value::Decimal(v),
+                    Value::Decimal(v) => subql::backend::ScalarDecimal::to_big_decimal(&v)
+                        .map_or(Value::Missing, |v| Value::Decimal(v.into_owned())),
                     Value::Json(v) => Value::Json(v),
                     Value::Jsonb(v) => Value::Jsonb(v),
                     Value::Custom(none) => match none {},

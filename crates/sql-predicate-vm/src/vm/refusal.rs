@@ -47,6 +47,12 @@ pub enum EvaluationRefusal {
     /// read. Measured: PostgreSQL raises exactly there, and answers false
     /// when the input ran out first, which is a no-match rather than this.
     LikePatternEndsWithEscape,
+    /// A decimal result leaves the engine's decimal range, where PostgreSQL
+    /// raises `value overflows numeric format`.
+    DecimalOutOfRange {
+        /// The operation whose result did not fit.
+        operation: ArithmeticOp,
+    },
     /// An exact operand has to be cast to `double precision` to be
     /// compared against a float, and does not fit. Measured on PostgreSQL
     /// 16: `1e309::numeric > 1.5::float8` raises `out of range for type

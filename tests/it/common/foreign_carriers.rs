@@ -122,26 +122,20 @@ impl Backend for ForeignCarriers {
         dividend: Self::Decimal,
         divisor: Self::Decimal,
         _quotient: subql::compiler::bytecode::Quotient,
-    ) -> Self::Decimal {
+    ) -> Result<Self::Decimal, subql::backend::DecimalQuotientError> {
         // Not reached: the temporal tests refuse before a quotient is read.
-        if divisor == 0 {
-            0
-        } else {
-            dividend / divisor
-        }
+        dividend
+            .checked_div(divisor)
+            .ok_or(subql::backend::DecimalQuotientError::DivisionByZero)
     }
 
     fn integer_quotient(
         dividend: Self::Int,
         divisor: Self::Int,
         _increment: DivisionPrecisionIncrement,
-    ) -> Self::Decimal {
+    ) -> Option<Self::Decimal> {
         // Not reached: the temporal tests refuse before a quotient is read.
-        if divisor == 0 {
-            0
-        } else {
-            dividend / divisor
-        }
+        dividend.checked_div(divisor)
     }
 
     fn integer_binary(

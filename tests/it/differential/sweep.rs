@@ -85,8 +85,7 @@ impl Case {
     fn subql_says<O>(&self) -> SubqlAnswer
     where
         O: Oracle,
-        O::Backend: Backend<Int = i64, Float = f64, Decimal = bigdecimal::BigDecimal, String = String>
-            + 'static,
+        O::Backend: Backend<Int = i64, Float = f64, String = String> + 'static,
         <O::Backend as Backend>::Bool: From<bool>,
         <O::Backend as Backend>::Bytes: From<Vec<u8>>,
         <O::Backend as Backend>::Dialect: sqlparser::dialect::Dialect + Default,
@@ -143,7 +142,7 @@ impl Case {
     /// order, with the generated cells placed and the rest `NULL`.
     fn cells_in_schema_order<B>(&self, arity: usize, engine: Engine) -> Vec<Value<B>>
     where
-        B: Backend<Int = i64, Float = f64, Decimal = bigdecimal::BigDecimal, String = String>,
+        B: Backend<Int = i64, Float = f64, String = String>,
         B::Bool: From<bool>,
         B::Bytes: From<Vec<u8>>,
     {
@@ -287,7 +286,7 @@ pub fn sweep<O>(
 ) -> Sweep
 where
     O: Oracle,
-    O::Backend: Backend<Int = i64, Float = f64, Decimal = bigdecimal::BigDecimal, String = String>
+    O::Backend: Backend<Int = i64, Float = f64, String = String>
         + subql::compiler::SqlLiteralParse
         + 'static,
     <O::Backend as Backend>::Bool: From<bool>,
@@ -655,12 +654,7 @@ mod tests {
     fn assert_null_pairings_agree<O>(oracle: &mut O, engine: Engine, forms: &[&str])
     where
         O: crate::differential::oracle::Oracle,
-        O::Backend: subql::backend::Backend<
-                Int = i64,
-                Float = f64,
-                Decimal = bigdecimal::BigDecimal,
-                String = String,
-            > + 'static,
+        O::Backend: subql::backend::Backend<Int = i64, Float = f64, String = String> + 'static,
         <O::Backend as subql::backend::Backend>::Bool: From<bool>,
         <O::Backend as subql::backend::Backend>::Bytes: From<Vec<u8>>,
         <O::Backend as subql::backend::Backend>::Dialect: sqlparser::dialect::Dialect + Default,

@@ -61,7 +61,7 @@ impl Shift {
             Value::Interval(Interval::parse(self.span).unwrap()),
             Value::Float(self.factor),
             Value::Int(self.units),
-            Value::Decimal(self.amount.parse().unwrap()),
+            Value::Decimal(crate::common::decimal(self.amount)),
         ]
     }
 }

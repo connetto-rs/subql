@@ -33,8 +33,6 @@
 //! exactly and the third refuses.
 #![allow(clippy::unwrap_used)]
 
-use bigdecimal::BigDecimal;
-use core::str::FromStr as _;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use subql::backend::{Backend, MySql, Postgres, SQLite, Value};
@@ -69,15 +67,9 @@ const TENTH: f64 = 0.100_000_001_490_116_12;
 
 /// A backend on the standard carriers, which is what an aggregate's
 /// running value is written in.
-trait Summing:
-    Backend<Int = i64, Float = f64, Decimal = BigDecimal> + subql::compiler::SqlLiteralParse
-{
-}
+trait Summing: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
 
-impl<B> Summing for B where
-    B: Backend<Int = i64, Float = f64, Decimal = BigDecimal> + subql::compiler::SqlLiteralParse
-{
-}
+impl<B> Summing for B where B: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
 
 /// One seeded `SUM` subscription over `column`, seeded empty.
 struct Folding<B: Summing> {
@@ -228,7 +220,7 @@ const fn single(value: f64) -> AggValue {
 }
 
 fn decimal(text: &str) -> NumericValue {
-    NumericValue::Decimal(BigDecimal::from_str(text).unwrap())
+    NumericValue::Decimal(crate::common::decimal(text))
 }
 
 /// The finding, on every engine: one row above `2^53` is itself, not the
@@ -298,9 +290,9 @@ fn mysql_integer_sum_is_decimal() {
 fn mysql_decimal_sum_widens_past_its_column_type() {
     let nines = "9".repeat(65);
     let mut folding = mysql("exact");
-    folding.fold(3, Value::Decimal(BigDecimal::from_str(&nines).unwrap()));
+    folding.fold(3, Value::Decimal(crate::common::decimal(&nines)));
     assert_eq!(
-        folding.fold(3, Value::Decimal(BigDecimal::from_str(&nines).unwrap())),
+        folding.fold(3, Value::Decimal(crate::common::decimal(&nines))),
         Some(AggValue::Sum(Some(decimal(
             "199999999999999999999999999999999999999999999999999999999999999998"
         )))),
@@ -313,7 +305,7 @@ fn mysql_decimal_sum_widens_past_its_column_type() {
 /// server would refuse to compute.
 #[test]
 fn pg_numeric_sum_past_the_server_limit_fails_typed() {
-    let huge = BigDecimal::from_str(&"9".repeat(131_072)).unwrap();
+    let huge: <Postgres as Backend>::Decimal = crate::common::decimal(&"9".repeat(131_072));
     let mut folding = pg("exact");
     folding.fold(3, Value::Decimal(huge.clone()));
     let stop = folding.stop(3, Value::Decimal(huge));
@@ -357,8 +349,8 @@ fn sqlite_integer_sum_promotes_on_a_real_value() {
 #[test]
 fn numeric_sum_keeps_its_scale() {
     let mut folding = pg("exact");
-    folding.fold(3, Value::Decimal(BigDecimal::from_str("0.10").unwrap()));
-    let total = folding.fold(3, Value::Decimal(BigDecimal::from_str("0.20").unwrap()));
+    folding.fold(3, Value::Decimal(crate::common::decimal("0.10")));
+    let total = folding.fold(3, Value::Decimal(crate::common::decimal("0.20")));
     assert_eq!(
         total,
         Some(AggValue::Sum(Some(decimal("0.30")))),
@@ -420,7 +412,7 @@ fn a_decimal_seed_decodes_exactly() {
         &mut engine,
         registered.subscription_id,
         vec![
-            Value::Decimal(BigDecimal::from_str("9007199254740993.25").unwrap()),
+            Value::Decimal(crate::common::decimal("9007199254740993.25")),
             Value::Int(3),
         ],
     );

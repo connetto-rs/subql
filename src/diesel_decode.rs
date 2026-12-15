@@ -323,11 +323,13 @@ fn pg_builtin_canonical(b: &[u8], type_oid: u32) -> Result<Option<Canonical>, Re
             let interval = pg_from_sql::<sql_types::Interval, diesel::pg::data_types::PgInterval>(
                 b, type_oid, "interval",
             )?;
-            Canonical::Interval(crate::backend::Interval::from(sql_values::PgInterval {
-                months: interval.months,
-                days: interval.days,
-                microseconds: interval.microseconds,
-            }))
+            Canonical::Interval(crate::backend::Interval::from(
+                sql_values::postgres::PgInterval {
+                    months: interval.months,
+                    days: interval.days,
+                    microseconds: interval.microseconds,
+                },
+            ))
         }
         _ => return Ok(None),
     }))
@@ -353,6 +355,23 @@ fn pg_from_sql<ST, T: FromSql<ST, Pg>>(
         .ok_or_else(|| RegisterError::UnsupportedSql("diesel bind carries OID 0".to_string()))?;
     T::from_sql(PgValue::new(bytes, &lookup))
         .map_err(|e| RegisterError::UnsupportedSql(format!("diesel {ty} bind: {e}")))
+}
+
+/// diesel's form of a `numeric`, or `None` for an infinity, which diesel's
+/// `PgNumeric` does not carry.
+#[cfg(any(
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres",
+    feature = "pg-sqlite-emu"
+))]
+pub(crate) fn diesel_numeric(
+    numeric: &sql_values::postgres::PgNumeric,
+) -> Option<diesel::pg::data_types::PgNumeric> {
+    if numeric.is_nan() {
+        return Some(diesel::pg::data_types::PgNumeric::NaN);
+    }
+    crate::backend::ScalarDecimal::to_big_decimal(numeric)
+        .map(|decimal| diesel::pg::data_types::PgNumeric::from(decimal.as_ref()))
 }
 
 /// The bytes type `type_oid`'s send function writes for `value`, the inverse
@@ -425,7 +444,14 @@ pub fn pg_send(
         }
         (oid::DATE, Value::Date(d)) => send::<sql_types::Date, chrono::NaiveDate>(d),
         (oid::TIME, Value::Time(t)) => send::<sql_types::Time, chrono::NaiveTime>(t),
-        (oid::NUMERIC, Value::Decimal(d)) => send::<sql_types::Numeric, bigdecimal::BigDecimal>(d),
+        (oid::NUMERIC, Value::Decimal(d)) => diesel_numeric(d).map_or_else(
+            || {
+                Err(RegisterError::UnsupportedSql(format!(
+                    "{value:?} has no diesel numeric form"
+                )))
+            },
+            |numeric| send::<sql_types::Numeric, diesel::pg::data_types::PgNumeric>(&numeric),
+        ),
         (oid::JSON, Value::Json(j)) => send::<sql_types::Json, serde_json::Value>(j),
         (oid::JSONB, Value::Jsonb(j)) => send::<sql_types::Jsonb, serde_json::Value>(j),
         (oid::INTERVAL, Value::Interval(i)) => {
@@ -1042,7 +1068,8 @@ impl SpellCanonical for Postgres {
             Canonical::TimestampTz(t) => Value::TimestampTz(t),
             Canonical::Date(d) => Value::Date(d),
             Canonical::Time(t) => Value::Time(t),
-            Canonical::Decimal(d) => Value::Decimal(d),
+            Canonical::Decimal(d) => crate::backend::ScalarDecimal::from_big_decimal(d)
+                .map_or(Value::Missing, Value::Decimal),
             Canonical::Json(j) => Value::Json(j),
             Canonical::Jsonb(j) => Value::Jsonb(j),
             Canonical::Interval(i) => Value::Interval(i),

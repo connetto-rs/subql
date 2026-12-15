@@ -40,8 +40,6 @@
 //! PostgreSQL's rule rather than MySQL's.
 #![allow(clippy::unwrap_used)]
 
-use bigdecimal::BigDecimal;
-use core::str::FromStr as _;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use subql::backend::{DivisionPrecisionIncrement, MySql, Postgres, SQLite, Value};
@@ -91,8 +89,8 @@ fn mysql_row(qty: i64, d2: &str, d6: &str) -> Vec<Value<MySql>> {
     vec![
         Value::Int(1),
         Value::Int(qty),
-        Value::Decimal(BigDecimal::from_str(d2).unwrap()),
-        Value::Decimal(BigDecimal::from_str(d6).unwrap()),
+        Value::Decimal(crate::common::decimal(d2)),
+        Value::Decimal(crate::common::decimal(d6)),
         Value::Null,
         Value::Null,
         Value::Null,
@@ -104,8 +102,8 @@ fn mysql_row(qty: i64, d2: &str, d6: &str) -> Vec<Value<MySql>> {
 /// disagree about.
 fn mysql_scaled_pair(dividend: &str, divisor: &str, wide: bool) -> Vec<Value<MySql>> {
     let (left, right) = (
-        Value::Decimal(BigDecimal::from_str(dividend).unwrap()),
-        Value::Decimal(BigDecimal::from_str(divisor).unwrap()),
+        Value::Decimal(crate::common::decimal(dividend)),
+        Value::Decimal(crate::common::decimal(divisor)),
     );
     if wide {
         vec![
@@ -153,8 +151,8 @@ fn pg_row(qty: i64, d2: &str, d6: &str) -> Vec<Value<Postgres>> {
     vec![
         Value::Int(1),
         Value::Int(qty),
-        Value::Decimal(BigDecimal::from_str(d2).unwrap()),
-        Value::Decimal(BigDecimal::from_str(d6).unwrap()),
+        Value::Decimal(crate::common::decimal(d2)),
+        Value::Decimal(crate::common::decimal(d6)),
     ]
 }
 

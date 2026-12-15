@@ -2,10 +2,11 @@
 //! the `i64`.
 //!
 //! Such a backend plans the arithmetic in process, since the kinds are
-//! PostgreSQL's, but reading a carrier as the `chrono` type or `BigDecimal`
-//! the operator needs is refused. So a dispatched row is refused with
+//! PostgreSQL's, but reading a temporal carrier as the `chrono` type the
+//! operator needs is refused. So a dispatched row is refused with
 //! `OperandKinds`, never answered, and a `/` whose quotient needs the
 //! declared `div_precision_increment` is routed to a read at registration.
+//! A decimal factor is read through its text, which every carrier writes.
 #![allow(clippy::unwrap_used)]
 
 use crate::common::foreign_carriers::ForeignCarriers;
@@ -107,21 +108,13 @@ fn a_timestamp_moved_by_a_span_over_foreign_carriers_is_refused() {
     );
 }
 
-/// `interval * number` scales the span by a factor read as a `BigDecimal`,
-/// which the `i64` decimal is not, so the product is refused.
+/// `interval * number` scales the span by the factor its text spells, so
+/// `2 days` times the `i64` decimal `1` passes `> '1 day'`.
 #[test]
-fn a_span_scaled_by_a_foreign_decimal_is_refused() {
+fn a_span_scaled_by_a_foreign_decimal_reads_its_text() {
     let notifications = dispatch("span * amount > '1 day'");
-    assert_eq!(
-        refused(&notifications),
-        vec![EvaluationRefusal::OperandKinds {
-            operation: ArithmeticOp::Multiply
-        }]
-    );
-    assert!(
-        notifications.inserted().is_empty(),
-        "a refused row is never inserted"
-    );
+    assert!(refused(&notifications).is_empty());
+    assert_eq!(notifications.inserted().len(), 1, "the scaled span passes");
 }
 
 /// `interval / number` answers a decimal whose scale needs the declared

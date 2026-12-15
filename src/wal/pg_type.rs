@@ -8,7 +8,6 @@
 
 use alloc::string::ToString;
 
-use bigdecimal::BigDecimal;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use uuid::Uuid;
 
@@ -47,22 +46,23 @@ pub fn text_to_pg_value_by_kind(text: &str, kind: DeclaredType) -> Value<Postgre
             }
         }
         ScalarFamily::Int => sql_values::parse_i64(text).map_or(Value::Missing, Value::Int),
-        ScalarFamily::Decimal => {
-            sql_values::parse_decimal(text).map_or(Value::Missing, Value::Decimal)
-        }
+        ScalarFamily::Decimal => crate::backend::ScalarDecimal::parse_decimal(text)
+            .map_or(Value::Missing, Value::Decimal),
         ScalarFamily::String => Value::String(text.to_string()),
         ScalarFamily::Bytes => {
             sql_values::parse_pg_bytea_hex(text).map_or(Value::Missing, Value::Bytes)
         }
         ScalarFamily::Uuid => Uuid::parse_str(text).map_or(Value::Missing, Value::Uuid),
-        ScalarFamily::Timestamp => {
-            sql_values::parse_timestamp(text).map_or(Value::Missing, Value::Timestamp)
+        ScalarFamily::Timestamp => crate::backend::chrono_bridge::parse_timestamp(text)
+            .map_or(Value::Missing, Value::Timestamp),
+        ScalarFamily::TimestampTz => crate::backend::chrono_bridge::parse_timestamp_tz(text)
+            .map_or(Value::Missing, Value::TimestampTz),
+        ScalarFamily::Date => {
+            crate::backend::chrono_bridge::parse_date(text).map_or(Value::Missing, Value::Date)
         }
-        ScalarFamily::TimestampTz => {
-            sql_values::parse_timestamp_tz(text).map_or(Value::Missing, Value::TimestampTz)
+        ScalarFamily::Time => {
+            crate::backend::chrono_bridge::parse_time(text).map_or(Value::Missing, Value::Time)
         }
-        ScalarFamily::Date => sql_values::parse_date(text).map_or(Value::Missing, Value::Date),
-        ScalarFamily::Time => sql_values::parse_time(text).map_or(Value::Missing, Value::Time),
         ScalarFamily::Json => serde_json::from_str(text).map_or(Value::Missing, Value::Json),
         ScalarFamily::Jsonb => serde_json::from_str(text).map_or(Value::Missing, Value::Jsonb),
         // Answered above, where the width decides.
@@ -128,7 +128,6 @@ trait JsonWireScalars:
         Bool = bool,
         Int = i64,
         Float = f64,
-        Decimal = BigDecimal,
         String = alloc::string::String,
         Bytes = alloc::vec::Vec<u8>,
         Timestamp = NaiveDateTime,
@@ -218,7 +217,7 @@ fn json_value_by_kind<B: JsonWireScalars>(
     match kind.family() {
         ScalarFamily::Bool => json_bool(value).map_or(Value::Missing, Value::Bool),
         ScalarFamily::Int => json_i64(value).map_or(Value::Missing, Value::Int),
-        ScalarFamily::Decimal => json_bigdecimal(value).map_or(Value::Missing, Value::Decimal),
+        ScalarFamily::Decimal => json_decimal(value).map_or(Value::Missing, Value::Decimal),
         ScalarFamily::String => Value::String(json_string(value)),
         ScalarFamily::Bytes => B::bytes_cell(value),
         ScalarFamily::Uuid => B::uuid_cell(value),
@@ -291,10 +290,10 @@ fn json_f64(value: &serde_json::Value) -> Option<f64> {
     }
 }
 
-fn json_bigdecimal(value: &serde_json::Value) -> Option<BigDecimal> {
+fn json_decimal<D: crate::backend::ScalarDecimal>(value: &serde_json::Value) -> Option<D> {
     match value {
-        serde_json::Value::String(s) => sql_values::parse_decimal(s),
-        serde_json::Value::Number(n) => sql_values::parse_decimal(&n.to_string()),
+        serde_json::Value::String(s) => D::parse_decimal(s),
+        serde_json::Value::Number(n) => D::parse_decimal(n.as_str()),
         _ => None,
     }
 }
@@ -363,19 +362,27 @@ fn decode_base64(text: &str) -> Option<alloc::vec::Vec<u8>> {
 }
 
 fn json_timestamp(value: &serde_json::Value) -> Option<NaiveDateTime> {
-    value.as_str().and_then(sql_values::parse_timestamp)
+    value
+        .as_str()
+        .and_then(crate::backend::chrono_bridge::parse_timestamp)
 }
 
 fn json_timestamptz(value: &serde_json::Value) -> Option<DateTime<Utc>> {
-    value.as_str().and_then(sql_values::parse_timestamp_tz)
+    value
+        .as_str()
+        .and_then(crate::backend::chrono_bridge::parse_timestamp_tz)
 }
 
 fn json_date(value: &serde_json::Value) -> Option<NaiveDate> {
-    value.as_str().and_then(sql_values::parse_date)
+    value
+        .as_str()
+        .and_then(crate::backend::chrono_bridge::parse_date)
 }
 
 fn json_time(value: &serde_json::Value) -> Option<NaiveTime> {
-    value.as_str().and_then(sql_values::parse_time)
+    value
+        .as_str()
+        .and_then(crate::backend::chrono_bridge::parse_time)
 }
 
 #[cfg(test)]
@@ -444,7 +451,7 @@ mod tests {
         );
     }
     use super::*;
-    use core::str::FromStr;
+    use sql_values::postgres::PgNumeric;
 
     // Sub-block E: text_to_pg_value_by_kind (pgoutput catalog-driven decode)
 
@@ -540,12 +547,12 @@ mod tests {
         let s = "12345678901234567890.12345678901234567890";
         assert_eq!(
             text_to_pg_value_by_kind(s, declared(ScalarFamily::Decimal)),
-            Value::Decimal(BigDecimal::from_str(s).unwrap())
+            Value::Decimal(PgNumeric::parse(s).unwrap())
         );
-        // f64 would lose these digits; BigDecimal must not.
+        // f64 would lose these digits, the numeric keeps them.
         assert_ne!(
             text_to_pg_value_by_kind(s, declared(ScalarFamily::Decimal)),
-            Value::Decimal(BigDecimal::from_str("12345678901234567890").unwrap())
+            Value::Decimal(PgNumeric::parse("12345678901234567890").unwrap())
         );
         assert_eq!(
             text_to_pg_value_by_kind("nope", declared(ScalarFamily::Decimal)),
@@ -766,7 +773,7 @@ mod tests {
         else {
             panic!("decimal kind must decode a numeric string");
         };
-        assert_eq!(d, BigDecimal::from_str(s).unwrap());
+        assert_eq!(d, PgNumeric::parse(s).unwrap());
         // A bare JSON number also decodes through its lexical form.
         assert!(matches!(
             json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(

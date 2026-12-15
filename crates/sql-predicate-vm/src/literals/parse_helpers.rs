@@ -51,11 +51,11 @@ pub(super) fn parse_f64_literal(n: &str, sql: &SqlValue) -> Result<f64, CompileE
     })
 }
 
-pub(super) fn parse_decimal_literal(
+pub(super) fn parse_decimal_literal<D: crate::backend::ScalarDecimal>(
     n: &str,
     sql: &SqlValue,
-) -> Result<bigdecimal::BigDecimal, CompileError> {
-    sql_values::parse_decimal(n).ok_or_else(|| match n.parse::<bigdecimal::BigDecimal>() {
+) -> Result<D, CompileError> {
+    D::parse_decimal(n).ok_or_else(|| match n.parse::<bigdecimal::BigDecimal>() {
         Err(e) => err_parse(sql, ScalarFamily::Decimal, e),
         Ok(_) => err_parse(sql, ScalarFamily::Decimal, "not a decimal"),
     })
@@ -126,7 +126,7 @@ pub(super) fn parse_timestamp_literal(
     s: &str,
     sql: &SqlValue,
 ) -> Result<chrono::NaiveDateTime, CompileError> {
-    sql_values::parse_timestamp(s)
+    crate::backend::chrono_bridge::parse_timestamp(s)
         .ok_or_else(|| err_parse(sql, ScalarFamily::Timestamp, "not a timestamp"))
 }
 
@@ -134,7 +134,7 @@ pub(super) fn parse_timestamp_tz_literal(
     s: &str,
     sql: &SqlValue,
 ) -> Result<chrono::DateTime<chrono::Utc>, CompileError> {
-    sql_values::parse_timestamp_tz(s).ok_or_else(|| {
+    crate::backend::chrono_bridge::parse_timestamp_tz(s).ok_or_else(|| {
         err_parse(
             sql,
             ScalarFamily::TimestampTz,
@@ -147,14 +147,16 @@ pub(super) fn parse_date_literal(
     s: &str,
     sql: &SqlValue,
 ) -> Result<chrono::NaiveDate, CompileError> {
-    sql_values::parse_date(s).ok_or_else(|| err_parse(sql, ScalarFamily::Date, "not a date"))
+    crate::backend::chrono_bridge::parse_date(s)
+        .ok_or_else(|| err_parse(sql, ScalarFamily::Date, "not a date"))
 }
 
 pub(super) fn parse_time_literal(
     s: &str,
     sql: &SqlValue,
 ) -> Result<chrono::NaiveTime, CompileError> {
-    sql_values::parse_time(s).ok_or_else(|| err_parse(sql, ScalarFamily::Time, "not a time"))
+    crate::backend::chrono_bridge::parse_time(s)
+        .ok_or_else(|| err_parse(sql, ScalarFamily::Time, "not a time"))
 }
 
 pub(super) fn parse_interval_literal(

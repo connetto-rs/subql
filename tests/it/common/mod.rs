@@ -59,6 +59,11 @@ pub mod semantics;
 pub mod store;
 pub mod throttle;
 
+/// `text` as a decimal on carrier `D`, for a literal every carrier holds.
+pub fn decimal<D: subql::backend::ScalarDecimal>(text: &str) -> D {
+    D::parse_decimal(text).expect("a fixed decimal")
+}
+
 /// One `orders` engine over a Postgres-cataloged table, for whatever event
 /// type a test wraps `TestEvent` into.
 pub fn postgres_engine<E: CdcEvent<Backend = Postgres>>(

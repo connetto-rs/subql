@@ -97,7 +97,7 @@ pub fn parse_custom_literal<B: SqlLiteralParse>(
 pub fn interval_literal(
     interval: &sqlparser::ast::Interval,
 ) -> Result<crate::backend::Interval, CompileError> {
-    use sql_values::{IntervalFields, IntervalTypmod};
+    use sql_values::postgres::{IntervalFields, IntervalTypmod};
     use sqlparser::ast::DateTimeField as Field;
 
     let refused = || CompileError::TypeError(format!("cannot read {interval} as an interval"));
@@ -132,10 +132,24 @@ pub fn interval_literal(
         (_, None) => interval.fractional_seconds_precision,
         (_, Some(_)) => return Err(refused()),
     };
+    // PostgreSQL's grammar takes a precision only after `SECOND`.
+    if precision.is_some()
+        && !matches!(
+            fields,
+            None | Some(
+                IntervalFields::Second
+                    | IntervalFields::DayToSecond
+                    | IntervalFields::HourToSecond
+                    | IntervalFields::MinuteToSecond
+            )
+        )
+    {
+        return Err(refused());
+    }
     // PostgreSQL clamps a precision above six, so any wider one reads as six.
     let precision = precision.map(|precision| u8::try_from(precision).unwrap_or(u8::MAX));
     let typmod = IntervalTypmod::new(fields, precision).ok_or_else(refused)?;
-    sql_values::parse_interval_typmod(text, typmod)
+    sql_values::postgres::parse_interval_typmod(text, typmod)
         .map(crate::backend::Interval::from)
         .map_err(|_| refused())
 }

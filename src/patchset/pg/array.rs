@@ -10,7 +10,6 @@
 //! [`ArrayCell`] of the column's element type.
 
 use alloc::boxed::Box;
-use alloc::string::ToString;
 use alloc::vec::Vec;
 
 // diesel's `Output` is written through `std::io::Write`, which its PostgreSQL backend links.
@@ -27,7 +26,7 @@ use diesel::sql_types::{
     Numeric, Text, Time, Timestamp, Timestamptz,
 };
 use serde_json::Value as Json;
-use sql_values::PgInterval;
+use sql_values::postgres::PgInterval;
 use sqlite_diff_rs::Binder;
 
 use super::bind_as;
@@ -264,23 +263,23 @@ fn text_element(item: &Json) -> Option<&str> {
 }
 
 fn date_element(item: &Json) -> Option<NaiveDate> {
-    sql_values::parse_date(item.as_str()?)
+    crate::backend::chrono_bridge::parse_date(item.as_str()?)
 }
 
 fn interval_element(item: &Json) -> Option<PgInterval> {
-    sql_values::parse_interval(item.as_str()?).ok()
+    sql_values::postgres::parse_interval(item.as_str()?).ok()
 }
 
 fn time_element(item: &Json) -> Option<NaiveTime> {
-    sql_values::parse_time(item.as_str()?)
+    crate::backend::chrono_bridge::parse_time(item.as_str()?)
 }
 
 fn timestamp_element(item: &Json) -> Option<NaiveDateTime> {
-    sql_values::parse_timestamp(item.as_str()?)
+    crate::backend::chrono_bridge::parse_timestamp(item.as_str()?)
 }
 
 fn timestamptz_element(item: &Json) -> Option<DateTime<Utc>> {
-    sql_values::parse_timestamp_tz(item.as_str()?)
+    crate::backend::chrono_bridge::parse_timestamp_tz(item.as_str()?)
 }
 
 /// A JSON element, which the replica holds as a JSON string of its text,
@@ -304,10 +303,10 @@ fn bool_element(item: &Json) -> Option<bool> {
 }
 
 /// A decimal element, written as a JSON string or number.
-fn decimal_element(item: &Json) -> Option<BigDecimal> {
+fn decimal_element<D: crate::backend::ScalarDecimal>(item: &Json) -> Option<D> {
     match item {
-        Json::String(text) => sql_values::parse_decimal(text),
-        Json::Number(written) => sql_values::parse_decimal(&written.to_string()),
+        Json::String(text) => D::parse_decimal(text),
+        Json::Number(written) => D::parse_decimal(written.as_str()),
         _ => None,
     }
 }
@@ -374,7 +373,7 @@ fn encode_bool(value: &Json) -> Option<Vec<u8>> {
 
 /// A decimal element in `numeric`'s binary send format.
 fn encode_decimal(value: &Json) -> Option<Vec<u8>> {
-    let numeric = PgNumeric::from(decimal_element(value)?);
+    let numeric = PgNumeric::from(decimal_element::<BigDecimal>(value)?);
     let sign: u16 = if matches!(numeric, PgNumeric::Negative { .. }) {
         0x4000
     } else {
@@ -759,12 +758,12 @@ mod tests {
             (
                 DeclaredType::Decimal,
                 "[\"12.50\"]",
-                Value::Decimal("12.50".parse().unwrap()),
+                Value::Decimal(sql_values::postgres::PgNumeric::parse("12.50").unwrap()),
             ),
             (
                 DeclaredType::Decimal,
                 "[12.5]",
-                Value::Decimal("12.5".parse().unwrap()),
+                Value::Decimal(sql_values::postgres::PgNumeric::parse("12.5").unwrap()),
             ),
             (
                 DeclaredType::Text(TextWidth::Fixed),

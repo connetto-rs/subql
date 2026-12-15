@@ -112,6 +112,143 @@ impl ScalarText for bigdecimal::BigDecimal {
     }
 }
 
+/// A decimal carrier: exact arithmetic as the engine computes it, `None`
+/// where it raises that the result is out of range, and the readings
+/// between the carrier, text and [`bigdecimal::BigDecimal`].
+pub trait ScalarDecimal: Sized {
+    /// `self + other`.
+    fn checked_sum(&self, other: &Self) -> Option<Self>;
+    /// `self - other`.
+    fn checked_difference(&self, other: &Self) -> Option<Self>;
+    /// `self * other`.
+    fn checked_product(&self, other: &Self) -> Option<Self>;
+    /// The decimal of an integer.
+    fn from_integer(value: i64) -> Self;
+    /// The decimal `text` spells, or `None` when the engine reads no
+    /// decimal there.
+    fn parse_decimal(text: &str) -> Option<Self>;
+    /// The value as a `BigDecimal`, or `None` for one a `BigDecimal` does
+    /// not hold, such as `NaN` or an infinity.
+    fn to_big_decimal(&self) -> Option<Cow<'_, bigdecimal::BigDecimal>>;
+    /// A `BigDecimal` as this carrier, or `None` outside its range.
+    fn from_big_decimal(value: bigdecimal::BigDecimal) -> Option<Self>;
+}
+
+/// Why an engine gives a decimal quotient no value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecimalQuotientError {
+    /// The divisor is zero, which the engine answers by its
+    /// [`Backend::DIVISION_BY_ZERO`] rule.
+    DivisionByZero,
+    /// The quotient leaves the engine's decimal range.
+    OutOfRange,
+}
+
+/// An embedder's decimal carried as a scaled integer.
+impl ScalarDecimal for i64 {
+    fn checked_sum(&self, other: &Self) -> Option<Self> {
+        self.checked_add(*other)
+    }
+
+    fn checked_difference(&self, other: &Self) -> Option<Self> {
+        self.checked_sub(*other)
+    }
+
+    fn checked_product(&self, other: &Self) -> Option<Self> {
+        self.checked_mul(*other)
+    }
+
+    fn from_integer(value: i64) -> Self {
+        value
+    }
+
+    fn parse_decimal(text: &str) -> Option<Self> {
+        sql_values::parse_i64(text)
+    }
+
+    fn to_big_decimal(&self) -> Option<Cow<'_, bigdecimal::BigDecimal>> {
+        Some(Cow::Owned(bigdecimal::BigDecimal::from(*self)))
+    }
+
+    fn from_big_decimal(value: bigdecimal::BigDecimal) -> Option<Self> {
+        if value.is_integer() {
+            bigdecimal::ToPrimitive::to_i64(&value)
+        } else {
+            None
+        }
+    }
+}
+
+/// Never out of range, as `MySQL` and `SQLite` hold no decimal past what a
+/// `BigDecimal` holds.
+impl ScalarDecimal for bigdecimal::BigDecimal {
+    fn checked_sum(&self, other: &Self) -> Option<Self> {
+        Some(self + other)
+    }
+
+    fn checked_difference(&self, other: &Self) -> Option<Self> {
+        Some(self - other)
+    }
+
+    fn checked_product(&self, other: &Self) -> Option<Self> {
+        Some(self * other)
+    }
+
+    fn from_integer(value: i64) -> Self {
+        Self::from(value)
+    }
+
+    fn parse_decimal(text: &str) -> Option<Self> {
+        sql_values::parse_decimal(text)
+    }
+
+    fn to_big_decimal(&self) -> Option<Cow<'_, bigdecimal::BigDecimal>> {
+        Some(Cow::Borrowed(self))
+    }
+
+    fn from_big_decimal(value: bigdecimal::BigDecimal) -> Option<Self> {
+        Some(value)
+    }
+}
+
+/// Out of range where PostgreSQL's `numeric` raises `value overflows numeric
+/// format`.
+impl ScalarDecimal for sql_values::postgres::PgNumeric {
+    fn checked_sum(&self, other: &Self) -> Option<Self> {
+        self.checked_add(other).ok()
+    }
+
+    fn checked_difference(&self, other: &Self) -> Option<Self> {
+        self.checked_sub(other).ok()
+    }
+
+    fn checked_product(&self, other: &Self) -> Option<Self> {
+        self.checked_mul(other).ok()
+    }
+
+    fn from_integer(value: i64) -> Self {
+        Self::from(value)
+    }
+
+    fn parse_decimal(text: &str) -> Option<Self> {
+        Self::parse(text).ok()
+    }
+
+    fn to_big_decimal(&self) -> Option<Cow<'_, bigdecimal::BigDecimal>> {
+        bigdecimal::BigDecimal::try_from(self).ok().map(Cow::Owned)
+    }
+
+    fn from_big_decimal(value: bigdecimal::BigDecimal) -> Option<Self> {
+        Self::parse(&value.to_string()).ok()
+    }
+}
+
+impl ScalarText for sql_values::postgres::PgNumeric {
+    fn scalar_text(&self) -> Cow<'_, str> {
+        Cow::Owned(self.to_string())
+    }
+}
+
 /// Payload that can answer a SQL boolean guard.
 pub trait ScalarTruth: ScalarCore {
     /// Return the SQL truth value.
@@ -644,12 +781,15 @@ pub trait Backend: 'static {
     /// and the arithmetic disagree in silence. A backend on the standard
     /// `bigdecimal` carrier delegates to
     /// [`crate::vm::arithmetic::quotient_by_rule`].
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// [`DecimalQuotientError`] where the engine gives the quotient no value.
     fn decimal_quotient(
         dividend: Self::Decimal,
         divisor: Self::Decimal,
         quotient: crate::bytecode::Quotient,
-    ) -> Self::Decimal
+    ) -> Result<Self::Decimal, DecimalQuotientError>
     where
         Self: Sized;
 
@@ -660,13 +800,15 @@ pub trait Backend: 'static {
     /// [`DivisionRule::QuotientsAreDecimalInWords`](super::scalar_value::DivisionRule::QuotientsAreDecimalInWords),
     /// where `7 / 2` is `3.5000` rather than `3`. A backend on the standard
     /// carriers delegates to
-    /// [`crate::vm::arithmetic::integer_quotient_in_words`].
+    /// [`crate::vm::arithmetic::integer_quotient_in_words`]. A nonzero
+    /// divisor reaches here, and `None` is a quotient past the engine's
+    /// decimal range.
     #[must_use]
     fn integer_quotient(
         dividend: Self::Int,
         divisor: Self::Int,
         increment: super::scalar_value::DivisionPrecisionIncrement,
-    ) -> Self::Decimal
+    ) -> Option<Self::Decimal>
     where
         Self: Sized;
 
@@ -802,11 +944,8 @@ pub trait Backend: 'static {
     /// and ordering. No `Rem` bound (see `Float`).
     type Decimal: ScalarKey
         + ScalarText
+        + ScalarDecimal
         + PartialOrd
-        + core::ops::Add<Output = Self::Decimal>
-        + core::ops::Sub<Output = Self::Decimal>
-        + core::ops::Mul<Output = Self::Decimal>
-        + core::ops::Div<Output = Self::Decimal>
         + core::ops::Neg<Output = Self::Decimal>;
     /// SQL `JSON` (text-shaped). Comparison beyond equality is undefined,
     /// so no ordering bound.

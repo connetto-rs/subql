@@ -10,8 +10,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use bigdecimal::BigDecimal;
-use core::str::FromStr as _;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect};
 use subql::backend::{MySql, Postgres, ScalarFamily, Value};
@@ -232,9 +230,9 @@ fn a_seed_row_decodes_into_the_value_it_describes() {
         ),
         // A mean is PostgreSQL's own numeric division of the total by the
         // count: sixteen significant digits.
-        AggValue::Avg(Some(NumericValue::Decimal(
-            BigDecimal::from_str("2.5000000000000000").unwrap()
-        ))),
+        AggValue::Avg(Some(NumericValue::Decimal(crate::common::decimal(
+            "2.5000000000000000"
+        )))),
     );
     // VAR_POP: `(sum, squared_deviations, count)`. Amounts [2, 4, 6] give
     // sum 12, deviations 8 (4 + 0 + 4) and n 3, which is what the server
@@ -322,7 +320,7 @@ fn reseed_matches_recompute() {
     assert_eq!(
         updates[0].folded_value(),
         Some(AggValue::Avg(Some(NumericValue::Decimal(
-            BigDecimal::from_str("4.0000000000000000").unwrap()
+            crate::common::decimal("4.0000000000000000")
         ))))
     );
 }
@@ -523,9 +521,7 @@ fn a_widened_group_passes_its_having_on_the_seeded_total() {
         .map(|(slot, kind)| match (slot, kind) {
             (0, _) => Value::String("open".to_string()),
             (1, ScalarFamily::Int) => Value::Int(100),
-            (1, ScalarFamily::Decimal) => {
-                Value::Decimal(BigDecimal::from_str("100").expect("100 parses"))
-            }
+            (1, ScalarFamily::Decimal) => Value::Decimal(crate::common::decimal("100")),
             (1, _) => Value::Float(100.0),
             (2, _) => Value::Float(50.0),
             _ => Value::Int(2),

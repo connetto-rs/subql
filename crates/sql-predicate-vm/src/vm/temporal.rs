@@ -6,13 +6,13 @@
 //! one or one past the year 262142, is refused for the row with
 //! [`EvaluationRefusal::DatetimeUnrepresentable`].
 
-use alloc::string::ToString;
 use core::any::Any;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use sql_values::{IntervalError, PgInterval, ShiftError};
+use sql_values::postgres::{IntervalError, PgInterval, ShiftError};
 
 use super::refusal::{ArithmeticOp, EvaluationRefusal};
+use crate::backend::chrono_bridge::{time_from_pg, time_to_pg, timestamp_from_pg, timestamp_to_pg};
 use crate::backend::{Backend, Interval, Value};
 
 /// `a + b` over an interval and a date, time or interval.
@@ -133,6 +133,9 @@ fn difference<B: Backend>(
     earlier: NaiveDateTime,
     operation: ArithmeticOp,
 ) -> Result<Value<B>, EvaluationRefusal> {
+    let out_of_range = EvaluationRefusal::DatetimeOutOfRange { operation };
+    let later = timestamp_to_pg(&later).ok_or(out_of_range)?;
+    let earlier = timestamp_to_pg(&earlier).ok_or(out_of_range)?;
     PgInterval::timestamp_difference(later, earlier)
         .map(|answer| Value::Interval(Interval::from(answer)))
         .map_err(|error| refusal(error, operation))
@@ -146,25 +149,33 @@ fn shifted<B: Backend>(
     operation: ArithmeticOp,
 ) -> Result<Value<B>, EvaluationRefusal> {
     let span = span.span();
+    // A carrier outside PostgreSQL's range is one the server raises on, and
+    // a result `chrono` does not carry is one it answers.
+    let out_of_range = EvaluationRefusal::DatetimeOutOfRange { operation };
+    let unrepresentable = EvaluationRefusal::DatetimeUnrepresentable { operation };
     // A time moves by the clock alone, so months and days that cannot be
     // negated never refuse it.
     if let Value::Time(at) = at {
         let at = carrier::<NaiveTime, _>(&at, operation)?;
+        let at = time_to_pg(&at).ok_or(out_of_range)?;
         let moved = if subtract {
             span.subtract_from_time(at)
         } else {
             span.add_to_time(at)
         };
         let moved = moved.map_err(|error| refusal(error, operation))?;
+        let moved = time_from_pg(moved).ok_or(unrepresentable)?;
         return same::<B::Time, _>(moved, operation).map(Value::Time);
     }
     let shift = |at: NaiveDateTime| {
+        let at = timestamp_to_pg(&at).ok_or(out_of_range)?;
         if subtract {
             span.subtract_from_timestamp(at)
         } else {
             span.add_to_timestamp(at)
         }
         .map_err(|error| refusal(error, operation))
+        .and_then(|moved| timestamp_from_pg(moved).ok_or(unrepresentable))
     };
     match at {
         Value::Timestamp(at) => {
@@ -189,7 +200,6 @@ fn shifted<B: Backend>(
 
 const fn refusal(error: ShiftError, operation: ArithmeticOp) -> EvaluationRefusal {
     match error {
-        ShiftError::Unrepresentable => EvaluationRefusal::DatetimeUnrepresentable { operation },
         ShiftError::TimestampOutOfRange
         | ShiftError::IntervalOutOfRange
         | ShiftError::InfiniteIntervalAddedToTime
@@ -256,17 +266,11 @@ fn float_factor<B: Backend>(
         #[allow(clippy::cast_precision_loss)]
         Value::Int(int) => carrier::<i64, _>(int, operation).map(|int| int as f64),
         Value::Float(float) => carrier::<f64, _>(float, operation),
-        Value::Decimal(decimal) => {
-            let decimal = (decimal as &dyn Any)
-                .downcast_ref::<bigdecimal::BigDecimal>()
-                .ok_or(EvaluationRefusal::OperandKinds { operation })?;
-            decimal
-                .to_string()
-                .parse::<f64>()
-                .ok()
-                .filter(|float| float.is_finite())
-                .ok_or(EvaluationRefusal::DecimalOutsideFloatRange)
-        }
+        Value::Decimal(decimal) => crate::backend::ScalarText::scalar_text(decimal)
+            .parse::<f64>()
+            .ok()
+            .filter(|float| float.is_finite())
+            .ok_or(EvaluationRefusal::DecimalOutsideFloatRange),
         _ => Err(EvaluationRefusal::OperandKinds { operation }),
     }
 }

@@ -21,6 +21,7 @@
 /// not depend on the canonical crate directly.
 pub use postgres_jsonb_canonical::{Pg14, Pg15, Pg16, Pg17, Pg18, PgVersion};
 
+pub mod chrono_bridge;
 mod interval;
 mod scalar_value;
 mod scalars_and_backend;
@@ -40,8 +41,8 @@ pub use scalar_value::{
     VarianceSeed,
 };
 pub use scalars_and_backend::{
-    Backend, CheckTexts, JsonDocument, ScalarCore, ScalarKey, ScalarText, ScalarTruth, SqliteJson,
-    SqliteJsonStorage, TypeNames,
+    Backend, CheckTexts, DecimalQuotientError, JsonDocument, ScalarCore, ScalarDecimal, ScalarKey,
+    ScalarText, ScalarTruth, SqliteJson, SqliteJsonStorage, TypeNames,
 };
 pub use shipped::{
     MySql, MySqlTableNameCase, NamesFoldedAtLookup, NamesStoredAsWritten, NamesStoredLowercased,

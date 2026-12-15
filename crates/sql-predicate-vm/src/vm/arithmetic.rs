@@ -1,7 +1,9 @@
 //! Arithmetic instructions split out of `vm`.
 
 use super::refusal::{ArithmeticOp, DivisionByZero, EvaluationRefusal, IntegerOverflow};
-use crate::backend::{Backend, DivisionPrecisionIncrement, Value};
+use crate::backend::{
+    Backend, DecimalQuotientError, DivisionPrecisionIncrement, ScalarDecimal as _, Value,
+};
 use alloc::string::ToString as _;
 use bigdecimal::{
     num_bigint::{BigInt, Sign},
@@ -20,6 +22,16 @@ pub(crate) const fn absent_binary<B: Backend>(a: &Value<B>, b: &Value<B>) -> Opt
     } else {
         None
     }
+}
+
+/// A decimal result, or the engine's refusal of one past its range.
+fn decimal<B: Backend>(
+    result: Option<B::Decimal>,
+    operation: ArithmeticOp,
+) -> Result<Value<B>, EvaluationRefusal> {
+    result
+        .map(Value::Decimal)
+        .ok_or(EvaluationRefusal::DecimalOutOfRange { operation })
 }
 
 /// The checked integer arithmetic a backend on the standard `i64` carrier
@@ -119,7 +131,7 @@ pub(crate) fn arithmetic_add<B: Backend>(
         (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
         (Value::Int(x), Value::Float(y)) => Value::Float(widened::<B>(&x, ArithmeticOp::Add)? + y),
         (Value::Float(x), Value::Int(y)) => Value::Float(x + widened::<B>(&y, ArithmeticOp::Add)?),
-        (Value::Decimal(x), Value::Decimal(y)) => Value::Decimal(x + y),
+        (Value::Decimal(x), Value::Decimal(y)) => decimal(x.checked_sum(&y), ArithmeticOp::Add)?,
         (a, b) => return super::temporal::add(a, b),
     })
 }
@@ -145,7 +157,9 @@ pub(crate) fn arithmetic_subtract<B: Backend>(
         (Value::Float(x), Value::Int(y)) => {
             Value::Float(x - widened::<B>(&y, ArithmeticOp::Subtract)?)
         }
-        (Value::Decimal(x), Value::Decimal(y)) => Value::Decimal(x - y),
+        (Value::Decimal(x), Value::Decimal(y)) => {
+            decimal(x.checked_difference(&y), ArithmeticOp::Subtract)?
+        }
         (a, b) => return super::temporal::subtract(a, b),
     })
 }
@@ -171,7 +185,9 @@ pub(crate) fn arithmetic_multiply<B: Backend>(
         (Value::Float(x), Value::Int(y)) => {
             Value::Float(x * widened::<B>(&y, ArithmeticOp::Multiply)?)
         }
-        (Value::Decimal(x), Value::Decimal(y)) => Value::Decimal(x * y),
+        (Value::Decimal(x), Value::Decimal(y)) => {
+            decimal(x.checked_product(&y), ArithmeticOp::Multiply)?
+        }
         (a, b) => return super::temporal::multiply(a, b),
     })
 }
@@ -210,7 +226,7 @@ pub(crate) fn arithmetic_divide<B: Backend>(
                     return B::integer_binary(ArithmeticOp::Divide, x, y)
                 }
                 crate::bytecode::Quotient::InWordsAt(increment) => {
-                    Value::Decimal(B::integer_quotient(x, y, increment))
+                    decimal(B::integer_quotient(x, y, increment), ArithmeticOp::Divide)?
                 }
             }
         }
@@ -232,12 +248,18 @@ pub(crate) fn arithmetic_divide<B: Backend>(
             }
             Value::Float(x / widened::<B>(&y, ArithmeticOp::Divide)?)
         }
-        (Value::Decimal(x), Value::Decimal(y)) => {
-            if let Some(null) = zero_divisor::<B, _>(&y, ArithmeticOp::Divide)? {
-                return Ok(null);
+        // The engine decides zero itself, as PostgreSQL's `NaN / 0` is `NaN`.
+        (Value::Decimal(x), Value::Decimal(y)) => match B::decimal_quotient(x, y, quotient) {
+            Ok(quotient) => Value::Decimal(quotient),
+            Err(DecimalQuotientError::DivisionByZero) => {
+                return division_by_zero(ArithmeticOp::Divide)
             }
-            Value::Decimal(B::decimal_quotient(x, y, quotient))
-        }
+            Err(DecimalQuotientError::OutOfRange) => {
+                return Err(EvaluationRefusal::DecimalOutOfRange {
+                    operation: ArithmeticOp::Divide,
+                })
+            }
+        },
         (a, b) => return super::temporal::divide(a, b),
     })
 }
@@ -304,8 +326,19 @@ where
     if !is_zero_scalar(divisor) {
         return Ok(None);
     }
+    division_by_zero(operation).map(Some)
+}
+
+/// This backend's answer for a zero divisor.
+///
+/// # Errors
+///
+/// [`EvaluationRefusal::DivisionByZero`] where this backend raises.
+const fn division_by_zero<B: Backend>(
+    operation: ArithmeticOp,
+) -> Result<Value<B>, EvaluationRefusal> {
     match B::DIVISION_BY_ZERO {
-        DivisionByZero::IsNull => Ok(Some(Value::Null)),
+        DivisionByZero::IsNull => Ok(Value::Null),
         DivisionByZero::Fails => Err(EvaluationRefusal::DivisionByZero { operation }),
     }
 }
@@ -453,20 +486,26 @@ pub fn quotient_at_significant_digits(dividend: &BigDecimal, divisor: &BigDecima
 
 /// The decimal quotient a backend's [`crate::backend::Backend::DIVISION`]
 /// resolved `quotient` to, for a backend on the standard `bigdecimal` carrier.
-#[must_use]
+///
+/// # Errors
+///
+/// [`DecimalQuotientError::DivisionByZero`] for a zero divisor.
 pub fn quotient_by_rule(
     dividend: &BigDecimal,
     divisor: &BigDecimal,
     quotient: crate::bytecode::Quotient,
-) -> BigDecimal {
-    match quotient {
+) -> Result<BigDecimal, DecimalQuotientError> {
+    if bigdecimal::Zero::is_zero(divisor) {
+        return Err(DecimalQuotientError::DivisionByZero);
+    }
+    Ok(match quotient {
         crate::bytecode::Quotient::FromTheOperands => {
             quotient_at_significant_digits(dividend, divisor)
         }
         crate::bytecode::Quotient::InWordsAt(increment) => {
             quotient_in_words(dividend, divisor, increment)
         }
-    }
+    })
 }
 
 /// Two integers on the standard `i64` carrier divided to a decimal, for a

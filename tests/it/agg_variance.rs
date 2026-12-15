@@ -49,16 +49,9 @@ const MYSQL_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, x DOUBLE)";
 const ROWS: [f64; 3] = [100_000_000.0, 100_000_001.0, 100_000_002.0];
 
 /// A backend on the standard carriers.
-trait Folding:
-    Backend<Int = i64, Float = f64, Decimal = bigdecimal::BigDecimal> + subql::compiler::SqlLiteralParse
-{
-}
+trait Folding: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
 
-impl<B> Folding for B where
-    B: Backend<Int = i64, Float = f64, Decimal = bigdecimal::BigDecimal>
-        + subql::compiler::SqlLiteralParse
-{
-}
+impl<B> Folding for B where B: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
 
 struct Folding2<B: Folding> {
     engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB>,

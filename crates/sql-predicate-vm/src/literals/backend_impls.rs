@@ -33,7 +33,6 @@ where
         TimestampTz = chrono::DateTime<chrono::Utc>,
         Date = chrono::NaiveDate,
         Time = chrono::NaiveTime,
-        Decimal = bigdecimal::BigDecimal,
     >,
 {
     if matches!(sql, SqlValue::Null) {
@@ -70,7 +69,7 @@ where
             .ok_or_else(|| err_shape(sql, target))
             .and_then(|s| parse_time_literal(s, sql).map(Value::Time)),
         (ScalarFamily::Decimal, SqlValue::Number(n, _)) => {
-            Ok(Value::Decimal(parse_decimal_literal(n, sql)?))
+            Ok(Value::Decimal(parse_decimal_literal::<B::Decimal>(n, sql)?))
         }
         _ => Err(err_shape(sql, target)),
     }
