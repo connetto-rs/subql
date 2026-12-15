@@ -3502,6 +3502,8 @@ dependencies = [
  "sql-values",
  "sqlparser",
  "sqlparser-canonicalize",
+ "sqlparser-expr-eval",
+ "sqlstate",
  "thiserror",
  "uuid",
 ]

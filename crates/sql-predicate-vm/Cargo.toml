@@ -16,6 +16,8 @@ sqlparser = { version = "0.64", default-features = false }
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["serde"] }
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main", default-features = false, features = ["decimal", "serde"] }
 sqlparser-canonicalize = { git = "https://github.com/connetto-rs/sqlparser-canonicalize", branch = "main", default-features = false }
+sqlparser-expr-eval = { git = "https://github.com/connetto-rs/sqlparser-expr-eval", branch = "main", default-features = false }
+sqlstate = "0.2"
 serde = { version = "1.0", default-features = false, features = ["derive", "rc", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc", "arbitrary_precision"] }
 postgres-jsonb-canonical = "0.1.0"

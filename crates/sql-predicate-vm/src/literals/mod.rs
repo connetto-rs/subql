@@ -14,6 +14,7 @@
 mod backend_impls;
 mod column_ref;
 mod parse_helpers;
+pub mod typed_constant;
 
 use crate::backend::{Backend, CustomScalars, Value, ValueKind, ValueKindOf};
 use crate::CompileError;
@@ -24,6 +25,10 @@ use sqlparser::ast::Value as SqlValue;
 pub use column_ref::resolve_column_ref;
 pub(crate) use column_ref::{coalesce_arguments, value_column};
 pub use parse_helpers::hex_upper;
+
+/// A typed constant's kind beside its value, as
+/// [`SqlLiteralParse::typed_constant`] folds it.
+pub type TypedConstant<B> = (ValueKindOf<B>, Value<B>);
 
 /// Backend-aware parsing of sqlparser AST literals into typed [`Value`]s.
 ///
@@ -58,6 +63,23 @@ pub trait SqlLiteralParse: Backend + Sized {
         sql: &SqlValue,
         target: ValueKindOf<Self>,
     ) -> Result<Value<Self>, CompileError>;
+
+    /// The kind and value of `constant`, a typed constant as
+    /// [`typed_constant::is_typed_constant`] recognises it, folded as this
+    /// engine folds it.
+    ///
+    /// # Errors
+    ///
+    /// [`CompileError::ConstantRaises`] with the SQLSTATE the engine raises
+    /// folding it, and [`CompileError::UnsupportedSql`] for a constant this
+    /// backend does not fold, which by default is every one.
+    fn typed_constant(
+        constant: &sqlparser::ast::Expr,
+    ) -> Result<TypedConstant<Self>, CompileError> {
+        Err(CompileError::UnsupportedSql(format!(
+            "the typed constant {constant} is folded on PostgreSQL only"
+        )))
+    }
 }
 
 /// Parse a literal targeting a custom type: read it at the type's carrier

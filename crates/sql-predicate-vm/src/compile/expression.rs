@@ -4,6 +4,7 @@ use super::{normalize, shape, term_columns, CompiledTerm};
 use super::{Compiling, MAX_TERMS_PER_FILTER};
 use crate::backend::{Backend, NullSafeEquality, ScalarFamily, Value, ValueKindOf};
 use crate::bytecode::{ComparisonRef, FloatResult};
+use crate::literals::typed_constant::is_typed_constant;
 use crate::literals::{coalesce_arguments, resolve_column_ref, value_column, SqlLiteralParse};
 use crate::{BytecodeProgram, Instruction, Tri};
 use crate::{CompileError, TableId};
@@ -84,8 +85,10 @@ pub(super) fn nested_column_scalar_of<B: Backend, DB: DatabaseLike>(
 /// arithmetic and the same `/` rule, so `1 = 7` reads its integers as
 /// integers. Two sides naming different kinds, as in `1 < 2.5`, are typed by
 /// each engine's own rules, so that comparison is refused to a read. With no
-/// literal naming a kind either, as in `NULL = NULL`, it is text.
-fn comparison_target<B: Backend, DB: DatabaseLike>(
+/// literal naming a kind either, as in `NULL = NULL`, it is text. A typed
+/// constant names its own kind ahead of an untyped literal, as PostgreSQL
+/// reads `'admin'` at the type of `CAST('admin' AS text)` beside it.
+fn comparison_target<B: Backend + SqlLiteralParse, DB: DatabaseLike>(
     left: &Expr,
     right: &Expr,
     table_id: TableId,
@@ -95,6 +98,14 @@ fn comparison_target<B: Backend, DB: DatabaseLike>(
     if let Some(kind) = nested_column_scalar_of::<B, DB>(left, table_id, database, depth)
         .or_else(|| nested_column_scalar_of::<B, DB>(right, table_id, database, depth))
     {
+        return Ok(kind);
+    }
+    let typed = |side: &Expr| {
+        is_typed_constant(side)
+            .then(|| B::typed_constant(side).map(|(kind, _)| kind))
+            .transpose()
+    };
+    if let Some(kind) = agreeing_kind::<B>(typed(left)?, typed(right)?)? {
         return Ok(kind);
     }
     let left = literal_kind::<B>(left, depth)?;
@@ -202,6 +213,55 @@ fn tested_side_kind<B: Backend, DB: DatabaseLike>(
             "{keyword} is served over a tested side reading a column of the table"
         ))
     })
+}
+
+/// Refuse a typed constant of kind `constant` read where a value of kind
+/// `target` is, unless the backend widens the pair as numbers, as PostgreSQL
+/// compares an `integer` with a `numeric`.
+fn refuse_foreign_constant<B: Backend>(
+    constant: ValueKindOf<B>,
+    target: ValueKindOf<B>,
+) -> Result<(), CompileError> {
+    let widened = matches!(
+        (constant.family(), target.family()),
+        (Some(constant), Some(target)) if B::numeric_widening(constant, target).is_some()
+    );
+    if constant == target || widened {
+        return Ok(());
+    }
+    Err(CompileError::UnsupportedSql(format!(
+        "a constant of kind {constant:?} is not compared with a {target:?} value in process"
+    )))
+}
+
+/// Refuse a typed constant compared with an enumerated or a `char(n)`
+/// column. PostgreSQL has no operator between an enumerated type and
+/// another, and compares a `char(n)` with a `text` constant as `text`, with
+/// its padding dropped, where the column's own comparison keeps it.
+fn refuse_constant_beside_column<B: Backend, DB: DatabaseLike>(
+    tested: &Expr,
+    constant: &Expr,
+    table_id: TableId,
+    database: &DB,
+) -> Result<(), CompileError> {
+    use crate::backend::{DeclaredType, TextWidth};
+
+    if !is_typed_constant(constant) {
+        return Ok(());
+    }
+    let declared = resolve_column_ref::<B, DB>(value_column(tested), table_id, database)
+        .and_then(|column| crate::catalog::column_scalar_kind::<B, DB>(database, table_id, column))
+        .and_then(|kind| kind.declared_type());
+    if matches!(
+        declared,
+        Some(DeclaredType::Enum | DeclaredType::Text(TextWidth::Fixed))
+    ) {
+        return Err(CompileError::UnsupportedSql(format!(
+            "the constant {constant} is compared with {tested} through a cast that is not served \
+             in process"
+        )));
+    }
+    Ok(())
 }
 
 /// The kind a binary operation answers, given the kind its operands carry.
@@ -329,13 +389,15 @@ where
     while let Expr::Nested(inner) = bare {
         bare = inner;
     }
-    if !matches!(
+    let truth = matches!(
         bare,
         Expr::Value(ValueWithSpan {
             value: SqlValue::Boolean(_),
             ..
         })
-    ) {
+    ) || (is_typed_constant(bare)
+        && B::typed_constant(bare)?.0 == ScalarFamily::Bool.into());
+    if !truth {
         return Err(CompileError::UnsupportedSql(
             "a value that is not boolean, read as a condition".to_string(),
         ));
@@ -589,6 +651,21 @@ where
                     refuse_condition_operand(left)?;
                     refuse_condition_operand(right)?;
                     refuse_literal_foreign_to_coalesce::<B, DB>(left, right, table_id, database)?;
+                    refuse_constant_beside_column::<B, DB>(left, right, table_id, database)?;
+                    refuse_constant_beside_column::<B, DB>(right, left, table_id, database)?;
+                    if matches!(
+                        op,
+                        BinaryOperator::Plus
+                            | BinaryOperator::Minus
+                            | BinaryOperator::Multiply
+                            | BinaryOperator::Divide
+                            | BinaryOperator::Modulo
+                    ) && (is_typed_constant(left) || is_typed_constant(right))
+                    {
+                        return Err(CompileError::UnsupportedSql(
+                            "arithmetic over a typed constant is not served in process".to_string(),
+                        ));
+                    }
 
                     // An interval, or a date or time it moves, reads each
                     // operand at its own kind and answers a third.
@@ -800,6 +877,14 @@ where
             out.push(Instruction::LoadColumn(col_id));
         }
 
+        // A typed constant keeps the type it names, as PostgreSQL types it, so
+        // `qty = CAST('1.5' AS numeric)` compares numerics.
+        Expr::Cast { .. } | Expr::TypedString(_) if is_typed_constant(expr) => {
+            let (kind, value) = B::typed_constant(expr)?;
+            refuse_foreign_constant::<B>(kind, target_kind)?;
+            out.push(Instruction::PushLiteral(value));
+        }
+
         // Literals
         Expr::Value(val) => {
             let value = B::parse_literal(&val.value, target_kind)?;
@@ -852,8 +937,20 @@ where
             let mut literals: Vec<Value<B>> = Vec::with_capacity(list.len());
             for item in list {
                 refuse_literal_foreign_to_coalesce::<B, DB>(expr, item, table_id, database)?;
+                refuse_constant_beside_column::<B, DB>(expr, item, table_id, database)?;
                 match item {
                     Expr::Value(val) => literals.push(B::parse_literal(&val.value, list_target)?),
+                    // A set holds one kind, so a constant of another is not served.
+                    item if is_typed_constant(item) => {
+                        let (kind, value) = B::typed_constant(item)?;
+                        if kind != list_target {
+                            return Err(CompileError::UnsupportedSql(format!(
+                                "the constant {item} is not of the kind IN compares, \
+                                 {list_target:?}"
+                            )));
+                        }
+                        literals.push(value);
+                    }
                     Expr::Interval(interval)
                         if B::HAS_INTERVAL && list_target == ScalarFamily::Interval.into() =>
                     {
@@ -971,6 +1068,7 @@ where
                 tested_side_kind::<B, DB>(expr, table_id, database, depth, "BETWEEN")?;
             for bound in [low, high] {
                 refuse_literal_foreign_to_coalesce::<B, DB>(expr, bound, table_id, database)?;
+                refuse_constant_beside_column::<B, DB>(expr, bound, table_id, database)?;
             }
 
             // Stack order: value, lower, upper.
@@ -1811,6 +1909,8 @@ where
     refuse_condition_operand(left)?;
     refuse_condition_operand(right)?;
     refuse_literal_foreign_to_coalesce::<B, DB>(left, right, table_id, database)?;
+    refuse_constant_beside_column::<B, DB>(left, right, table_id, database)?;
+    refuse_constant_beside_column::<B, DB>(right, left, table_id, database)?;
     let target = comparison_target::<B, DB>(left, right, table_id, database, depth)?;
     for operand in [left, right] {
         compile_expr_recursive::<B, DB>(operand, table_id, database, out, depth + 1, target)?;

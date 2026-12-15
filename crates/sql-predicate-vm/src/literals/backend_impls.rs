@@ -109,6 +109,12 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
             _ => None,
         })
     }
+
+    fn typed_constant(
+        constant: &sqlparser::ast::Expr,
+    ) -> Result<super::TypedConstant<Self>, CompileError> {
+        super::typed_constant::postgres::<V>(constant)
+    }
 }
 
 impl<C: crate::backend::MySqlTableNameCase> SqlLiteralParse for MySql<C> {

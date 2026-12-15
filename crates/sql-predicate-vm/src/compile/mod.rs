@@ -39,6 +39,17 @@ pub enum CompileError {
         /// The engine's own account of why.
         reason: String,
     },
+    /// The engine raises an error folding a typed constant of the condition,
+    /// as PostgreSQL raises `22P02` for `CAST('abc' AS integer)`.
+    #[error("{engine} raises SQLSTATE {sqlstate} folding a constant: {message}")]
+    ConstantRaises {
+        /// Which engine raises it.
+        engine: &'static str,
+        /// The SQLSTATE the engine raises.
+        sqlstate: sqlstate::SqlState,
+        /// The engine's primary message.
+        message: String,
+    },
     /// The condition names a column the table does not have.
     #[error("Unknown column '{column}' in table {table_id}")]
     UnknownColumn {
