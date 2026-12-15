@@ -266,7 +266,7 @@ impl<DB: DatabaseLike> Rules<DB> {
             match self.judge(table, &question, watcher.request(), Some(&image), None)? {
                 Answer::Allowed => *verdict = Verdict::Allow,
                 Answer::Undecided => undecided.push((position, question)),
-                Answer::Filtered | Answer::Raised(_) => {}
+                Answer::Filtered | Answer::Raised(_) | Answer::PlanDependent(_) => {}
             }
         }
         Ok(UndecidedReads {
@@ -333,7 +333,9 @@ impl<DB: DatabaseLike> Rules<DB> {
         )?;
         Ok(match answer {
             Answer::Allowed => WriteJudgement::Decided(Verdict::Allow),
-            Answer::Filtered | Answer::Raised(_) => WriteJudgement::Decided(Verdict::Deny),
+            Answer::Filtered | Answer::Raised(_) | Answer::PlanDependent(_) => {
+                WriteJudgement::Decided(Verdict::Deny)
+            }
             Answer::Undecided => WriteJudgement::Undecided(UndecidedWrite {
                 table_id,
                 question,

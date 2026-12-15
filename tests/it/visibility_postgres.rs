@@ -311,6 +311,64 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
     });
 }
 
+/// `tickets_open` casts `code`, which raises on a row whose code is no
+/// number unless the plan evaluates the owner arm first and it passes.
+fn tickets_schema(role: &str) -> String {
+    format!(
+        "CREATE ROLE {role};
+         CREATE TABLE tickets(id INT PRIMARY KEY, owner TEXT NOT NULL, code TEXT NOT NULL);
+         GRANT SELECT ON tickets TO {role};
+         ALTER TABLE tickets ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY tickets_open ON tickets FOR SELECT
+           USING (owner = current_setting('app.user_id', true) OR code::int > 0);"
+    )
+}
+
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn a_row_the_plan_may_return_or_raise_on_is_denied() {
+    common::assert_docker_available();
+    let server = common::stock_pg_database(18);
+    let role = format!("tickets_{}", server.name());
+    let ddl = tickets_schema(&role);
+    server
+        .connect()
+        .batch_execute(&ddl)
+        .expect("the schema loads");
+    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let tickets = catalog_helpers::table_id::<Postgres, _>(&*database, "tickets").expect("tickets");
+    let rows: Rows = [(1, "alice", "x"), (2, "bob", "7"), (3, "carol", "0")]
+        .into_iter()
+        .map(|(id, owner, code)| {
+            let values = vec![
+                Value::Int(id.into()),
+                Value::String(owner.into()),
+                Value::String(code.into()),
+            ];
+            (id, values)
+        })
+        .collect();
+    let watchers: Vec<Request> = USERS.iter().map(|user| reading(&role, user)).collect();
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        )
+        .expect("the policies walk");
+        assert_eq!(
+            granted(&looped, &database, tickets, &rows, &watchers).await,
+            BTreeMap::from([
+                ("alice", BTreeSet::from([2])),
+                ("bob", BTreeSet::from([2])),
+                ("carol", BTreeSet::from([2, 3])),
+            ]),
+            "alice's own ticket 1 is returned or raises as the plan orders the arms"
+        );
+    });
+}
+
 /// A pool of connections to `url`.
 async fn pool(url: &str) -> Pool<AsyncPgConnection> {
     Pool::builder()
