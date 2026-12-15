@@ -1,14 +1,12 @@
-//! Expression compilation helpers split out of the parser.
+//! Lowering one SQL expression to instructions.
 
+use super::{normalize, shape, term_columns, CompiledTerm};
 use super::{Compiling, MAX_TERMS_PER_FILTER};
 use crate::backend::{Backend, NullSafeEquality, ScalarFamily, Value, ValueKindOf};
-use crate::compiler::bytecode::{ComparisonRef, FloatResult};
-use crate::compiler::literals::{
-    coalesce_arguments, resolve_column_ref, value_column, SqlLiteralParse,
-};
-use crate::compiler::{canonicalize, sql_shape, BytecodeProgram, Instruction, Tri};
-use crate::term::{term_columns, CompiledTerm};
-use crate::{RegisterError, TableId};
+use crate::bytecode::{ComparisonRef, FloatResult};
+use crate::literals::{coalesce_arguments, resolve_column_ref, value_column, SqlLiteralParse};
+use crate::{BytecodeProgram, Instruction, Tri};
+use crate::{CompileError, TableId};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use sql_traits::prelude::DatabaseLike;
@@ -30,7 +28,7 @@ fn column_scalar_of<B: Backend, DB: DatabaseLike>(
     database: &DB,
 ) -> Option<ValueKindOf<B>> {
     let col = resolve_column_ref::<B, DB>(value_column(expr), table_id, database)?;
-    crate::catalog_helpers::column_scalar_kind::<B, DB>(database, table_id, col)
+    crate::catalog::column_scalar_kind::<B, DB>(database, table_id, col)
         .map(|kind| kind.value_kind())
 }
 
@@ -41,7 +39,7 @@ fn column_scalar_of<B: Backend, DB: DatabaseLike>(
 /// columns one level down, and typing the literal against the table's first
 /// text column instead refuses the number.
 ///
-/// Stops at [`sql_shape::MAX_EXPR_DEPTH`], the ceiling compilation itself
+/// Stops at [`shape::MAX_EXPR_DEPTH`], the ceiling compilation itself
 /// refuses past, so a flat operator chain cannot walk the stack down here
 /// before the compiler reports it.
 pub(super) fn nested_column_scalar_of<B: Backend, DB: DatabaseLike>(
@@ -53,7 +51,7 @@ pub(super) fn nested_column_scalar_of<B: Backend, DB: DatabaseLike>(
     if let Some(kind) = column_scalar_of::<B, DB>(expr, table_id, database) {
         return Some(kind);
     }
-    if depth >= sql_shape::MAX_EXPR_DEPTH {
+    if depth >= shape::MAX_EXPR_DEPTH {
         return None;
     }
     match expr {
@@ -93,7 +91,7 @@ fn comparison_target<B: Backend, DB: DatabaseLike>(
     table_id: TableId,
     database: &DB,
     depth: usize,
-) -> Result<ValueKindOf<B>, RegisterError> {
+) -> Result<ValueKindOf<B>, CompileError> {
     if let Some(kind) = nested_column_scalar_of::<B, DB>(left, table_id, database, depth)
         .or_else(|| nested_column_scalar_of::<B, DB>(right, table_id, database, depth))
     {
@@ -120,7 +118,7 @@ fn arithmetic_target<B: Backend, DB: DatabaseLike>(
     table_id: TableId,
     database: &DB,
     depth: usize,
-) -> Result<ValueKindOf<B>, RegisterError> {
+) -> Result<ValueKindOf<B>, CompileError> {
     if let Some(kind) = nested_column_scalar_of::<B, DB>(left, table_id, database, depth)
         .or_else(|| nested_column_scalar_of::<B, DB>(right, table_id, database, depth))
     {
@@ -132,7 +130,7 @@ fn arithmetic_target<B: Backend, DB: DatabaseLike>(
     )?;
     match operands {
         Some(kind) if quotient_kind::<B>(op, Some(kind)) == Some(inherited) => Ok(kind),
-        Some(_) => Err(RegisterError::UnsupportedSql(
+        Some(_) => Err(CompileError::UnsupportedSql(
             "arithmetic over literals is served where it answers the kind it is compared with"
                 .to_string(),
         )),
@@ -145,8 +143,8 @@ fn arithmetic_target<B: Backend, DB: DatabaseLike>(
 fn literal_kind<B: Backend>(
     expr: &Expr,
     depth: usize,
-) -> Result<Option<ValueKindOf<B>>, RegisterError> {
-    if depth >= sql_shape::MAX_EXPR_DEPTH {
+) -> Result<Option<ValueKindOf<B>>, CompileError> {
+    if depth >= shape::MAX_EXPR_DEPTH {
         return Ok(None);
     }
     Ok(match expr {
@@ -176,9 +174,9 @@ fn literal_kind<B: Backend>(
 fn agreeing_kind<B: Backend>(
     left: Option<ValueKindOf<B>>,
     right: Option<ValueKindOf<B>>,
-) -> Result<Option<ValueKindOf<B>>, RegisterError> {
+) -> Result<Option<ValueKindOf<B>>, CompileError> {
     match (left, right) {
-        (Some(left), Some(right)) if left != right => Err(RegisterError::UnsupportedSql(
+        (Some(left), Some(right)) if left != right => Err(CompileError::UnsupportedSql(
             "literals of two kinds with no column beside them are typed by each engine's own rules"
                 .to_string(),
         )),
@@ -198,9 +196,9 @@ fn tested_side_kind<B: Backend, DB: DatabaseLike>(
     database: &DB,
     depth: usize,
     keyword: &str,
-) -> Result<ValueKindOf<B>, RegisterError> {
+) -> Result<ValueKindOf<B>, CompileError> {
     nested_column_scalar_of::<B, DB>(tested, table_id, database, depth).ok_or_else(|| {
-        RegisterError::UnsupportedSql(format!(
+        CompileError::UnsupportedSql(format!(
             "{keyword} is served over a tested side reading a column of the table"
         ))
     })
@@ -231,7 +229,7 @@ fn quotient_kind<B: Backend>(
     Some(ScalarFamily::Decimal.into())
 }
 
-/// Return `true` if `instr` produces a [`crate::compiler::Tri`] on the
+/// Return `true` if `instr` produces a [`crate::Tri`] on the
 /// stack. Used to detect whether a top-level WHERE program leaves a
 /// boolean at TOS or needs to be wrapped with `= true`.
 const fn instruction_is_tri_typed<B: Backend>(instr: &Instruction<B>) -> bool {
@@ -268,7 +266,7 @@ const fn instruction_is_tri_typed<B: Backend>(instr: &Instruction<B>) -> bool {
 pub(super) fn wrap_bare_value_as_tri<B>(
     instructions: &mut Vec<Instruction<B>>,
     comparison: ComparisonRef,
-) -> Result<(), RegisterError>
+) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
 {
@@ -282,7 +280,7 @@ where
             instructions.push(Instruction::Equal(comparison));
             Ok(())
         }
-        None => Err(RegisterError::UnsupportedSql(
+        None => Err(CompileError::UnsupportedSql(
             "empty WHERE clause after compilation".to_string(),
         )),
     }
@@ -299,8 +297,7 @@ fn is_boolean_column<B: Backend, DB: DatabaseLike>(
         bare = inner;
     }
     resolve_column_ref::<B, DB>(bare, table_id, database).is_some_and(|column| {
-        crate::catalog_helpers::column_scalar_family(database, table_id, column)
-            == Some(ScalarFamily::Bool)
+        crate::catalog::column_scalar_family(database, table_id, column) == Some(ScalarFamily::Bool)
     })
 }
 
@@ -316,7 +313,7 @@ fn ensure_condition<B, DB>(
     table_id: TableId,
     database: &DB,
     out: &mut Compiling<B>,
-) -> Result<(), RegisterError>
+) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
@@ -339,7 +336,7 @@ where
             ..
         })
     ) {
-        return Err(RegisterError::UnsupportedSql(
+        return Err(CompileError::UnsupportedSql(
             "a value that is not boolean, read as a condition".to_string(),
         ));
     }
@@ -363,7 +360,7 @@ pub(super) fn compile_expression<B, DB>(
     database: &DB,
     canonicalizer: &Canonicalizer<'_>,
     increment: Option<crate::backend::DivisionPrecisionIncrement>,
-) -> Result<(BytecodeProgram<B>, Vec<CompiledTerm>), RegisterError>
+) -> Result<(BytecodeProgram<B>, Vec<CompiledTerm>), CompileError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
@@ -402,7 +399,7 @@ where
 fn canonicalize_term_slots<B: Backend>(
     compiling: &mut Compiling<B>,
     canonicalizer: &Canonicalizer<'_>,
-) -> Result<Vec<CompiledTerm>, RegisterError> {
+) -> Result<Vec<CompiledTerm>, CompileError> {
     let terms = core::mem::take(&mut compiling.terms);
     if terms.len() < 2 {
         return Ok(terms);
@@ -411,10 +408,10 @@ fn canonicalize_term_slots<B: Backend>(
     let mut keyed: Vec<(String, CompiledTerm)> = terms
         .into_iter()
         .map(|term| {
-            let text = canonicalize::normalize_where_clause(Some(&term.expr), canonicalizer)?;
+            let text = normalize(&term.expr, canonicalizer)?;
             Ok((text, term))
         })
-        .collect::<Result<_, RegisterError>>()?;
+        .collect::<Result<_, CompileError>>()?;
     keyed.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut remap = [0u16; MAX_TERMS_PER_FILTER];
@@ -443,7 +440,7 @@ fn canonicalize_term_slots<B: Backend>(
 /// double precision. A literal carries no declared width and so lands in
 /// the promoting arm, which is what the server does with `3`.
 ///
-/// Stops at [`sql_shape::MAX_EXPR_DEPTH`], the ceiling compilation itself
+/// Stops at [`shape::MAX_EXPR_DEPTH`], the ceiling compilation itself
 /// refuses past.
 fn float_result_width<B: Backend, DB: DatabaseLike>(
     expr: &Expr,
@@ -452,11 +449,11 @@ fn float_result_width<B: Backend, DB: DatabaseLike>(
     depth: usize,
 ) -> FloatResult {
     if let Some(column) = resolve_column_ref::<B, DB>(value_column(expr), table_id, database) {
-        return crate::catalog_helpers::column_comparison::<B, DB>(database, table_id, column)
+        return crate::catalog::column_comparison::<B, DB>(database, table_id, column)
             .and_then(|facts| facts.kind.declared_type())
             .and_then(crate::backend::DeclaredType::float_width);
     }
-    if depth >= sql_shape::MAX_EXPR_DEPTH {
+    if depth >= shape::MAX_EXPR_DEPTH {
         return None;
     }
     match expr {
@@ -495,13 +492,13 @@ fn compile_expr_recursive<B, DB>(
     out: &mut Compiling<B>,
     depth: usize,
     target_kind: ValueKindOf<B>,
-) -> Result<(), RegisterError>
+) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    if depth > sql_shape::MAX_EXPR_DEPTH {
-        return Err(RegisterError::UnsupportedSql(
+    if depth > shape::MAX_EXPR_DEPTH {
+        return Err(CompileError::UnsupportedSql(
             "Expression nesting too deep".to_string(),
         ));
     }
@@ -580,7 +577,7 @@ where
                 )?,
                 BinaryOperator::Is | BinaryOperator::IsNot => {
                     // Refused before the operand walk, which would hard-error on the name after IS as an unknown column.
-                    return Err(RegisterError::UnsupportedSql(format!(
+                    return Err(CompileError::UnsupportedSql(format!(
                         "Binary operator {op:?} not supported"
                     )));
                 }
@@ -763,7 +760,7 @@ where
                         }
 
                         _ => {
-                            return Err(RegisterError::UnsupportedSql(format!(
+                            return Err(CompileError::UnsupportedSql(format!(
                                 "Binary operator {op:?} not supported"
                             )));
                         }
@@ -774,7 +771,7 @@ where
 
         // Identifiers (column references)
         Expr::CompoundIdentifier(parts) if parts.len() != 2 => {
-            return Err(RegisterError::UnsupportedSql(format!(
+            return Err(CompileError::UnsupportedSql(format!(
                 "Complex identifier {parts:?} not supported"
             )));
         }
@@ -787,16 +784,16 @@ where
                         Expr::CompoundIdentifier(parts) => parts[1].value.clone(),
                         _ => unreachable!(),
                     };
-                    RegisterError::UnknownColumn {
+                    CompileError::UnknownColumn {
                         table_id,
                         column: col_name,
                     }
                 })?;
             // Reject a column whose declared type the runtime decoder cannot
             // resolve against the catalog (an unsupported SQL type).
-            crate::catalog_helpers::column_scalar_kind::<B, DB>(database, table_id, col_id)
+            crate::catalog::column_scalar_kind::<B, DB>(database, table_id, col_id)
                 .ok_or_else(|| {
-                    RegisterError::UnsupportedSql(format!(
+                    CompileError::UnsupportedSql(format!(
                         "Column {col_id} of table {table_id} has an unsupported SQL type for the compiler"
                     ))
                 })?;
@@ -814,7 +811,7 @@ where
             if !B::HAS_INTERVAL || target_kind != ScalarFamily::Interval.into() {
                 return Err(unsupported_expression(expr));
             }
-            let value = crate::compiler::literals::interval_literal(interval)?;
+            let value = crate::literals::interval_literal(interval)?;
             out.push(Instruction::PushLiteral(Value::Interval(value)));
         }
 
@@ -833,7 +830,7 @@ where
             global: false,
         } => {
             if let Expr::Tuple(fields) = expr.as_ref() {
-                let disjunction = sql_shape::row_value_in_disjunction(fields, list)?;
+                let disjunction = shape::row_value_in_disjunction(fields, list)?;
                 compile_expr_recursive::<B, DB>(
                     &disjunction,
                     table_id,
@@ -860,12 +857,12 @@ where
                     Expr::Interval(interval)
                         if B::HAS_INTERVAL && list_target == ScalarFamily::Interval.into() =>
                     {
-                        literals.push(Value::Interval(
-                            crate::compiler::literals::interval_literal(interval)?,
-                        ));
+                        literals.push(Value::Interval(crate::literals::interval_literal(
+                            interval,
+                        )?));
                     }
                     _ => {
-                        return Err(RegisterError::UnsupportedSql(
+                        return Err(CompileError::UnsupportedSql(
                             "IN requires a literal list - SubQL only supports IN with literals like IN ('a', 'b', 'c'), \
                              not column references or computed expressions. \
                              For anything else, run this as a regular SQL query in your database."
@@ -913,7 +910,7 @@ where
             // same relationship translates through the EXISTS spelling, so the
             // refusal names the respelling rather than a resolution problem.
             if matches!(tested.as_ref(), Expr::Tuple(_)) {
-                return Err(RegisterError::MembershipTermRefused(
+                return Err(CompileError::MembershipTermRefused(
                     "a row-value IN compares several columns at once, which SubQL serves \
                      through the EXISTS spelling instead: EXISTS (SELECT 1 FROM member m \
                      WHERE m.k1 = t.a AND m.k2 = t.b AND m.user = current_setting(...)), \
@@ -923,7 +920,7 @@ where
             }
 
             let Some(column) = resolve_column_ref::<B, DB>(tested, table_id, database) else {
-                return Err(RegisterError::UnsupportedSql(
+                return Err(CompileError::UnsupportedSql(
                     "A membership subquery must test a column of the subscribed table. SubQL \
                      reads that column off each changed row to decide which subscribers the row \
                      reaches, so an expression or an unknown name leaves it nothing to read."
@@ -931,7 +928,7 @@ where
                 ));
             };
 
-            sql_shape::check_membership_subquery_bound(subquery)?;
+            shape::check_membership_subquery_bound(subquery)?;
 
             let slot = out.term_slot(expr, alloc::vec![column])?;
             out.push(Instruction::TermTruth(slot));
@@ -946,7 +943,7 @@ where
                 return Err(negated_term_refusal());
             }
             let columns =
-                sql_shape::check_membership_exists_bound::<B, DB>(subquery, table_id, database)?;
+                shape::check_membership_exists_bound::<B, DB>(subquery, table_id, database)?;
             let slot = out.term_slot(expr, columns)?;
             out.push(Instruction::TermTruth(slot));
         }
@@ -966,7 +963,7 @@ where
                     .into_iter()
                     .any(|bound| null_typed(bound, depth))
             {
-                return Err(RegisterError::UnsupportedSql(
+                return Err(CompileError::UnsupportedSql(
                     "BETWEEN with a NULL bound compares in doubles on this engine".to_string(),
                 ));
             }
@@ -1046,13 +1043,13 @@ where
             // refused here in the same words the inline `NOT IN` gets. Checked
             // before recursing, since the arm below would otherwise report the
             // inner term as though nothing had negated it.
-            if matches!(op, UnaryOperator::Not) && sql_shape::contains_membership_subquery(inner) {
+            if matches!(op, UnaryOperator::Not) && shape::contains_membership_subquery(inner) {
                 return Err(negated_term_refusal());
             }
             // A negated caller comparison is refused for its own reason: the
             // negation admits every other subscriber, including through a NULL
             // cell that SQL's three-valued logic admits for nobody.
-            if matches!(op, UnaryOperator::Not) && sql_shape::contains_caller_comparison(inner) {
+            if matches!(op, UnaryOperator::Not) && shape::contains_caller_comparison(inner) {
                 return Err(negated_caller_refusal());
             }
 
@@ -1086,7 +1083,7 @@ where
                     )));
                 }
                 _ => {
-                    return Err(RegisterError::UnsupportedSql(format!(
+                    return Err(CompileError::UnsupportedSql(format!(
                         "Unary operator {op:?} not supported"
                     )));
                 }
@@ -1195,8 +1192,8 @@ where
 }
 
 /// The refusal for a predicate shape SubQL does not serve.
-fn unsupported_expression(expr: &Expr) -> RegisterError {
-    RegisterError::UnsupportedSql(format!(
+fn unsupported_expression(expr: &Expr) -> CompileError {
+    CompileError::UnsupportedSql(format!(
         "Expression {expr:?} not supported - SubQL supports basic WHERE clause predicates \
          (comparisons, AND/OR/NOT, IN lists, BETWEEN, NULL checks, LIKE). For complex \
          expressions, aggregates, or functions, run this as a regular SQL query in your \
@@ -1207,8 +1204,7 @@ fn unsupported_expression(expr: &Expr) -> RegisterError {
 /// Emit a term slot for `expr` when it compares a column of the subscribed
 /// table to the caller, and report whether it did.
 ///
-/// Recognised structurally in every build, `membership-term` or not, so one
-/// build does not accept a filter another refuses. Dispatch reads the compared
+/// Recognised structurally, so every caller accepts the same filters. Dispatch reads the compared
 /// column off the changed row, and the caller's values the request states are
 /// what the term admits. Whether the call names the caller, and whether it
 /// names one value or a set, is registration's question, answered by the
@@ -1218,12 +1214,12 @@ fn caller_term<B, DB>(
     table_id: TableId,
     database: &DB,
     out: &mut Compiling<B>,
-) -> Result<bool, RegisterError>
+) -> Result<bool, CompileError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    let Some((column, _)) = sql_shape::caller_comparison_sides(expr) else {
+    let Some((column, _)) = shape::caller_comparison_sides(expr) else {
         return Ok(false);
     };
     let Some(column) = resolve_column_ref::<B, DB>(column, table_id, database) else {
@@ -1256,7 +1252,7 @@ fn compile_pattern_match<B, DB>(
     database: &DB,
     out: &mut Compiling<B>,
     depth: usize,
-) -> Result<(), RegisterError>
+) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
@@ -1269,10 +1265,10 @@ where
                 value: SqlValue::SingleQuotedString(character),
                 ..
             }) => B::like_escape_clause(character).map_err(|reason| {
-                RegisterError::UnsupportedSql(format!("{} ESCAPE: {reason}", node.keyword))
+                CompileError::UnsupportedSql(format!("{} ESCAPE: {reason}", node.keyword))
             })?,
             _ => {
-                return Err(RegisterError::UnsupportedSql(format!(
+                return Err(CompileError::UnsupportedSql(format!(
                     "{} ESCAPE is served with a quoted character only",
                     node.keyword
                 )))
@@ -1282,7 +1278,7 @@ where
     for operand in [node.expr, node.pattern] {
         refuse_condition_operand(operand)?;
         if !is_text_operand::<B, DB>(operand, table_id, database) {
-            return Err(RegisterError::UnsupportedSql(format!(
+            return Err(CompileError::UnsupportedSql(format!(
                 "{} is served over a text column, a string or NULL",
                 node.keyword
             )));
@@ -1334,11 +1330,11 @@ fn refuse_non_numeric_operand<B: Backend, DB: DatabaseLike>(
     table_id: TableId,
     database: &DB,
     depth: usize,
-) -> Result<(), RegisterError> {
+) -> Result<(), CompileError> {
     if is_numeric_operand::<B, DB>(operand, table_id, database, depth) {
         Ok(())
     } else {
-        Err(RegisterError::UnsupportedSql(
+        Err(CompileError::UnsupportedSql(
             "arithmetic is served over numbers only".to_string(),
         ))
     }
@@ -1346,7 +1342,7 @@ fn refuse_non_numeric_operand<B: Backend, DB: DatabaseLike>(
 
 /// Refuse arithmetic whose every operand is `NULL` on an engine that will not
 /// run it, having no operand type to pick an operator by.
-fn refuse_null_arithmetic<B: Backend>(operands: &[&Expr]) -> Result<(), RegisterError> {
+fn refuse_null_arithmetic<B: Backend>(operands: &[&Expr]) -> Result<(), CompileError> {
     fn is_null(operand: &Expr) -> bool {
         match operand {
             Expr::Nested(inner) => is_null(inner),
@@ -1358,7 +1354,7 @@ fn refuse_null_arithmetic<B: Backend>(operands: &[&Expr]) -> Result<(), Register
         }
     }
     if B::NULL_ARITHMETIC_IS_AMBIGUOUS && operands.iter().all(|operand| is_null(operand)) {
-        return Err(RegisterError::RefusedByEngine {
+        return Err(CompileError::RefusedByEngine {
             engine: core::any::type_name::<B>(),
             reason: "arithmetic over `NULL` alone has no operand type to pick an operator by, \
                      and the engine answers `operator is not unique`"
@@ -1379,7 +1375,7 @@ fn refuse_mixed_arithmetic<B: Backend, DB: DatabaseLike>(
     table_id: TableId,
     database: &DB,
     depth: usize,
-) -> Result<(), RegisterError> {
+) -> Result<(), CompileError> {
     let kind = |side: &Expr| {
         nested_column_scalar_of::<B, DB>(side, table_id, database, depth)
             .and_then(|kind| kind.family())
@@ -1387,7 +1383,7 @@ fn refuse_mixed_arithmetic<B: Backend, DB: DatabaseLike>(
     let (left_kind, right_kind) = (kind(left), kind(right));
     if let (Some(left_kind), Some(right_kind)) = (left_kind, right_kind) {
         if left_kind != right_kind {
-            return Err(RegisterError::UnsupportedSql(format!(
+            return Err(CompileError::UnsupportedSql(format!(
                 "arithmetic between a {left_kind:?} and a {right_kind:?} is not computed in process"
             )));
         }
@@ -1402,7 +1398,7 @@ fn refuse_mixed_arithmetic<B: Backend, DB: DatabaseLike>(
     if matches!(op, BinaryOperator::Modulo)
         && (fractional(left, left_kind) || fractional(right, right_kind))
     {
-        return Err(RegisterError::UnsupportedSql(
+        return Err(CompileError::UnsupportedSql(
             "% is computed in process over integers only".to_string(),
         ));
     }
@@ -1417,7 +1413,7 @@ fn is_numeric_operand<B: Backend, DB: DatabaseLike>(
     database: &DB,
     depth: usize,
 ) -> bool {
-    if depth >= sql_shape::MAX_EXPR_DEPTH {
+    if depth >= shape::MAX_EXPR_DEPTH {
         return false;
     }
     match operand {
@@ -1455,7 +1451,7 @@ fn is_numeric_operand<B: Backend, DB: DatabaseLike>(
 /// Whether `operand` has the type `NULL`: a bare `NULL`, or a sign or
 /// arithmetic over one, which answers `NULL` whatever the other side holds.
 fn null_typed(operand: &Expr, depth: usize) -> bool {
-    if depth >= sql_shape::MAX_EXPR_DEPTH {
+    if depth >= shape::MAX_EXPR_DEPTH {
         return false;
     }
     match operand {
@@ -1507,8 +1503,8 @@ fn native_literal(literal: &SqlValue, family: ScalarFamily) -> bool {
 }
 
 /// The refusal for a `COALESCE` the engines type differently.
-fn coalesce_refusal(reason: &str) -> RegisterError {
-    RegisterError::UnsupportedSql(format!(
+fn coalesce_refusal(reason: &str) -> CompileError {
+    CompileError::UnsupportedSql(format!(
         "COALESCE is served over column arguments of one declared type and collation and \
          literals written in that type's own form, and {reason}"
     ))
@@ -1527,7 +1523,7 @@ fn compile_coalesce<B, DB>(
     database: &DB,
     out: &mut Compiling<B>,
     depth: usize,
-) -> Result<(), RegisterError>
+) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
@@ -1546,7 +1542,7 @@ where
                 let column = resolve_column_ref::<B, DB>(argument, table_id, database)
                     .ok_or_else(|| coalesce_refusal("an argument names no column of the table"))?;
                 let declared =
-                    crate::catalog_helpers::column_comparison::<B, DB>(database, table_id, column);
+                    crate::catalog::column_comparison::<B, DB>(database, table_id, column);
                 match (&facts, declared) {
                     (_, None) => return Err(coalesce_refusal("an argument has no known type")),
                     (None, Some(declared)) => facts = Some((column, declared)),
@@ -1568,7 +1564,7 @@ where
     let Some((column, _)) = facts else {
         return Err(coalesce_refusal("no argument is a column"));
     };
-    let family = crate::catalog_helpers::column_scalar_family(database, table_id, column)
+    let family = crate::catalog::column_scalar_family(database, table_id, column)
         .filter(|family| COALESCE_FAMILIES.contains(family))
         .ok_or_else(|| coalesce_refusal("its type is one whose literals the engines read apart"))?;
     for argument in &arguments {
@@ -1601,7 +1597,7 @@ fn refuse_literal_foreign_to_coalesce<B: Backend, DB: DatabaseLike>(
     right: &Expr,
     table_id: TableId,
     database: &DB,
-) -> Result<(), RegisterError> {
+) -> Result<(), CompileError> {
     for (coalesced, other) in [(left, right), (right, left)] {
         if coalesce_arguments(coalesced).is_none() {
             continue;
@@ -1610,9 +1606,7 @@ fn refuse_literal_foreign_to_coalesce<B: Backend, DB: DatabaseLike>(
             continue;
         };
         let family = resolve_column_ref::<B, DB>(value_column(coalesced), table_id, database)
-            .and_then(|column| {
-                crate::catalog_helpers::column_scalar_family(database, table_id, column)
-            });
+            .and_then(|column| crate::catalog::column_scalar_family(database, table_id, column));
         if !family.is_some_and(|family| native_literal(&literal.value, family)) {
             return Err(coalesce_refusal(
                 "a literal compared with it is written in another type's form",
@@ -1627,7 +1621,7 @@ fn refuse_literal_foreign_to_coalesce<B: Backend, DB: DatabaseLike>(
 /// Every engine answers it, and the language compares and computes with
 /// values only, so it is routed to a read rather than typed against the
 /// sibling column and refused as a bad literal.
-fn refuse_condition_operand(operand: &Expr) -> Result<(), RegisterError> {
+fn refuse_condition_operand(operand: &Expr) -> Result<(), CompileError> {
     let mut bare = operand;
     while let Expr::Nested(inner) = bare {
         bare = inner;
@@ -1669,7 +1663,7 @@ fn refuse_condition_operand(operand: &Expr) -> Result<(), RegisterError> {
         ),
     };
     if condition {
-        return Err(RegisterError::UnsupportedSql(
+        return Err(CompileError::UnsupportedSql(
             "a condition compared or computed with as a value is not supported in process, \
              which compares and computes with values only"
                 .to_string(),
@@ -1684,11 +1678,9 @@ fn refuse_condition_operand(operand: &Expr) -> Result<(), RegisterError> {
 /// Either can negate what it wraps, as `IS NOT TRUE` and `IS DISTINCT FROM
 /// true` do, which is the subtraction `NOT` over a term is refused for, and a
 /// term answers per subscriber rather than as one value.
-fn refuse_term_operand(operand: &Expr) -> Result<(), RegisterError> {
-    if sql_shape::contains_membership_subquery(operand)
-        || sql_shape::contains_caller_comparison(operand)
-    {
-        return Err(RegisterError::UnsupportedSql(
+fn refuse_term_operand(operand: &Expr) -> Result<(), CompileError> {
+    if shape::contains_membership_subquery(operand) || shape::contains_caller_comparison(operand) {
+        return Err(CompileError::UnsupportedSql(
             "A membership subquery or a comparison to the caller under a truth test (IS TRUE, \
              IS FALSE, IS UNKNOWN) or a null-safe equality is not supported. SubQL serves the \
              relationship itself, and these can negate it. Run this as a regular SQL query in \
@@ -1712,14 +1704,14 @@ fn compile_truth_test<B, DB>(
     database: &DB,
     out: &mut Compiling<B>,
     depth: usize,
-) -> Result<(), RegisterError>
+) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
     refuse_term_operand(condition)?;
     if value == Tri::Unknown && !B::READS_IS_UNKNOWN {
-        return Err(RegisterError::UnsupportedSql(
+        return Err(CompileError::UnsupportedSql(
             "`IS [NOT] UNKNOWN` is not a truth test on this engine, which reads `UNKNOWN` as a \
              name"
                 .to_string(),
@@ -1736,7 +1728,7 @@ where
     if !out.out.last().is_some_and(instruction_is_tri_typed)
         && !is_boolean_column::<B, DB>(condition, table_id, database)
     {
-        return Err(RegisterError::UnsupportedSql(
+        return Err(CompileError::UnsupportedSql(
             "a truth test is served over a condition or a boolean column, and the engines \
              disagree about any other operand"
                 .to_string(),
@@ -1759,7 +1751,7 @@ fn compile_null_test<B, DB>(
     database: &DB,
     out: &mut Compiling<B>,
     depth: usize,
-) -> Result<(), RegisterError>
+) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
@@ -1802,13 +1794,13 @@ fn compile_null_safe_equality<B, DB>(
     database: &DB,
     out: &mut Compiling<B>,
     depth: usize,
-) -> Result<(), RegisterError>
+) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
     if spelling != B::NULL_SAFE_EQUALITY {
-        return Err(RegisterError::UnsupportedSql(format!(
+        return Err(CompileError::UnsupportedSql(format!(
             "`{}` is not this engine's null-safe equality, which it spells `{}`",
             spelling.spelling(),
             B::NULL_SAFE_EQUALITY.spelling()
@@ -1841,8 +1833,8 @@ where
 /// `x NOT IN (SELECT ...)`, `NOT (x IN (SELECT ...))` and `NOT EXISTS (...)`,
 /// which reach different arms, cannot drift into different sentences for one
 /// filter.
-fn negated_term_refusal() -> RegisterError {
-    RegisterError::UnsupportedSql(
+fn negated_term_refusal() -> CompileError {
+    CompileError::UnsupportedSql(
         "A negated membership subquery (NOT IN, NOT EXISTS) is not supported. SubQL serves \
          a membership subquery by tracking the relationship it names, and subtraction names \
          no relationship to track. Use NOT IN with a literal list, or run this as a regular \
@@ -1853,8 +1845,8 @@ fn negated_term_refusal() -> RegisterError {
 
 /// Why a negated caller comparison is refused, in one place for the same
 /// reason [`negated_term_refusal`] is.
-fn negated_caller_refusal() -> RegisterError {
-    RegisterError::UnsupportedSql(
+fn negated_caller_refusal() -> CompileError {
+    CompileError::UnsupportedSql(
         "NOT over a comparison to the caller is not supported. SubQL serves the comparison \
          by admitting exactly the subscriber the row names, and its negation admits every \
          other subscriber, including through a NULL cell that SQL's own three-valued logic \

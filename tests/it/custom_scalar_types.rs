@@ -21,9 +21,7 @@ use subql::backend::{ValueKind, ValueKindOf};
 use subql::compiler::vm::refusal::IntegerOverflow;
 use subql::compiler::SqlLiteralParse;
 use subql::testing::TestEvent;
-use subql::{
-    catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, ValueError,
-};
+use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, ValueError};
 
 /// A mood, spelled in the database as one of two labels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -122,7 +120,7 @@ impl SqlLiteralParse for Custom {
     fn parse_literal(
         sql: &SqlValue,
         target: ValueKindOf<Self>,
-    ) -> Result<Value<Self>, RegisterError> {
+    ) -> Result<Value<Self>, subql::compiler::CompileError> {
         // A backend with custom types implements the builtin arms itself and
         // routes the custom one through the engine, which is what keeps a
         // literal and a row cell on one conversion.
@@ -281,7 +279,7 @@ fn a_custom_literal_parses_through_the_same_conversion() {
         ValueKind::Custom(MyKind::Mood),
     );
     assert!(
-        matches!(refused, Err(RegisterError::TypeError(_))),
+        matches!(refused, Err(subql::compiler::CompileError::TypeError(_))),
         "a declined spelling refuses at registration, got {refused:?}"
     );
 

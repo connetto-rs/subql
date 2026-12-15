@@ -8,17 +8,13 @@
 //! literal-coercion rules ([`SqlLiteralParse::parse_literal`]) used to
 //! turn AST literals into typed `Value<B>`.
 
-mod compilation_helpers;
-mod temporal_arithmetic;
-
 use super::{
     canonicalize,
     literals::{hex_upper, SqlLiteralParse},
     prefilter::build_prefilter_plan,
-    sql_shape, BytecodeProgram, Instruction, PredicateHash, PrefilterPlan,
+    sql_shape, BytecodeProgram, PredicateHash, PrefilterPlan,
 };
-use crate::backend::{Backend, ScalarFamily, ScalarText, ScalarTruth, Value};
-use crate::compiler::bytecode::ComparisonRef;
+use crate::backend::{Backend, ScalarText, ScalarTruth, Value};
 use crate::compiler::sql_shape::{AggSpec, QueryProjection};
 use crate::compiler::ColumnsRead;
 use crate::table_resolution::SqlTableName;
@@ -27,376 +23,11 @@ use crate::{ColumnId, RegisterError, TableId};
 use alloc::borrow::ToOwned;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use compilation_helpers::{compile_expression, wrap_bare_value_as_tri};
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::utils::walk::walk_expressions_mut;
 use sqlparser::ast::{Expr, ObjectName, Statement, Value as SqlValue};
 use sqlparser::dialect::Dialect;
 use sqlparser_canonicalize::Canonicalizer;
-
-/// Where a filter's instructions accumulate, with the membership terms lifted
-/// out of it as they are met.
-///
-/// Derefs to the instruction vector so every `out.push(..)` and every recursive
-/// call in the compiler reads as it did before terms existed. The alternative
-/// was a nineteenth parameter threaded through nineteen recursive calls, which
-/// is the same information carried less legibly.
-struct Compiling<B: Backend> {
-    out: Vec<Instruction<B>>,
-    terms: Vec<CompiledTerm>,
-    /// Comparison facts interned as they are needed, addressed by
-    /// [`crate::compiler::bytecode::ComparisonRef`] index.
-    comparisons: Vec<crate::backend::ColumnComparisonOf<B>>,
-    /// MySQL's `div_precision_increment` as the deployment declared it, or
-    /// `None` when it did not. Only an engine whose `/` answers a decimal
-    /// reads it, and that engine refuses the operator without it.
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
-}
-
-impl<B: Backend> Compiling<B> {
-    const fn new(increment: Option<crate::backend::DivisionPrecisionIncrement>) -> Self {
-        Self {
-            out: Vec::new(),
-            terms: Vec::new(),
-            comparisons: Vec::new(),
-            increment,
-        }
-    }
-
-    /// The [`Quotient`](crate::compiler::bytecode::Quotient) a `/` compiles
-    /// to under this backend, or the refusal when its rule needs a setting
-    /// this engine was not given.
-    fn quotient(&self) -> Result<crate::compiler::bytecode::Quotient, RegisterError> {
-        crate::compiler::bytecode::Quotient::resolve::<B>(self.increment)
-            .map_err(RegisterError::NotServedInProcess)
-    }
-
-    /// The slot for `expr`, assigning the next one if this term is new.
-    ///
-    /// Two structurally equal terms share a slot, because the assignment the VM
-    /// evaluates is per term rather than per occurrence: the same relationship
-    /// admits the same subscribers wherever the filter mentions it.
-    ///
-    /// The cap is what keeps the `2^k` enumeration small. Four terms is sixteen
-    /// evaluations per row version, and one term, the ordinary case, is two.
-    fn term_slot(&mut self, expr: &Expr, columns: Vec<ColumnId>) -> Result<u16, RegisterError> {
-        if let Some(existing) = self.terms.iter().find(|term| &term.expr == expr) {
-            return Ok(existing.slot);
-        }
-        let slot = u16::try_from(self.terms.len()).unwrap_or(u16::MAX);
-        if usize::from(slot) >= MAX_TERMS_PER_FILTER {
-            return Err(RegisterError::MembershipTermRefused(format!(
-                "a filter may name at most {MAX_TERMS_PER_FILTER} membership terms, because \
-                 SubQL answers each changed row for every combination of them and that is \
-                 2^{MAX_TERMS_PER_FILTER} evaluations at the cap"
-            )));
-        }
-        self.terms.push(CompiledTerm {
-            slot,
-            columns,
-            expr: expr.clone(),
-        });
-        Ok(slot)
-    }
-
-    /// The slot holding `expr`'s comparison facts, interning them on first
-    /// use, or `None` when `expr` names no single column or the catalog
-    /// cannot classify it.
-    ///
-    /// Facts are deduplicated by value: two columns declaring the same type
-    /// and collation compare the same way, so they share a slot.
-    fn intern_comparison<DB: DatabaseLike>(
-        &mut self,
-        expr: &Expr,
-        table_id: TableId,
-        database: &DB,
-    ) -> Option<u16> {
-        let column = crate::compiler::literals::resolve_column_ref::<B, DB>(
-            crate::compiler::literals::value_column(expr),
-            table_id,
-            database,
-        )?;
-        let facts = crate::catalog_helpers::column_comparison::<B, DB>(database, table_id, column)?;
-        if let Some(slot) = self.comparisons.iter().position(|held| *held == facts) {
-            return u16::try_from(slot).ok();
-        }
-        let slot = u16::try_from(self.comparisons.len()).ok()?;
-        self.comparisons.push(facts);
-        Some(slot)
-    }
-
-    /// The facts of both operands of one comparison, with its text rule
-    /// resolved for `operation`, or the refusal that sends the statement
-    /// to a database read.
-    ///
-    /// Two reasons a comparison cannot be answered in process, both
-    /// resolved here so the decision is taken once, at registration:
-    ///
-    /// * The operand kind has no order this build reproduces. `jsonb` is
-    ///   that kind: PostgreSQL's order over it is not the order of the
-    ///   canonical binary form. Its equality is fine, being equivalence of
-    ///   that form.
-    /// * The operands' collations describe a text comparison this build
-    ///   cannot reproduce, which the backend decides per operation. A
-    ///   locale ordering and a case-insensitive equality are both in that
-    ///   set, and answering them by byte would answer wrongly.
-    fn comparison_for<DB: DatabaseLike>(
-        &mut self,
-        left: &Expr,
-        right: &Expr,
-        table_id: TableId,
-        database: &DB,
-        operation: crate::backend::TextOperation,
-    ) -> Result<ComparisonRef, RegisterError> {
-        use crate::backend::TextOperation;
-
-        let mut text_column = None;
-        let mut columns = alloc::vec::Vec::with_capacity(2);
-        let mut kinds = alloc::vec::Vec::with_capacity(2);
-        for side in [left, right] {
-            let Some(column) = crate::compiler::literals::resolve_column_ref::<B, DB>(
-                crate::compiler::literals::value_column(side),
-                table_id,
-                database,
-            ) else {
-                // Arithmetic over a column carries that column's kind.
-                if let Some(kind) = compilation_helpers::nested_column_scalar_of::<B, DB>(
-                    side, table_id, database, 0,
-                )
-                .and_then(|kind| kind.family())
-                {
-                    kinds.push(kind);
-                }
-                continue;
-            };
-            let kind = Self::compared_family(database, table_id, column);
-            columns.push((column, kind));
-            kinds.extend(kind);
-            match kind {
-                Some(crate::backend::ScalarFamily::Jsonb)
-                    if operation == TextOperation::Ordering =>
-                {
-                    return Err(RegisterError::NotServedInProcess(
-                        crate::errors::Refusal::OrderNotReproducible {
-                            column,
-                            kind: crate::backend::ScalarFamily::Jsonb,
-                        },
-                    ));
-                }
-                Some(crate::backend::ScalarFamily::String) => text_column = Some(column),
-                _ => {}
-            }
-        }
-
-        // Two columns of different kinds: served only where this backend
-        // has a widening for the pair. Nothing coerces silently, because a
-        // coercion the engine does not perform is a wrong answer, and the
-        // engines differ on which pairs they widen and how.
-        if let [(left_column, Some(left_kind)), (right_column, Some(right_kind))] = columns[..] {
-            if left_kind != right_kind && B::numeric_widening(left_kind, right_kind).is_none() {
-                return Err(RegisterError::NotServedInProcess(
-                    crate::errors::Refusal::CrossKindComparison {
-                        left: left_column,
-                        left_kind,
-                        right: right_column,
-                        right_kind,
-                    },
-                ));
-            }
-        }
-
-        // The same rule when a side is arithmetic over a column. SQLite gives
-        // such a side no affinity, so against a text column it compares text.
-        if let [left_kind, right_kind] = kinds[..] {
-            if left_kind != right_kind && B::numeric_widening(left_kind, right_kind).is_none() {
-                return Err(RegisterError::UnsupportedSql(format!(
-                    "a {left_kind:?} side is not compared with a {right_kind:?} side in process"
-                )));
-            }
-        }
-
-        let reference = ComparisonRef::new(
-            self.intern_comparison(left, table_id, database),
-            self.intern_comparison(right, table_id, database),
-        );
-        let Some(column) = text_column else {
-            return Self::string_pair_rule(left, right, operation, reference);
-        };
-
-        let context = crate::backend::ComparisonContext {
-            left: reference
-                .left
-                .and_then(|slot| self.comparisons.get(usize::from(slot))),
-            right: reference
-                .right
-                .and_then(|slot| self.comparisons.get(usize::from(slot))),
-            // The rule is what this call resolves; it is not an input.
-            text: None,
-        };
-        let rule = match B::text_rule(&context, operation) {
-            crate::backend::TextResolution::Rule(rule) => rule,
-            // The engine will not run the statement, so neither an
-            // in-process answer nor a read produces one. Reporting this
-            // as not-served would promise a read that raises.
-            crate::backend::TextResolution::Refused { reason } => {
-                return Err(RegisterError::RefusedByEngine {
-                    engine: core::any::type_name::<B>(),
-                    reason: reason.to_string(),
-                });
-            }
-            crate::backend::TextResolution::NeedsRead => {
-                // The named collation, when a side has one to name. No
-                // `expect` here: a text column whose facts were never
-                // interned is a refusal like any other, and panicking in
-                // `register` would be worse than the refusal it sits
-                // beside.
-                let collation = reference
-                    .left
-                    .or(reference.right)
-                    .and_then(|slot| self.comparisons.get(usize::from(slot)))
-                    .and_then(|facts| match &facts.collation {
-                        crate::backend::ColumnCollation::Named(collation) => {
-                            Some(alloc::string::String::from(collation.name().name()))
-                        }
-                        crate::backend::ColumnCollation::DatabaseDefault
-                        | crate::backend::ColumnCollation::Unknown
-                        | crate::backend::ColumnCollation::Absent => None,
-                    });
-                return Err(RegisterError::NotServedInProcess(
-                    crate::errors::Refusal::CollationNotReproducible { column, collation },
-                ));
-            }
-        };
-        Self::check_labels(context.labels(), [left, right])?;
-        Ok(reference.with_text(Some(rule)))
-    }
-
-    /// Refuses an item of `items` that is none of the labels of the
-    /// enumerated type `comparison` reads, as [`Self::comparison_for`]
-    /// refuses one compared item.
-    pub(super) fn check_enumerated_items(
-        &self,
-        comparison: ComparisonRef,
-        items: &[Expr],
-    ) -> Result<(), RegisterError> {
-        let labels = [comparison.left, comparison.right]
-            .into_iter()
-            .flatten()
-            .filter_map(|slot| self.comparisons.get(usize::from(slot)))
-            .find_map(|facts| facts.labels.as_deref());
-        Self::check_labels(labels, items)
-    }
-
-    /// The family `column` compares in. sql-traits gives an enumerated
-    /// type no family, and its label compares as text.
-    fn compared_family<DB: DatabaseLike>(
-        database: &DB,
-        table_id: TableId,
-        column: ColumnId,
-    ) -> Option<crate::backend::ScalarFamily> {
-        crate::catalog_helpers::column_scalar_family(database, table_id, column).or_else(|| {
-            crate::catalog_helpers::column_scalar_kind::<B, DB>(database, table_id, column)
-                .and_then(|kind| kind.declared_type())
-                .filter(|declared| *declared == crate::backend::DeclaredType::Enum)
-                .map(crate::backend::DeclaredType::family)
-        })
-    }
-
-    /// Refuses a string literal among `sides` that is none of an
-    /// enumerated type's `labels`, a statement the engine answers with
-    /// `invalid input value for enum`.
-    fn check_labels<'side>(
-        labels: Option<&[alloc::string::String]>,
-        sides: impl IntoIterator<Item = &'side Expr>,
-    ) -> Result<(), RegisterError> {
-        let Some(labels) = labels else {
-            return Ok(());
-        };
-        for side in sides {
-            if let Expr::Value(sqlparser::ast::ValueWithSpan {
-                value: sqlparser::ast::Value::SingleQuotedString(literal),
-                ..
-            }) = crate::compiler::literals::value_column(side)
-            {
-                if !labels.iter().any(|label| label == literal) {
-                    return Err(RegisterError::RefusedByEngine {
-                        engine: core::any::type_name::<B>(),
-                        reason: format!(
-                            "'{literal}' is no label of the enumerated type, and the engine \
-                             answers `invalid input value for enum`"
-                        ),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Two strings with no column between them compare under the database
-    /// default collation, which is what a column declaring none reads, so
-    /// the backend answers them as it answers such a column.
-    fn string_pair_rule(
-        left: &Expr,
-        right: &Expr,
-        operation: crate::backend::TextOperation,
-        reference: ComparisonRef,
-    ) -> Result<ComparisonRef, RegisterError> {
-        let is_string = |side: &Expr| {
-            matches!(
-                crate::compiler::literals::value_column(side),
-                Expr::Value(sqlparser::ast::ValueWithSpan {
-                    value: sqlparser::ast::Value::SingleQuotedString(_),
-                    ..
-                })
-            )
-        };
-        if !(is_string(left) && is_string(right)) {
-            return Ok(reference);
-        }
-        let default_text = crate::backend::ColumnComparisonOf::<B> {
-            kind: crate::backend::ScalarKind::Builtin(crate::backend::DeclaredType::Text(
-                crate::backend::TextWidth::Varying,
-            )),
-            declared_type: alloc::string::String::from("text"),
-            collation: crate::backend::ColumnCollation::DatabaseDefault,
-            labels: None,
-        };
-        let context = crate::backend::ComparisonContext {
-            left: Some(&default_text),
-            right: None,
-            text: None,
-        };
-        match B::text_rule(&context, operation) {
-            crate::backend::TextResolution::Rule(rule) => Ok(reference.with_text(Some(rule))),
-            crate::backend::TextResolution::NeedsRead
-            | crate::backend::TextResolution::Refused { .. } => Err(RegisterError::UnsupportedSql(
-                "two strings compare under the database default collation, which the catalog \
-                 does not name"
-                    .into(),
-            )),
-        }
-    }
-}
-
-impl<B: Backend> core::ops::Deref for Compiling<B> {
-    type Target = Vec<Instruction<B>>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.out
-    }
-}
-
-impl<B: Backend> core::ops::DerefMut for Compiling<B> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.out
-    }
-}
-
-/// How many membership subqueries one filter may name.
-///
-/// Dispatch evaluates the filter once per assignment over the terms, so the
-/// cost is `2^k` per row version and the cap is what keeps it small.
-pub const MAX_TERMS_PER_FILTER: usize = 4;
 
 /// Everything one subscription statement compiles to.
 ///
@@ -641,23 +272,12 @@ where
     DB: DatabaseLike,
 {
     if let Some(expr) = where_clause {
-        compile_expression::<B, DB>(
-            expr,
-            table_id,
-            database,
-            &Canonicalizer::new(dialect as &dyn Dialect),
-            increment,
-        )
+        let compiled =
+            sql_predicate_vm::compile::<B, DB>(expr, table_id, database, dialect, increment)?;
+        Ok((compiled.program, compiled.terms))
     } else {
-        // No WHERE clause matches every row. Feed the bare `true` literal
-        // through the same wrapper that trailing bare-value predicates use
-        // so the VM sees a Tri-typed result at TOS.
-        let mut instructions = alloc::vec![Instruction::PushLiteral(B::parse_literal(
-            &SqlValue::Boolean(true),
-            ScalarFamily::Bool.into(),
-        )?)];
-        wrap_bare_value_as_tri::<B>(&mut instructions, ComparisonRef::NONE)?;
-        Ok((BytecodeProgram::new(instructions), Vec::new()))
+        // No WHERE clause matches every row.
+        Ok((sql_predicate_vm::compile::always_true::<B>()?, Vec::new()))
     }
 }
 
@@ -673,9 +293,7 @@ where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    let canonicalizer = Canonicalizer::new(dialect as &dyn Dialect);
-    compile_expression::<B, DB>(filter, table_id, database, &canonicalizer, None)
-        .map(|(program, _)| program)
+    Ok(sql_predicate_vm::compile::<B, DB>(filter, table_id, database, dialect, None)?.program)
 }
 
 /// Table identity and WHERE-clause column dependencies for a single-table
@@ -1271,7 +889,6 @@ mod tests {
     fn compile_clickhouse_condition(condition: &str) -> Result<(), RegisterError> {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::{ClickHouseDialect, PostgreSqlDialect};
-        use sqlparser_canonicalize::Canonicalizer;
 
         let database = ParserDB::parse::<PostgreSqlDialect>(
             "CREATE TABLE orders (id INT PRIMARY KEY); \
@@ -1284,14 +901,15 @@ mod tests {
         let (table_name, where_clause) =
             crate::compiler::sql_shape::extract_single_table_and_where(&stmt).unwrap();
         let table_id = super::resolve_table_id::<Postgres, _>(&table_name, &database).unwrap();
-        super::compile_expression::<Postgres, _>(
+        sql_predicate_vm::compile::<Postgres, _>(
             &where_clause.unwrap(),
             table_id,
             &database,
-            &Canonicalizer::new(&PostgreSqlDialect {}),
+            &PostgreSqlDialect {},
             None,
         )
         .map(|_| ())
+        .map_err(RegisterError::from)
     }
 
     /// `GLOBAL` makes a distributed ClickHouse query read the right-hand side

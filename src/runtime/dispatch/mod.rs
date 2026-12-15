@@ -8,10 +8,12 @@ use super::{
     partition::TablePartition,
     predicate::{Predicate, PredicateStore},
 };
-use crate::backend::{Backend, CdcEvent, RowKind};
+use crate::backend::{Backend, CdcEvent, EventRow, RowKind};
 use crate::term::TermLookup;
 use crate::{
-    compiler::{sql_shape::QueryProjection, vm::refusal::EvaluationRefusal, Tri, Vm, VmError},
+    compiler::{
+        sql_shape::QueryProjection, vm::refusal::EvaluationRefusal, Possible, Tri, Vm, VmError,
+    },
     ConsumerNotifications, DispatchError, EventKind, IdTypes, SubscriptionId,
 };
 use alloc::vec::Vec;
@@ -28,9 +30,9 @@ use self::column_probes::{probe_column_for_agg, probe_column_for_index};
 
 /// Map a [`VmError`] surfaced during evaluation into a [`DispatchError`],
 /// preserving a structured cell-decode failure as [`DispatchError::Value`].
-fn dispatch_vm_error(error: VmError) -> DispatchError {
+fn dispatch_vm_error(error: VmError<crate::ValueError>) -> DispatchError {
     match error {
-        VmError::Value(inner) => DispatchError::Value(inner),
+        VmError::Cell(inner) => DispatchError::Value(inner),
         other => DispatchError::VmError(format!("{other:?}")),
     }
 }
@@ -256,9 +258,10 @@ where
     E: CdcEvent,
     DB: DatabaseLike,
 {
+    let image = EventRow::new(event, db, row);
     if pred.bytecode.term_columns.is_empty() {
-        let verdict = match vm.eval(&pred.bytecode, event, row, db) {
-            Ok(verdict) => verdict,
+        let verdict = match vm.eval(&pred.bytecode, &image) {
+            Ok(verdict) => verdict.tri(),
             // No term, so the refusal is the whole predicate's.
             Err(VmError::Refused(failure)) => {
                 return Ok(RowVerdict {
@@ -299,7 +302,7 @@ where
         .collect();
 
     let awaiting = awaiting_slots(pred, store, facts.len());
-    let mut truths = alloc::vec![Tri::Unknown; facts.len()];
+    let mut truths = alloc::vec![Possible::ANY; facts.len()];
     let mut matched = RoaringBitmap::new();
     // The subscribers some assignment was refused for, and the cause. Every
     // refusal in one predicate has the same cause: the arithmetic is the
@@ -315,19 +318,19 @@ where
     let mut described = RoaringBitmap::new();
     for assignment in 0..(1u32 << varying.len()) {
         for (bit, &slot) in varying.iter().enumerate() {
-            truths[slot] = if assignment & (1 << bit) == 0 {
+            truths[slot] = Possible::of(if assignment & (1 << bit) == 0 {
                 Tri::False
             } else {
                 Tri::True
-            };
+            });
         }
 
         // Only an assignment that matched, was refused, or could not be
         // answered needs its subscriber set computed, so this costs what it
         // did before either report existed.
         let mut missing_here = None;
-        let refusal = match vm.eval_with_terms(&pred.bytecode, event, row, db, &truths, term_absent)
-        {
+        let truth = vm.eval_with_terms(&pred.bytecode, &image, &truths, term_absent);
+        let refusal = match truth.map(Possible::tri) {
             Ok(Tri::True) => None,
             // Same rule per assignment: a decisive answer is an answer.
             Ok(Tri::Unknown) => match vm.absent_column() {
@@ -721,11 +724,7 @@ fn projected_change<E: CdcEvent, DB: DatabaseLike>(
     else {
         return Ok(None);
     };
-    let cell = |row, column| {
-        event
-            .cell_at(db, row, column)
-            .map_err(|error| dispatch_vm_error(VmError::Value(error)))
-    };
+    let cell = |row, column| event.cell_at(db, row, column).map_err(DispatchError::Value);
     let mut change = ProjectedChange::Unchanged;
     for &column in columns {
         let old = cell(RowKind::Old, column)?;

@@ -1,10 +1,6 @@
 //! Non-generic domain-level ID type aliases and the CDC event kind.
 
-/// Table identifier (from schema catalog)
-pub type TableId = u32;
-
-/// Column identifier (ordinal within table, 0-indexed)
-pub type ColumnId = u16;
+pub use sql_predicate_vm::{ColumnId, TableId};
 
 /// Shard identifier (for persistence)
 pub type ShardId = u64;

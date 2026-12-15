@@ -11,7 +11,7 @@ use super::{parse_custom_literal, SqlLiteralParse};
 use crate::backend::{
     MySql, Postgres, SQLite, ScalarFamily, SqliteJson, Value, ValueKind, ValueKindOf,
 };
-use crate::RegisterError;
+use crate::CompileError;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use sqlparser::ast::Value as SqlValue;
@@ -21,8 +21,8 @@ use sqlparser::ast::Value as SqlValue;
 fn parse_standard_literal<B>(
     sql: &SqlValue,
     target: ValueKindOf<B>,
-    specific: impl FnOnce(ScalarFamily) -> Option<Result<Value<B>, RegisterError>>,
-) -> Result<Value<B>, RegisterError>
+    specific: impl FnOnce(ScalarFamily) -> Option<Result<Value<B>, CompileError>>,
+) -> Result<Value<B>, CompileError>
 where
     B: SqlLiteralParse<
         Int = i64,
@@ -80,7 +80,7 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
     fn parse_literal(
         sql: &SqlValue,
         target: ValueKindOf<Self>,
-    ) -> Result<Value<Self>, RegisterError> {
+    ) -> Result<Value<Self>, CompileError> {
         parse_standard_literal(sql, target, |family| match (family, sql) {
             (ScalarFamily::Bool, SqlValue::Boolean(b)) => Some(Ok(Value::Bool(*b))),
             (ScalarFamily::Uuid, _) => Some(
@@ -93,7 +93,7 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
                     .ok_or_else(|| err_shape(sql, target))
                     .and_then(|s| parse_interval_literal(s, sql).map(Value::Interval)),
             ),
-            (ScalarFamily::Json, _) => Some(Err(RegisterError::TypeError(
+            (ScalarFamily::Json, _) => Some(Err(CompileError::TypeError(
                 "PostgreSQL json has no equality operator".to_string(),
             ))),
             (ScalarFamily::Jsonb, _) => Some(
@@ -116,7 +116,7 @@ impl<C: crate::backend::MySqlTableNameCase> SqlLiteralParse for MySql<C> {
     fn parse_literal(
         sql: &SqlValue,
         target: ValueKindOf<Self>,
-    ) -> Result<Value<Self>, RegisterError> {
+    ) -> Result<Value<Self>, CompileError> {
         parse_standard_literal(sql, target, |family| match (family, sql) {
             (ScalarFamily::Bool, SqlValue::Boolean(b)) => Some(Ok(Value::Bool(*b))),
             // MySQL has no UUID type, so the validated text is the value.
@@ -146,7 +146,7 @@ impl SqlLiteralParse for SQLite {
     fn parse_literal(
         sql: &SqlValue,
         target: ValueKindOf<Self>,
-    ) -> Result<Value<Self>, RegisterError> {
+    ) -> Result<Value<Self>, CompileError> {
         parse_standard_literal(sql, target, |family| match (family, sql) {
             // SQLite has no BOOL, so a boolean column holds 0 or 1.
             (ScalarFamily::Bool, SqlValue::Boolean(b)) => Some(Ok(Value::Bool(i64::from(*b)))),

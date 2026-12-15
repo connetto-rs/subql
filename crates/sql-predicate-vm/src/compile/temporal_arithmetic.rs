@@ -9,9 +9,9 @@
 //! literal interval with neither.
 
 use crate::backend::{Backend, Interval, ScalarFamily};
-use crate::compiler::literals::{interval_literal, resolve_column_ref, value_column};
-use crate::compiler::sql_shape;
-use crate::{RegisterError, TableId};
+use crate::compile::shape;
+use crate::literals::{interval_literal, resolve_column_ref, value_column};
+use crate::{CompileError, TableId};
 use alloc::string::ToString;
 use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value as SqlValue, ValueWithSpan};
@@ -62,11 +62,11 @@ fn operand<B: Backend, DB: DatabaseLike>(
     database: &DB,
     depth: usize,
 ) -> Operand {
-    if depth >= sql_shape::MAX_EXPR_DEPTH {
+    if depth >= shape::MAX_EXPR_DEPTH {
         return Operand::Other;
     }
     if let Some(column) = resolve_column_ref::<B, DB>(value_column(expr), table_id, database) {
-        return match crate::catalog_helpers::column_scalar_kind::<B, DB>(database, table_id, column)
+        return match crate::catalog::column_scalar_kind::<B, DB>(database, table_id, column)
             .and_then(|kind| kind.family())
         {
             Some(kind) if is_temporal(kind) => Operand::Temporal {
@@ -150,7 +150,7 @@ fn numeric_operation<B: Backend, DB: DatabaseLike>(
 ///
 /// # Errors
 ///
-/// [`RegisterError::UnsupportedSql`] for a temporal operation computed only
+/// [`CompileError::UnsupportedSql`] for a temporal operation computed only
 /// by the database: one PostgreSQL has no operator for or cannot resolve,
 /// one over an engine without an interval, and a `timestamptz` moved by an
 /// interval its time zone could move.
@@ -161,7 +161,7 @@ pub(super) fn plan<B: Backend, DB: DatabaseLike>(
     table_id: TableId,
     database: &DB,
     depth: usize,
-) -> Result<Option<TemporalPlan>, RegisterError> {
+) -> Result<Option<TemporalPlan>, CompileError> {
     if !matches!(
         op,
         BinaryOperator::Plus
@@ -195,7 +195,7 @@ pub(super) fn plan<B: Backend, DB: DatabaseLike>(
         None
     };
     resolved.map(Some).ok_or_else(|| {
-        RegisterError::UnsupportedSql(
+        CompileError::UnsupportedSql(
             "this arithmetic over a date, time or interval is read from the database".to_string(),
         )
     })
@@ -342,8 +342,9 @@ mod tests {
     //! guard is exercised rather than skipped.
 
     use crate::backend::Postgres;
-    use crate::catalog_helpers;
-    use crate::compiler::sql_shape;
+    use crate::catalog;
+    use crate::compile::shape;
+    use alloc::boxed::Box;
     use sql_traits::structs::ParserDB;
     use sqlparser::ast::{Expr, Interval as SqlInterval, Value as SqlValue};
 
@@ -370,8 +371,8 @@ mod tests {
         let database =
             ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>("CREATE TABLE t (id INT)")
                 .expect("the catalog parses");
-        let table = catalog_helpers::table_id::<Postgres, _>(&database, "t")
-            .expect("the catalog names the table");
+        let table =
+            catalog::table_id::<Postgres, _>(&database, "t").expect("the catalog names the table");
 
         assert!(super::is_interval::<Postgres, _>(
             &nested_interval(1),
@@ -380,7 +381,7 @@ mod tests {
             0,
         ));
         assert!(!super::is_interval::<Postgres, _>(
-            &nested_interval(sql_shape::MAX_EXPR_DEPTH + 8),
+            &nested_interval(shape::MAX_EXPR_DEPTH + 8),
             table,
             &database,
             0,

@@ -33,45 +33,13 @@
 
 use crate::checkpoint::Checkpoint;
 use crate::types::{ColumnId, EventKind, TableId};
-use alloc::borrow::Cow;
 use sql_traits::prelude::DatabaseLike;
 
-/// The PostgreSQL majors [`Postgres`] can target, re-exported so callers naming one need
-/// not depend on the canonical crate directly.
-pub use postgres_jsonb_canonical::{Pg14, Pg15, Pg16, Pg17, Pg18, PgVersion};
+pub use sql_predicate_vm::backend::*;
 
 pub(crate) mod cdc_event;
-pub(crate) mod interval;
 pub(crate) mod row_kind;
-pub(crate) mod scalar_value;
-pub(crate) mod scalars_and_backend;
-pub(crate) mod shipped;
 
-pub use crate::compiler::value_cmp::cross_kind_numeric_ordering;
-pub(crate) use cdc_event::ResolvedEvent;
 pub use cdc_event::{decode_cell, encode_value_key, ArrayCell, CdcEvent, CellPresence};
-pub use interval::Interval;
+pub(crate) use cdc_event::{EventRow, ResolvedEvent};
 pub use row_kind::RowKind;
-pub use scalar_value::at_float4;
-pub use scalar_value::declared_type_of;
-pub use scalar_value::declares_fixed_width_text;
-pub use scalar_value::declares_sixty_four_bit_int;
-pub(crate) use scalar_value::jsonb_payloads_equal;
-pub use scalar_value::single_column_rule;
-pub use scalar_value::widen_i64_to_f64;
-pub use scalar_value::{
-    Carried, ColumnCollation, ColumnComparison, ColumnComparisonOf, ComparisonContext,
-    CustomScalars, DeclaredType, DivisionPrecisionIncrement, DivisionRule, FloatOrder,
-    FloatSumOverflow, FloatWidth, GroupKeyEncoder, IntWidth, MeanRule, MySqlCollationPadding,
-    NamedColumnCollation, NoCustom, NoCustomScalars, NullSafeEquality, NumericWidening,
-    ScalarFamily, ScalarKind, ScalarKindOf, SumRule, TextCase, TextOperation, TextResolution,
-    TextRule, TextWidth, TrailingSpaces, Value, ValueKind, ValueKindOf, VarianceSeed,
-};
-pub use scalars_and_backend::{
-    Backend, CheckTexts, JsonDocument, ScalarCore, ScalarKey, ScalarText, ScalarTruth, SqliteJson,
-    SqliteJsonStorage, TypeNames,
-};
-pub use shipped::{
-    MySql, MySqlTableNameCase, NamesFoldedAtLookup, NamesStoredAsWritten, NamesStoredLowercased,
-    Postgres, SQLite,
-};

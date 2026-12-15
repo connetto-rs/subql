@@ -1139,10 +1139,8 @@ pub enum MeanRule {
 /// [`DivisionRule::QuotientsAreDecimalInWords`] spends it a whole word at
 /// a time.
 ///
-/// Nothing in a change stream carries it, so an engine that must answer
-/// division is told through
-/// [`SubscriptionEngine::with_division_precision_increment`](crate::SubscriptionEngine::with_division_precision_increment)
-/// and refuses the operator until it is.
+/// Nothing in a row carries it, so a caller compiling division passes it to
+/// [`crate::compile()`], which refuses the operator without it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DivisionPrecisionIncrement(u8);
 
@@ -1715,7 +1713,7 @@ fn append_sqlite_json(
         SqliteJsonStorage::Integer(value) => append_tagged(output, 1, value),
         SqliteJsonStorage::Real(value) => {
             let canonical = canonical_f64(*value);
-            if canonical.fract() == 0.0 {
+            if canonical % 1.0 == 0.0 {
                 if let Some(integer) = sql_values::parse_i64(&canonical.to_string()) {
                     return append_tagged(output, 1, &integer);
                 }
@@ -1864,8 +1862,7 @@ impl<C> ScalarKind<C> {
 ///   event, a diesel bind and a SQL literal all arrive here, so a filter's
 ///   value and a row's value cannot disagree about what a spelling means.
 /// * [`Self::can_key`] answers whether a membership term may compare the
-///   type, the same question [`crate::term::kind_can_key`] answers for
-///   builtins.
+///   type.
 pub trait CustomScalars: 'static {
     /// The embedder's types, one variant per type. The serde bounds because
     /// a compiled predicate persists the comparison facts of every column it
@@ -2013,7 +2010,7 @@ pub enum Carried<'a, B: Backend> {
 ///
 /// One variant per scalar type on the backend, plus [`Value::Missing`] and
 /// [`Value::Null`], which name cells the source did not carry and SQL NULL
-/// respectively. [`crate::backend::CdcEvent::value_at`] returns this type directly.
+/// respectively. [`crate::Row::cell`] answers this type.
 ///
 /// The variants own their payload so a `Value` moved onto the VM stack does
 /// not need to keep the event alive. LoadColumn instructions clone the

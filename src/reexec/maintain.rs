@@ -7,12 +7,12 @@
 //! accessor and evaluates the query's WHERE clause via the engine VM.
 
 use crate::backend::ComparisonContext;
-use crate::backend::{Backend, CdcEvent, RowKind, ScalarText, Value};
+use crate::backend::{Backend, CdcEvent, EventRow, RowKind, ScalarText, Value};
 use crate::checkpoint::{ReadFence, Seen, UnseenLog};
 use crate::compiler::literals::SqlLiteralParse;
 use crate::compiler::sql_shape::ScalarAggKind;
 use crate::compiler::value_cmp::{compare_ordered_values, values_equal};
-use crate::compiler::{BytecodeProgram, Tri, Vm};
+use crate::compiler::{BytecodeProgram, Possible, Tri, Vm};
 use crate::{Checkpoint, ColumnId, EventKind};
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -192,7 +192,10 @@ impl<B: Backend, C: Checkpoint> MinMaxQuery<B, C> {
         E: CdcEvent<Backend = B>,
         DB: DatabaseLike,
     {
-        match vm.eval(&self.where_program, event, row, db) {
+        match vm
+            .eval(&self.where_program, &EventRow::new(event, db, row))
+            .map(Possible::tri)
+        {
             Ok(Tri::True) => {
                 let value = self.agg_value(event, row, db);
                 Some(if value.is_missing() {
@@ -619,7 +622,10 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
         let Some(key) = self.plan.group_key_encoder.encode(&values) else {
             return Ok(ObservedRow::MissingGroup);
         };
-        match vm.eval(&self.plan.where_program, event, row, db) {
+        match vm
+            .eval(&self.plan.where_program, &EventRow::new(event, db, row))
+            .map(Possible::tri)
+        {
             Ok(Tri::True) => {}
             // An unknown verdict that read an omitted cell may still admit the
             // row, and a refusal cannot say, so the group is read for both.

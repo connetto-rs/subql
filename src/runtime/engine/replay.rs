@@ -20,16 +20,14 @@ use sql_traits::prelude::DatabaseLike;
 
 use super::SubscriptionEngine;
 use crate::backend::{
-    ArrayCell, Backend, CdcEvent, ColumnComparisonOf, ComparisonContext,
-    DivisionPrecisionIncrement, GroupKeyEncoder, RowKind, ScalarFamily, TextOperation, TextRule,
-    Value,
+    Backend, CdcEvent, ColumnComparisonOf, ComparisonContext, DivisionPrecisionIncrement,
+    GroupKeyEncoder, RowKind, ScalarFamily, TextOperation, TextRule, Value,
 };
-use crate::checkpoint::NoCheckpoint;
 use crate::compiler::{
     literals::SqlLiteralParse,
     sql_shape::{AggSpec, QueryProjection, ScalarAggKind},
     value_cmp::{compare_ordered_values, values_equal},
-    BytecodeProgram, Tri, Vm,
+    BytecodeProgram, Possible, Tri, Vm,
 };
 use crate::reexec::{
     plan::{build_plan, GroupedHavingCheck, QueryPlan},
@@ -949,61 +947,6 @@ impl<B: Backend> core::fmt::Debug for ReplayDetector<B> {
     }
 }
 
-struct RowImage<'a, B: Backend> {
-    table: TableId,
-    cells: &'a [Value<B>],
-    pk: &'a [ColumnId],
-}
-
-impl<B: Backend> CdcEvent for RowImage<'_, B> {
-    type Backend = B;
-    type Checkpoint = NoCheckpoint;
-
-    fn kind(&self) -> EventKind {
-        EventKind::Insert
-    }
-
-    fn table_id<DB: DatabaseLike>(&self, _db: &DB) -> TableId {
-        self.table
-    }
-
-    fn checkpoint(&self) -> Option<NoCheckpoint> {
-        Some(NoCheckpoint)
-    }
-
-    fn pk_columns<DB: DatabaseLike>(&self, _db: &DB) -> Vec<ColumnId> {
-        self.pk.to_vec()
-    }
-
-    fn changed_columns<DB: DatabaseLike>(&self, _db: &DB) -> Vec<ColumnId> {
-        Vec::new()
-    }
-
-    fn value_at<DB: DatabaseLike>(
-        &self,
-        _db: &DB,
-        _row: RowKind,
-        col: ColumnId,
-    ) -> Result<Value<B>, crate::ValueError> {
-        Ok(self
-            .cells
-            .get(usize::from(col))
-            .cloned()
-            .unwrap_or(Value::Missing))
-    }
-
-    /// A replayed image holds the scalar cells a predicate reads, never an
-    /// array.
-    fn list_at<DB: DatabaseLike>(
-        &self,
-        _db: &DB,
-        _row: RowKind,
-        _col: ColumnId,
-    ) -> Result<ArrayCell<B>, crate::ValueError> {
-        Ok(ArrayCell::Missing)
-    }
-}
-
 struct ResolvedPlan<B: Backend> {
     tier: Tier<B>,
     extreme_comparison: Option<ExtremeComparison<B>>,
@@ -1107,7 +1050,7 @@ where
         let mut detector =
             self.unfolded_detector(spec, plan, fingerprints, plan_signature, bags, arity)?;
         detector.seed_folds(&self.database)?;
-        detector.recompute_answer(&self.database)?;
+        detector.recompute_answer()?;
         Ok(detector)
     }
 
@@ -2158,7 +2101,7 @@ impl<B: Backend> ReplayDetector<B> {
             staged.extreme_groups = RedBlackTreeMap::new_sync();
             staged.seed_folds(database)?;
         }
-        staged.recompute_answer(database)?;
+        staged.recompute_answer()?;
         let changed = !answers_match(&self.answer, &staged.answer);
         Ok((staged, changed))
     }
@@ -2279,30 +2222,28 @@ impl<B: Backend> ReplayDetector<B> {
                 Tier::ScalarFold { .. } | Tier::GroupedFold { .. }
             ) {
                 if let Some(row) = old {
-                    self.stage_fold_row(row, -1, folds, db)?;
+                    self.stage_fold_row(row, -1, folds)?;
                 }
                 if let Some(row) = new {
-                    self.stage_fold_row(row, 1, folds, db)?;
+                    self.stage_fold_row(row, 1, folds)?;
                 }
                 Ok(())
             } else {
                 self.apply_row_change(
                     old.as_ref().map(|row| row.as_slice()),
                     new.as_ref().map(|row| row.as_slice()),
-                    db,
                 )
             }
         }
     }
 
-    fn stage_fold_row<DB: DatabaseLike>(
+    fn stage_fold_row(
         &self,
         row: CkRow<B>,
         weight: i64,
         folds: &mut BTreeMap<Vec<u8>, PendingFold<B>>,
-        db: &DB,
     ) -> Result<(), ReplayError> {
-        if !self.matches_where(&row, db)? {
+        if !self.matches_where(&row)? {
             return Ok(());
         }
         let (spec, widens, group) = match &self.plan.tier {
@@ -2485,22 +2426,21 @@ impl<B: Backend> ReplayDetector<B> {
         }
     }
 
-    fn apply_row_change<DB2: DatabaseLike>(
+    fn apply_row_change(
         &mut self,
         old: Option<&[Value<B>]>,
         new: Option<&[Value<B>]>,
-        db: &DB2,
     ) -> Result<(), ReplayError> {
         let plan = Arc::clone(&self.plan);
         match &plan.tier {
             Tier::ScalarFold { spec, widens } => {
                 let widens = *widens;
                 let old_match = match old {
-                    Some(cells) => self.matches_where(cells, db)?,
+                    Some(cells) => self.matches_where(cells)?,
                     None => false,
                 };
                 let new_match = match new {
-                    Some(cells) => self.matches_where(cells, db)?,
+                    Some(cells) => self.matches_where(cells)?,
                     None => false,
                 };
                 let acc = self
@@ -2517,11 +2457,11 @@ impl<B: Backend> ReplayDetector<B> {
             }
             Tier::GroupedFold { .. } => {
                 let old_match = match old {
-                    Some(cells) => self.matches_where(cells, db)?,
+                    Some(cells) => self.matches_where(cells)?,
                     None => false,
                 };
                 let new_match = match new {
-                    Some(cells) => self.matches_where(cells, db)?,
+                    Some(cells) => self.matches_where(cells)?,
                     None => false,
                 };
                 if let Some(cells) = old.filter(|_| old_match) {
@@ -2535,12 +2475,12 @@ impl<B: Backend> ReplayDetector<B> {
             Tier::ScalarExtreme { kind, column } => {
                 let (kind, column) = (*kind, *column);
                 if let Some(cells) = old {
-                    if self.matches_where(cells, db)? {
-                        self.extreme_remove(kind, column, cells, db)?;
+                    if self.matches_where(cells)? {
+                        self.extreme_remove(kind, column, cells)?;
                     }
                 }
                 if let Some(cells) = new {
-                    if self.matches_where(cells, db)? {
+                    if self.matches_where(cells)? {
                         self.extreme_add(kind, column, cells)?;
                     }
                 }
@@ -2555,12 +2495,12 @@ impl<B: Backend> ReplayDetector<B> {
             } => {
                 let (kind, column) = (*kind, *column);
                 if let Some(cells) = old {
-                    if self.matches_where(cells, db)? {
-                        self.extreme_group_remove(kind, groups, encoder, column, cells, db)?;
+                    if self.matches_where(cells)? {
+                        self.extreme_group_remove(kind, groups, encoder, column, cells)?;
                     }
                 }
                 if let Some(cells) = new {
-                    if self.matches_where(cells, db)? {
+                    if self.matches_where(cells)? {
                         self.extreme_group_add(kind, groups, encoder, column, cells)?;
                     }
                 }
@@ -2582,12 +2522,12 @@ impl<B: Backend> ReplayDetector<B> {
         }
         let rows = self.bags[0].rows.clone();
         for row in &rows {
-            self.apply_row_change(None, Some(row), db)?;
+            self.apply_row_change(None, Some(row))?;
         }
         Ok(())
     }
 
-    fn recompute_answer<DB2: DatabaseLike>(&mut self, db: &DB2) -> Result<(), ReplayError> {
+    fn recompute_answer(&mut self) -> Result<(), ReplayError> {
         self.answer = Arc::new(match &self.plan.tier {
             Tier::ScalarFold { .. } => ReplayAnswer::Scalar(ReplayValue::Folded(
                 self.fold
@@ -2618,7 +2558,7 @@ impl<B: Backend> ReplayDetector<B> {
                 }
                 ReplayAnswer::Grouped(rows)
             }
-            Tier::Rows { .. } => self.recompute_rows_answer(db)?,
+            Tier::Rows { .. } => self.recompute_rows_answer()?,
             Tier::ScalarExtreme { .. } => ReplayAnswer::Scalar(ReplayValue::Scalar(
                 self.extreme.clone().unwrap_or(Value::Null),
             )),
@@ -2641,10 +2581,7 @@ impl<B: Backend> ReplayDetector<B> {
         Ok(())
     }
 
-    fn recompute_rows_answer<DB2: DatabaseLike>(
-        &self,
-        db: &DB2,
-    ) -> Result<ReplayAnswer<B>, ReplayError> {
+    fn recompute_rows_answer(&self) -> Result<ReplayAnswer<B>, ReplayError> {
         let Tier::Rows { projection } = &self.plan.tier else {
             unreachable!("only a rows tier recomputes its answer by scan");
         };
@@ -2652,12 +2589,7 @@ impl<B: Backend> ReplayDetector<B> {
         let mut multiplicity: HashMap<OwnedRow<B>, u64> = HashMap::new();
         for row in &self.bags[0].rows {
             let values = row.as_slice();
-            let image = RowImage {
-                table: self.plan.table,
-                cells: values,
-                pk: &self.plan.pks[0],
-            };
-            if self.verdict(&mut vm, &image, db)? != Tri::True {
+            if self.verdict(&mut vm, values)? != Tri::True {
                 continue;
             }
             let columns = match projection {
@@ -2682,57 +2614,45 @@ impl<B: Backend> ReplayDetector<B> {
 
     /// The where verdict of one retained row image, with each term slot's
     /// truth read from the recomputed grants.
-    fn verdict<DB2: DatabaseLike>(
-        &self,
-        vm: &mut Vm<B>,
-        image: &RowImage<'_, B>,
-        db: &DB2,
-    ) -> Result<Tri, ReplayError> {
+    fn verdict(&self, vm: &mut Vm<B>, cells: &[Value<B>]) -> Result<Tri, ReplayError> {
         if self.plan.program.term_columns.is_empty() {
             return vm
-                .eval(&self.plan.program, image, RowKind::New, db)
+                .eval(&self.plan.program, cells)
+                .map(Possible::tri)
                 .map_err(|error| ReplayError::Evaluation(format!("{error:?}")));
         }
         let mut truths = Vec::new();
         for (slot, columns) in self.plan.program.term_columns.iter().enumerate() {
             let mut key = Vec::with_capacity(columns.len());
             for column in columns {
-                match TermLookup::of(image.cells[usize::from(*column)].clone()) {
+                match TermLookup::of(cells[usize::from(*column)].clone()) {
                     TermLookup::Unknown => {
-                        truths.push(Tri::Unknown);
+                        truths.push(Possible::ANY);
                         break;
                     }
                     TermLookup::Nobody => {
-                        truths.push(Tri::False);
+                        truths.push(Possible::of(Tri::False));
                         break;
                     }
                     TermLookup::Key(value) => key.push(value),
                 }
             }
             if truths.len() <= slot {
-                truths.push(if self.grants[slot].contains(&key) {
+                truths.push(Possible::of(if self.grants[slot].contains(&key) {
                     Tri::True
                 } else {
                     Tri::False
-                });
+                }));
             }
         }
-        vm.eval_with_terms(&self.plan.program, image, RowKind::New, db, &truths, None)
+        vm.eval_with_terms(&self.plan.program, cells, &truths, None)
+            .map(Possible::tri)
             .map_err(|error| ReplayError::Evaluation(format!("{error:?}")))
     }
 
-    fn matches_where<DB2: DatabaseLike>(
-        &self,
-        cells: &[Value<B>],
-        db: &DB2,
-    ) -> Result<bool, ReplayError> {
+    fn matches_where(&self, cells: &[Value<B>]) -> Result<bool, ReplayError> {
         let mut vm = Vm::<B>::new();
-        let image = RowImage {
-            table: self.plan.table,
-            cells,
-            pk: &self.plan.pks[0],
-        };
-        Ok(self.verdict(&mut vm, &image, db)? == Tri::True)
+        Ok(self.verdict(&mut vm, cells)? == Tri::True)
     }
 
     fn better(
@@ -2750,12 +2670,11 @@ impl<B: Backend> ReplayDetector<B> {
             .map(|verdict| verdict == Tri::True)
     }
 
-    fn extreme_remove<DB2: DatabaseLike>(
+    fn extreme_remove(
         &mut self,
         kind: ScalarAggKind,
         column: ColumnId,
         cells: &[Value<B>],
-        db: &DB2,
     ) -> Result<(), ReplayError> {
         let cand = &cells[usize::from(column)];
         let Some(cur) = self.extreme.as_ref() else {
@@ -2769,7 +2688,7 @@ impl<B: Backend> ReplayDetector<B> {
         if !equal {
             return Ok(());
         }
-        self.extreme = self.scan_extreme(kind, column, db)?;
+        self.extreme = self.scan_extreme(kind, column)?;
         Ok(())
     }
 
@@ -2793,22 +2712,16 @@ impl<B: Backend> ReplayDetector<B> {
         Ok(())
     }
 
-    fn scan_extreme<DB2: DatabaseLike>(
+    fn scan_extreme(
         &self,
         kind: ScalarAggKind,
         column: ColumnId,
-        db: &DB2,
     ) -> Result<Option<Value<B>>, ReplayError> {
         let mut vm = Vm::<B>::new();
         let mut best: Option<Value<B>> = None;
         for row in &self.bags[0].rows {
             let values = row.as_slice();
-            let image = RowImage {
-                table: self.plan.table,
-                cells: values,
-                pk: &self.plan.pks[0],
-            };
-            if self.verdict(&mut vm, &image, db)? != Tri::True {
+            if self.verdict(&mut vm, values)? != Tri::True {
                 continue;
             }
             let cand = &values[usize::from(column)];
@@ -2872,14 +2785,13 @@ impl<B: Backend> ReplayDetector<B> {
         Ok(())
     }
 
-    fn extreme_group_remove<DB2: DatabaseLike>(
+    fn extreme_group_remove(
         &mut self,
         kind: ScalarAggKind,
         groups: &[ColumnId],
         encoder: &GroupKeyEncoder<B>,
         column: ColumnId,
         cells: &[Value<B>],
-        db: &DB2,
     ) -> Result<(), ReplayError> {
         let group_values: Vec<Value<B>> = groups
             .iter()
@@ -2913,12 +2825,7 @@ impl<B: Backend> ReplayDetector<B> {
             let mut best: Option<Value<B>> = None;
             for row in &self.bags[0].rows {
                 let values = row.as_slice();
-                let image = RowImage {
-                    table: self.plan.table,
-                    cells: values,
-                    pk: &self.plan.pks[0],
-                };
-                if self.verdict(&mut vm, &image, db)? != Tri::True {
+                if self.verdict(&mut vm, values)? != Tri::True {
                     continue;
                 }
                 let row_values: Vec<Value<B>> = groups
@@ -3049,7 +2956,7 @@ impl<B: Backend> ReplayDetector<B> {
                         ));
                     }
                 }
-                let answer = self.recompute_rows_answer(db)?;
+                let answer = self.recompute_rows_answer()?;
                 if !answers_match(&saved, &answer) {
                     return Err(ReplayError::Restore(
                         "the projected bag contradicts its inputs".into(),
@@ -3059,13 +2966,13 @@ impl<B: Backend> ReplayDetector<B> {
                 return Ok(());
             }
             (Tier::ScalarFold { .. } | Tier::GroupedFold { .. }, WireState::Empty) => {
-                self.verify_fold_inputs(db)?;
+                self.verify_fold_inputs()?;
             }
             (Tier::ScalarExtreme { kind, column }, WireState::ScalarExtreme(value)) => {
                 self.extreme = value.into_owned();
                 if !option_values_match(
                     self.extreme.as_ref(),
-                    self.scan_extreme(*kind, *column, db)?.as_ref(),
+                    self.scan_extreme(*kind, *column)?.as_ref(),
                 ) {
                     return Err(ReplayError::Restore(
                         "the extreme contradicts its retained candidates".into(),
@@ -3129,10 +3036,10 @@ impl<B: Backend> ReplayDetector<B> {
                 ))
             }
         }
-        self.recompute_answer(db)
+        self.recompute_answer()
     }
 
-    fn verify_fold_inputs<DB2: DatabaseLike>(&self, db: &DB2) -> Result<(), ReplayError> {
+    fn verify_fold_inputs(&self) -> Result<(), ReplayError> {
         let (spec, grouped) = match &self.plan.tier {
             Tier::ScalarFold { spec, .. } => (spec, None),
             Tier::GroupedFold {
@@ -3146,7 +3053,7 @@ impl<B: Backend> ReplayDetector<B> {
         let mut counts = HashMap::<Vec<u8>, (i64, i64)>::new();
         let mut scalar = (0i64, 0i64);
         for row in &self.bags[0].rows {
-            if !self.matches_where(row, db)? {
+            if !self.matches_where(row)? {
                 continue;
             }
             let contributes = spec

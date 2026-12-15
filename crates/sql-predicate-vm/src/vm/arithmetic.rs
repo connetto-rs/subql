@@ -195,7 +195,7 @@ pub(crate) fn arithmetic_multiply<B: Backend>(
 pub(crate) fn arithmetic_divide<B: Backend>(
     a: Value<B>,
     b: Value<B>,
-    quotient: crate::compiler::bytecode::Quotient,
+    quotient: crate::bytecode::Quotient,
 ) -> Result<Value<B>, EvaluationRefusal> {
     if let Some(absent) = absent_binary(&a, &b) {
         return Ok(absent);
@@ -206,10 +206,10 @@ pub(crate) fn arithmetic_divide<B: Backend>(
                 return Ok(null);
             }
             match quotient {
-                crate::compiler::bytecode::Quotient::FromTheOperands => {
+                crate::bytecode::Quotient::FromTheOperands => {
                     return B::integer_binary(ArithmeticOp::Divide, x, y)
                 }
-                crate::compiler::bytecode::Quotient::InWordsAt(increment) => {
+                crate::bytecode::Quotient::InWordsAt(increment) => {
                     Value::Decimal(B::integer_quotient(x, y, increment))
                 }
             }
@@ -457,13 +457,13 @@ pub fn quotient_at_significant_digits(dividend: &BigDecimal, divisor: &BigDecima
 pub fn quotient_by_rule(
     dividend: &BigDecimal,
     divisor: &BigDecimal,
-    quotient: crate::compiler::bytecode::Quotient,
+    quotient: crate::bytecode::Quotient,
 ) -> BigDecimal {
     match quotient {
-        crate::compiler::bytecode::Quotient::FromTheOperands => {
+        crate::bytecode::Quotient::FromTheOperands => {
             quotient_at_significant_digits(dividend, divisor)
         }
-        crate::compiler::bytecode::Quotient::InWordsAt(increment) => {
+        crate::bytecode::Quotient::InWordsAt(increment) => {
             quotient_in_words(dividend, divisor, increment)
         }
     }

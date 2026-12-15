@@ -3,7 +3,8 @@ use super::{
     EvalContext, EventKind, IdTypes, Predicate, PredicateStore, ProjectedChange, RowKind, Slot,
     TermFacts, Tri, Vm, VmError,
 };
-use crate::backend::{CdcEvent, CellPresence};
+use crate::backend::{CdcEvent, CellPresence, EventRow};
+use crate::compiler::Possible;
 use crate::runtime::{ids::ConsumerOrdinal, partition::TablePartition};
 use crate::types::{ConsumerMatch, EvaluationFailure, UnansweredCell};
 use sql_traits::prelude::DatabaseLike;
@@ -25,7 +26,7 @@ where
     E: CdcEvent,
     DB: DatabaseLike,
 {
-    let mut truths = [Tri::Unknown; crate::compiler::MAX_TERMS_PER_FILTER];
+    let mut truths = [Possible::ANY; crate::compiler::MAX_TERMS_PER_FILTER];
     let mut term_absent = None;
     let count = pred.bytecode.term_columns.len();
     let truths = truths
@@ -45,22 +46,22 @@ where
         )?;
         term_absent = term_absent.or(absent);
         *truth = match fact {
-            TermFacts::Admits(Some(admitted)) if admitted.contains(ordinal.get()) => Tri::True,
-            TermFacts::Admits(_) => Tri::False,
-            TermFacts::CannotSay => Tri::Unknown,
+            TermFacts::Admits(Some(admitted)) if admitted.contains(ordinal.get()) => {
+                Possible::of(Tri::True)
+            }
+            TermFacts::Admits(_) => Possible::of(Tri::False),
+            TermFacts::CannotSay => Possible::ANY,
         };
     }
     let result = context.vm.eval_with_terms(
         &pred.bytecode,
-        context.event,
-        context.row,
-        context.db,
+        &EventRow::new(context.event, context.db, context.row),
         truths,
         term_absent,
     );
     match result {
         Ok(truth) => Ok(Verdict {
-            matched: truth == Tri::True,
+            matched: truth.tri() == Tri::True,
             refused: None,
             unanswered: context.vm.absent_column(),
         }),

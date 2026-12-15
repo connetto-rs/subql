@@ -1196,21 +1196,11 @@ impl AggAccumulator {
     /// `total / count` as this engine divides, which registration resolved
     /// into the quotient rule this carries.
     fn quotient(&self, total: &bigdecimal::BigDecimal) -> bigdecimal::BigDecimal {
-        match self.quotient_rule {
-            crate::compiler::bytecode::Quotient::InWordsAt(increment) => {
-                crate::compiler::vm::arithmetic::quotient_in_words(
-                    total,
-                    &bigdecimal::BigDecimal::from(self.contributions),
-                    increment,
-                )
-            }
-            crate::compiler::bytecode::Quotient::FromTheOperands => {
-                crate::compiler::vm::arithmetic::quotient_at_significant_digits(
-                    total,
-                    &bigdecimal::BigDecimal::from(self.contributions),
-                )
-            }
-        }
+        crate::compiler::vm::arithmetic::quotient_by_rule(
+            total,
+            &bigdecimal::BigDecimal::from(self.contributions),
+            self.quotient_rule,
+        )
     }
 
     /// The value a sibling family function reads from the held components.

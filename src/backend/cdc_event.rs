@@ -281,6 +281,32 @@ pub trait CdcEvent {
     ) -> Result<ArrayCell<Self::Backend>, crate::ValueError>;
 }
 
+/// One row image of an event, read through the catalog its table is in.
+pub struct EventRow<'a, E, DB> {
+    event: &'a E,
+    database: &'a DB,
+    image: RowKind,
+}
+
+impl<'a, E, DB> EventRow<'a, E, DB> {
+    /// The `image` of `event`, whose cells `database` types.
+    pub const fn new(event: &'a E, database: &'a DB, image: RowKind) -> Self {
+        Self {
+            event,
+            database,
+            image,
+        }
+    }
+}
+
+impl<E: CdcEvent, DB: DatabaseLike> sql_predicate_vm::Row<E::Backend> for EventRow<'_, E, DB> {
+    type Error = crate::ValueError;
+
+    fn cell(&self, column: ColumnId) -> Result<Cow<'_, Value<E::Backend>>, Self::Error> {
+        self.event.cell_at(self.database, self.image, column)
+    }
+}
+
 type DecodedCell<B> = OnceCell<Result<Value<B>, crate::ValueError>>;
 
 /// One row image's cells, allocated at the first read of any of them.
@@ -1065,5 +1091,56 @@ mod canonical_group_key_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod event_row_tests {
+    use super::EventRow;
+    use crate::backend::{Postgres, RowKind, Value};
+    use crate::compiler::bytecode::ComparisonRef;
+    use crate::compiler::{BytecodeProgram, Instruction, Possible, Tri, Vm};
+    use crate::testing::TestEvent;
+    use crate::types::EventKind;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use sql_traits::structs::ParserDB;
+
+    /// The key image carries the key columns alone, so a program reading
+    /// another column through it reads it as missing rather than as the
+    /// new image's value.
+    #[test]
+    fn the_key_image_does_not_lend_a_column_outside_the_key() {
+        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
+            Instruction::LoadColumn(0),
+            Instruction::PushLiteral(Value::Int(1)),
+            Instruction::Equal(ComparisonRef::NONE),
+        ]);
+        let event = TestEvent::<Postgres> {
+            kind: EventKind::Update,
+            table_id: 0,
+            pk_columns: vec![1],
+            changed_columns: Vec::new(),
+            new_row: vec![Value::Int(1), Value::Int(42)],
+            old_row: Vec::new(),
+            checkpoint: None,
+        };
+        let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+            "CREATE TABLE t (a INT, id INT PRIMARY KEY);",
+        )
+        .unwrap();
+        let mut vm = Vm::<Postgres>::new();
+        let read = |vm: &mut Vm<Postgres>, image| {
+            vm.eval(&program, &EventRow::new(&event, &database, image))
+                .map(Possible::tri)
+                .unwrap()
+        };
+        assert_eq!(read(&mut vm, RowKind::Pk), Tri::Unknown);
+        assert_eq!(
+            read(&mut vm, RowKind::New),
+            Tri::True,
+            "the new image does carry the column"
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Shared SQL literal parsing helpers used by all backend impls.
 
 use crate::backend::{NoCustom, ScalarFamily, ValueKind};
-use crate::RegisterError;
+use crate::CompileError;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use sqlparser::ast::Value as SqlValue;
@@ -9,21 +9,21 @@ use sqlparser::ast::Value as SqlValue;
 pub(super) fn err_shape<C: core::fmt::Debug + Copy>(
     sql: &SqlValue,
     target: ValueKind<C>,
-) -> RegisterError {
+) -> CompileError {
     // Binds are substituted before literals are read, so a placeholder here had none.
     if let SqlValue::Placeholder(placeholder) = sql {
-        return RegisterError::UnboundPlaceholder {
+        return CompileError::UnboundPlaceholder {
             placeholder: placeholder.clone(),
         };
     }
-    RegisterError::TypeError(format!("cannot use SQL literal {sql:?} as {target:?}"))
+    CompileError::TypeError(format!("cannot use SQL literal {sql:?} as {target:?}"))
 }
 
 pub(super) fn err_parse(
     sql: &SqlValue,
     family: ScalarFamily,
     msg: impl core::fmt::Display,
-) -> RegisterError {
+) -> CompileError {
     err_parse_kind(sql, ValueKind::<NoCustom>::from(family), msg)
 }
 
@@ -31,20 +31,20 @@ pub(super) fn err_parse_kind<C: core::fmt::Debug + Copy>(
     sql: &SqlValue,
     target: ValueKind<C>,
     msg: impl core::fmt::Display,
-) -> RegisterError {
-    RegisterError::TypeError(format!(
+) -> CompileError {
+    CompileError::TypeError(format!(
         "cannot parse SQL literal {sql:?} as {target:?}: {msg}"
     ))
 }
 
-pub(super) fn parse_i64_literal(n: &str, sql: &SqlValue) -> Result<i64, RegisterError> {
+pub(super) fn parse_i64_literal(n: &str, sql: &SqlValue) -> Result<i64, CompileError> {
     sql_values::parse_i64(n).ok_or_else(|| match n.parse::<i64>() {
         Err(e) => err_parse(sql, ScalarFamily::Int, e),
         Ok(_) => err_parse(sql, ScalarFamily::Int, "not an integer"),
     })
 }
 
-pub(super) fn parse_f64_literal(n: &str, sql: &SqlValue) -> Result<f64, RegisterError> {
+pub(super) fn parse_f64_literal(n: &str, sql: &SqlValue) -> Result<f64, CompileError> {
     sql_values::parse_f64(n).ok_or_else(|| match n.parse::<f64>() {
         Err(e) => err_parse(sql, ScalarFamily::Float, e),
         Ok(_) => err_parse(sql, ScalarFamily::Float, "not a float"),
@@ -54,14 +54,14 @@ pub(super) fn parse_f64_literal(n: &str, sql: &SqlValue) -> Result<f64, Register
 pub(super) fn parse_decimal_literal(
     n: &str,
     sql: &SqlValue,
-) -> Result<bigdecimal::BigDecimal, RegisterError> {
+) -> Result<bigdecimal::BigDecimal, CompileError> {
     sql_values::parse_decimal(n).ok_or_else(|| match n.parse::<bigdecimal::BigDecimal>() {
         Err(e) => err_parse(sql, ScalarFamily::Decimal, e),
         Ok(_) => err_parse(sql, ScalarFamily::Decimal, "not a decimal"),
     })
 }
 
-pub(super) fn parse_hex_bytes(s: &str, sql: &SqlValue) -> Result<Vec<u8>, RegisterError> {
+pub(super) fn parse_hex_bytes(s: &str, sql: &SqlValue) -> Result<Vec<u8>, CompileError> {
     if !s.len().is_multiple_of(2) {
         return Err(err_parse(
             sql,
@@ -94,10 +94,12 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Encode bytes as uppercase hex, the spelling `SqlValue::HexStringLiteral`
-/// renders as `X'...'`. Inverse of [`parse_hex_bytes`]: the pair round-trips
-/// any byte vector (empty included) losslessly, since `parse_hex_bytes`
-/// accepts either case.
+/// Encode bytes as uppercase hex.
+///
+/// The spelling `SqlValue::HexStringLiteral` renders as `X'...'`. Inverse of
+/// `parse_hex_bytes`: the pair round-trips any byte vector (empty
+/// included) losslessly, since `parse_hex_bytes` accepts either case.
+#[must_use]
 pub fn hex_upper(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -109,11 +111,11 @@ pub fn hex_upper(bytes: &[u8]) -> String {
     out
 }
 
-pub(super) fn parse_uuid(s: &str, sql: &SqlValue) -> Result<uuid::Uuid, RegisterError> {
+pub(super) fn parse_uuid(s: &str, sql: &SqlValue) -> Result<uuid::Uuid, CompileError> {
     uuid::Uuid::parse_str(s).map_err(|e| err_parse(sql, ScalarFamily::Uuid, e))
 }
 
-pub(super) fn parse_uuid_as_string(s: &str, sql: &SqlValue) -> Result<String, RegisterError> {
+pub(super) fn parse_uuid_as_string(s: &str, sql: &SqlValue) -> Result<String, CompileError> {
     // Validate the shape before storing as a string so downstream matches
     // do not silently paper over a malformed UUID literal.
     uuid::Uuid::parse_str(s).map_err(|e| err_parse(sql, ScalarFamily::Uuid, e))?;
@@ -123,7 +125,7 @@ pub(super) fn parse_uuid_as_string(s: &str, sql: &SqlValue) -> Result<String, Re
 pub(super) fn parse_timestamp_literal(
     s: &str,
     sql: &SqlValue,
-) -> Result<chrono::NaiveDateTime, RegisterError> {
+) -> Result<chrono::NaiveDateTime, CompileError> {
     sql_values::parse_timestamp(s)
         .ok_or_else(|| err_parse(sql, ScalarFamily::Timestamp, "not a timestamp"))
 }
@@ -131,7 +133,7 @@ pub(super) fn parse_timestamp_literal(
 pub(super) fn parse_timestamp_tz_literal(
     s: &str,
     sql: &SqlValue,
-) -> Result<chrono::DateTime<chrono::Utc>, RegisterError> {
+) -> Result<chrono::DateTime<chrono::Utc>, CompileError> {
     sql_values::parse_timestamp_tz(s).ok_or_else(|| {
         err_parse(
             sql,
@@ -144,26 +146,26 @@ pub(super) fn parse_timestamp_tz_literal(
 pub(super) fn parse_date_literal(
     s: &str,
     sql: &SqlValue,
-) -> Result<chrono::NaiveDate, RegisterError> {
+) -> Result<chrono::NaiveDate, CompileError> {
     sql_values::parse_date(s).ok_or_else(|| err_parse(sql, ScalarFamily::Date, "not a date"))
 }
 
 pub(super) fn parse_time_literal(
     s: &str,
     sql: &SqlValue,
-) -> Result<chrono::NaiveTime, RegisterError> {
+) -> Result<chrono::NaiveTime, CompileError> {
     sql_values::parse_time(s).ok_or_else(|| err_parse(sql, ScalarFamily::Time, "not a time"))
 }
 
 pub(super) fn parse_interval_literal(
     s: &str,
     sql: &SqlValue,
-) -> Result<crate::backend::Interval, RegisterError> {
+) -> Result<crate::backend::Interval, CompileError> {
     crate::backend::Interval::parse(s)
         .ok_or_else(|| err_parse(sql, ScalarFamily::Interval, "not an interval"))
 }
 
-pub(super) fn parse_json(s: &str, sql: &SqlValue) -> Result<serde_json::Value, RegisterError> {
+pub(super) fn parse_json(s: &str, sql: &SqlValue) -> Result<serde_json::Value, CompileError> {
     serde_json::from_str(s).map_err(|e| err_parse(sql, ScalarFamily::Json, e))
 }
 

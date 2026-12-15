@@ -8,7 +8,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser_canonicalize::Canonicalizer;
 use subql::backend::{Postgres, Value};
-use subql::compiler::parser::MAX_TERMS_PER_FILTER;
+use subql::compiler::MAX_TERMS_PER_FILTER;
 use subql::testing::{deployment, TestEvent};
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
