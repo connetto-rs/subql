@@ -113,7 +113,7 @@ fn a_timestamp_moved_by_a_span_over_foreign_carriers_is_refused() {
 #[test]
 fn a_span_scaled_by_a_foreign_decimal_reads_its_text() {
     let notifications = dispatch("span * amount > '1 day'");
-    assert!(refused(&notifications).is_empty());
+    assert_eq!(refused(&notifications), Vec::<EvaluationRefusal>::new());
     assert_eq!(notifications.inserted().len(), 1, "the scaled span passes");
 }
 
