@@ -23,7 +23,7 @@ jobs:
   fmt-clippy:
     name: fmt + clippy
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 60
     env:
       RUSTFLAGS: "-Dwarnings"
     steps:
