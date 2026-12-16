@@ -14,9 +14,11 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-use crate::backend::{DivisionPrecisionIncrement, FloatWidth, Postgres, Value};
+use crate::backend::{
+    DivisionPrecisionIncrement, FloatWidth, IntWidth, NumericWidth, Postgres, Value,
+};
 use crate::compiler::bytecode::{
-    BytecodeProgram, ComparisonRef, FloatResult, Instruction, Quotient,
+    BytecodeProgram, ComparisonRef, Instruction, Quotient, ResultWidth,
 };
 use crate::compiler::canonicalize::normalize_sql;
 use crate::compiler::parser::{compile_filter, parse_and_compile};
@@ -86,14 +88,17 @@ fn arb_comparison_ref(u: &mut Unstructured<'_>) -> arbitrary::Result<ComparisonR
     Ok(ComparisonRef::new(left, right))
 }
 
-/// Generate a float result width from fuzzer-controlled bytes, so a
-/// generated program exercises both the narrowed and the plain arithmetic
-/// paths.
-fn arb_float_result(u: &mut Unstructured<'_>) -> arbitrary::Result<FloatResult> {
-    Ok(match u.int_in_range(0u8..=2)? {
+/// Generate a result width from fuzzer-controlled bytes, so a generated
+/// program exercises every integer and float width and the unnarrowed
+/// arithmetic.
+fn arb_result_width(u: &mut Unstructured<'_>) -> arbitrary::Result<ResultWidth> {
+    Ok(match u.int_in_range(0u8..=5)? {
         0 => None,
-        1 => Some(FloatWidth::Single),
-        _ => Some(FloatWidth::Double),
+        1 => Some(NumericWidth::Int(IntWidth::Sixteen)),
+        2 => Some(NumericWidth::Int(IntWidth::ThirtyTwo)),
+        3 => Some(NumericWidth::Int(IntWidth::SixtyFour)),
+        4 => Some(NumericWidth::Float(FloatWidth::Single)),
+        _ => Some(NumericWidth::Float(FloatWidth::Double)),
     })
 }
 
@@ -125,12 +130,12 @@ pub fn arb_instruction(u: &mut Unstructured<'_>) -> arbitrary::Result<Instructio
         10 => Ok(Instruction::And),
         11 => Ok(Instruction::Or),
         12 => Ok(Instruction::Not),
-        13 => Ok(Instruction::Add(arb_float_result(u)?)),
-        14 => Ok(Instruction::Subtract(arb_float_result(u)?)),
-        15 => Ok(Instruction::Multiply(arb_float_result(u)?)),
-        16 => Ok(Instruction::Divide(arb_float_result(u)?, arb_quotient(u)?)),
-        17 => Ok(Instruction::Modulo(arb_float_result(u)?)),
-        18 => Ok(Instruction::Negate(arb_float_result(u)?)),
+        13 => Ok(Instruction::Add(arb_result_width(u)?)),
+        14 => Ok(Instruction::Subtract(arb_result_width(u)?)),
+        15 => Ok(Instruction::Multiply(arb_result_width(u)?)),
+        16 => Ok(Instruction::Divide(arb_result_width(u)?, arb_quotient(u)?)),
+        17 => Ok(Instruction::Modulo(arb_result_width(u)?)),
+        18 => Ok(Instruction::Negate(arb_result_width(u)?)),
         19 => {
             let len = u.int_in_range(0usize..=8)?;
             let list: Vec<Value<Postgres>> = (0..len)

@@ -2,7 +2,7 @@
 //! input reads it back.
 
 use alloc::boxed::Box;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use rlsish::Image;
@@ -10,7 +10,8 @@ use sql_traits::prelude::{ColumnLike, DataTypeLike, DatabaseLike, TableLike};
 
 use super::judging::JudgeError;
 use super::RowView;
-use crate::backend::{ArrayCell, JsonDocument, PgVersion, Postgres, ScalarText, Value};
+use crate::backend::pg_text::{self, CellText};
+use crate::backend::{ArrayCell, PgVersion, Postgres};
 use crate::{CatalogError, ColumnId, TableId};
 
 /// `row` of `table` as an [`Image`], keyed by the names PostgreSQL stores for
@@ -51,113 +52,25 @@ where
         };
         let array = column.data_type(database).array_element(database).is_some();
         let cell = if array {
-            array_cell(row.list_at(id)?)
+            array_cell(&row.list_at(id)?)
         } else {
-            scalar_cell(&row.value_at(id)?)
+            pg_text::cell_text(&row.value_at(id)?)
         };
         if let Some(cell) = cell {
-            cells.push((column.stored_column_name().into_owned(), cell.text()));
+            cells.push((column.stored_column_name().into_owned(), cell.into_text()));
         }
     }
     Ok(cells.into_iter().collect())
 }
 
-/// One carried cell as PostgreSQL's text output spells it.
-enum Cell {
-    Null,
-    Text(String),
-}
-
-impl Cell {
-    /// The text `rlsish` reads, `None` for `NULL`.
-    fn text(self) -> Option<String> {
-        match self {
-            Self::Null => None,
-            Self::Text(text) => Some(text),
-        }
+/// The array literal of one array cell, read as [`pg_text::cell_text`]
+/// reads a scalar.
+fn array_cell<V: PgVersion + 'static>(cell: &ArrayCell<Postgres<V>>) -> Option<CellText> {
+    match cell {
+        ArrayCell::Missing => None,
+        ArrayCell::Null => Some(CellText::Null),
+        ArrayCell::Elements(elements) => pg_text::array_text(elements).map(CellText::Text),
     }
-}
-
-/// The spelling of one scalar cell as PostgreSQL's text input reads it back,
-/// or `None` when the cell is absent or has no faithful spelling.
-fn scalar_cell<V: PgVersion + 'static>(value: &Value<Postgres<V>>) -> Option<Cell> {
-    Some(Cell::Text(match value {
-        Value::Missing | Value::Custom(_) => return None,
-        Value::Null => return Some(Cell::Null),
-        Value::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),
-        Value::Int(number) => number.to_string(),
-        Value::Float(number) => float_text(*number),
-        Value::String(text) => text.clone(),
-        Value::Bytes(bytes) => bytea_text(bytes),
-        Value::Uuid(uuid) => uuid.to_string(),
-        Value::Timestamp(stamp) => stamp.to_string(),
-        Value::TimestampTz(stamp) => stamp.scalar_text().into_owned(),
-        Value::Date(date) => date.to_string(),
-        Value::Time(time) => time.to_string(),
-        Value::Decimal(decimal) => decimal.to_string(),
-        Value::Json(document) | Value::Jsonb(document) => {
-            serde_json::to_string(document.json_document()?).ok()?
-        }
-        Value::Interval(interval) => interval.to_string(),
-    }))
-}
-
-/// The array literal of one array cell, read as [`scalar_cell`] reads a scalar.
-fn array_cell<V: PgVersion + 'static>(cell: ArrayCell<Postgres<V>>) -> Option<Cell> {
-    let elements = match cell {
-        ArrayCell::Missing => return None,
-        ArrayCell::Null => return Some(Cell::Null),
-        ArrayCell::Elements(elements) => elements,
-    };
-    let mut literal = String::from("{");
-    for (position, element) in elements.iter().enumerate() {
-        if position > 0 {
-            literal.push(',');
-        }
-        match scalar_cell(element)? {
-            Cell::Null => literal.push_str("NULL"),
-            Cell::Text(value) => {
-                literal.push('"');
-                for character in value.chars() {
-                    if matches!(character, '"' | '\\') {
-                        literal.push('\\');
-                    }
-                    literal.push(character);
-                }
-                literal.push('"');
-            }
-        }
-    }
-    literal.push('}');
-    Some(Cell::Text(literal))
-}
-
-/// `float8in`'s spelling of the three values that have no digits.
-fn float_text(number: f64) -> String {
-    if number.is_nan() {
-        "NaN".to_string()
-    } else if number.is_infinite() {
-        if number.is_sign_positive() {
-            "Infinity"
-        } else {
-            "-Infinity"
-        }
-        .to_string()
-    } else {
-        number.to_string()
-    }
-}
-
-/// `bytea` in PostgreSQL's hex format.
-fn bytea_text(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(2 + bytes.len() * 2);
-    out.push_str("\\x");
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -188,5 +101,47 @@ mod tests {
         let image = image_of(&database, docs, table, &carried, &row).expect("the row has an image");
         assert_eq!(image.value("id"), Some(Some("4")));
         assert_eq!(image.value("Owner"), Some(Some("alice")));
+    }
+
+    /// An array cell is spelled as the literal `array_in` reads back, a
+    /// `NULL` array as `NULL`, and an array cell the row did not carry is
+    /// left out of the image.
+    #[test]
+    fn an_image_spells_each_array_cell_or_leaves_it_out() {
+        use crate::backend::ArrayCell;
+        use crate::visibility::RowView;
+        use crate::{ColumnId, TableId, ValueError};
+
+        struct Arrays(TableId);
+        impl RowView for Arrays {
+            type Backend = Postgres;
+            fn table_id(&self) -> TableId {
+                self.0
+            }
+            fn value_at(&self, _: ColumnId) -> Result<Value<Postgres>, ValueError> {
+                Ok(Value::Int(4))
+            }
+            fn list_at(&self, column: ColumnId) -> Result<ArrayCell<Postgres>, ValueError> {
+                Ok(match column {
+                    1 => ArrayCell::Elements(vec![Value::String("a\"b".into()), Value::Null]),
+                    2 => ArrayCell::Null,
+                    _ => ArrayCell::Missing,
+                })
+            }
+        }
+
+        let database = ParserDB::parse::<PostgreSqlDialect>(
+            "CREATE TABLE docs (id INT PRIMARY KEY, tags TEXT[], scores INT[], extra INT[]);",
+        )
+        .expect("the schema parses");
+        let docs = catalog_helpers::table_id::<Postgres, _>(&database, "docs").expect("docs");
+        let table = catalog_helpers::lookup_table(&database, docs).expect("docs");
+        let carried = [Some(0), Some(1), Some(2), Some(3)];
+        let image = image_of(&database, docs, table, &carried, &Arrays(docs))
+            .expect("the row has an image");
+        assert_eq!(image.value("id"), Some(Some("4")));
+        assert_eq!(image.value("tags"), Some(Some(r#"{"a\"b",NULL}"#)));
+        assert_eq!(image.value("scores"), Some(None));
+        assert_eq!(image.value("extra"), None);
     }
 }

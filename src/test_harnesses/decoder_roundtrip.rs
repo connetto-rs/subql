@@ -22,7 +22,6 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use arbitrary::{Arbitrary, Unstructured};
-use bigdecimal::BigDecimal;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use sql_traits::structs::ParserDB;
 use uuid::Uuid;
@@ -295,7 +294,13 @@ fn pg_scalar(
         PgColumn::Numeric => {
             if u.ratio(1u8, 12)? {
                 let text = *u.choose(&["NaN", "Infinity", "-Infinity"])?;
-                (String::from(text), Expect::Refused)
+                let numeric = sql_values::postgres::PgNumeric::parse(text)
+                    .expect("PostgreSQL spells each non-finite numeric so");
+                // diesel's binary `numeric` reader carries no infinity.
+                (
+                    String::from(text),
+                    Expect::Refusable(Value::Decimal(numeric)),
+                )
             } else {
                 let int_digits = u.int_in_range(1..=30)?;
                 let scale = u.int_in_range(0..=20)?;
@@ -415,11 +420,11 @@ fn decimal_cell(
 }
 
 /// A decimal and its text, the scale kept and a zero printed unsigned.
-fn decimal_text(
+fn decimal_text<D: crate::backend::ScalarDecimal>(
     u: &mut Unstructured<'_>,
     int_digits: usize,
     scale: usize,
-) -> arbitrary::Result<(String, BigDecimal)> {
+) -> arbitrary::Result<(String, D)> {
     let digit = |u: &mut Unstructured<'_>| u.int_in_range(b'0'..=b'9').map(char::from);
     let mut int_part = String::new();
     for _ in 0..int_digits {
@@ -441,9 +446,7 @@ fn decimal_text(
     if negative && !zero {
         text.insert(0, '-');
     }
-    let value: BigDecimal = text
-        .parse()
-        .map_err(|_| arbitrary::Error::IncorrectFormat)?;
+    let value = D::parse_decimal(&text).ok_or(arbitrary::Error::IncorrectFormat)?;
     Ok((text, value))
 }
 

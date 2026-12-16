@@ -83,7 +83,7 @@ fn cells_row(table_id: TableId, id: i64, shift: bool) -> TestEvent<Postgres> {
                 .parse()
                 .unwrap(),
             ),
-            Value::Decimal(if shift { "2.5" } else { "1.5" }.parse().unwrap()),
+            Value::Decimal(crate::common::decimal(if shift { "2.5" } else { "1.5" })),
             Value::Timestamp(
                 NaiveDate::from_ymd_opt(2026, 1, 1)
                     .unwrap()

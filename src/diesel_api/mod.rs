@@ -551,7 +551,7 @@ mod render_tests {
             .filter(readings::at_tz.eq(at_tz))
             .filter(readings::on_day.eq(on_day))
             .filter(readings::at_time.eq(at_time))
-            .filter(readings::amount.eq(amount.clone()))
+            .filter(readings::amount.eq(amount))
             .filter(readings::doc.eq(doc.clone()))
             .filter(readings::docb.eq(docb.clone()))
             .filter(readings::raw.eq(raw.clone()));
@@ -564,7 +564,7 @@ mod render_tests {
                 Value::TimestampTz(at_tz),
                 Value::Date(on_day),
                 Value::Time(at_time),
-                Value::Decimal(amount),
+                Value::Decimal(sql_values::postgres::PgNumeric::parse("1234.5678").unwrap()),
                 Value::Json(doc),
                 Value::Jsonb(docb),
                 Value::Bytes(raw),
@@ -588,7 +588,7 @@ mod render_tests {
         assert_eq!(
             encoded.1,
             alloc::vec![Value::<Postgres>::Decimal(
-                bigdecimal::BigDecimal::from_str("-0.5").unwrap()
+                sql_values::postgres::PgNumeric::parse("-0.5").unwrap()
             )]
         );
     }

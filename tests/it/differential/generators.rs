@@ -456,7 +456,7 @@ impl Cell {
     #[must_use]
     pub fn value<B>(&self) -> Value<B>
     where
-        B: Backend<Int = i64, Float = f64, Decimal = BigDecimal, String = String>,
+        B: Backend<Int = i64, Float = f64, String = String>,
         B::Bool: From<bool>,
         B::Bytes: From<Vec<u8>>,
     {
@@ -468,7 +468,10 @@ impl Cell {
             Self::Bool(flag) => Value::Bool((*flag).into()),
             Self::Int(value) => Value::Int(*value),
             Self::Float(value) => Value::Float(*value),
-            Self::Decimal(value) => Value::Decimal(value.clone()),
+            Self::Decimal(value) => Value::Decimal(
+                subql::backend::ScalarDecimal::from_big_decimal(value.clone())
+                    .expect("a generated decimal every carrier holds"),
+            ),
             Self::Text(text) => Value::String(text.clone()),
             Self::Bytes(bytes) => Value::Bytes(bytes.clone().into()),
             Self::Interval(interval) => Value::Interval(*interval),

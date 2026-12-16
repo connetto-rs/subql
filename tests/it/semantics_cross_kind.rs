@@ -46,7 +46,7 @@ fn row(qty: i64, price: f64, amount: &str, label: &str) -> Vec<Value<Postgres>> 
         Value::Int(1),
         Value::Int(qty),
         Value::Float(price),
-        Value::Decimal(amount.parse().expect("a decimal literal")),
+        Value::Decimal(crate::common::decimal(amount)),
         Value::String(label.to_string()),
     ]
 }
@@ -166,7 +166,7 @@ fn mysql_matches_the_numeric_widening() {
             Value::<MySql>::Int(1),
             Value::Int(qty),
             Value::Float(price),
-            Value::Decimal(amount.parse().expect("a decimal literal")),
+            Value::Decimal(crate::common::decimal(amount)),
         ]
     };
     assert!(

@@ -2,7 +2,6 @@
 //! end to end against the parser-backed catalog and the `TestEvent` harness.
 #![allow(clippy::unwrap_used)]
 
-use bigdecimal::BigDecimal;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use subql::backend::{Postgres, SQLite, Value};
@@ -32,7 +31,7 @@ fn pg_row(table_id: TableId, id: i64, key: &str, price: &str) -> TestEvent<Postg
         vec![
             Value::Int(id),
             Value::Uuid(key.parse().unwrap()),
-            Value::Decimal(price.parse().unwrap()),
+            Value::Decimal(crate::common::decimal(price)),
         ],
     )
     .with_pk_columns([0u16])
@@ -58,7 +57,7 @@ fn uuid_and_decimal_binds_match_as_their_inline_literals() {
             .binds(vec![Value::Uuid(KEY.parse().unwrap())]),
         SubscriptionRequest::new(3u64, format!("SELECT * FROM t WHERE price = {PRICE}")),
         SubscriptionRequest::new(4u64, "SELECT * FROM t WHERE price = $1")
-            .binds(vec![Value::Decimal(PRICE.parse().unwrap())]),
+            .binds(vec![Value::Decimal(crate::common::decimal(PRICE))]),
     ];
     for request in requests {
         engine.register(request).expect("registers");
@@ -82,7 +81,7 @@ fn uuid_and_decimal_binds_match_as_their_inline_literals() {
 #[test]
 fn an_ordered_decimal_bind_compares_without_rounding() {
     let (mut engine, table_id) = pg_engine();
-    let bound: BigDecimal = PRICE.parse().unwrap();
+    let bound = crate::common::decimal(PRICE);
     engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT * FROM t WHERE price >= $1")

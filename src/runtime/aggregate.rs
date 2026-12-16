@@ -78,7 +78,7 @@ pub enum TotalDelta {
     Real(FloatParts),
     /// An interval cell, as months, days and microseconds and the
     /// infinities, so that merging and removing stay exact.
-    Interval(sql_values::IntervalSum),
+    Interval(sql_values::postgres::IntervalSum),
 }
 
 /// A floating quantity as its parts: what the finite contributions sum
@@ -552,7 +552,7 @@ enum Total {
     Double(FloatParts, FloatBoundary),
     /// PostgreSQL's interval total, which raises once a field's net total
     /// leaves its range or infinities of both signs are present.
-    Interval(sql_values::IntervalSum),
+    Interval(sql_values::postgres::IntervalSum),
 }
 
 /// What a floating accumulator does when its finite part leaves range.
@@ -616,7 +616,9 @@ impl Total {
             },
             crate::backend::SumRule::Single => Self::Single(FloatParts::EMPTY, boundary),
             crate::backend::SumRule::Double => Self::Double(FloatParts::EMPTY, boundary),
-            crate::backend::SumRule::Interval => Self::Interval(sql_values::IntervalSum::default()),
+            crate::backend::SumRule::Interval => {
+                Self::Interval(sql_values::postgres::IntervalSum::default())
+            }
         }
     }
 
@@ -749,10 +751,8 @@ impl Total {
             }
             Self::Decimal { value, .. } => match cell {
                 Value::Decimal(decimal) => {
-                    if let Some(decimal) =
-                        (decimal as &dyn Any).downcast_ref::<bigdecimal::BigDecimal>()
-                    {
-                        *value = decimal.clone();
+                    if let Some(decimal) = crate::backend::ScalarDecimal::to_big_decimal(decimal) {
+                        *value = decimal.into_owned();
                     }
                 }
                 Value::Int(int) => {
@@ -790,7 +790,7 @@ impl Total {
             }
             Self::Decimal { value, .. } => *value = bigdecimal::BigDecimal::from(0),
             Self::Single(parts, _) | Self::Double(parts, _) => *parts = FloatParts::EMPTY,
-            Self::Interval(total) => *total = sql_values::IntervalSum::default(),
+            Self::Interval(total) => *total = sql_values::postgres::IntervalSum::default(),
         }
     }
 
@@ -931,9 +931,14 @@ impl AggAccumulator {
                     Value::Interval(interval) => Some(interval.span()),
                     _ => None,
                 });
-                let seeded =
-                    sql_values::IntervalSum::seeded(finite_sum, count(1), count(2), count(3));
-                acc.contributions = seeded.count();
+                let seeded = sql_values::postgres::IntervalSum::seeded(
+                    finite_sum,
+                    count(1),
+                    count(2),
+                    count(3),
+                );
+                // Three `i64` row counts, whose sum only a corrupt seed row overflows.
+                acc.contributions = i64::try_from(seeded.count()).unwrap_or(i64::MAX);
                 acc.total = Total::Interval(seeded);
             }
             S::Sum { .. } | S::Avg { .. } => {
@@ -1020,10 +1025,9 @@ impl AggAccumulator {
             // route the value by its kind rather than assuming it finite.
             Value::Float(f) => (f as &dyn Any).downcast_ref::<f64>().copied(),
             // NUMERIC/DECIMAL sums (e.g. Postgres `SUM(int_col)`) arrive as
-            // BigDecimal; parse through its decimal string to avoid a
+            // decimals, read through their decimal string to avoid a
             // num-traits import.
-            Value::Decimal(d) => (d as &dyn Any)
-                .downcast_ref::<bigdecimal::BigDecimal>()
+            Value::Decimal(d) => crate::backend::ScalarDecimal::to_big_decimal(d)
                 .and_then(|x| sql_values::parse_f64(&x.to_string())),
             _ => None,
         }
@@ -1184,23 +1188,24 @@ impl AggAccumulator {
                 crate::backend::widen_i64_to_f64(*value) / self.contributions as f64,
             )),
             (_, crate::backend::MeanRule::Double) => Some(double()),
-            (Total::Integer { value, .. }, crate::backend::MeanRule::Exact) => Some(
-                crate::NumericValue::Decimal(self.quotient(&bigdecimal::BigDecimal::from(*value))),
-            ),
+            (Total::Integer { value, .. }, crate::backend::MeanRule::Exact) => self
+                .quotient(&bigdecimal::BigDecimal::from(*value))
+                .map(crate::NumericValue::Decimal),
             (Total::Decimal { value, .. }, crate::backend::MeanRule::Exact) => {
-                Some(crate::NumericValue::Decimal(self.quotient(value)))
+                self.quotient(value).map(crate::NumericValue::Decimal)
             }
         }
     }
 
     /// `total / count` as this engine divides, which registration resolved
     /// into the quotient rule this carries.
-    fn quotient(&self, total: &bigdecimal::BigDecimal) -> bigdecimal::BigDecimal {
+    fn quotient(&self, total: &bigdecimal::BigDecimal) -> Option<bigdecimal::BigDecimal> {
         crate::compiler::vm::arithmetic::quotient_by_rule(
             total,
             &bigdecimal::BigDecimal::from(self.contributions),
             self.quotient_rule,
         )
+        .ok()
     }
 
     /// The value a sibling family function reads from the held components.
@@ -1370,7 +1375,7 @@ pub enum TotalCk {
     Single(FloatPartsCk),
     Double(FloatPartsCk),
     /// Appended last, so earlier snapshots keep their tags.
-    Interval(sql_values::IntervalSum),
+    Interval(sql_values::postgres::IntervalSum),
 }
 
 /// An exact, portable snapshot of one aggregate subscription's running value.
@@ -2389,16 +2394,17 @@ mod tests {
         let spec = AggSpec::Sum { column: 0 };
         let mut accumulator = AggAccumulator::from_spec(&spec, rule);
         let ceiling = AggDelta::Totalled {
-            value: super::TotalDelta::Interval(sql_values::IntervalSum::of(
-                sql_values::parse_interval("2147483647 days").expect("the days fit the range"),
+            value: super::TotalDelta::Interval(sql_values::postgres::IntervalSum::of(
+                sql_values::postgres::parse_interval("2147483647 days")
+                    .expect("the days fit the range"),
                 1,
             )),
             count_delta: 1,
         };
         assert!(accumulator.apply(&ceiling).is_ok(), "the ceiling fits");
         let one_more = AggDelta::Totalled {
-            value: super::TotalDelta::Interval(sql_values::IntervalSum::of(
-                sql_values::parse_interval("1 days").expect("a day parses"),
+            value: super::TotalDelta::Interval(sql_values::postgres::IntervalSum::of(
+                sql_values::postgres::parse_interval("1 days").expect("a day parses"),
                 1,
             )),
             count_delta: 1,
@@ -2435,8 +2441,8 @@ mod tests {
         );
         accumulator
             .apply(&AggDelta::Totalled {
-                value: super::TotalDelta::Interval(sql_values::IntervalSum::of(
-                    sql_values::parse_interval("1 mon").expect("a month parses"),
+                value: super::TotalDelta::Interval(sql_values::postgres::IntervalSum::of(
+                    sql_values::postgres::parse_interval("1 mon").expect("a month parses"),
                     1,
                 )),
                 count_delta: 1,

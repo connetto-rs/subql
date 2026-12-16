@@ -211,7 +211,9 @@ impl Literal {
             }
             Self::Int(n) => Value::Int(n),
             Self::Float(x) => Value::Float(x),
-            Self::Decimal(text) => Value::Decimal(text.parse().expect("the pool's numeric parses")),
+            Self::Decimal(text) => Value::Decimal(
+                sql_values::postgres::PgNumeric::parse(text).expect("the pool's numeric parses"),
+            ),
         }
     }
 }

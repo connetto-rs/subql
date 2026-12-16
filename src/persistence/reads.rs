@@ -474,15 +474,18 @@ mod tests {
             arb_timestamp().prop_map(|value| Value::TimestampTz(value.and_utc())),
             arb_date().prop_map(Value::Date),
             arb_time().prop_map(Value::Time),
-            any::<i64>().prop_map(|value| Value::Decimal(bigdecimal::BigDecimal::from(value))),
+            any::<i64>()
+                .prop_map(|value| { Value::Decimal(sql_values::postgres::PgNumeric::from(value)) }),
             arb_json().prop_map(Value::Json),
             arb_json().prop_map(Value::Jsonb),
             any::<(i32, i32, i64)>().prop_map(|(months, days, microseconds)| {
-                Value::Interval(crate::backend::Interval::from(sql_values::PgInterval {
-                    months,
-                    days,
-                    microseconds,
-                }))
+                Value::Interval(crate::backend::Interval::from(
+                    sql_values::postgres::PgInterval {
+                        months,
+                        days,
+                        microseconds,
+                    },
+                ))
             }),
         ]
         .boxed()
@@ -509,9 +512,7 @@ mod tests {
             Value::Date(timestamp.date()),
             Value::Time(timestamp.time()),
             Value::Decimal(
-                "1234.5678"
-                    .parse::<bigdecimal::BigDecimal>()
-                    .expect("valid decimal"),
+                sql_values::postgres::PgNumeric::parse("1234.5678").expect("valid decimal"),
             ),
             Value::Json(serde_json::json!({"bind": [1, true, null]})),
             Value::Jsonb(serde_json::json!({"bindb": {"nested": "value"}})),

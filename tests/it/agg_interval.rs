@@ -522,7 +522,7 @@ fn a_drifted_cell_stops_a_decimal_total() {
         &mut engine,
         1,
         vec![vec![
-            Value::Decimal(bigdecimal::BigDecimal::from(10)),
+            Value::Decimal(crate::common::decimal("10")),
             Value::Int(1),
         ]],
     )

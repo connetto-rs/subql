@@ -63,7 +63,7 @@ fn refused<B: Backend>(
 /// `NULL`, which `IS NULL` would select.
 #[test]
 fn a_cell_of_the_wrong_kind_is_refused_under_every_operator() {
-    let decimal = || Value::Decimal("5".parse().unwrap());
+    let decimal = || Value::Decimal(crate::common::decimal("5"));
     for (predicate, row, operation) in [
         (
             "(d + 1) IS NULL",

@@ -4,6 +4,26 @@
 //! or two rules, so the rules they share are written once here and each
 //! suite states only its own.
 
+/// PostgreSQL's answer to one float `operation`, for a test backend whose
+/// float is PostgreSQL's `f64`.
+///
+/// # Errors
+///
+/// Where PostgreSQL raises that the result is out of range.
+pub fn postgres_float_arithmetic<B: subql::backend::Backend<Float = f64>>(
+    operation: subql::compiler::vm::refusal::ArithmeticOp,
+    left: f64,
+    right: f64,
+    width: Option<subql::backend::FloatWidth>,
+) -> Result<subql::backend::Value<B>, subql::compiler::vm::refusal::EvaluationRefusal> {
+    match <subql::backend::Postgres as subql::backend::Backend>::float_arithmetic(
+        operation, left, right, width,
+    )? {
+        subql::backend::Value::Float(result) => Ok(subql::backend::Value::Float(result)),
+        other => unreachable!("PostgreSQL answers float arithmetic with a float, not {other:?}"),
+    }
+}
+
 /// Implement `Backend` for `$name` with PostgreSQL's rules, its custom
 /// scalar set `$custom`, integer overflow `$overflow`, and the further items
 /// `$extra`, and give it `from_postgres`, which carries a value PostgreSQL
@@ -49,6 +69,7 @@ macro_rules! postgres_like_backend {
                 operation: subql::compiler::vm::refusal::ArithmeticOp,
                 left: i64,
                 right: i64,
+                width: Option<subql::backend::IntWidth>,
             ) -> Result<
                 subql::backend::Value<Self>,
                 subql::compiler::vm::refusal::EvaluationRefusal,
@@ -58,11 +79,13 @@ macro_rules! postgres_like_backend {
                     operation,
                     left,
                     right,
+                    width,
                 )
             }
 
             fn integer_negate(
                 value: i64,
+                width: Option<subql::backend::IntWidth>,
             ) -> Result<
                 subql::backend::Value<Self>,
                 subql::compiler::vm::refusal::EvaluationRefusal,
@@ -70,6 +93,7 @@ macro_rules! postgres_like_backend {
                 subql::compiler::vm::arithmetic::checked_integer_negate(
                     Self::INTEGER_OVERFLOW,
                     value,
+                    width,
                 )
             }
 
@@ -107,7 +131,7 @@ macro_rules! postgres_like_backend {
             fn sum_rule(column: subql::backend::DeclaredType) -> subql::backend::SumRule {
                 match column {
                     subql::backend::DeclaredType::Int(
-                        subql::backend::IntWidth::UpToThirtyTwo,
+                        subql::backend::IntWidth::Sixteen | subql::backend::IntWidth::ThirtyTwo,
                     ) => subql::backend::SumRule::Integer,
                     subql::backend::DeclaredType::Int(subql::backend::IntWidth::SixtyFour)
                     | subql::backend::DeclaredType::Decimal => subql::backend::SumRule::Decimal {
@@ -139,7 +163,7 @@ macro_rules! postgres_like_backend {
                 dividend: bigdecimal::BigDecimal,
                 divisor: bigdecimal::BigDecimal,
                 quotient: subql::compiler::bytecode::Quotient,
-            ) -> bigdecimal::BigDecimal {
+            ) -> Result<bigdecimal::BigDecimal, subql::backend::DecimalQuotientError> {
                 subql::compiler::vm::arithmetic::quotient_by_rule(&dividend, &divisor, quotient)
             }
 
@@ -148,10 +172,10 @@ macro_rules! postgres_like_backend {
                 dividend: i64,
                 divisor: i64,
                 increment: subql::backend::DivisionPrecisionIncrement,
-            ) -> bigdecimal::BigDecimal {
-                subql::compiler::vm::arithmetic::integer_quotient_in_words(
+            ) -> Option<bigdecimal::BigDecimal> {
+                Some(subql::compiler::vm::arithmetic::integer_quotient_in_words(
                     dividend, divisor, increment,
-                )
+                ))
             }
 
             /// On the standard carrier, so the shared narrowing serves even
@@ -160,13 +184,25 @@ macro_rules! postgres_like_backend {
                 subql::backend::at_float4(value)
             }
 
-            /// The fixtures declare no single-width column, so no result is
-            /// held at float4 and this backend narrows nothing.
-            fn float_arithmetic_width(
-                left: Option<subql::backend::FloatWidth>,
-                right: Option<subql::backend::FloatWidth>,
-            ) -> Option<subql::backend::FloatWidth> {
-                left.or(right).map(|_| subql::backend::FloatWidth::Double)
+            fn arithmetic_width(
+                left: Option<subql::backend::NumericWidth>,
+                right: Option<subql::backend::NumericWidth>,
+            ) -> Option<subql::backend::NumericWidth> {
+                <subql::backend::Postgres as subql::backend::Backend>::arithmetic_width(left, right)
+            }
+
+            fn float_arithmetic(
+                operation: subql::compiler::vm::refusal::ArithmeticOp,
+                left: f64,
+                right: f64,
+                width: Option<subql::backend::FloatWidth>,
+            ) -> Result<
+                subql::backend::Value<Self>,
+                subql::compiler::vm::refusal::EvaluationRefusal,
+            > {
+                crate::common::postgres_like::postgres_float_arithmetic(
+                    operation, left, right, width,
+                )
             }
 
             /// The fixtures declare no fixed-width or single-width column, so
@@ -177,7 +213,7 @@ macro_rules! postgres_like_backend {
             ) -> subql::backend::DeclaredType {
                 subql::backend::declared_type_of(
                     family,
-                    subql::backend::declares_sixty_four_bit_int(declared_type),
+                    subql::backend::declared_int_width(declared_type),
                     subql::backend::FloatWidth::Double,
                     subql::backend::TextWidth::Varying,
                 )
@@ -231,7 +267,8 @@ macro_rules! postgres_like_backend {
                     Value::TimestampTz(v) => Value::TimestampTz(v),
                     Value::Date(v) => Value::Date(v),
                     Value::Time(v) => Value::Time(v),
-                    Value::Decimal(v) => Value::Decimal(v),
+                    Value::Decimal(v) => subql::backend::ScalarDecimal::to_big_decimal(&v)
+                        .map_or(Value::Missing, |v| Value::Decimal(v.into_owned())),
                     Value::Json(v) => Value::Json(v),
                     Value::Jsonb(v) => Value::Jsonb(v),
                     Value::Custom(none) => match none {},

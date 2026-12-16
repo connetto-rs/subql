@@ -49,7 +49,7 @@ fn pg_nan_row() -> Vec<Value<Postgres>> {
         Value::Int(1),
         Value::Float(f64::NAN),
         Value::Int(1),
-        Value::Decimal(bigdecimal::BigDecimal::from(1)),
+        Value::Decimal(crate::common::decimal("1")),
     ]
 }
 

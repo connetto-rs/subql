@@ -419,17 +419,15 @@ fn decode_wire_value(
         WireValue::Text(s) => match kind {
             Some(ScalarFamily::String) | None => Value::String(s.clone()),
             Some(ScalarFamily::Uuid) => Value::Uuid(s.clone()),
-            Some(ScalarFamily::Timestamp) => {
-                sql_values::parse_timestamp(s).map_or(Value::Missing, Value::Timestamp)
-            }
-            Some(ScalarFamily::TimestampTz) => {
-                sql_values::parse_timestamp_tz(s).map_or(Value::Missing, Value::TimestampTz)
-            }
+            Some(ScalarFamily::Timestamp) => crate::backend::chrono_bridge::parse_timestamp(s)
+                .map_or(Value::Missing, Value::Timestamp),
+            Some(ScalarFamily::TimestampTz) => crate::backend::chrono_bridge::parse_timestamp_tz(s)
+                .map_or(Value::Missing, Value::TimestampTz),
             Some(ScalarFamily::Date) => {
-                sql_values::parse_date(s).map_or(Value::Missing, Value::Date)
+                crate::backend::chrono_bridge::parse_date(s).map_or(Value::Missing, Value::Date)
             }
             Some(ScalarFamily::Time) => {
-                sql_values::parse_time(s).map_or(Value::Missing, Value::Time)
+                crate::backend::chrono_bridge::parse_time(s).map_or(Value::Missing, Value::Time)
             }
             Some(ScalarFamily::Decimal) => {
                 sql_values::parse_decimal(s).map_or(Value::Missing, Value::Decimal)
