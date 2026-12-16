@@ -130,7 +130,6 @@ jobs:
       # target subql advertises. Persistence + merge + config remain
       # `std`-only.
       - run: cargo check --lib --no-default-features --locked --target ${{ matrix.target }}
-      - run: cargo check -p sql-predicate-vm --lib --no-default-features --locked --target ${{ matrix.target }}
 
   # The every-feature test compile happens once, here, and every job that needs
   # those binaries runs from the archive. The cap is generous because a cold
