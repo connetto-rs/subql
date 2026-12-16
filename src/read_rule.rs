@@ -138,12 +138,14 @@ fn without_conversions(comparison: &Expr) -> Option<Expr> {
         Expr::Like {
             negated,
             any,
+            kind,
             expr,
             pattern,
             escape_char,
         } => Expr::Like {
             negated: *negated,
             any: *any,
+            kind: *kind,
             expr: Box::new(bare(expr)),
             pattern: Box::new(bare(pattern)),
             escape_char: escape_char.as_ref().map(|escape| Box::new(bare(escape))),
