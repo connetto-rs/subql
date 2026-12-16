@@ -41,7 +41,7 @@
 //!   shape on such a column is rejected.
 //! * An `INTERVAL` column, restricted or not, gets a native bind when the
 //!   wire carries a `Value::Text` holding the text PostgreSQL prints for
-//!   it, parsed through `sql_values::parse_interval`. Any other wire
+//!   it, parsed through `sql_values::postgres::parse_interval`. Any other wire
 //!   shape on such a column is rejected.
 //! * An array column gets a native array bind when the wire carries a
 //!   `Value::Text` holding the replica's JSON array text, of any number of
@@ -67,6 +67,7 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 
+use crate::backend::chrono_bridge::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use diesel::pg::data_types::PgInterval as DieselInterval;
@@ -78,7 +79,7 @@ use diesel::sql_types::{
 use sql_traits::prelude::{
     ColumnLike, DataTypeLike, DatabaseLike, DialectLike, TypeMatchLike, VectorKind,
 };
-use sql_values::{parse_date, parse_interval, parse_time, parse_timestamp, parse_timestamp_tz};
+use sql_values::postgres::parse_interval;
 use sqlite_diff_rs::{Adapter, Binder, DefaultBinder, Value};
 
 use crate::backend::ScalarFamily;
@@ -365,7 +366,7 @@ where
 }
 
 /// diesel's form of a parsed interval, the same three fields.
-const fn diesel_interval(interval: sql_values::PgInterval) -> DieselInterval {
+const fn diesel_interval(interval: sql_values::postgres::PgInterval) -> DieselInterval {
     DieselInterval::new(interval.microseconds, interval.days, interval.months)
 }
 

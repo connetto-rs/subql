@@ -2,7 +2,7 @@
 # Resolver 3 resolves under `rust-version`, so a dependency raising its MSRV
 # in a patch release is not selected and needs no hand-written upper bound.
 resolver = "3"
-members = [".", "crates/sql-predicate-vm"]
+members = ["."]
 # `fuzz/` is its own workspace because ASAN needs `lto = false`, which a per-package profile cannot set.
 exclude = ["fuzz"]
 
@@ -102,10 +102,10 @@ sqlparser = { version = "0.64", default-features = false, features = ["visitor"]
 # `CHECK` writes, so a declared `CHECK` and the server's read as one.
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["serde", "canonicalize"] }
 
-sql-values = { version = "0.3", features = ["decimal", "serde"] }
+sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main", default-features = false, features = ["decimal", "serde"] }
 
 # The predicate bytecode compiler and VM, with each engine's value comparison rules.
-sql-predicate-vm = { path = "crates/sql-predicate-vm", default-features = false }
+sql-predicate-vm = { git = "https://github.com/connetto-rs/sql-predicate-vm", branch = "main", default-features = false }
 
 # Compressed bitmaps for predicate/user sets. 0.11.4 is the first release whose `RoaringBitmap` is `Eq`.
 roaring = "0.11.4"
@@ -268,7 +268,7 @@ tempfile = "3"
 # built without that cfg. So a fixture-only item gated on
 # `any(test, feature = "testing")` is reachable from `src/**/mod tests` and
 # unreachable from `tests/`, which is how the family-to-type conversion in
-# `crates/sql-predicate-vm/src/backend/scalar_value.rs`, gated on that crate's
+# sql-predicate-vm's `src/backend/scalar_value.rs`, gated on that crate's
 # `testing` feature which subql's `testing` turns on, compiled under
 # `--all-features` and failed under the default set. This makes the gate mean what it says while
 # keeping the item out of any build a downstream crate produces.

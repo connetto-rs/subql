@@ -12,6 +12,7 @@
 //!
 //! [`pgoutput_patchset`]: super::pgoutput_patchset
 
+use alloc::borrow::Cow;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -102,7 +103,11 @@ impl StorageEncoder {
             Value::TimestampTz(timestamp) => Cell::TimestampTz(timestamp.naive_utc()),
             Value::Date(date) => Cell::Date(*date),
             Value::Time(time) => Cell::Time(*time),
-            Value::Decimal(decimal) => Cell::Decimal(decimal),
+            Value::Decimal(decimal) => crate::backend::ScalarDecimal::to_big_decimal(decimal)
+                .map_or_else(
+                    || Cell::NonFiniteDecimal(non_finite_sign(decimal)),
+                    Cell::Decimal,
+                ),
             Value::Json(json) => Cell::Json(json),
             Value::Jsonb(jsonb) => Cell::Jsonb(jsonb),
             Value::Interval(interval) => Cell::Interval(*interval),
@@ -127,7 +132,7 @@ impl StorageEncoder {
             AggValue::Sum(number) | AggValue::Avg(number) => match number {
                 None => return Ok(WireValue::Null),
                 Some(NumericValue::Integer(integer)) => Cell::Int(*integer),
-                Some(NumericValue::Decimal(decimal)) => Cell::Decimal(decimal),
+                Some(NumericValue::Decimal(decimal)) => Cell::Decimal(Cow::Borrowed(decimal)),
                 Some(NumericValue::Double(double)) => Cell::Float(*double),
                 Some(NumericValue::Interval(interval)) => Cell::Interval(*interval),
             },
@@ -213,7 +218,9 @@ enum Cell<'a> {
     TimestampTz(chrono::NaiveDateTime),
     Date(chrono::NaiveDate),
     Time(chrono::NaiveTime),
-    Decimal(&'a BigDecimal),
+    Decimal(Cow<'a, BigDecimal>),
+    /// `NaN` or an infinity, as the sign word `numeric_send` writes for it.
+    NonFiniteDecimal(u16),
     Json(&'a serde_json::Value),
     Jsonb(&'a serde_json::Value),
     Interval(Interval),
@@ -265,7 +272,7 @@ impl<'a> Cell<'a> {
             Self::TimestampTz(_) => ScalarFamily::TimestampTz,
             Self::Date(_) => ScalarFamily::Date,
             Self::Time(_) => ScalarFamily::Time,
-            Self::Decimal(_) => ScalarFamily::Decimal,
+            Self::Decimal(_) | Self::NonFiniteDecimal(_) => ScalarFamily::Decimal,
             Self::Json(_) => ScalarFamily::Json,
             Self::Jsonb(_) => ScalarFamily::Jsonb,
             Self::Interval(_) => ScalarFamily::Interval,
@@ -316,7 +323,9 @@ impl<'a> Cell<'a> {
                 &interval.days().to_be_bytes(),
                 &interval.months().to_be_bytes(),
             ]),
-            Self::Decimal(decimal) => Sent::Owned(numeric_send(decimal)?),
+            Self::Decimal(ref decimal) => Sent::Owned(numeric_send(decimal)?),
+            // No digits, weight or display scale, only the sign word.
+            Self::NonFiniteDecimal(sign) => Sent::fixed(&[&[0; 4], &sign.to_be_bytes(), &[0; 2]]),
             Self::Json(json) => Sent::Owned(json.to_string().into_bytes()),
             Self::Jsonb(jsonb) => {
                 // `jsonb_send` is version byte 1 and then `jsonb_out`'s text.
@@ -395,6 +404,17 @@ fn escape_json(text: &str, out: &mut String) {
         }
     }
     out.push('"');
+}
+
+/// The sign word `numeric_send` writes for a `NaN` or an infinity.
+const fn non_finite_sign(numeric: &sql_values::postgres::PgNumeric) -> u16 {
+    if numeric.is_nan() {
+        0xC000
+    } else if numeric.is_negative() {
+        0xF000
+    } else {
+        0xD000
+    }
 }
 
 /// `numeric_send` of `decimal`: digit count, weight, sign and display
@@ -715,6 +735,20 @@ mod tests {
         }
     }
 
+    /// A `numeric` `NaN` or infinity stores the text `numeric_out` writes.
+    #[test]
+    fn non_finite_numerics_store_their_text() {
+        let encoder = StorageEncoder::new();
+        for text in ["NaN", "Infinity", "-Infinity"] {
+            let numeric = sql_values::postgres::PgNumeric::parse(text).unwrap();
+            assert_eq!(
+                encoder.value(&Value::<Postgres>::Decimal(numeric), None),
+                Ok(WireValue::Text(text.into())),
+                "{text}"
+            );
+        }
+    }
+
     /// A `json` value stores the document's compact text.
     #[test]
     fn json_stores_its_document_as_text() {
@@ -751,8 +785,8 @@ mod tests {
             })
         );
         assert_eq!(
-            encoder.value(
-                &Value::<Postgres>::Decimal("1E-16384".parse().unwrap()),
+            encoder.aggregate(
+                &AggValue::Sum(Some(NumericValue::Decimal("1E-16384".parse().unwrap()))),
                 None
             ),
             Err(StorageError::OutOfRange(ScalarFamily::Decimal))

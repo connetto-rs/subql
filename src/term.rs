@@ -811,7 +811,7 @@ mod tests {
             (ScalarFamily::Time, Value::Time(epoch.time())),
             (
                 ScalarFamily::Decimal,
-                Value::Decimal(bigdecimal::BigDecimal::from(1)),
+                Value::Decimal(sql_values::postgres::PgNumeric::from(1_i64)),
             ),
             (ScalarFamily::Json, Value::Json(serde_json::Value::Null)),
             (ScalarFamily::Jsonb, Value::Jsonb(serde_json::Value::Null)),

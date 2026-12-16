@@ -8,7 +8,6 @@ use alloc::{
     vec::Vec,
 };
 
-use bigdecimal::BigDecimal;
 use core::{
     any::Any,
     hash::{Hash, Hasher},
@@ -1802,10 +1801,9 @@ fn cell_read(value: &Value<impl Backend>) -> Result<AggCellRead, ReplayError> {
                 .ok_or_else(unsupported)?,
         ),
         Value::Decimal(value) => AggCellRead::Decimal(
-            (value as &dyn Any)
-                .downcast_ref::<BigDecimal>()
+            crate::backend::ScalarDecimal::to_big_decimal(value)
                 .ok_or_else(unsupported)?
-                .clone(),
+                .into_owned(),
         ),
         Value::Missing => AggCellRead::Missing,
         Value::Null => AggCellRead::Null,
@@ -1835,9 +1833,8 @@ fn validate_fold_carrier<B: Backend, DB: DatabaseLike>(
         Some(ScalarFamily::Float) => {
             core::any::TypeId::of::<B::Float>() == core::any::TypeId::of::<f64>()
         }
-        Some(ScalarFamily::Decimal) => {
-            core::any::TypeId::of::<B::Decimal>() == core::any::TypeId::of::<BigDecimal>()
-        }
+        // Every decimal carrier reads as a `BigDecimal`.
+        Some(ScalarFamily::Decimal) => true,
         // Every backend carries an interval as the same type, and only the
         // engine that has one classifies a column as an interval.
         Some(ScalarFamily::Interval) => !widens,
@@ -1861,11 +1858,9 @@ fn contribution_key<B: Backend>(cell: &Value<B>) -> Result<Vec<u8>, ReplayError>
             super::state_codec::encode(&canonical_float_bits(*value))
         }
         Value::Decimal(value) => {
-            let value = (value as &dyn Any)
-                .downcast_ref::<BigDecimal>()
-                .ok_or_else(|| {
-                    ReplayError::Unsupported("the fold kernel requires a BigDecimal carrier".into())
-                })?;
+            let value = crate::backend::ScalarDecimal::to_big_decimal(value).ok_or_else(|| {
+                ReplayError::Unsupported("the fold kernel holds no non-finite decimal".into())
+            })?;
             super::state_codec::encode(&value.normalized())
         }
         _ => super::state_codec::encode(cell),

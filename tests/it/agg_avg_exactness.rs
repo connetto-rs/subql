@@ -36,8 +36,6 @@
 //! there and reproducing it means staying in `f64`.
 #![allow(clippy::unwrap_used)]
 
-use bigdecimal::BigDecimal;
-use core::str::FromStr as _;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use subql::backend::{Backend, DivisionPrecisionIncrement, MySql, Postgres, SQLite, Value};
@@ -64,15 +62,9 @@ const TENTH: f64 = 0.100_000_001_490_116_12;
 
 /// A backend on the standard carriers, which is what a running value is
 /// written in.
-trait Averaging:
-    Backend<Int = i64, Float = f64, Decimal = BigDecimal> + subql::compiler::SqlLiteralParse
-{
-}
+trait Averaging: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
 
-impl<B> Averaging for B where
-    B: Backend<Int = i64, Float = f64, Decimal = BigDecimal> + subql::compiler::SqlLiteralParse
-{
-}
+impl<B> Averaging for B where B: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
 
 /// One seeded `AVG` subscription, seeded empty so every number came from a
 /// fold.
@@ -166,9 +158,7 @@ fn sqlite(column: &str) -> Folding<SQLite> {
 }
 
 fn decimal(text: &str) -> AggValue {
-    AggValue::Avg(Some(NumericValue::Decimal(
-        BigDecimal::from_str(text).unwrap(),
-    )))
+    AggValue::Avg(Some(NumericValue::Decimal(crate::common::decimal(text))))
 }
 
 /// PostgreSQL's mean of an integer column is a `numeric`, at the scale its
@@ -259,9 +249,9 @@ fn avg_past_2_53_is_exact() {
 #[test]
 fn pg_avg_of_numeric_takes_the_division_scale() {
     let mut folding = pg("exact");
-    folding.fold(EXACT, Value::Decimal(BigDecimal::from_str("0.10").unwrap()));
+    folding.fold(EXACT, Value::Decimal(crate::common::decimal("0.10")));
     assert_eq!(
-        folding.fold(EXACT, Value::Decimal(BigDecimal::from_str("0.20").unwrap())),
+        folding.fold(EXACT, Value::Decimal(crate::common::decimal("0.20"))),
         Some(decimal("0.15000000000000000000")),
         "measured: scale 20"
     );

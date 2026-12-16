@@ -111,6 +111,7 @@ where
     for<'b> &'b chrono::NaiveDate: diesel::serialize::ToSql<Date, C::Backend>,
     for<'b> &'b chrono::NaiveTime: diesel::serialize::ToSql<Time, C::Backend>,
     for<'b> &'b bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, C::Backend>,
+    bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, C::Backend>,
     for<'b> &'b serde_json::Value: diesel::serialize::ToSql<Json, C::Backend>,
     for<'q> BoxedSqlQuery<'q, C::Backend, SqlQuery>:
         LoadQuery<'q, C, crate::diesel_decode::DynamicRow<B>>,
@@ -143,6 +144,7 @@ where
     for<'b> &'b chrono::NaiveDate: diesel::serialize::ToSql<Date, C::Backend>,
     for<'b> &'b chrono::NaiveTime: diesel::serialize::ToSql<Time, C::Backend>,
     for<'b> &'b bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, C::Backend>,
+    bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, C::Backend>,
     for<'b> &'b serde_json::Value: diesel::serialize::ToSql<Json, C::Backend>,
     for<'q> BoxedSqlQuery<'q, C::Backend, SqlQuery>:
         LoadQuery<'q, C, crate::diesel_decode::DynamicRow<B>>,
@@ -184,6 +186,7 @@ where
     for<'b> &'b chrono::NaiveDate: diesel::serialize::ToSql<Date, C::Backend>,
     for<'b> &'b chrono::NaiveTime: diesel::serialize::ToSql<Time, C::Backend>,
     for<'b> &'b bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, C::Backend>,
+    bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, C::Backend>,
     for<'b> &'b serde_json::Value: diesel::serialize::ToSql<Json, C::Backend>,
     SqlQuery: diesel::query_dsl::methods::ExecuteDsl<C, C::Backend>,
     for<'q> BoxedSqlQuery<'q, C::Backend, SqlQuery>:
@@ -319,6 +322,7 @@ where
     for<'b> &'b chrono::NaiveDate: diesel::serialize::ToSql<Date, C::Backend>,
     for<'b> &'b chrono::NaiveTime: diesel::serialize::ToSql<Time, C::Backend>,
     for<'b> &'b bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, C::Backend>,
+    bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, C::Backend>,
     for<'b> &'b serde_json::Value: diesel::serialize::ToSql<Json, C::Backend>,
     for<'q> BoxedSqlQuery<'q, C::Backend, SqlQuery>:
         LoadQuery<'q, C, crate::diesel_decode::DynamicRow<B>>,

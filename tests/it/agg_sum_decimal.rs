@@ -26,8 +26,6 @@
 //! columns, and a column it admits must move the value.
 #![allow(clippy::unwrap_used)]
 
-use bigdecimal::BigDecimal;
-use core::str::FromStr as _;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
@@ -97,7 +95,7 @@ fn inserted(
 }
 
 fn decimal(text: &str) -> Value<Postgres> {
-    Value::Decimal(BigDecimal::from_str(text).unwrap())
+    Value::Decimal(crate::common::decimal(text))
 }
 
 /// The finding: an insert over a `NUMERIC` column reports the new sum
@@ -111,7 +109,7 @@ fn decimal_column_sum_folds() {
     assert_eq!(
         inserted(&mut engine, table, decimal("10.25"), 10),
         Some(AggValue::Sum(Some(NumericValue::Decimal(
-            BigDecimal::from_str("10.25").unwrap()
+            crate::common::decimal("10.25")
         )))),
         "measured: the server answers 10.25, so silence is not an answer"
     );
@@ -129,7 +127,7 @@ fn a_second_decimal_row_moves_the_total() {
     assert_eq!(
         inserted(&mut engine, table, decimal("2.5"), 20),
         Some(AggValue::Sum(Some(NumericValue::Decimal(
-            BigDecimal::from_str("12.75").unwrap()
+            crate::common::decimal("12.75")
         )))),
         "measured: 12.75 at scale two"
     );
@@ -149,7 +147,7 @@ fn a_decimal_row_folds_exactly() {
     assert_eq!(
         inserted(&mut engine, table, decimal("9007199254740993.25"), 10),
         Some(AggValue::Sum(Some(NumericValue::Decimal(
-            BigDecimal::from_str("9007199254740993.25").unwrap()
+            crate::common::decimal("9007199254740993.25")
         )))),
         "the cell is added as itself rather than through a double"
     );
@@ -166,7 +164,7 @@ fn decimal_column_avg_folds() {
     assert_eq!(
         inserted(&mut engine, table, decimal("10.25"), 10),
         Some(AggValue::Avg(Some(subql::NumericValue::Decimal(
-            BigDecimal::from_str("10.2500000000000000").unwrap()
+            crate::common::decimal("10.2500000000000000")
         )))),
         "measured: PostgreSQL answers 10.2500000000000000"
     );

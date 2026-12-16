@@ -60,7 +60,7 @@ pub enum DieselReadBind<'a> {
     Timestamp(&'a chrono::NaiveDateTime),
     Date(&'a chrono::NaiveDate),
     Time(&'a chrono::NaiveTime),
-    Decimal(&'a bigdecimal::BigDecimal),
+    Decimal(alloc::borrow::Cow<'a, bigdecimal::BigDecimal>),
     Json(&'a serde_json::Value),
 }
 
@@ -76,7 +76,9 @@ impl DieselBackend for crate::backend::Postgres {
             Value::Timestamp(value) => DieselReadBind::Timestamp(value),
             Value::Date(value) => DieselReadBind::Date(value),
             Value::Time(value) => DieselReadBind::Time(value),
-            Value::Decimal(value) => DieselReadBind::Decimal(value),
+            Value::Decimal(value) => {
+                DieselReadBind::Decimal(crate::backend::ScalarDecimal::to_big_decimal(value)?)
+            }
             Value::Json(value) => DieselReadBind::Json(value),
             Value::Missing
             | Value::Null
@@ -101,7 +103,7 @@ impl<C: crate::backend::MySqlTableNameCase> DieselBackend for crate::backend::My
             Value::Timestamp(value) => DieselReadBind::Timestamp(value),
             Value::Date(value) => DieselReadBind::Date(value),
             Value::Time(value) => DieselReadBind::Time(value),
-            Value::Decimal(value) => DieselReadBind::Decimal(value),
+            Value::Decimal(value) => DieselReadBind::Decimal(alloc::borrow::Cow::Borrowed(value)),
             Value::Json(value) | Value::Jsonb(value) => DieselReadBind::Json(value),
             Value::Missing
             | Value::Null
@@ -126,7 +128,7 @@ impl DieselBackend for crate::backend::SQLite {
             Value::Timestamp(value) => DieselReadBind::Timestamp(value),
             Value::Date(value) => DieselReadBind::Date(value),
             Value::Time(value) => DieselReadBind::Time(value),
-            Value::Decimal(value) => DieselReadBind::Decimal(value),
+            Value::Decimal(value) => DieselReadBind::Decimal(alloc::borrow::Cow::Borrowed(value)),
             Value::Json(value) | Value::Jsonb(value) => match value.storage() {
                 crate::backend::SqliteJsonStorage::Text(value) => DieselReadBind::Text(value),
                 crate::backend::SqliteJsonStorage::Integer(value) => DieselReadBind::Int(value),
@@ -215,6 +217,7 @@ where
     for<'b> &'b chrono::NaiveDate: diesel::serialize::ToSql<Date, DB>,
     for<'b> &'b chrono::NaiveTime: diesel::serialize::ToSql<Time, DB>,
     for<'b> &'b bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, DB>,
+    bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, DB>,
     for<'b> &'b serde_json::Value: diesel::serialize::ToSql<Json, DB>,
 {
     let mut boxed = sql_query(query.sql()).into_boxed::<DB>();
@@ -228,7 +231,12 @@ where
             Some(DieselReadBind::Timestamp(value)) => boxed.bind::<Timestamp, _>(value),
             Some(DieselReadBind::Date(value)) => boxed.bind::<Date, _>(value),
             Some(DieselReadBind::Time(value)) => boxed.bind::<Time, _>(value),
-            Some(DieselReadBind::Decimal(value)) => boxed.bind::<Numeric, _>(value),
+            Some(DieselReadBind::Decimal(alloc::borrow::Cow::Borrowed(value))) => {
+                boxed.bind::<Numeric, _>(value)
+            }
+            Some(DieselReadBind::Decimal(alloc::borrow::Cow::Owned(value))) => {
+                boxed.bind::<Numeric, _>(value)
+            }
             Some(DieselReadBind::Json(value)) => boxed.bind::<Json, _>(value),
             None => {
                 return Err(diesel::result::Error::QueryBuilderError(Box::new(
@@ -253,6 +261,12 @@ const fn diesel_interval(interval: crate::backend::Interval) -> diesel::pg::data
     )
 }
 
+#[cfg(any(
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres"
+))]
+use crate::diesel_decode::diesel_numeric;
+
 /// Build a Postgres-specific boxed query with borrowed binds.
 ///
 /// Uses `sql_query` because the re-execution query is user-supplied SQL
@@ -274,7 +288,14 @@ pub(super) fn boxed_postgres_read_query<'a>(
             Value::TimestampTz(value) => boxed.bind::<diesel::sql_types::Timestamptz, _>(value),
             Value::Date(value) => boxed.bind::<Date, _>(value),
             Value::Time(value) => boxed.bind::<Time, _>(value),
-            Value::Decimal(value) => boxed.bind::<Numeric, _>(value),
+            Value::Decimal(value) => match diesel_numeric(value) {
+                Some(numeric) => boxed.bind::<Numeric, _>(numeric),
+                None => {
+                    return Err(diesel::result::Error::QueryBuilderError(Box::new(
+                        UnsupportedReadBinds,
+                    )))
+                }
+            },
             Value::Json(value) => boxed.bind::<Json, _>(value),
             Value::Jsonb(value) => boxed.bind::<diesel::sql_types::Jsonb, _>(value),
             Value::Interval(value) => {
@@ -311,7 +332,14 @@ pub fn boxed_postgres_read_query_owned(
             Value::TimestampTz(value) => boxed.bind::<diesel::sql_types::Timestamptz, _>(*value),
             Value::Date(value) => boxed.bind::<Date, _>(*value),
             Value::Time(value) => boxed.bind::<Time, _>(*value),
-            Value::Decimal(value) => boxed.bind::<Numeric, _>(value.clone()),
+            Value::Decimal(value) => match diesel_numeric(value) {
+                Some(numeric) => boxed.bind::<Numeric, _>(numeric),
+                None => {
+                    return Err(diesel::result::Error::QueryBuilderError(Box::new(
+                        UnsupportedReadBinds,
+                    )))
+                }
+            },
             Value::Json(value) => boxed.bind::<Json, _>(value.clone()),
             Value::Jsonb(value) => boxed.bind::<diesel::sql_types::Jsonb, _>(value.clone()),
             Value::Interval(value) => {
@@ -368,6 +396,112 @@ mod tests {
     use super::{boxed_read_query, ReadQuery, Value};
     use crate::backend::{Interval, MySql, Postgres, SQLite};
     use diesel::result::Error;
+
+    /// A one-bind PostgreSQL read of the `numeric` `text` spells.
+    fn numeric_read(text: &str) -> ReadQuery<'static, Postgres> {
+        ReadQuery::<Postgres>::owned(
+            String::from("SELECT 1"),
+            vec![Value::Decimal(
+                sql_values::postgres::PgNumeric::parse(text)
+                    .expect("PostgreSQL reads this numeric"),
+            )],
+        )
+    }
+
+    /// The generic read binds a PostgreSQL `numeric` as the `BigDecimal` it
+    /// holds, and refuses one no `BigDecimal` holds at the bind rather than
+    /// at the connection.
+    #[test]
+    fn the_generic_read_binds_a_finite_numeric_and_refuses_a_non_finite_one() {
+        let finite = numeric_read("12.50");
+        let boxed =
+            boxed_read_query::<diesel::pg::Pg, Postgres>(&finite).expect("a finite numeric binds");
+        let rendered = diesel::debug_query::<diesel::pg::Pg, _>(&boxed).to_string();
+        let expected = format!(
+            "{:?}",
+            "12.50"
+                .parse::<bigdecimal::BigDecimal>()
+                .expect("a fixed decimal")
+        );
+        assert!(rendered.contains(&expected), "{rendered}");
+        for text in ["NaN", "Infinity", "-Infinity"] {
+            assert!(
+                matches!(
+                    boxed_read_query::<diesel::pg::Pg, Postgres>(&numeric_read(text)),
+                    Err(Error::QueryBuilderError(_))
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    /// MySQL and SQLite carry their decimal as a `BigDecimal` and bind it as
+    /// it is.
+    #[test]
+    fn the_generic_read_binds_a_mysql_and_a_sqlite_decimal() {
+        let decimal = || {
+            "12.50"
+                .parse::<bigdecimal::BigDecimal>()
+                .expect("a fixed decimal")
+        };
+        let expected = format!("{:?}", decimal());
+        let mysql =
+            ReadQuery::<MySql>::owned(String::from("SELECT 1"), vec![Value::Decimal(decimal())]);
+        let boxed =
+            boxed_read_query::<diesel::mysql::Mysql, MySql>(&mysql).expect("a MySQL decimal binds");
+        let rendered = diesel::debug_query::<diesel::mysql::Mysql, _>(&boxed).to_string();
+        assert!(rendered.contains(&expected), "{rendered}");
+        let sqlite =
+            ReadQuery::<SQLite>::owned(String::from("SELECT 1"), vec![Value::Decimal(decimal())]);
+        let boxed = boxed_read_query::<diesel::sqlite::Sqlite, SQLite>(&sqlite)
+            .expect("a SQLite decimal binds");
+        let rendered = diesel::debug_query::<diesel::sqlite::Sqlite, _>(&boxed).to_string();
+        assert!(rendered.contains(&expected), "{rendered}");
+    }
+
+    /// The PostgreSQL page reads bind `NaN` as diesel's `numeric` `NaN`, and
+    /// refuse an infinity, which diesel's binary `numeric` does not carry, at
+    /// construction.
+    #[cfg(any(
+        feature = "executor-diesel-postgres",
+        feature = "executor-diesel-async-postgres"
+    ))]
+    #[test]
+    fn the_postgres_page_reads_bind_nan_and_refuse_an_infinite_numeric() {
+        let nan = format!("{:?}", diesel::pg::data_types::PgNumeric::NaN);
+        #[cfg(feature = "executor-diesel-postgres")]
+        {
+            let query = numeric_read("NaN");
+            let boxed = super::boxed_postgres_read_query(&query).expect("NaN binds");
+            let rendered = diesel::debug_query::<diesel::pg::Pg, _>(&boxed).to_string();
+            assert!(rendered.contains(&nan), "{rendered}");
+            for text in ["Infinity", "-Infinity"] {
+                assert!(
+                    matches!(
+                        super::boxed_postgres_read_query(&numeric_read(text)),
+                        Err(Error::QueryBuilderError(_))
+                    ),
+                    "{text}"
+                );
+            }
+        }
+        #[cfg(feature = "executor-diesel-async-postgres")]
+        {
+            let boxed =
+                super::boxed_postgres_read_query_owned(&numeric_read("NaN")).expect("NaN binds");
+            let rendered = diesel::debug_query::<diesel::pg::Pg, _>(&boxed).to_string();
+            assert!(rendered.contains(&nan), "{rendered}");
+            for text in ["Infinity", "-Infinity"] {
+                assert!(
+                    matches!(
+                        super::boxed_postgres_read_query_owned(&numeric_read(text)),
+                        Err(Error::QueryBuilderError(_))
+                    ),
+                    "{text}"
+                );
+            }
+        }
+    }
 
     /// The generic re-execution read carries no interval bind, so a query
     /// that binds an interval refuses at construction on every diesel

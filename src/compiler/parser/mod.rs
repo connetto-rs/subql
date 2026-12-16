@@ -418,8 +418,8 @@ pub(crate) fn value_to_sql_value<B: Backend>(v: &Value<B>) -> Result<SqlValue, R
         Value::Float(f) => Ok(SqlValue::Number(format!("{f:?}"), false)),
         Value::String(s) => Ok(SqlValue::SingleQuotedString(s.as_ref().to_string())),
         // Uppercase hex matches sqlparser's `X'...'` rendering. The decode
-        // leg (`parse_literal` -> `parse_hex_bytes`) accepts either case,
-        // so `parse_literal(value_to_sql_value(Bytes(v))) == Bytes(v)`.
+        // leg, `SqlLiteralParse::parse_literal`, accepts either case, so
+        // `parse_literal(value_to_sql_value(Bytes(v))) == Bytes(v)`.
         Value::Bytes(b) => Ok(SqlValue::HexStringLiteral(hex_upper(b.as_ref()))),
         Value::Interval(interval) => Ok(SqlValue::SingleQuotedString(interval.to_string())),
         Value::Uuid(uuid) => Ok(SqlValue::SingleQuotedString(
@@ -780,10 +780,9 @@ mod tests {
     /// scale included, so no bind passes through a float.
     #[test]
     fn decimal_round_trips_exactly_on_every_backend() {
-        fn assert_round_trip<B: Backend<Decimal = bigdecimal::BigDecimal> + SqlLiteralParse>(
-            text: &str,
-        ) {
-            let bound = Value::<B>::Decimal(text.parse().unwrap());
+        fn assert_round_trip<B: Backend + SqlLiteralParse>(text: &str) {
+            let bound =
+                Value::<B>::Decimal(crate::backend::ScalarDecimal::parse_decimal(text).unwrap());
             let sql = value_to_sql_value(&bound).unwrap();
             assert!(
                 matches!(sql, SqlValue::Number(..)),

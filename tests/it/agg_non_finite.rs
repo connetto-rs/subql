@@ -44,16 +44,9 @@ const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, approx DOUBLE PRECISIO
 const SQLITE_DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, approx REAL)";
 
 /// A backend on the standard carriers.
-trait Folding:
-    Backend<Int = i64, Float = f64, Decimal = bigdecimal::BigDecimal> + subql::compiler::SqlLiteralParse
-{
-}
+trait Folding: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
 
-impl<B> Folding for B where
-    B: Backend<Int = i64, Float = f64, Decimal = bigdecimal::BigDecimal>
-        + subql::compiler::SqlLiteralParse
-{
-}
+impl<B> Folding for B where B: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
 
 /// Register `sql`, seed it empty, then fold `values` in order and answer
 /// the last value the engine reported.

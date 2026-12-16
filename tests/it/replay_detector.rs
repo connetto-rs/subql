@@ -226,7 +226,7 @@ fn wide_row_a() -> Vec<Value<Postgres>> {
         Value::Time(
             chrono::NaiveTime::from_hms_milli_opt(13, 14, 15, 123).expect("a fixed time of day"),
         ),
-        Value::Decimal(BigDecimal::from_str("0.30").expect("a fixed decimal")),
+        Value::Decimal(crate::common::decimal("0.30")),
         Value::Json(serde_json::json!({ "k": 1 })),
         Value::Jsonb(serde_json::json!([1, 2.5, { "x": "y" }])),
     ]
@@ -258,9 +258,7 @@ fn wide_row_b() -> Vec<Value<Postgres>> {
     );
     row[8] = Value::Date(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("a fixed date"));
     row[9] = Value::Time(chrono::NaiveTime::from_hms_opt(23, 59, 59).expect("a fixed time"));
-    row[10] = Value::Decimal(
-        BigDecimal::from_str("-12345678901234567890.123000").expect("a fixed decimal"),
-    );
+    row[10] = Value::Decimal(crate::common::decimal("-12345678901234567890.123000"));
     row[11] = Value::Json(serde_json::Value::Null);
     row[12] = Value::Jsonb(serde_json::json!({ "x": true }));
     row
@@ -430,7 +428,7 @@ fn reading(
         qty,
         Value::Float(price),
         Value::String(note.into()),
-        Value::Decimal(BigDecimal::from_str(amount).expect("a fixed decimal")),
+        Value::Decimal(crate::common::decimal(amount)),
     ]
 }
 
@@ -512,6 +510,38 @@ fn scalar_fold_round_trips_count_and_exact_sums() {
     assert_eq!(
         sum_decimal_of(restored.answer()),
         BigDecimal::from_str("0.901").expect("a fixed decimal")
+    );
+}
+
+/// The fold kernel holds no non-finite decimal, so a `numeric` total over a
+/// `NaN` amount is refused rather than folded, whether the amount is in the
+/// seed or arrives in a transaction.
+#[test]
+fn a_nan_decimal_refuses_the_exact_fold() {
+    const SQL: &str = "SELECT SUM(amount) FROM readings";
+    let db = parse(READINGS_DDL);
+    let readings = table_of(&db, "readings");
+    let engine = engine_of(db.clone());
+    let nan = |id| reading(id, 1, Value::Int(1), 1.5, "a", "NaN");
+    match engine.replay_detector(
+        &SubscriptionRequest::new(1, SQL),
+        vec![ReplayTable {
+            table_id: readings,
+            rows: vec![nan(1)],
+        }],
+    ) {
+        Err(ReplayError::Unsupported(_)) => {}
+        Err(other) => panic!("expected the fold to be unsupported, got {other:?}"),
+        Ok(_) => panic!("a NaN decimal was folded"),
+    }
+
+    let mut detector = detector_of(&engine, SQL, readings, readings_seed());
+    let refused = detector
+        .apply_transaction(&[insert(readings, nan(5))], &db)
+        .expect_err("a NaN decimal is not folded in");
+    assert!(
+        matches!(refused, ReplayError::Unsupported(_)),
+        "the refusal is an unsupported fold, got {refused:?}"
     );
 }
 
@@ -1748,12 +1778,12 @@ fn projected_rows_merge_equal_decimal_jsonb_and_nan_values() {
     let engine = engine_of(db.clone());
     let first = vec![
         Value::Float(f64::NAN),
-        Value::Decimal(BigDecimal::from_str("0.30").expect("decimal")),
+        Value::Decimal(crate::common::decimal("0.30")),
         Value::Jsonb(serde_json::json!({"n": 1})),
     ];
     let second = vec![
         Value::Float(f64::from_bits(0x7ff8_0000_0000_0001)),
-        Value::Decimal(BigDecimal::from_str("0.3").expect("decimal")),
+        Value::Decimal(crate::common::decimal("0.3")),
         Value::Jsonb(serde_json::json!({"n": 1.0})),
     ];
     let mut detector = detector_of(

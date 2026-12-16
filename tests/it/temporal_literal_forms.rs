@@ -130,11 +130,12 @@ fn every_offset_spelling_of_one_instant_matches_the_same_row() {
     );
 }
 
-/// A `DATE` literal keeps its single accepted spelling and reaches the row
-/// carrying that date, while a timestamptz spelling on the same column stays
-/// a type error rather than registering a filter that could never match.
+/// A date literal reaches the row carrying that date, and so does a
+/// timestamptz spelling, whose time and zone PostgreSQL's date input drops.
+/// Measured on PostgreSQL 18, `DATE '2026-01-01' = '2026-01-01 00:00:00+05'`
+/// holds.
 #[test]
-fn a_date_literal_registers_and_a_timestamp_spelling_on_it_does_not() {
+fn a_date_literal_and_a_timestamp_spelling_on_it_both_read_as_the_date() {
     let (mut engine, table_id) = pg_engine();
     engine
         .register(SubscriptionRequest::new(
@@ -150,7 +151,11 @@ fn a_date_literal_registers_and_a_timestamp_spelling_on_it_does_not() {
     engine
         .register(SubscriptionRequest::new(
             2u64,
-            "SELECT * FROM readings WHERE seen_on = '2026-01-01 00:00:00+00'",
+            "SELECT * FROM readings WHERE seen_on = '2026-01-01 00:00:00+05'",
         ))
-        .expect_err("a timestamptz spelling is not a date");
+        .expect("a timestamptz spelling reads as its date");
+    assert_eq!(
+        matched(&mut engine, &reading(table_id, 3, midnight())),
+        vec![1u64, 2]
+    );
 }

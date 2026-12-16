@@ -268,6 +268,14 @@ impl From<sql_predicate_vm::CompileError> for RegisterError {
             CompileError::RefusedByEngine { engine, reason } => {
                 Self::RefusedByEngine { engine, reason }
             }
+            CompileError::ConstantRaises {
+                engine,
+                sqlstate,
+                message,
+            } => Self::RefusedByEngine {
+                engine,
+                reason: alloc::format!("SQLSTATE {sqlstate}: {message}"),
+            },
             CompileError::UnknownColumn { table_id, column } => {
                 Self::UnknownColumn { table_id, column }
             }

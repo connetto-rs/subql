@@ -168,6 +168,27 @@ mod tests {
     }
 
     #[test]
+    fn test_arb_instruction_reaches_every_result_width() {
+        let mut seen = BTreeSet::new();
+        let mut data = [0u8; 64];
+        for tag in u8::MIN..=u8::MAX {
+            for width in u8::MIN..=u8::MAX {
+                data[0] = tag;
+                data[1] = width;
+                if let Ok(Instruction::Add(result)) = arb_instruction(&mut Unstructured::new(&data))
+                {
+                    seen.insert(format!("{result:?}"));
+                }
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            6,
+            "expected no width and five widths, saw {seen:?}"
+        );
+    }
+
+    #[test]
     fn test_harness_entrypoints_do_not_panic() {
         harness_parse_sql(b"SELECT * FROM orders WHERE amount > 10");
         harness_parse_sql(&[0xFF, 0x00, 0xAA, 0x42]);

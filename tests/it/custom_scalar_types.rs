@@ -171,7 +171,7 @@ fn a_declared_custom_type_classifies_as_itself() {
     assert_eq!(
         kind_of_column("id"),
         Some(ScalarKind::Builtin(subql::backend::DeclaredType::Int(
-            subql::backend::IntWidth::UpToThirtyTwo
+            subql::backend::IntWidth::ThirtyTwo
         ))),
         "and so does an integer, at the width its declaration fixes"
     );

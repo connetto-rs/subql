@@ -2447,7 +2447,7 @@ dependencies = [
  "diesel",
  "pg2sqlite-runtime",
  "sql-traits",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "sqlparser-plpgsql",
@@ -2462,7 +2462,7 @@ source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#c5e21b3b1c282
 dependencies = [
  "diesel",
  "diesel-dynamic-schema",
- "sql-values 0.9.0",
+ "sql-values",
 ]
 
 [[package]]
@@ -2488,7 +2488,7 @@ dependencies = [
  "diesel",
  "ipnetwork",
  "sql-traits",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "thiserror",
@@ -3490,18 +3490,20 @@ dependencies = [
 [[package]]
 name = "sql-predicate-vm"
 version = "0.1.0"
+source = "git+https://github.com/connetto-rs/sql-predicate-vm?branch=main#d36467c7f2611fd50393b6f13669ba467c2ad110"
 dependencies = [
  "bigdecimal",
  "chrono",
  "postcard",
  "postgres-jsonb-canonical",
- "proptest",
  "serde",
  "serde_json",
  "sql-traits",
- "sql-values 0.3.1",
+ "sql-values",
  "sqlparser",
  "sqlparser-canonicalize",
+ "sqlparser-expr-eval",
+ "sqlstate",
  "thiserror",
  "uuid",
 ]
@@ -3517,7 +3519,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-canonicalize",
  "sqlparser-expr-eval",
@@ -3534,22 +3536,12 @@ dependencies = [
 
 [[package]]
 name = "sql-values"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8bbf2d07684ce25780c030f5a27a0a99b21fc1e599ebac3096d9f1fcf0318a3"
-dependencies = [
- "bigdecimal",
- "chrono",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "sql-values"
 version = "0.9.0"
 source = "git+https://github.com/connetto-rs/sql-values?branch=main#563e0d11808db9aad59198e519d14af0a67ddad2"
 dependencies = [
+ "bigdecimal",
  "jiff 0.2.46",
+ "serde",
  "sqlstate",
  "thiserror",
 ]
@@ -3598,7 +3590,7 @@ source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#
 dependencies = [
  "recursive",
  "seahash",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
  "thiserror",
@@ -3612,7 +3604,7 @@ dependencies = [
  "quine-mc_cluskey",
  "recursive",
  "rpds",
- "sql-values 0.9.0",
+ "sql-values",
  "sqlparser",
  "sqlparser-walk",
  "sqlstate",
@@ -3767,7 +3759,7 @@ dependencies = [
  "slab",
  "sql-predicate-vm",
  "sql-traits",
- "sql-values 0.3.1",
+ "sql-values",
  "sqlite-diff-rs",
  "sqlparser",
  "sqlparser-canonicalize",

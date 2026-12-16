@@ -7,11 +7,11 @@
 use sqlparser::ast::Value as SqlValue;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{
-    at_float4, declared_type_of, declares_sixty_four_bit_int, Backend, ComparisonContext,
-    DeclaredType, DivisionPrecisionIncrement, DivisionRule, FloatOrder, FloatSumOverflow,
-    FloatWidth, IntWidth, Interval, MeanRule, NoCustomScalars, NullSafeEquality, Pg18,
-    ScalarFamily, SumRule, TextOperation, TextResolution, TextRule, TextWidth, Value, ValueKind,
-    ValueKindOf, VarianceSeed,
+    at_float4, declared_int_width, declared_type_of, Backend, ComparisonContext, DeclaredType,
+    DivisionPrecisionIncrement, DivisionRule, FloatOrder, FloatSumOverflow, FloatWidth, IntWidth,
+    Interval, MeanRule, NoCustomScalars, NullSafeEquality, NumericWidth, Pg18, ScalarFamily,
+    SumRule, TextOperation, TextResolution, TextRule, TextWidth, Value, ValueKind, ValueKindOf,
+    VarianceSeed,
 };
 use subql::compiler::vm::refusal::{
     ArithmeticOp, DanglingEscape, DivisionByZero, EvaluationRefusal, IntegerOverflow,
@@ -70,11 +70,20 @@ impl Backend for ForeignCarriers {
         <subql::backend::Postgres as Backend>::like_escape_clause(written)
     }
 
-    fn float_arithmetic_width(
-        left: Option<FloatWidth>,
-        right: Option<FloatWidth>,
-    ) -> Option<FloatWidth> {
-        left.or(right).map(|_| FloatWidth::Double)
+    fn arithmetic_width(
+        left: Option<NumericWidth>,
+        right: Option<NumericWidth>,
+    ) -> Option<NumericWidth> {
+        <subql::backend::Postgres as Backend>::arithmetic_width(left, right)
+    }
+
+    fn float_arithmetic(
+        operation: ArithmeticOp,
+        left: Self::Float,
+        right: Self::Float,
+        width: Option<FloatWidth>,
+    ) -> Result<Value<Self>, EvaluationRefusal> {
+        crate::common::postgres_like::postgres_float_arithmetic(operation, left, right, width)
     }
 
     fn hold_float_at_single(value: Self::Float) -> Self::Float {
@@ -84,7 +93,7 @@ impl Backend for ForeignCarriers {
     fn refine_declared_type(family: ScalarFamily, declared_type: &str) -> DeclaredType {
         declared_type_of(
             family,
-            declares_sixty_four_bit_int(declared_type),
+            declared_int_width(declared_type),
             FloatWidth::Double,
             TextWidth::Varying,
         )
@@ -110,7 +119,7 @@ impl Backend for ForeignCarriers {
 
     fn sum_rule(column: DeclaredType) -> SumRule {
         match column {
-            DeclaredType::Int(IntWidth::UpToThirtyTwo) => SumRule::Integer,
+            DeclaredType::Int(IntWidth::Sixteen | IntWidth::ThirtyTwo) => SumRule::Integer,
             DeclaredType::Int(IntWidth::SixtyFour) | DeclaredType::Decimal => SumRule::Decimal {
                 integer_digits: Some(131_072),
             },
@@ -122,45 +131,45 @@ impl Backend for ForeignCarriers {
         dividend: Self::Decimal,
         divisor: Self::Decimal,
         _quotient: subql::compiler::bytecode::Quotient,
-    ) -> Self::Decimal {
+    ) -> Result<Self::Decimal, subql::backend::DecimalQuotientError> {
         // Not reached: the temporal tests refuse before a quotient is read.
-        if divisor == 0 {
-            0
-        } else {
-            dividend / divisor
-        }
+        dividend
+            .checked_div(divisor)
+            .ok_or(subql::backend::DecimalQuotientError::DivisionByZero)
     }
 
     fn integer_quotient(
         dividend: Self::Int,
         divisor: Self::Int,
         _increment: DivisionPrecisionIncrement,
-    ) -> Self::Decimal {
+    ) -> Option<Self::Decimal> {
         // Not reached: the temporal tests refuse before a quotient is read.
-        if divisor == 0 {
-            0
-        } else {
-            dividend / divisor
-        }
+        dividend.checked_div(divisor)
     }
 
     fn integer_binary(
         operation: ArithmeticOp,
         left: Self::Int,
         right: Self::Int,
+        width: Option<IntWidth>,
     ) -> Result<Value<Self>, EvaluationRefusal> {
         subql::compiler::vm::arithmetic::checked_integer_binary::<Self>(
             Self::INTEGER_OVERFLOW,
             operation,
             left,
             right,
+            width,
         )
     }
 
-    fn integer_negate(value: Self::Int) -> Result<Value<Self>, EvaluationRefusal> {
+    fn integer_negate(
+        value: Self::Int,
+        width: Option<IntWidth>,
+    ) -> Result<Value<Self>, EvaluationRefusal> {
         subql::compiler::vm::arithmetic::checked_integer_negate::<Self>(
             Self::INTEGER_OVERFLOW,
             value,
+            width,
         )
     }
 }

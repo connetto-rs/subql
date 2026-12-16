@@ -479,6 +479,8 @@ mod semantics_arith_overflow;
 
 mod untyped_null_arithmetic;
 
+mod typed_constant_raises;
+
 mod semantics_div_zero;
 
 mod semantics_division;
