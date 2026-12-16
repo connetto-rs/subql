@@ -121,12 +121,10 @@ fn a_coalesce_the_engines_type_differently_is_routed() {
         "COALESCE(n, big) = 1",
         "COALESCE(label, strict) = 'a'",
         "COALESCE(at, until) IS NULL",
-        // One argument, an argument that is not a column or a literal, and no
-        // column at all.
+        // One argument, and an argument that is not a column or a literal.
         "COALESCE(n) = 1",
         "COALESCE(n + 1, 0) = 1",
         "COALESCE(n, n + 1) = 1",
-        "COALESCE(NULL, 3) = 3",
         // A literal beside it in another family's form.
         "COALESCE(n, 0) = '1'",
         "COALESCE(n, 0) IN ('1')",
@@ -134,6 +132,26 @@ fn a_coalesce_the_engines_type_differently_is_routed() {
     ] {
         routed_everywhere(predicate);
     }
+}
+
+/// A `COALESCE` without a column is a constant, which PostgreSQL folds and
+/// serves, and the other engines leave to the database.
+#[test]
+fn a_coalesce_without_a_column_is_served_where_constants_fold() {
+    let predicate = "COALESCE(NULL, 3) = 3";
+    assert_eq!(
+        not_served::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, predicate),
+        None,
+        "PostgreSQL serves {predicate}"
+    );
+    assert!(
+        not_served::<MySql, _>(MYSQL_DDL, MySqlDialect {}, predicate).is_some(),
+        "MySQL routes {predicate}"
+    );
+    assert!(
+        not_served::<SQLite, _>(SQLITE_DDL, SQLiteDialect {}, predicate).is_some(),
+        "SQLite routes {predicate}"
+    );
 }
 
 /// A mixed `COALESCE` under `LIKE` is left to the engine too. Its first

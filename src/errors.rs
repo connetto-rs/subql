@@ -271,10 +271,10 @@ impl From<sql_predicate_vm::CompileError> for RegisterError {
             CompileError::ConstantRaises {
                 engine,
                 sqlstate,
-                message,
+                constant,
             } => Self::RefusedByEngine {
                 engine,
-                reason: alloc::format!("SQLSTATE {sqlstate}: {message}"),
+                reason: alloc::format!("SQLSTATE {sqlstate} folding {constant}"),
             },
             CompileError::UnknownColumn { table_id, column } => {
                 Self::UnknownColumn { table_id, column }

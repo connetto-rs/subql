@@ -8,7 +8,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use sqlparser::ast::Expr;
 use sqlparser::dialect::Dialect;
-use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer};
+use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, EvalDialect};
 
 /// Predicate hash (128-bit, deterministic)
 pub type PredicateHash = u128;
@@ -31,7 +31,10 @@ pub type PredicateHash = u128;
 ///
 /// assert_eq!(norm1, norm2); // Same predicate
 /// ```
-pub fn normalize_sql(sql: &str, dialect: &dyn Dialect) -> Result<String, RegisterError> {
+pub fn normalize_sql<D: Dialect + EvalDialect>(
+    sql: &str,
+    dialect: &D,
+) -> Result<String, RegisterError> {
     Canonicalizer::new(dialect)
         .normalize_sql(sql)
         .map_err(map_error)
@@ -40,9 +43,9 @@ pub fn normalize_sql(sql: &str, dialect: &dyn Dialect) -> Result<String, Registe
 /// Normalize an already-parsed WHERE clause (or absence of one) without reparsing SQL text.
 ///
 /// `canonicalizer` MUST carry the dialect that parsed `where_expr`.
-pub(crate) fn normalize_where_clause(
+pub(crate) fn normalize_where_clause<D: Dialect + EvalDialect>(
     where_expr: Option<&Expr>,
-    canonicalizer: &Canonicalizer<'_>,
+    canonicalizer: &Canonicalizer<'_, D>,
 ) -> Result<String, RegisterError> {
     canonicalizer
         .normalize_where_clause(where_expr)
@@ -161,7 +164,7 @@ mod tests {
             _ => panic!("test SQL is a query"),
         };
 
-        let canonicalizer = Canonicalizer::new(&dialect as &dyn sqlparser::dialect::Dialect);
+        let canonicalizer = Canonicalizer::new(&dialect);
         assert_eq!(
             normalize_where_clause(where_expr.as_ref(), &canonicalizer).unwrap(),
             normalize_sql(sql, &dialect).unwrap()

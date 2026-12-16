@@ -122,7 +122,7 @@ where
     let where_clause = intersect_read_rule(where_clause, read_rule);
     let table_id = resolve_table_id::<B, DB>(&table_name, database)?;
     let projection = sql_shape::extract_projection::<B, DB>(&stmt, table_id, database)?;
-    let canonicalizer = Canonicalizer::new(dialect as &dyn Dialect);
+    let canonicalizer = Canonicalizer::new(dialect);
     let normalized = canonicalize::normalize_where_clause(where_clause.as_ref(), &canonicalizer)?;
     let storage_layout = crate::compiler::storage_layout::storage_layout::<B, DB>(
         &stmt,
