@@ -20,9 +20,17 @@ const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT, s SMALLINT)";
 /// read of it would raise.
 #[test]
 fn postgres_refuses_a_constant_it_raises_on_with_its_sqlstate() {
-    for (predicate, sqlstate) in [
-        ("n = CAST('abc' AS bigint)", "22P02"),
-        ("s = CAST(40000 AS smallint)", "22003"),
+    for (predicate, sqlstate, constant) in [
+        (
+            "n = CAST('abc' AS bigint)",
+            "22P02",
+            "CAST('abc' AS BIGINT)",
+        ),
+        (
+            "s = CAST(40000 AS smallint)",
+            "22003",
+            "CAST(40000 AS SMALLINT)",
+        ),
     ] {
         let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(DDL).unwrap();
         let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -33,9 +41,10 @@ fn postgres_refuses_a_constant_it_raises_on_with_its_sqlstate() {
         )) {
             Err(RegisterError::RefusedByEngine { engine, reason }) => {
                 assert_eq!(engine, "PostgreSQL", "{predicate}");
-                assert!(
-                    reason.starts_with(&format!("SQLSTATE {sqlstate}: ")),
-                    "{predicate}: {reason}"
+                assert_eq!(
+                    reason,
+                    format!("SQLSTATE {sqlstate} folding {constant}"),
+                    "{predicate}"
                 );
             }
             other => panic!("{predicate}: expected PostgreSQL's refusal, got {other:?}"),
