@@ -488,7 +488,7 @@ pub struct DynamicRow<B: crate::backend::Backend> {
     /// Column values, in the same order as [`Self::columns`].
     pub values: alloc::vec::Vec<Value<B>>,
     /// The cells of a type no builtin decoder reads, each
-    /// [`Value::Missing`] in [`Self::values`] until [`Self::resolve`]
+    /// [`Value::Missing`] in [`Self::values`] until [`resolve_rows`]
     /// reads it.
     pub unresolved: alloc::vec::Vec<UnresolvedCell>,
 }
