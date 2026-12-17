@@ -30,7 +30,7 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT, amount 
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, subql::TableId) {
-    let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
     (
         SubscriptionEngine::new(database, PostgreSqlDialect {}),

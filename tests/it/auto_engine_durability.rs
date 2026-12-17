@@ -33,7 +33,7 @@ impl Store {
 
     fn open(&self) -> subql::Restored<TestEvent<SQLite>, DefaultIds, ParserDB> {
         Engine::with_storage(
-            ParserDB::parse::<SQLiteDialect>(DDL).unwrap(),
+            ParserDB::parse(&SQLiteDialect {}, DDL).unwrap(),
             SQLiteDialect {},
             self.0.path().to_path_buf(),
         )
@@ -90,7 +90,7 @@ fn a_table_snapshot_writes_registrations_below_the_threshold() {
     let store = Store::new();
     let (mut engine, _) = store.restart();
     let registered = register(&mut engine, "SELECT * FROM t WHERE a > 1");
-    let database = ParserDB::parse::<SQLiteDialect>(DDL).unwrap();
+    let database = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<SQLite, _>(&database, "t").unwrap();
     engine.snapshot_table(table).unwrap();
     drop(engine);

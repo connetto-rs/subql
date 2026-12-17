@@ -59,7 +59,7 @@ where
     B: Matching<Dialect = D>,
     D: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<D>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);
@@ -214,7 +214,7 @@ fn a_clause_the_engine_rejects_or_reads_by_setting_is_routed() {
 /// are two predicates and never share an answer.
 #[test]
 fn two_escapes_over_one_pattern_are_two_predicates() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, PostgreSqlDialect {});
     let mut hashes = Vec::new();
@@ -251,5 +251,5 @@ fn two_escapes_over_one_pattern_are_two_predicates() {
 }
 
 fn engine_database() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(PG_DDL).unwrap()
+    ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap()
 }

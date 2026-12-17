@@ -139,7 +139,7 @@ const DDL: &str = "CREATE TABLE feelings (id INT PRIMARY KEY, how mood, build bu
                    note TEXT);";
 
 fn db() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL")
+    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
 }
 
 fn kind_of_column(name: &str) -> Option<ScalarKindOf<Custom>> {

@@ -533,6 +533,9 @@ mod render_tests {
         use bigdecimal::BigDecimal;
         use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
         use core::str::FromStr;
+        use sql_values::postgres::{
+            parse_date, parse_time, parse_timestamp, parse_timestamp_tz, PgJsonb,
+        };
 
         let at = NaiveDate::from_ymd_opt(2026, 8, 22)
             .unwrap()
@@ -553,20 +556,22 @@ mod render_tests {
             .filter(readings::at_time.eq(at_time))
             .filter(readings::amount.eq(amount))
             .filter(readings::doc.eq(doc.clone()))
-            .filter(readings::docb.eq(docb.clone()))
+            .filter(readings::docb.eq(docb))
             .filter(readings::raw.eq(raw.clone()));
 
         let (_sql, binds) = render_typed::<Postgres, Pg, _>(&query).expect("render");
         assert_eq!(
             binds,
             alloc::vec![
-                Value::<Postgres>::Timestamp(at),
-                Value::TimestampTz(at_tz),
-                Value::Date(on_day),
-                Value::Time(at_time),
+                Value::<Postgres>::Timestamp(
+                    parse_timestamp("2026-08-22 13:45:06.123456").unwrap()
+                ),
+                Value::TimestampTz(parse_timestamp_tz("2026-08-22 13:45:06.123456+00").unwrap()),
+                Value::Date(parse_date("2026-08-22").unwrap()),
+                Value::Time(parse_time("13:45:06.123456").unwrap()),
                 Value::Decimal(sql_values::postgres::PgNumeric::parse("1234.5678").unwrap()),
                 Value::Json(doc),
-                Value::Jsonb(docb),
+                Value::Jsonb(PgJsonb::parse(r#"{"b": [true, null]}"#).unwrap()),
                 Value::Bytes(raw),
             ]
         );
@@ -617,7 +622,8 @@ mod render_tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::PostgreSqlDialect;
 
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
         )
         .expect("catalog");
@@ -646,7 +652,8 @@ mod render_tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::PostgreSqlDialect;
 
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
         )
         .expect("catalog");
@@ -701,7 +708,8 @@ mod render_tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::SQLiteDialect;
 
-        let catalog = ParserDB::parse::<SQLiteDialect>(
+        let catalog = ParserDB::parse(
+            &SQLiteDialect {},
             "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
         )
         .expect("catalog");
@@ -806,7 +814,8 @@ mod render_tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::MySqlDialect;
 
-        let catalog = ParserDB::parse::<MySqlDialect>(
+        let catalog = ParserDB::parse(
+            &MySqlDialect {},
             "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
         )
         .expect("catalog");
@@ -836,7 +845,8 @@ mod render_tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::MySqlDialect;
 
-        let catalog = ParserDB::parse::<MySqlDialect>(
+        let catalog = ParserDB::parse(
+            &MySqlDialect {},
             "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
         )
         .expect("catalog");
@@ -949,7 +959,8 @@ mod render_tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::SQLiteDialect;
 
-        let catalog = ParserDB::parse::<SQLiteDialect>(
+        let catalog = ParserDB::parse(
+            &SQLiteDialect {},
             "CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT, payload BLOB);",
         )
         .expect("catalog");
@@ -1001,7 +1012,8 @@ mod render_tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::SQLiteDialect;
 
-        let catalog = ParserDB::parse::<SQLiteDialect>(
+        let catalog = ParserDB::parse(
+            &SQLiteDialect {},
             "CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT, payload BLOB);",
         )
         .expect("catalog");

@@ -41,7 +41,7 @@ fn reader(database: &PgDatabase, setup: &str) -> InlineLiveReader<PgLiveCatalog>
 
 /// The catalog shape of the one table `ddl` declares.
 fn catalog_shape(ddl: &str) -> TableShape {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(ddl).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
     let table = catalog.tables().next().unwrap();
     TableShape::from_table::<Postgres, _>(table, &catalog).unwrap()
 }
@@ -538,7 +538,7 @@ fn an_engine_following_a_live_database_reads_its_row_security_and_tables() {
         .load_tables(&[TargetName::parse("docs").unwrap()])
         .unwrap();
 
-    let served = ParserDB::parse::<PostgreSqlDialect>(SERVED_SECURED).unwrap();
+    let served = ParserDB::parse(&PostgreSqlDialect {}, SERVED_SECURED).unwrap();
     let docs = catalog_helpers::table_id::<Postgres, _>(&served, "docs").unwrap();
     let notes = catalog_helpers::table_id::<Postgres, _>(&served, "notes").unwrap();
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =

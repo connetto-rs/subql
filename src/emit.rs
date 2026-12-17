@@ -1073,7 +1073,8 @@ mod tests {
     use wal2json_events::parse_v2;
 
     fn orders_db() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(
+        ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
         )
         .unwrap()
@@ -1170,7 +1171,8 @@ mod tests {
 
     #[test]
     fn wire_tables_record_sql_literals_without_declared_type_coercion() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount NUMERIC, note TEXT);",
         )
         .unwrap();
@@ -1280,7 +1282,8 @@ mod tests {
     }
 
     fn pairs_db() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(
+        ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE pairs (a INT, b INT, v TEXT, PRIMARY KEY (a, b));",
         )
         .unwrap()
@@ -1400,7 +1403,8 @@ mod tests {
     }
 
     fn orders_uuid_db() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(
+        ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id UUID PRIMARY KEY, quantity BIGINT);",
         )
         .unwrap()
@@ -1420,7 +1424,8 @@ mod tests {
     /// stores them, and the patchset names them the same way.
     #[test]
     fn an_unquoted_mixed_case_table_emits_from_its_stored_names() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE Orders (Id INT PRIMARY KEY, Status TEXT);",
         )
         .unwrap();
@@ -1441,7 +1446,8 @@ mod tests {
     /// `quantity`, and the snapshot stores its value.
     #[test]
     fn pgbinary_reads_an_unquoted_mixed_case_column_by_its_stored_name() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id UUID PRIMARY KEY, Quantity BIGINT);",
         )
         .unwrap();
@@ -1465,7 +1471,7 @@ mod tests {
     /// enumerated cell as that label.
     #[test]
     fn pgbinary_patchset_stores_an_enumerated_cell_as_its_label() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(&PostgreSqlDialect {},
             "CREATE SCHEMA authz;
              CREATE TYPE authz.team_role AS ENUM ('member', 'admin');
              CREATE TABLE team_members (id BIGINT PRIMARY KEY, team_role authz.team_role NOT NULL);",
@@ -1579,7 +1585,8 @@ mod tests {
     fn pgbinary_and_pgoutput_agree_on_timestamptz_text() {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, RowData};
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id UUID PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);",
         )
         .unwrap();
@@ -1641,7 +1648,8 @@ mod tests {
     /// count of minor units can express.
     #[test]
     fn only_a_declared_scale_makes_a_decimal_travel_as_minor_units() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE amounts (id INT PRIMARY KEY, amount NUMERIC(10,2), \
              whole NUMERIC(10), bare NUMERIC, hundreds NUMERIC(5,-2));",
         )
@@ -1668,7 +1676,8 @@ mod tests {
         // NULL.
         type Amount = Option<(&'static [u8], &'static str)>;
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE amounts (id INT PRIMARY KEY, amount NUMERIC(10,2));",
         )
         .unwrap();
@@ -1782,7 +1791,7 @@ mod tests {
     /// travels as its type's text output.
     #[test]
     fn arrays_vectors_and_intervals_travel_as_their_replica_storage() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(ARRAY_VECTOR_INTERVAL_DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, ARRAY_VECTOR_INTERVAL_DDL).unwrap();
         let catalog = WireCatalog::from_database::<crate::backend::Postgres, _>(&db)
             .expect("catalog resolves");
         let table = catalog.get(None, "things").expect("things resolves");
@@ -1821,7 +1830,8 @@ mod tests {
     /// that column does.
     #[test]
     fn every_scalar_element_family_has_its_array_element() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE things (id INT PRIMARY KEY, a BOOLEAN[], b DOUBLE PRECISION[], \
              c NUMERIC[], d DATE[], e TIME[], f TIMESTAMP[], g TIMESTAMPTZ[], h JSON[], \
              i JSONB[], j INTERVAL[]);",
@@ -1853,7 +1863,8 @@ mod tests {
     /// schema's own, unknown type, and travels as its type's text output.
     #[test]
     fn a_vector_needs_its_extension() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE things (id INT PRIMARY KEY, emb vector(3));",
         )
         .unwrap();
@@ -1871,7 +1882,8 @@ mod tests {
     fn arrays_vectors_and_intervals_agree_on_every_path() {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, RowData};
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE EXTENSION vector; \
              CREATE TABLE things (id INT PRIMARY KEY, tags INT[], emb vector(3), span INTERVAL);",
         )
@@ -2012,7 +2024,8 @@ mod tests {
     /// event's source schema, never by which one the catalog enumerated last.
     #[test]
     fn wal2json_resolves_duplicate_table_names_by_schema() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE SCHEMA a; CREATE SCHEMA b; \
              CREATE TABLE a.items (id INT PRIMARY KEY, left_text TEXT); \
              CREATE TABLE b.items (id INT PRIMARY KEY, right_num INT);",
@@ -2042,7 +2055,8 @@ mod tests {
     fn pgoutput_resolves_duplicate_table_names_by_schema() {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, RowData};
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE SCHEMA a; CREATE SCHEMA b; \
              CREATE TABLE a.items (id INT PRIMARY KEY, left_text TEXT); \
              CREATE TABLE b.items (id INT PRIMARY KEY, right_num INT);",
@@ -2107,7 +2121,8 @@ mod tests {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, ReplicaIdentity, RowData};
 
         // The catalog was built before the server added `status`.
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
         )
         .unwrap();
@@ -2188,7 +2203,8 @@ mod tests {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, ReplicaIdentity, RowData};
 
         // The catalog has `orders`, so an event naming `other` is absent.
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
         )
         .unwrap();
@@ -2255,7 +2271,8 @@ mod tests {
         use sqlite_diff_rs::PatchDelete;
 
         // The catalog was built before the server added `status`.
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
         )
         .unwrap();
@@ -2299,7 +2316,8 @@ mod tests {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, ReplicaIdentity, RowData};
 
         // The catalog was built before the server added `status`.
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
         )
         .unwrap();

@@ -14,8 +14,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use arbitrary::Unstructured;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use sql_traits::structs::ParserDB;
+use sql_values::postgres::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
 
 use super::predicate_grammar::{
     float_literal, int_literal, maybe, pick, served_verdict, Engine, Op, COMPARISONS,
@@ -27,7 +27,7 @@ pub const DDL: &str = "CREATE TABLE tt (id INT PRIMARY KEY, ts TIMESTAMP, tz TIM
                        d DATE, tm TIME, span INTERVAL, n BIGINT, x DOUBLE PRECISION, q NUMERIC)";
 
 /// Timestamps with month ends, a leap day, a fraction, the first year and
-/// one a thousand years short of what `chrono` holds.
+/// one past year 9999.
 const TIMESTAMPS: [&str; 6] = [
     "2024-01-31 10:00:00",
     "2024-02-29 23:59:59.999999",
@@ -194,18 +194,18 @@ impl Literal {
     #[must_use]
     pub fn cell(self) -> Value<Postgres> {
         match self {
-            Self::Text(Kind::Timestamp, text) => Value::Timestamp(timestamp(text)),
-            Self::Text(Kind::TimestampTz, text) => Value::TimestampTz(
-                DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f%#z")
-                    .expect("the pool's timestamptz parses")
-                    .with_timezone(&Utc),
-            ),
-            Self::Text(Kind::Date, text) => Value::Date(
-                NaiveDate::parse_from_str(text, "%Y-%m-%d").expect("the pool's date parses"),
-            ),
-            Self::Text(Kind::Time, text) => Value::Time(
-                NaiveTime::parse_from_str(text, "%H:%M:%S%.f").expect("the pool's time parses"),
-            ),
+            Self::Text(Kind::Timestamp, text) => {
+                Value::Timestamp(parse_timestamp(text).expect("the pool's timestamp parses"))
+            }
+            Self::Text(Kind::TimestampTz, text) => {
+                Value::TimestampTz(parse_timestamp_tz(text).expect("the pool's timestamptz parses"))
+            }
+            Self::Text(Kind::Date, text) => {
+                Value::Date(parse_date(text).expect("the pool's date parses"))
+            }
+            Self::Text(Kind::Time, text) => {
+                Value::Time(parse_time(text).expect("the pool's time parses"))
+            }
             Self::Text(_, text) => {
                 Value::Interval(Interval::parse(text).expect("the pool's interval parses"))
             }
@@ -216,14 +216,6 @@ impl Literal {
             ),
         }
     }
-}
-
-/// `chrono` reads a year past 9999 only after a sign.
-fn timestamp(text: &str) -> NaiveDateTime {
-    const FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f";
-    NaiveDateTime::parse_from_str(text, FORMAT)
-        .or_else(|_| NaiveDateTime::parse_from_str(&format!("+{text}"), FORMAT))
-        .expect("the pool's timestamp parses")
 }
 
 /// One row of the table, each column possibly `NULL`.
@@ -483,7 +475,7 @@ impl Case {
 /// If the fixed DDL stops parsing.
 #[must_use]
 pub fn catalog() -> ParserDB {
-    ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(DDL).expect("the case table parses")
+    ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL).expect("the case table parses")
 }
 
 /// Whether subql, serving the filter in process on PostgreSQL, delivers the

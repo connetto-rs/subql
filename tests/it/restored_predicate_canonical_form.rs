@@ -18,7 +18,7 @@ const FILTER: &str =
 const NESTED: &str = "(((('paid' = status) AND (10 < price)) AND (5 > id)) OR (0 = price))";
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap()
+    ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap()
 }
 
 fn orders() -> TableId {

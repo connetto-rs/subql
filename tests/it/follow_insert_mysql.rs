@@ -43,9 +43,11 @@ fn follow_inserted_row_via_execute_returning_id() {
         .execute(&mut conn)
         .expect("CREATE TABLE users");
 
-    let catalog =
-        ParserDB::parse::<MySqlDialect>("CREATE TABLE users (id INT PRIMARY KEY, name TEXT);")
-            .expect("catalog");
+    let catalog = ParserDB::parse(
+        &MySqlDialect {},
+        "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);",
+    )
+    .expect("catalog");
     let mut engine =
         SubscriptionEngine::<TestEvent<MySql>, DefaultIds, _>::new(catalog, MySqlDialect {});
 

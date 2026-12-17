@@ -32,7 +32,7 @@ fn tables_heard(
     tables: &[&'static str],
     subscribe: impl FnOnce(&mut Engine),
 ) -> Vec<&'static str> {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("DDL parses");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("DDL parses");
     let ids: Vec<_> = tables
         .iter()
         .map(|table| {
@@ -149,7 +149,7 @@ fn a_followed_row_belongs_to_the_table_its_name_resolves_to() {
 /// refusal names the reference with its quotes.
 #[test]
 fn a_quoted_spelling_no_table_holds_is_refused_as_written() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(TWINS).expect("DDL parses");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, TWINS).expect("DDL parses");
     let mut engine = Engine::new(catalog, PostgreSqlDialect {});
     assert!(matches!(
         engine.register(SubscriptionRequest::new(1u64, r#"SELECT * FROM "REPORTS""#)),
@@ -166,7 +166,7 @@ fn a_quoted_spelling_no_table_holds_is_refused_as_written() {
 #[test]
 fn a_follow_of_a_quoted_table_refuses_a_key_it_cannot_match() {
     let ddl = format!(r#"{TWINS} CREATE TABLE "Notes" (body TEXT);"#);
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("DDL parses");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("DDL parses");
     let notes = catalog_helpers::table_id::<Postgres, _>(&catalog, r#""Notes""#)
         .expect("Notes is in the catalog");
     let mut engine = Engine::new(catalog, PostgreSqlDialect {});

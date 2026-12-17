@@ -91,7 +91,10 @@ impl Case {
         <O::Backend as Backend>::Dialect: sqlparser::dialect::Dialect + Default,
     {
         let catalog_ddl = self.schema.join(";\n");
-        let Ok(database) = ParserDB::parse::<<O::Backend as Backend>::Dialect>(&catalog_ddl) else {
+        let Ok(database) = ParserDB::parse(
+            crate::common::parser_dialect::<<O::Backend as Backend>::Dialect>(),
+            &catalog_ddl,
+        ) else {
             return SubqlAnswer::Unparsed;
         };
         let Some(table) = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "t")

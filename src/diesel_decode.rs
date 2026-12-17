@@ -13,13 +13,6 @@
 //! to disagree. What stays subql's own is the dispatch: which `Value` variant a
 //! tag becomes, and which tags have no variant and are refused.
 
-#[cfg(any(
-    feature = "diesel-typed",
-    feature = "executor-diesel-postgres",
-    feature = "executor-diesel-async-postgres",
-    feature = "pgoutput-binary"
-))]
-use crate::backend::Postgres;
 use crate::backend::Value;
 use crate::RegisterError;
 use alloc::format;
@@ -56,6 +49,7 @@ use diesel::pg::{Pg, PgValue};
     feature = "pgoutput-binary"
 ))]
 use diesel::sql_types;
+use sql_values::postgres::{PgDate, PgTime, PgTimestamp, PgTimestampTz};
 
 /// Postgres built-in scalar type OIDs, as `diesel` itself declares them in
 /// `sql_types` (`#[diesel(postgres_type(oid = ...))]`).
@@ -148,20 +142,32 @@ pub fn mysql_canonical(
             diesel::sql_types::Numeric,
             bigdecimal::BigDecimal,
         >(b, ty, "numeric")?),
-        T::Date => Canonical::Date(
-            mysql_from_sql::<diesel::sql_types::Date, chrono::NaiveDate>(b, ty, "date")?,
-        ),
-        T::Time => Canonical::Time(
-            mysql_from_sql::<diesel::sql_types::Time, chrono::NaiveTime>(b, ty, "time")?,
-        ),
-        T::DateTime => Canonical::Timestamp(mysql_from_sql::<
-            diesel::sql_types::Datetime,
-            chrono::NaiveDateTime,
-        >(b, ty, "datetime")?),
-        T::Timestamp => Canonical::Timestamp(mysql_from_sql::<
-            diesel::sql_types::Timestamp,
-            chrono::NaiveDateTime,
-        >(b, ty, "timestamp")?),
+        T::Date => Canonical::Date(in_pg_range(
+            pg_chrono::date_to_pg(
+                mysql_from_sql::<diesel::sql_types::Date, chrono::NaiveDate>(b, ty, "date")?,
+            ),
+            "date",
+        )?),
+        T::Time => Canonical::Time(in_pg_range(
+            pg_chrono::time_to_pg(
+                mysql_from_sql::<diesel::sql_types::Time, chrono::NaiveTime>(b, ty, "time")?,
+            ),
+            "time",
+        )?),
+        T::DateTime => Canonical::Timestamp(in_pg_range(
+            pg_chrono::timestamp_to_pg(mysql_from_sql::<
+                diesel::sql_types::Datetime,
+                chrono::NaiveDateTime,
+            >(b, ty, "datetime")?),
+            "datetime",
+        )?),
+        T::Timestamp => Canonical::Timestamp(in_pg_range(
+            pg_chrono::timestamp_to_pg(mysql_from_sql::<
+                diesel::sql_types::Timestamp,
+                chrono::NaiveDateTime,
+            >(b, ty, "timestamp")?),
+            "timestamp",
+        )?),
         // MySQL has no JSON bind tag: a JSON column binds as `String` and the
         // arm above reads it. `Bit` is the one tag today with no `Value`
         // payload, and `MysqlType` is `#[non_exhaustive]`, so a tag diesel adds
@@ -295,20 +301,45 @@ fn pg_builtin_canonical(b: &[u8], type_oid: u32) -> Result<Option<Canonical>, Re
         oid::BYTEA => Canonical::Bytes(pg_from_sql::<sql_types::Binary, alloc::vec::Vec<u8>>(
             b, type_oid, "bytea",
         )?),
-        oid::TIMESTAMP => Canonical::Timestamp(pg_from_sql::<
-            sql_types::Timestamp,
-            chrono::NaiveDateTime,
-        >(b, type_oid, "timestamp")?),
-        oid::TIMESTAMPTZ => Canonical::TimestampTz(pg_from_sql::<
-            sql_types::Timestamptz,
-            chrono::DateTime<chrono::Utc>,
-        >(b, type_oid, "timestamptz")?),
-        oid::DATE => Canonical::Date(pg_from_sql::<sql_types::Date, chrono::NaiveDate>(
-            b, type_oid, "date",
-        )?),
-        oid::TIME => Canonical::Time(pg_from_sql::<sql_types::Time, chrono::NaiveTime>(
-            b, type_oid, "time",
-        )?),
+        oid::TIMESTAMP => {
+            let micros = pg_from_sql::<sql_types::Timestamp, diesel::pg::data_types::PgTimestamp>(
+                b,
+                type_oid,
+                "timestamp",
+            )?
+            .0;
+            Canonical::Timestamp(in_pg_range(
+                PgTimestamp::from_pg_micros(micros),
+                "timestamp",
+            )?)
+        }
+        oid::TIMESTAMPTZ => {
+            let micros =
+                pg_from_sql::<sql_types::Timestamptz, diesel::pg::data_types::PgTimestamp>(
+                    b,
+                    type_oid,
+                    "timestamptz",
+                )?
+                .0;
+            Canonical::TimestampTz(in_pg_range(
+                PgTimestampTz::from_pg_micros(micros),
+                "timestamptz",
+            )?)
+        }
+        oid::DATE => {
+            let days = pg_from_sql::<sql_types::Date, diesel::pg::data_types::PgDate>(
+                b, type_oid, "date",
+            )?
+            .0;
+            Canonical::Date(in_pg_range(PgDate::from_pg_days(days), "date")?)
+        }
+        oid::TIME => {
+            let micros = pg_from_sql::<sql_types::Time, diesel::pg::data_types::PgTime>(
+                b, type_oid, "time",
+            )?
+            .0;
+            Canonical::Time(in_pg_range(PgTime::from_micros(micros), "time")?)
+        }
         oid::NUMERIC => Canonical::Decimal(pg_from_sql::<
             sql_types::Numeric,
             bigdecimal::BigDecimal,
@@ -383,9 +414,10 @@ pub(crate) fn diesel_numeric(
 /// `type_oid`, or diesel refuses to write it.
 #[cfg(feature = "pg-sqlite-emu")]
 pub fn pg_send(
-    value: &Value<Postgres>,
+    value: &Value<crate::backend::Postgres>,
     type_oid: u32,
 ) -> Result<alloc::vec::Vec<u8>, RegisterError> {
+    use diesel::pg::data_types::{PgDate, PgTime, PgTimestamp};
     use diesel::pg::{PgMetadataLookup, PgTypeMetadata};
     use diesel::query_builder::bind_collector::{BindCollector, RawBytesBindCollector};
     use diesel::serialize::ToSql;
@@ -434,16 +466,18 @@ pub fn pg_send(
         (oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::NAME, Value::String(s)) => {
             send::<sql_types::Text, String>(s)
         }
-        (oid::UUID, Value::Uuid(u)) => send::<sql_types::Uuid, uuid::Uuid>(u),
+        (oid::UUID, Value::Uuid(u)) => {
+            send::<sql_types::Uuid, uuid::Uuid>(&uuid::Uuid::from_bytes(*u.as_bytes()))
+        }
         (oid::BYTEA, Value::Bytes(b)) => send::<sql_types::Binary, alloc::vec::Vec<u8>>(b),
         (oid::TIMESTAMP, Value::Timestamp(t)) => {
-            send::<sql_types::Timestamp, chrono::NaiveDateTime>(t)
+            send::<sql_types::Timestamp, PgTimestamp>(&PgTimestamp(t.pg_micros()))
         }
         (oid::TIMESTAMPTZ, Value::TimestampTz(t)) => {
-            send::<sql_types::Timestamptz, chrono::DateTime<chrono::Utc>>(t)
+            send::<sql_types::Timestamptz, PgTimestamp>(&PgTimestamp(t.pg_micros()))
         }
-        (oid::DATE, Value::Date(d)) => send::<sql_types::Date, chrono::NaiveDate>(d),
-        (oid::TIME, Value::Time(t)) => send::<sql_types::Time, chrono::NaiveTime>(t),
+        (oid::DATE, Value::Date(d)) => send::<sql_types::Date, PgDate>(&PgDate(d.pg_days())),
+        (oid::TIME, Value::Time(t)) => send::<sql_types::Time, PgTime>(&PgTime(t.micros())),
         (oid::NUMERIC, Value::Decimal(d)) => diesel_numeric(d).map_or_else(
             || {
                 Err(RegisterError::UnsupportedSql(format!(
@@ -453,7 +487,11 @@ pub fn pg_send(
             |numeric| send::<sql_types::Numeric, diesel::pg::data_types::PgNumeric>(&numeric),
         ),
         (oid::JSON, Value::Json(j)) => send::<sql_types::Json, serde_json::Value>(j),
-        (oid::JSONB, Value::Jsonb(j)) => send::<sql_types::Jsonb, serde_json::Value>(j),
+        (oid::JSONB, Value::Jsonb(j)) => {
+            let document: serde_json::Value = serde_json::from_str(&j.to_string())
+                .map_err(|e| RegisterError::UnsupportedSql(format!("jsonb send: {e}")))?;
+            send::<sql_types::Jsonb, serde_json::Value>(&document)
+        }
         (oid::INTERVAL, Value::Interval(i)) => {
             send::<sql_types::Interval, diesel::pg::data_types::PgInterval>(
                 &diesel::pg::data_types::PgInterval::new(i.microseconds(), i.days(), i.months()),
@@ -667,6 +705,7 @@ where
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::backend::Postgres;
 
     #[test]
     fn decode_scalars() {
@@ -998,6 +1037,120 @@ mod tests {
     }
 }
 
+/// `value`, or the refusal of a `ty` outside PostgreSQL's range.
+#[cfg(any(
+    feature = "diesel-typed",
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres",
+    feature = "pgoutput-binary",
+    feature = "diesel-typed-mysql",
+    feature = "executor-diesel-mysql",
+    feature = "executor-diesel-async-mysql"
+))]
+fn in_pg_range<T>(value: Option<T>, ty: &str) -> Result<T, RegisterError> {
+    value.ok_or_else(|| {
+        RegisterError::UnsupportedSql(format!("diesel {ty} bind: outside PostgreSQL's range"))
+    })
+}
+
+/// PostgreSQL's date and time carriers as `chrono` holds them and back, for
+/// the engines that carry `chrono` values. A value one side does not hold,
+/// such as an infinity or 24:00:00 in `chrono`, is `None`.
+pub(crate) mod pg_chrono {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+    #[cfg(any(
+        feature = "diesel-typed-mysql",
+        feature = "executor-diesel-mysql",
+        feature = "executor-diesel-async-mysql"
+    ))]
+    use chrono::{Datelike as _, Timelike as _};
+    use sql_values::postgres::{PgDate, PgTime, PgTimestamp, PgTimestampTz};
+
+    /// Microseconds from the Unix epoch to PostgreSQL's, 2000-01-01.
+    const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
+    /// `NaiveDate::num_days_from_ce` of 2000-01-01.
+    const PG_EPOCH_DAYS_FROM_CE: i32 = 730_120;
+
+    /// Microseconds from midnight to `time`.
+    #[cfg(any(
+        feature = "diesel-typed-mysql",
+        feature = "executor-diesel-mysql",
+        feature = "executor-diesel-async-mysql"
+    ))]
+    fn micros_of_day(time: NaiveTime) -> i64 {
+        i64::from(time.num_seconds_from_midnight()) * 1_000_000
+            + i64::from(time.nanosecond() / 1_000)
+    }
+
+    /// `timestamp` as PostgreSQL carries it.
+    #[cfg(any(
+        feature = "diesel-typed-mysql",
+        feature = "executor-diesel-mysql",
+        feature = "executor-diesel-async-mysql"
+    ))]
+    pub fn timestamp_to_pg(timestamp: NaiveDateTime) -> Option<PgTimestamp> {
+        let days = i64::from(date_to_pg(timestamp.date())?.pg_days());
+        PgTimestamp::from_pg_micros(
+            days.checked_mul(86_400_000_000)?
+                .checked_add(micros_of_day(timestamp.time()))?,
+        )
+    }
+
+    /// `date` as PostgreSQL carries it.
+    #[cfg(any(
+        feature = "diesel-typed-mysql",
+        feature = "executor-diesel-mysql",
+        feature = "executor-diesel-async-mysql"
+    ))]
+    pub fn date_to_pg(date: NaiveDate) -> Option<PgDate> {
+        PgDate::from_pg_days(date.num_days_from_ce().checked_sub(PG_EPOCH_DAYS_FROM_CE)?)
+    }
+
+    /// `time` as PostgreSQL carries it.
+    #[cfg(any(
+        feature = "diesel-typed-mysql",
+        feature = "executor-diesel-mysql",
+        feature = "executor-diesel-async-mysql"
+    ))]
+    pub fn time_to_pg(time: NaiveTime) -> Option<PgTime> {
+        PgTime::from_micros(micros_of_day(time))
+    }
+
+    /// A `timestamp` as `chrono` carries it.
+    pub fn timestamp_from_pg(timestamp: PgTimestamp) -> Option<NaiveDateTime> {
+        if !timestamp.is_finite() {
+            return None;
+        }
+        let unix = timestamp.pg_micros().checked_add(PG_EPOCH_UNIX_MICROS)?;
+        DateTime::from_timestamp_micros(unix).map(|instant| instant.naive_utc())
+    }
+
+    /// A `timestamptz` as `chrono` carries it.
+    pub fn timestamp_tz_from_pg(timestamp: PgTimestampTz) -> Option<DateTime<Utc>> {
+        if !timestamp.is_finite() {
+            return None;
+        }
+        DateTime::from_timestamp_micros(timestamp.pg_micros().checked_add(PG_EPOCH_UNIX_MICROS)?)
+    }
+
+    /// A `date` as `chrono` carries it.
+    pub fn date_from_pg(date: PgDate) -> Option<NaiveDate> {
+        if !date.is_finite() {
+            return None;
+        }
+        NaiveDate::from_num_days_from_ce_opt(date.pg_days().checked_add(PG_EPOCH_DAYS_FROM_CE)?)
+    }
+
+    /// A `time` as `chrono` carries it.
+    pub fn time_from_pg(time: PgTime) -> Option<NaiveTime> {
+        let micros = time.micros();
+        NaiveTime::from_num_seconds_from_midnight_opt(
+            u32::try_from(micros / 1_000_000).ok()?,
+            u32::try_from(micros % 1_000_000).ok()? * 1_000,
+        )
+    }
+}
+
 /// A field's value in its canonical Rust spelling, before any backend spells it.
 ///
 /// Reading a raw field is the connection's job and produces one of these,
@@ -1021,14 +1174,15 @@ pub enum Canonical {
     Bytes(alloc::vec::Vec<u8>),
     /// A UUID.
     Uuid(uuid::Uuid),
-    /// A timestamp with no zone.
-    Timestamp(chrono::NaiveDateTime),
+    /// A timestamp with no zone, over PostgreSQL's range, the widest an
+    /// engine stores.
+    Timestamp(PgTimestamp),
     /// A timestamp in UTC.
-    TimestampTz(chrono::DateTime<chrono::Utc>),
+    TimestampTz(PgTimestampTz),
     /// A calendar date.
-    Date(chrono::NaiveDate),
-    /// A time of day.
-    Time(chrono::NaiveTime),
+    Date(PgDate),
+    /// A time of day, up to 24:00:00.
+    Time(PgTime),
     /// An exact decimal.
     Decimal(bigdecimal::BigDecimal),
     /// A JSON document.
@@ -1090,31 +1244,42 @@ pub trait SpellCanonical: crate::backend::Backend + Sized {
     fn value_from_canonical(value: Canonical) -> Value<Self>;
 }
 
+/// [`SpellCanonical`] for [`Postgres`], whose dates, times, `uuid` and `jsonb`
+/// travel as PostgreSQL carriers.
 #[cfg(any(
     feature = "diesel-typed",
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
     feature = "pgoutput-binary"
 ))]
-impl SpellCanonical for Postgres {
-    fn value_from_canonical(value: Canonical) -> Value<Self> {
-        match value {
-            Canonical::Bool(b) => Value::Bool(b),
-            Canonical::Uuid(u) => Value::Uuid(u),
-            Canonical::Null => Value::Null,
-            Canonical::Int(i) => Value::Int(i),
-            Canonical::Float(f) => Value::Float(f),
-            Canonical::Text(s) => Value::String(s),
-            Canonical::Bytes(b) => Value::Bytes(b),
-            Canonical::Timestamp(t) => Value::Timestamp(t),
-            Canonical::TimestampTz(t) => Value::TimestampTz(t),
-            Canonical::Date(d) => Value::Date(d),
-            Canonical::Time(t) => Value::Time(t),
-            Canonical::Decimal(d) => crate::backend::ScalarDecimal::from_big_decimal(d)
-                .map_or(Value::Missing, Value::Decimal),
-            Canonical::Json(j) => Value::Json(j),
-            Canonical::Jsonb(j) => Value::Jsonb(j),
-            Canonical::Interval(i) => Value::Interval(i),
+mod postgres_spelling {
+    use sql_values::postgres::{PgJsonb, PgUuid};
+
+    use super::{Canonical, SpellCanonical};
+    use crate::backend::{Postgres, Value};
+
+    impl SpellCanonical for Postgres {
+        fn value_from_canonical(value: Canonical) -> Value<Self> {
+            match value {
+                Canonical::Bool(b) => Value::Bool(b),
+                Canonical::Uuid(u) => Value::Uuid(PgUuid::from(u.into_bytes())),
+                Canonical::Null => Value::Null,
+                Canonical::Int(i) => Value::Int(i),
+                Canonical::Float(f) => Value::Float(f),
+                Canonical::Text(s) => Value::String(s),
+                Canonical::Bytes(b) => Value::Bytes(b),
+                Canonical::Timestamp(t) => Value::Timestamp(t),
+                Canonical::TimestampTz(t) => Value::TimestampTz(t),
+                Canonical::Date(d) => Value::Date(d),
+                Canonical::Time(t) => Value::Time(t),
+                Canonical::Decimal(d) => crate::backend::ScalarDecimal::from_big_decimal(d)
+                    .map_or(Value::Missing, Value::Decimal),
+                Canonical::Json(j) => Value::Json(j),
+                Canonical::Jsonb(j) => {
+                    PgJsonb::parse(&j.to_string()).map_or(Value::Missing, Value::Jsonb)
+                }
+                Canonical::Interval(i) => Value::Interval(i),
+            }
         }
     }
 }
@@ -1128,10 +1293,14 @@ impl<C: crate::backend::MySqlTableNameCase> SpellCanonical for crate::backend::M
             Canonical::Float(f) => Value::Float(f),
             Canonical::Text(s) => Value::String(s),
             Canonical::Bytes(b) => Value::Bytes(b),
-            Canonical::Timestamp(t) => Value::Timestamp(t),
-            Canonical::TimestampTz(t) => Value::TimestampTz(t),
-            Canonical::Date(d) => Value::Date(d),
-            Canonical::Time(t) => Value::Time(t),
+            Canonical::Timestamp(t) => {
+                pg_chrono::timestamp_from_pg(t).map_or(Value::Missing, Value::Timestamp)
+            }
+            Canonical::TimestampTz(t) => {
+                pg_chrono::timestamp_tz_from_pg(t).map_or(Value::Missing, Value::TimestampTz)
+            }
+            Canonical::Date(d) => pg_chrono::date_from_pg(d).map_or(Value::Missing, Value::Date),
+            Canonical::Time(t) => pg_chrono::time_from_pg(t).map_or(Value::Missing, Value::Time),
             Canonical::Decimal(d) => Value::Decimal(d),
             Canonical::Json(j) => Value::Json(j),
             Canonical::Jsonb(j) => Value::Jsonb(j),
@@ -1156,10 +1325,14 @@ impl SpellCanonical for crate::backend::SQLite {
             Canonical::Float(f) => Value::Float(f),
             Canonical::Text(s) => Value::String(s),
             Canonical::Bytes(b) => Value::Bytes(b),
-            Canonical::Timestamp(t) => Value::Timestamp(t),
-            Canonical::TimestampTz(t) => Value::TimestampTz(t),
-            Canonical::Date(d) => Value::Date(d),
-            Canonical::Time(t) => Value::Time(t),
+            Canonical::Timestamp(t) => {
+                pg_chrono::timestamp_from_pg(t).map_or(Value::Missing, Value::Timestamp)
+            }
+            Canonical::TimestampTz(t) => {
+                pg_chrono::timestamp_tz_from_pg(t).map_or(Value::Missing, Value::TimestampTz)
+            }
+            Canonical::Date(d) => pg_chrono::date_from_pg(d).map_or(Value::Missing, Value::Date),
+            Canonical::Time(t) => pg_chrono::time_from_pg(t).map_or(Value::Missing, Value::Time),
             Canonical::Decimal(d) => Value::Decimal(d),
             Canonical::Json(j) => Value::Json(j.into()),
             Canonical::Jsonb(j) => Value::Jsonb(j.into()),

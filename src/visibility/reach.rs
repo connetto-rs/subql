@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn a_setting_names_the_tables_whose_policies_read_it() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap();
         let reach = reach_of(&database).unwrap();
         let docs = table(&database, "docs");
         assert_eq!(*reach.depending("app.user_id", "app"), [docs]);
@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn a_policy_subquery_reaches_its_table_both_ways() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap();
         let reach = reach_of(&database).unwrap();
         let (docs, members, notes) = (
             table(&database, "docs"),
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn policy_columns_are_the_own_columns_the_read_rule_names() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(SCHEMA).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap();
         let reach = reach_of(&database).unwrap();
         let docs = table(&database, "docs");
         let mut named: Vec<ColumnId> = reach.policy_columns(docs, "app").unwrap().to_vec();
@@ -382,7 +382,8 @@ mod tests {
 
     #[test]
     fn policy_columns_include_a_column_the_role_may_not_select() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE orders (id INT PRIMARY KEY, owner TEXT, status TEXT, quantity INT);
              GRANT SELECT (id, owner, status) ON orders TO app;
@@ -405,7 +406,8 @@ mod tests {
 
     #[test]
     fn a_policy_reading_a_missing_relation_refuses_the_index() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE app;
              CREATE TABLE docs (id INT PRIMARY KEY);
              GRANT SELECT ON docs TO app;
@@ -438,7 +440,7 @@ mod tests {
         cells: Vec<Value<Postgres>>,
         watchers: &[Request],
     ) -> Vec<bool> {
-        let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(schema).unwrap());
+        let database = Arc::new(ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap());
         let policy: LocalPolicy<ParserDB, Request> =
             LocalPolicy::new(Arc::clone(&database), deployment()).unwrap();
         let event = TestEvent::<Postgres>::insert(table(&database, "members"), cells);
@@ -494,7 +496,7 @@ mod tests {
 
     #[test]
     fn a_row_of_a_table_no_policy_reads_concerns_nobody() {
-        let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(SCHEMA).unwrap());
+        let database = Arc::new(ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap());
         let policy: LocalPolicy<ParserDB, Request> =
             LocalPolicy::new(Arc::clone(&database), deployment()).unwrap();
         let event = TestEvent::<Postgres>::insert(
@@ -524,13 +526,16 @@ mod tests {
     /// `app.user_id` a `uuid` caller a request holding none sets to `absent`.
     fn built(grant: &str, policies: &str, absent: &str) -> Result<(), JudgeError> {
         let database = Arc::new(
-            ParserDB::parse::<PostgreSqlDialect>(&alloc::format!(
-                "CREATE ROLE app;
+            ParserDB::parse(
+                &PostgreSqlDialect {},
+                &alloc::format!(
+                    "CREATE ROLE app;
                  CREATE TABLE docs (id INT PRIMARY KEY, owner UUID);
                  GRANT {grant} TO app;
                  ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
                  {policies}"
-            ))
+                ),
+            )
             .unwrap(),
         );
         let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))

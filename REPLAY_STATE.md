@@ -42,7 +42,8 @@ use subql::{
 
 type Event = TestEvent<Postgres>;
 
-let catalog = ParserDB::parse::<PostgreSqlDialect>(
+let catalog = ParserDB::parse(
+    &PostgreSqlDialect {},
     "CREATE TABLE items (id INT PRIMARY KEY, cost INT);",
 )
 .unwrap();

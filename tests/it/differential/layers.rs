@@ -112,8 +112,11 @@ where
     E::Backend: SqlLiteralParse + 'static,
     <E::Backend as Backend>::Dialect: sqlparser::dialect::Dialect + Default + Clone,
 {
-    let database = ParserDB::parse::<<E::Backend as Backend>::Dialect>(catalog_ddl)
-        .expect("the catalog DDL parses");
+    let database = ParserDB::parse(
+        crate::common::parser_dialect::<<E::Backend as Backend>::Dialect>(),
+        catalog_ddl,
+    )
+    .expect("the catalog DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "t")
         .expect("the table is in the catalog");
 
@@ -135,7 +138,11 @@ where
 
     let dispatch = {
         let mut engine: SubscriptionEngine<E, DefaultIds, ParserDB> = SubscriptionEngine::new(
-            ParserDB::parse::<<E::Backend as Backend>::Dialect>(catalog_ddl).expect("parses"),
+            ParserDB::parse(
+                crate::common::parser_dialect::<<E::Backend as Backend>::Dialect>(),
+                catalog_ddl,
+            )
+            .expect("parses"),
             dialect.clone(),
         );
         engine
@@ -151,7 +158,11 @@ where
 
     let folded = {
         let mut engine: SubscriptionEngine<E, DefaultIds, ParserDB> = SubscriptionEngine::new(
-            ParserDB::parse::<<E::Backend as Backend>::Dialect>(catalog_ddl).expect("parses"),
+            ParserDB::parse(
+                crate::common::parser_dialect::<<E::Backend as Backend>::Dialect>(),
+                catalog_ddl,
+            )
+            .expect("parses"),
             dialect,
         );
         let registered = engine
@@ -389,7 +400,7 @@ mod tests {
     /// names one layer rather than the pair.
     #[test]
     fn the_three_answers_come_from_one_event() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("the DDL parses");
+        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
         let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "t")
             .expect("the table is in the catalog");
         let event: TestEvent<Postgres, PgLsn> = TestEvent::insert(
@@ -601,7 +612,7 @@ mod streamed_tests {
         common::create_publication(&mut setup, &publication, "t");
         common::create_pgoutput_slot(&mut setup, slot);
 
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("the DDL parses");
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
         let url = db.url();
         let config = PgStreamingConfig::new(url, slot, &publication);
 
@@ -824,7 +835,7 @@ mod streamed_tests {
         common::create_publication(&mut setup, &publication, "t");
         common::create_pgoutput_slot(&mut setup, &slot);
 
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("the DDL parses");
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
         let url = db.url();
         let config = PgStreamingConfig::new(url, &slot, &publication);
         let event = current_thread_rt().block_on(async move {
@@ -846,7 +857,7 @@ mod streamed_tests {
             }
         });
 
-        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("the DDL parses");
+        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
         let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "t")
             .expect("the table is in the catalog");
         let bulky_column = catalog_helpers::column_id::<Postgres, _>(&database, table, "bulky")

@@ -160,7 +160,7 @@ mod tests {
     use sqlparser::dialect::GenericDialect;
 
     fn parse(sql: &str) -> ParserDB {
-        ParserDB::parse::<GenericDialect>(sql).expect("DDL parses")
+        ParserDB::parse(&GenericDialect {}, sql).expect("DDL parses")
     }
 
     #[test]
@@ -187,7 +187,8 @@ mod tests {
     /// schema `my` does not exist.
     #[test]
     fn wire_parts_keep_a_dotted_name_whole() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             r#"CREATE TABLE "my.table" (id INT);"#,
         )
         .expect("DDL parses");
@@ -208,7 +209,8 @@ mod tests {
 
     #[test]
     fn wire_parts_match_a_stored_mixed_case_name_exactly() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             r#"CREATE SCHEMA app;
                CREATE SCHEMA "App";
                CREATE TABLE app.docs (id INT);
@@ -233,7 +235,8 @@ mod tests {
     /// spelling and a quoted one only by its own.
     #[test]
     fn wire_parts_match_an_unquoted_catalog_name_as_postgres_stores_it() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             r#"CREATE SCHEMA Sales;
                CREATE TABLE Sales.Orders (id INT);
                CREATE TABLE Sales."Ledger" (id INT);"#,
@@ -255,8 +258,11 @@ mod tests {
     fn mysql_wire_names_follow_lower_case_table_names() {
         use crate::backend::{MySql, NamesFoldedAtLookup, NamesStoredLowercased};
 
-        let db = ParserDB::parse::<sqlparser::dialect::MySqlDialect>("CREATE TABLE Docs (id INT);")
-            .expect("DDL parses");
+        let db = ParserDB::parse(
+            &sqlparser::dialect::MySqlDialect {},
+            "CREATE TABLE Docs (id INT);",
+        )
+        .expect("DDL parses");
 
         assert_eq!(
             resolve_table_parts::<MySql<NamesStoredLowercased>, _>(None, "docs", &db),
@@ -270,9 +276,11 @@ mod tests {
 
     #[test]
     fn sqlite_wire_names_fold_like_the_engine() {
-        let db =
-            ParserDB::parse::<sqlparser::dialect::SQLiteDialect>("CREATE TABLE Docs (id INT);")
-                .expect("DDL parses");
+        let db = ParserDB::parse(
+            &sqlparser::dialect::SQLiteDialect {},
+            "CREATE TABLE Docs (id INT);",
+        )
+        .expect("DDL parses");
 
         assert_eq!(
             resolve_table_parts::<crate::backend::SQLite, _>(None, "docs", &db),

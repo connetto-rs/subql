@@ -190,7 +190,8 @@ fn registration_binds_precede_group_scope_binds() {
 
 #[test]
 fn positional_registration_binds_follow_rewritten_sql_order_mysql() {
-    let catalog = ParserDB::parse::<MySqlDialect>(
+    let catalog = ParserDB::parse(
+        &MySqlDialect {},
         "CREATE TABLE orders (id INT PRIMARY KEY, region VARCHAR(32) COLLATE utf8mb4_bin, \
          amount INT, status VARCHAR(32) COLLATE utf8mb4_bin);",
     )
@@ -265,7 +266,7 @@ fn positional_registration_binds_follow_rewritten_sql_order_mysql() {
 
 #[test]
 fn positional_registration_binds_follow_rewritten_sql_order_sqlite() {
-    let catalog = ParserDB::parse::<SQLiteDialect>(
+    let catalog = ParserDB::parse(&SQLiteDialect {},
         "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT COLLATE BINARY, amount INTEGER, status TEXT);",
     )
     .expect("parse DDL");
@@ -341,7 +342,7 @@ fn positional_registration_binds_follow_rewritten_sql_order_sqlite() {
 
 #[test]
 fn positional_registration_binds_skip_null_group_values_sqlite() {
-    let catalog = ParserDB::parse::<SQLiteDialect>(
+    let catalog = ParserDB::parse(&SQLiteDialect {},
         "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT COLLATE BINARY, category TEXT COLLATE BINARY, amount INTEGER, status TEXT);",
     )
     .expect("parse DDL");
@@ -922,7 +923,7 @@ fn every_postgres_group_kind_renders_into_a_scoped_read() {
         doc JSONB,
         amount INT
     );";
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("parse DDL");
     let table =
         catalog_helpers::table_id::<Postgres, _>(&catalog, "samples").expect("samples resolves");
     let mut engine =
@@ -935,21 +936,26 @@ fn every_postgres_group_kind_renders_into_a_scoped_read() {
         .expect("all exact group kinds register");
     assert!(matches!(registered.tier, Tier::GroupedScalar { .. }));
 
-    let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).expect("valid date");
-    let clock = chrono::NaiveTime::from_hms_opt(3, 4, 5).expect("valid time");
-    let created = day.and_time(clock);
-    let token = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").expect("valid UUID");
+    let day = sql_values::postgres::parse_date("2026-01-02").expect("valid date");
+    let clock = sql_values::postgres::parse_time("03:04:05").expect("valid time");
+    let created =
+        sql_values::postgres::parse_timestamp("2026-01-02 03:04:05").expect("valid timestamp");
+    let token = sql_values::postgres::PgUuid::parse("550e8400-e29b-41d4-a716-446655440000")
+        .expect("valid UUID");
     let groups = vec![
         Value::Bool(true),
         Value::Bytes(vec![1, 2]),
         Value::Timestamp(created),
-        Value::TimestampTz(created.and_utc()),
+        Value::TimestampTz(
+            sql_values::postgres::parse_timestamp_tz("2026-01-02 03:04:05+00")
+                .expect("valid instant"),
+        ),
         Value::Date(day),
         Value::Time(clock),
         Value::String("north".into()),
         Value::Uuid(token),
         Value::Float(-0.0),
-        Value::Jsonb(serde_json::from_str(r#"{"a":1.00,"b":true}"#).unwrap()),
+        Value::Jsonb(sql_values::postgres::PgJsonb::parse(r#"{"a":1.00,"b":true}"#).unwrap()),
     ];
     let mut seed_row = groups.clone();
     seed_row.extend([Value::Int(2), Value::Int(2)]);

@@ -899,7 +899,8 @@ mod tests {
     use sqlparser::dialect::PostgreSqlDialect;
 
     fn orders() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(
+        ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT, status TEXT);",
         )
         .expect("parse DDL")
@@ -961,7 +962,8 @@ mod tests {
     /// folded key.
     #[test]
     fn an_unquoted_mixed_case_column_reads_from_its_stored_spelling() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, Status TEXT);",
         )
         .expect("parse DDL");
@@ -1211,7 +1213,7 @@ mod tests {
     }
 
     fn team_members() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(
+        ParserDB::parse(&PostgreSqlDialect {},
             "CREATE SCHEMA authz;
              CREATE TYPE authz.team_role AS ENUM ('member', 'admin');
              CREATE TABLE team_members (team_id INT, user_id INT, team_role authz.team_role NOT NULL, PRIMARY KEY (team_id, user_id));",

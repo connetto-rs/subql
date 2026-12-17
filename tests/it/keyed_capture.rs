@@ -154,7 +154,7 @@ fn a_keyed_read_names_no_more_keys_per_statement_than_its_budget() {
             .expect("seed");
     }
 
-    let catalog = ParserDB::parse::<SQLiteDialect>(DDL).expect("catalog");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("catalog");
     let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
         .expect("orders");
     let inner = SubscriptionEngine::<TestEvent<SQLite>, DefaultIds, ParserDB>::new(
@@ -223,7 +223,7 @@ fn setup(rows: &[(i64, &str)]) -> (Engine, TableId) {
             .expect("seed");
     }
 
-    let catalog = ParserDB::parse::<SQLiteDialect>(DDL).expect("catalog");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("catalog");
     let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
         .expect("orders");
     let inner = SubscriptionEngine::<TestEvent<SQLite>, DefaultIds, ParserDB>::new(
@@ -367,7 +367,7 @@ fn several_changed_rows_are_answered_in_one_pass() {
 /// complete row read under the same identity.
 #[test]
 fn a_change_with_no_readable_key_transitions_to_whole_rows() {
-    let catalog = ParserDB::parse::<SQLiteDialect>(DDL).expect("catalog");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("catalog");
     let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
         .expect("orders");
     let mut registry = SubscriptionEngine::<TestEvent<SQLite>, DefaultIds, ParserDB>::new(
@@ -569,7 +569,8 @@ fn a_filter_reading_a_second_table_is_not_served_by_the_keyed_tier() {
     ] {
         diesel::sql_query(ddl).execute(&mut conn).unwrap();
     }
-    let catalog = ParserDB::parse::<SQLiteDialect>(
+    let catalog = ParserDB::parse(
+        &SQLiteDialect {},
         "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT); \
          CREATE TABLE managers (id INT PRIMARY KEY);",
     )
@@ -619,7 +620,8 @@ fn an_order_by_reading_a_second_table_is_served_by_the_whole_reread() {
     ] {
         diesel::sql_query(ddl).execute(&mut conn).unwrap();
     }
-    let catalog = ParserDB::parse::<SQLiteDialect>(
+    let catalog = ParserDB::parse(
+        &SQLiteDialect {},
         "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT); \
          CREATE TABLE managers (id INT PRIMARY KEY, bonus INT);",
     )
@@ -675,7 +677,8 @@ fn a_key_with_no_literal_spelling_is_refused_at_registration() {
     ] {
         diesel::sql_query(ddl).execute(&mut conn).unwrap();
     }
-    let catalog = ParserDB::parse::<SQLiteDialect>(
+    let catalog = ParserDB::parse(
+        &SQLiteDialect {},
         "CREATE TABLE events (at TIMESTAMP PRIMARY KEY, status TEXT);",
     )
     .expect("catalog");
@@ -726,7 +729,7 @@ fn a_failed_read_keeps_the_keys_it_was_going_to_ask_about() {
         diesel::sql_query(ddl).execute(&mut engine_conn).unwrap();
     }
 
-    let catalog = ParserDB::parse::<SQLiteDialect>(DDL).expect("catalog");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("catalog");
     let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
         .expect("orders");
     let inner = SubscriptionEngine::<TestEvent<SQLite>, DefaultIds, ParserDB>::new(
@@ -842,7 +845,7 @@ fn a_failure_on_a_later_batch_gives_back_every_key() {
             .expect("seed");
     }
 
-    let catalog = ParserDB::parse::<SQLiteDialect>(DDL).expect("catalog");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("catalog");
     let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
         .expect("orders");
     let inner = SubscriptionEngine::<TestEvent<SQLite>, DefaultIds, ParserDB>::new(
@@ -926,7 +929,7 @@ fn a_compound_key_is_delivered_in_key_column_order() {
         .expect("seed");
     }
 
-    let catalog = ParserDB::parse::<SQLiteDialect>(COMPOUND_DDL).expect("catalog");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, COMPOUND_DDL).expect("catalog");
     let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "lines")
         .expect("lines");
     let inner = SubscriptionEngine::<TestEvent<SQLite>, DefaultIds, ParserDB>::new(
@@ -1008,7 +1011,7 @@ fn a_batch_spanning_several_pages_answers_every_key_once() {
             .expect("seed");
     }
 
-    let catalog = ParserDB::parse::<SQLiteDialect>(DDL).expect("catalog");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("catalog");
     let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
         .expect("orders");
     let inner = SubscriptionEngine::<TestEvent<SQLite>, DefaultIds, ParserDB>::new(
@@ -1072,7 +1075,7 @@ fn a_column_subset_under_an_evaluable_filter_reads_nothing() {
     diesel::sql_query("INSERT INTO orders VALUES (1, 'paid', 'b')")
         .execute(&mut conn)
         .expect("seed");
-    let catalog = ParserDB::parse::<SQLiteDialect>(WIDE).expect("catalog");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, WIDE).expect("catalog");
     let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
         .expect("orders");
     let inner = SubscriptionEngine::<TestEvent<SQLite>, DefaultIds, ParserDB>::new(

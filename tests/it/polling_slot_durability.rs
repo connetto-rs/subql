@@ -117,7 +117,7 @@ fn confirmed_flush(conn: &mut PgConnection, slot: &str) -> Option<String> {
 }
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL")
+    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
 }
 
 fn config(url: String, slot: &str, publication: &str) -> PollingPgCdcConfig {
@@ -200,9 +200,10 @@ fn a_truncate_of_two_tables_delivers_each_relation_once() {
     common::create_pgoutput_slot(&mut setup, &slot);
 
     let config = config(db.url(), &slot, publication);
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{DDL} CREATE TABLE lines (id INT PRIMARY KEY);"
-    ))
+    let catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("{DDL} CREATE TABLE lines (id INT PRIMARY KEY);"),
+    )
     .expect("parse DDL");
 
     common::multi_thread_rt().block_on(async move {
@@ -308,7 +309,8 @@ fn a_dropped_source_stops_its_task_on_the_next_new_change() {
     common::create_pgoutput_slot(&mut setup, &slot);
 
     common::multi_thread_rt().block_on(async {
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT);\
              CREATE TABLE items (id INT PRIMARY KEY, amount INT);",
         )

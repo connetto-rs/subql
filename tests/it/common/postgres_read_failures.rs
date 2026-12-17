@@ -26,7 +26,7 @@ pub fn prepare(connection: &mut PgConnection) -> ParserDB {
         .values((orders::id.eq(1), orders::status.eq("paid")))
         .execute(connection)
         .expect("insert order");
-    ParserDB::parse::<PostgreSqlDialect>(CATALOG).expect("parse catalog")
+    ParserDB::parse(&PostgreSqlDialect {}, CATALOG).expect("parse catalog")
 }
 
 pub fn register_and_queue<Mode>(

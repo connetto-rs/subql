@@ -71,8 +71,8 @@ fn live_db_with_source_catalog(
             .unwrap();
     }
     let reader_connection = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
-    let catalog = ParserDB::parse::<SQLiteDialect>(catalog_ddl).unwrap();
-    let source_catalog = ParserDB::parse::<SQLiteDialect>(source_catalog_ddl).unwrap();
+    let catalog = ParserDB::parse(&SQLiteDialect {}, catalog_ddl).unwrap();
+    let source_catalog = ParserDB::parse(&SQLiteDialect {}, source_catalog_ddl).unwrap();
     let source = SqliteCdcSource::new(source_connection, source_catalog).unwrap();
     let guard = subql::testing::block_on(DriftGuard::new(
         source,

@@ -20,7 +20,7 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status T
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn engine_capped_at_two() -> Engine {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     SubscriptionEngine::new(catalog, PostgreSqlDialect {})
         .with_max_subscriptions(2, EvictionPolicy::Reject)
 }
@@ -66,7 +66,7 @@ fn a_deduplicated_spec_in_a_batch_still_counts_against_the_cap() {
 /// consumer holding one seat pays for the one holding two.
 #[test]
 fn evicting_by_consumer_takes_a_seat_from_the_largest_holder() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
         .with_max_subscriptions(3, EvictionPolicy::EvictByConsumer);
 

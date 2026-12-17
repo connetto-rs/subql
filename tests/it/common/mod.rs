@@ -13,8 +13,11 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use core::any::TypeId;
+
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+use sql_traits::traits::ParserDialect;
+use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use subql::backend::{CdcEvent, Postgres};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, TableId};
 use testcontainers::core::IntoContainerPort;
@@ -59,6 +62,24 @@ pub mod semantics;
 pub mod store;
 pub mod throttle;
 
+/// The parser dialect object for dialect type `D`, one of the three a
+/// shipped backend parses with.
+pub fn parser_dialect<D: Dialect>() -> &'static dyn ParserDialect<ParserDB> {
+    let dialect = TypeId::of::<D>();
+    if dialect == TypeId::of::<PostgreSqlDialect>() {
+        &PostgreSqlDialect {}
+    } else if dialect == TypeId::of::<MySqlDialect>() {
+        &MySqlDialect {}
+    } else if dialect == TypeId::of::<SQLiteDialect>() {
+        &SQLiteDialect {}
+    } else {
+        panic!(
+            "no shipped backend parses with {}",
+            core::any::type_name::<D>()
+        )
+    }
+}
+
 /// `text` as a decimal on carrier `D`, for a literal every carrier holds.
 pub fn decimal<D: subql::backend::ScalarDecimal>(text: &str) -> D {
     D::parse_decimal(text).expect("a fixed decimal")
@@ -69,7 +90,7 @@ pub fn decimal<D: subql::backend::ScalarDecimal>(text: &str) -> D {
 pub fn postgres_engine<E: CdcEvent<Backend = Postgres>>(
     ddl: &str,
 ) -> (SubscriptionEngine<E, DefaultIds, ParserDB>, TableId) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("parse DDL");
     let table =
         catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
     (

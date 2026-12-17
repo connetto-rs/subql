@@ -47,7 +47,7 @@ type Engine = SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB>;
 /// Register `sql` and return the engine, the subscription holding its running
 /// total, and its bootstrap bundle (`sql` + `kinds`).
 fn registered(sql: &str) -> (Engine, SubscriptionId, AggregateBootstrap<SQLite>) {
-    let db = ParserDB::parse::<SQLiteDialect>(CATALOG).unwrap();
+    let db = ParserDB::parse(&SQLiteDialect {}, CATALOG).unwrap();
     let mut engine: Engine = SubscriptionEngine::new(db, SQLiteDialect {});
     let result = engine
         .register(SubscriptionRequest::<DefaultIds, SQLite>::new(1u64, sql))
@@ -282,7 +282,7 @@ fn grouped_sqlite_json_seed_preserves_original_text() {
     use subql::backend::{SQLite, SqliteJsonStorage};
 
     let ddl = "CREATE TABLE json_t (id INTEGER PRIMARY KEY, payload JSON);";
-    let database = ParserDB::parse::<SQLiteDialect>(ddl).unwrap();
+    let database = ParserDB::parse(&SQLiteDialect {}, ddl).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, SQLiteDialect {});
     let registered = engine

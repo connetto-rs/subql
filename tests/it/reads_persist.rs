@@ -146,7 +146,7 @@ fn restore_bound_reads() -> (subql::RestoredReads, [u64; 4]) {
 }
 
 fn catalog(ddl: &str) -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(ddl).expect("parse DDL")
+    ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("parse DDL")
 }
 
 const EXTREME: &str = "SELECT MIN(price) FROM orders";

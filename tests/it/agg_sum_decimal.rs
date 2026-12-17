@@ -44,7 +44,7 @@ type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 /// Register `sql`, assert the engine serves it in process, and seed it
 /// empty so that every number the test sees came from a fold.
 fn served(sql: &str, components: Vec<Value<Postgres>>) -> (Engine, TableId) {
-    let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
     let registered = engine
@@ -210,9 +210,11 @@ fn every_served_numeric_column_folds() {
 /// reason on the registration, rather than being served and then skipped.
 #[test]
 fn an_unfoldable_column_is_refused_rather_than_ignored() {
-    let database =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE u (id INT PRIMARY KEY, label TEXT)")
-            .unwrap();
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE u (id INT PRIMARY KEY, label TEXT)",
+    )
+    .unwrap();
     let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
     let registered = engine
         .register(SubscriptionRequest::new(7, "SELECT SUM(label) FROM u"))

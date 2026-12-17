@@ -176,7 +176,7 @@ where
         subql::backend::CdcEvent<Backend = subql::backend::Postgres, Checkpoint = PgCommitPosition>,
 {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(i64, Instant)>();
-    let schema = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let schema = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let task = tokio::spawn(async move {
         loop {
             let Ok(Some(item)) = source.next_item().await else {
@@ -292,7 +292,7 @@ fn polling_vs_push_latency_comparison() {
         common::create_pgoutput_slot(&mut setup, &bench_push);
         let gap = insert_gap_for_interval(None);
         let (rx, task) = spawn_push(
-            ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL"),
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
             pg_url.clone(),
             bench_push.clone(),
             push_pub,
@@ -314,7 +314,7 @@ fn polling_vs_push_latency_comparison() {
         let interval = Duration::from_millis(10);
         let gap = insert_gap_for_interval(Some(interval));
         let (rx, task) = spawn_poll(
-            ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL"),
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
             pg_url.clone(),
             bench_poll_10.clone(),
             poll10_pub,
@@ -336,7 +336,7 @@ fn polling_vs_push_latency_comparison() {
         let interval = Duration::from_millis(100);
         let gap = insert_gap_for_interval(Some(interval));
         let (rx, task) = spawn_poll(
-            ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL"),
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
             pg_url.clone(),
             bench_poll_100.clone(),
             poll100_pub,
@@ -358,7 +358,7 @@ fn polling_vs_push_latency_comparison() {
         let interval = Duration::from_millis(1000);
         let gap = insert_gap_for_interval(Some(interval));
         let (rx, task) = spawn_poll(
-            ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL"),
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
             pg_url.clone(),
             bench_poll_1000.clone(),
             poll1000_pub,

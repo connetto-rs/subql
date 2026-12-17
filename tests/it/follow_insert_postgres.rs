@@ -50,9 +50,11 @@ fn register_follow_insert_decodes_minted_pk() {
         .expect("CREATE TABLE users");
 
     // subql's catalog mirrors the schema (declared PK on `id`).
-    let catalog =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE users (id INT PRIMARY KEY, name TEXT);")
-            .expect("catalog");
+    let catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);",
+    )
+    .expect("catalog");
     let mut engine = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, _>::new(
         catalog,
         PostgreSqlDialect {},
@@ -100,7 +102,8 @@ fn register_follow_insert_follows_a_quoted_mixed_case_table() {
     diesel::sql_query(r#"CREATE TABLE "Users" (id SERIAL PRIMARY KEY, name TEXT)"#)
         .execute(&mut conn)
         .expect("CREATE TABLE \"Users\"");
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(
+    let catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
         r#"CREATE TABLE "Users" (id INT PRIMARY KEY, name TEXT);"#,
     )
     .expect("catalog");

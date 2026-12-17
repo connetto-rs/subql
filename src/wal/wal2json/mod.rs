@@ -31,7 +31,8 @@ mod tests {
     use sqlparser::dialect::PostgreSqlDialect;
 
     fn orders() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(
+        ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT, status TEXT);",
         )
         .expect("parse DDL")
@@ -134,7 +135,8 @@ mod tests {
     /// compared across the two images, under its folded name.
     #[test]
     fn v2_reads_an_unquoted_mixed_case_column_by_its_stored_spelling() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, Status TEXT);",
         )
         .expect("parse DDL");
@@ -339,7 +341,7 @@ mod tests {
     /// both formats. Every other column's `null` is `NULL`.
     #[test]
     fn a_null_float_or_numeric_cell_is_unanswerable() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(&PostgreSqlDialect {},
             "CREATE TABLE m (id INT PRIMARY KEY, r REAL, d DOUBLE PRECISION, n NUMERIC, i INT, s TEXT);",
         )
         .expect("parse DDL");
@@ -386,7 +388,8 @@ mod tests {
     fn an_array_cell_reads_its_elements_in_both_formats() {
         use crate::backend::ArrayCell;
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE notes (id INT PRIMARY KEY, editors TEXT[], scores INT[]);",
         )
         .expect("parse DDL");
@@ -432,7 +435,8 @@ mod tests {
 
     #[test]
     fn an_array_cell_that_is_not_array_text_is_refused() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE notes (id INT PRIMARY KEY, editors TEXT[]);",
         )
         .expect("parse DDL");

@@ -24,7 +24,7 @@ type Event = TestEvent<Postgres, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId) {
-    let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let shifts = catalog_helpers::table_id::<Postgres, _>(&database, "shifts").unwrap();
     (
         SubscriptionEngine::new(database, PostgreSqlDialect {}),
@@ -501,7 +501,8 @@ fn a_drifted_cell_stops_an_interval_total() {
 /// so the stop serves the database's own out-of-range.
 #[test]
 fn a_drifted_cell_stops_a_decimal_total() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE ledger (id INT PRIMARY KEY, amount NUMERIC);",
     )
     .unwrap();
@@ -602,7 +603,7 @@ fn what_is_not_maintained_is_read() {
     )
     .not_served_because
     .is_none());
-    let sqlite = ParserDB::parse::<SQLiteDialect>(DDL).unwrap();
+    let sqlite = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
     let mut sqlite: SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(sqlite, SQLiteDialect {});
     assert!(sqlite
@@ -622,7 +623,7 @@ fn what_is_not_maintained_is_read() {
 fn the_replay_detector_folds_an_interval_sum() {
     use subql::{ReplayAnswer, ReplayDetector, ReplayTable, ReplayValue};
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let shifts = catalog_helpers::table_id::<Postgres, _>(&catalog, "shifts").unwrap();
     let engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog.clone(), PostgreSqlDialect {});

@@ -76,8 +76,8 @@ type PgEngine = subql::SubscriptionEngine<
 >;
 
 fn engine() -> (PgEngine, subql::TableId) {
-    let db =
-        sql_traits::structs::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(DDL).unwrap();
+    let db = sql_traits::structs::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL)
+        .unwrap();
     let table = subql::catalog_helpers::table_id::<Postgres, _>(&db, "shifts").unwrap();
     (
         subql::SubscriptionEngine::new(db, sqlparser::dialect::PostgreSqlDialect {}),

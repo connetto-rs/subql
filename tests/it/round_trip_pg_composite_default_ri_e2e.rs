@@ -149,7 +149,7 @@ fn final_sqlite_rows() -> Vec<SqliteRegion> {
 }
 
 fn subql_catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(SUBQL_PG_DDL).unwrap()
+    ParserDB::parse(&PostgreSqlDialect {}, SUBQL_PG_DDL).unwrap()
 }
 
 fn create_schema(pg: &mut PgConnection) {
@@ -197,7 +197,7 @@ fn finish_loop(
     // Outgoing: seed then mutate the SQLite replica
     let mut sqlite = SqliteConnection::establish(":memory:").unwrap();
     sql_query(SQLITE_DDL).execute(&mut sqlite).unwrap();
-    let sqlite_catalog = ParserDB::parse::<SQLiteDialect>(SQLITE_DDL).unwrap();
+    let sqlite_catalog = ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).unwrap();
     let sqlite_engine: SubscriptionEngine<TestEvent<SqliteBackend>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(sqlite_catalog, SQLiteDialect {});
     let sqlite_adapter = SqliteAdapter::new(sqlite_engine.database()).expect("the catalog indexes");

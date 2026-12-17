@@ -22,8 +22,9 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use arbitrary::{Arbitrary, Unstructured};
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use sql_traits::structs::ParserDB;
+use sql_values::postgres::{PgDate, PgJsonb, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
 use uuid::Uuid;
 
 use crate::backend::{CdcEvent, MySql, Postgres, RowKind, Value};
@@ -338,7 +339,7 @@ fn pg_scalar(
             let uuid = Uuid::from_bytes(<[u8; 16]>::arbitrary(u)?);
             (
                 uuid.hyphenated().to_string(),
-                Expect::Exact(Value::Uuid(uuid)),
+                Expect::Exact(Value::Uuid(PgUuid::from(uuid.into_bytes()))),
             )
         }
         _ => unreachable!("the caller routes every other column elsewhere"),
@@ -355,14 +356,15 @@ fn pg_temporal_or_document(
             let at = pg_datetime(u)?;
             (
                 pg_timestamp_text(at, None),
-                Expect::Exact(Value::Timestamp(at)),
+                Expect::Exact(Value::Timestamp(pg_carrier_timestamp(at))),
             )
         }
         PgColumn::TimestampTz => {
             let at = pg_datetime(u)?;
             let offset = *u.choose(&OFFSETS)?;
             let local = at + chrono::TimeDelta::seconds(i64::from(offset));
-            let utc = DateTime::<Utc>::from_naive_utc_and_offset(at, Utc);
+            let utc = PgTimestampTz::from_pg_micros(pg_carrier_timestamp(at).pg_micros())
+                .expect("a generated instant is a PostgreSQL timestamptz");
             (
                 pg_timestamp_text(local, Some(offset)),
                 Expect::Exact(Value::TimestampTz(utc)),
@@ -370,11 +372,17 @@ fn pg_temporal_or_document(
         }
         PgColumn::Date => {
             let date = pg_date(u)?;
-            (pg_date_text(date), Expect::Exact(Value::Date(date)))
+            (
+                pg_date_text(date),
+                Expect::Exact(Value::Date(pg_carrier_date(date))),
+            )
         }
         PgColumn::Time => {
             let time = time(u)?;
-            (time_text(time), Expect::Exact(Value::Time(time)))
+            (
+                time_text(time),
+                Expect::Exact(Value::Time(pg_carrier_time(time))),
+            )
         }
         PgColumn::TimeTz => {
             let time = time(u)?;
@@ -398,7 +406,9 @@ fn pg_temporal_or_document(
         }
         PgColumn::Jsonb => {
             let document = json_document(u, 3, true)?;
-            (jsonb_text(&document), Expect::Exact(Value::Jsonb(document)))
+            let jsonb = PgJsonb::parse(&document.to_string())
+                .expect("a generated document is a PostgreSQL jsonb");
+            (jsonb_text(&document), Expect::Exact(Value::Jsonb(jsonb)))
         }
         _ => unreachable!("the caller routes every other column elsewhere"),
     })
@@ -559,6 +569,31 @@ fn text_without_nul(u: &mut Unstructured<'_>, max_chars: usize) -> arbitrary::Re
 /// PostgreSQL prints as `+00:19:32` in winter through 1937 and in summer
 /// before 1916.
 const OFFSETS: [i32; 6] = [0, 3600, -18000, 19800, 20700, 1172];
+
+/// `date` as PostgreSQL's carrier holds it.
+fn pg_carrier_date(date: NaiveDate) -> PgDate {
+    let field = |value: u32| u8::try_from(value).expect("a month or a day fits u8");
+    PgDate::from_ymd(date.year(), field(date.month()), field(date.day()))
+        .expect("a generated date is a PostgreSQL date")
+}
+
+/// `time` as PostgreSQL's carrier holds it.
+fn pg_carrier_time(time: NaiveTime) -> PgTime {
+    let field = |value: u32| u8::try_from(value).expect("an hour, minute or second fits u8");
+    PgTime::from_hms_micro(
+        field(time.hour()),
+        field(time.minute()),
+        field(time.second()),
+        time.nanosecond() / 1_000,
+    )
+    .expect("a generated time is a PostgreSQL time")
+}
+
+/// `at` as PostgreSQL's carrier holds it.
+fn pg_carrier_timestamp(at: NaiveDateTime) -> PgTimestamp {
+    PgTimestamp::new(pg_carrier_date(at.date()), pg_carrier_time(at.time()))
+        .expect("a generated timestamp is a PostgreSQL timestamp")
+}
 
 /// A timestamp PostgreSQL stores, from 4713 BC to 294276 AD, mostly this era.
 fn pg_datetime(u: &mut Unstructured<'_>) -> arbitrary::Result<NaiveDateTime> {
@@ -1243,9 +1278,10 @@ fn require<B: crate::backend::Backend<Float = f64> + core::fmt::Debug>(
 }
 
 fn check_postgres(source: Source, cells: &[PgCell]) {
-    let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&ddl(cells
-        .iter()
-        .map(|cell| cell.column.ddl())))
+    let db = ParserDB::parse(
+        &sqlparser::dialect::PostgreSqlDialect {},
+        &ddl(cells.iter().map(|cell| cell.column.ddl())),
+    )
     .expect("the generated table parses");
     let spelled: Vec<String> = cells
         .iter()
@@ -1370,9 +1406,10 @@ fn pgoutput_insert(cells: &[PgCell]) -> crate::PgChangeEvent {
 }
 
 fn check_maxwell(cells: &[MyCell]) {
-    let db = ParserDB::parse::<sqlparser::dialect::MySqlDialect>(&ddl(cells
-        .iter()
-        .map(|cell| cell.column.ddl())))
+    let db = ParserDB::parse(
+        &sqlparser::dialect::MySqlDialect {},
+        &ddl(cells.iter().map(|cell| cell.column.ddl())),
+    )
     .expect("the generated table parses");
     let mut data = serde_json::Map::new();
     data.insert(String::from("id"), serde_json::Value::from(1));

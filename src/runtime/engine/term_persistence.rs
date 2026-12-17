@@ -419,7 +419,8 @@ mod tests {
     }
 
     fn unkeyable_amount_engine() -> Engine {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE _persistence_pad (id INT);
              CREATE TABLE orders (id INT PRIMARY KEY, amount DOUBLE PRECISION, status TEXT);",
         )
@@ -716,7 +717,8 @@ mod tests {
     #[test]
     fn replacing_one_table_preserves_another_tables_membership_watch() {
         const OTHER: TableId = 0;
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE _persistence_pad (id INT PRIMARY KEY, amount INT, status TEXT);
              CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
         )

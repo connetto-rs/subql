@@ -29,7 +29,8 @@ use subql::{parse_maxwell, DefaultIds, MaxwellEvent, SubscriptionEngine, Subscri
 /// the table with the test database, which the catalog does not know, so
 /// table resolution falls back to the unqualified lookup that hits this bare table.
 fn events_catalog() -> ParserDB {
-    ParserDB::parse::<MySqlDialect>(
+    ParserDB::parse(
+        &MySqlDialect {},
         "CREATE TABLE events (id INT PRIMARY KEY, amount DOUBLE PRECISION, label TEXT);",
     )
     .expect("events DDL parses")

@@ -364,7 +364,7 @@ mod tests {
     const SINGLE: Option<StorageType> = Some(StorageType::single_precision());
 
     fn layout(sql: &str, delivers_aggregates: bool) -> Option<StorageLayout> {
-        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let statement =
             crate::compiler::sql_shape::parse_single_statement(sql, &PostgreSqlDialect {}).unwrap();
         storage_layout::<Postgres, _>(&statement, &database, delivers_aggregates)
@@ -444,7 +444,7 @@ mod tests {
         sql: &str,
     ) -> Option<StorageLayout> {
         let database =
-            ParserDB::parse::<PostgreSqlDialect>(&alloc::format!("{DDL}{SPANS}")).unwrap();
+            ParserDB::parse(&PostgreSqlDialect {}, &alloc::format!("{DDL}{SPANS}")).unwrap();
         let statement = crate::compiler::sql_shape::parse_single_statement(sql, dialect).unwrap();
         storage_layout::<B, _>(&statement, &database, true)
     }

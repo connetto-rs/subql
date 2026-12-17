@@ -2288,7 +2288,7 @@ mod written_column_tests {
     /// The `WHERE` path, which the parser and the prefilter share.
     #[test]
     fn a_where_clause_reads_the_column_it_wrote() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let (docs, quoted, folded) = columns(&db);
 
         for (sql, expected) in [
@@ -2382,7 +2382,7 @@ mod written_column_tests {
     fn the_engine_decides_what_a_delimited_name_matches() {
         let folded_ddl = "CREATE TABLE docs (id INT PRIMARY KEY, Owner INT);";
 
-        let lite = ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(folded_ddl).unwrap();
+        let lite = ParserDB::parse(&sqlparser::dialect::SQLiteDialect {}, folded_ddl).unwrap();
         let lite_docs =
             catalog_helpers::table_id::<crate::backend::Postgres, _>(&lite, "docs").unwrap();
         let expr = expr_of(r#"SELECT * FROM docs WHERE "Owner" = 1"#);
@@ -2394,7 +2394,7 @@ mod written_column_tests {
             "SQLite folds a quoted name"
         );
 
-        let my = ParserDB::parse::<sqlparser::dialect::MySqlDialect>(folded_ddl).unwrap();
+        let my = ParserDB::parse(&sqlparser::dialect::MySqlDialect {}, folded_ddl).unwrap();
         let my_docs =
             catalog_helpers::table_id::<crate::backend::Postgres, _>(&my, "docs").unwrap();
         assert_eq!(
@@ -2407,7 +2407,8 @@ mod written_column_tests {
 
         // PostgreSQL keeps it, so the quoted spelling names the quoted
         // column and nothing else: here the table declares only `owner`.
-        let pg = ParserDB::parse::<PostgreSqlDialect>(
+        let pg = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);",
         )
         .unwrap();
@@ -2426,7 +2427,7 @@ mod written_column_tests {
     /// between them is a mismatch rather than two names folded into one.
     #[test]
     fn a_grouped_projection_reads_both_spellings() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let (docs, _, _) = columns(&db);
 
         let matching = statement_of(r#"SELECT "Owner", COUNT(*) FROM docs GROUP BY "Owner""#);
@@ -2450,7 +2451,7 @@ mod written_column_tests {
     /// whether the column it names can be summed at all.
     #[test]
     fn an_aggregate_argument_reads_the_column_it_wrote() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let (docs, _, _) = columns(&db);
 
         let numeric = statement_of("SELECT SUM(amount) FROM docs");
@@ -2528,7 +2529,7 @@ mod bootstrap_refusal_tests {
     const DDL: &str = "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);";
 
     fn docs() -> (ParserDB, crate::TableId) {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let table = catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         (db, table)
     }

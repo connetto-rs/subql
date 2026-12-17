@@ -120,7 +120,7 @@ impl AsyncConnector for Refusing {
 }
 
 fn inner() -> SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("the DDL parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
     SubscriptionEngine::new(database, PostgreSqlDialect {})
 }
 

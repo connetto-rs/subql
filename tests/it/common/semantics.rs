@@ -26,7 +26,8 @@ where
     B: Backend + SqlLiteralParse + core::fmt::Debug,
     B::Dialect: Dialect + Default + 'static,
 {
-    let db = ParserDB::parse::<B::Dialect>(ddl).expect("DDL parses");
+    let db =
+        ParserDB::parse(crate::common::parser_dialect::<B::Dialect>(), ddl).expect("DDL parses");
     // Every copy resolved the table through `Postgres` whatever the backend.
     let table_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, table)
         .expect("the table is in the catalog");
@@ -53,7 +54,8 @@ where
     B: Backend + SqlLiteralParse,
     B::Dialect: Dialect + Default + 'static,
 {
-    let db = ParserDB::parse::<B::Dialect>(ddl).expect("DDL parses");
+    let db =
+        ParserDB::parse(crate::common::parser_dialect::<B::Dialect>(), ddl).expect("DDL parses");
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, <B::Dialect as Default>::default());
     engine
@@ -68,7 +70,8 @@ where
     B: Backend + SqlLiteralParse,
     B::Dialect: Dialect + Default + 'static,
 {
-    let db = ParserDB::parse::<B::Dialect>(ddl).expect("DDL parses");
+    let db =
+        ParserDB::parse(crate::common::parser_dialect::<B::Dialect>(), ddl).expect("DDL parses");
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, <B::Dialect as Default>::default());
     engine

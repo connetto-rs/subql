@@ -10,8 +10,8 @@
 //! required.
 #![allow(clippy::unwrap_used)]
 
-use chrono::{DateTime, NaiveDate, Utc};
 use sql_traits::structs::ParserDB;
+use sql_values::postgres::{parse_timestamp_tz, PgDate, PgTimestampTz};
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
 use subql::testing::TestEvent;
@@ -20,7 +20,8 @@ use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest
 type PgEngine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn pg_engine() -> (PgEngine, TableId) {
-    let db = ParserDB::parse::<PostgreSqlDialect>(
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE readings (id INT PRIMARY KEY, taken_at TIMESTAMPTZ, seen_on DATE);",
     )
     .expect("parse DDL");
@@ -29,21 +30,23 @@ fn pg_engine() -> (PgEngine, TableId) {
     (SubscriptionEngine::new(db, PostgreSqlDialect {}), table_id)
 }
 
-const fn midnight() -> DateTime<Utc> {
-    NaiveDate::from_ymd_opt(2026, 1, 1)
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
+fn midnight() -> PgTimestampTz {
+    parse_timestamp_tz("2026-01-01 00:00:00+00").expect("valid instant")
 }
 
-fn reading(table_id: TableId, id: i64, taken_at: DateTime<Utc>) -> TestEvent<Postgres> {
+fn reading(table_id: TableId, id: i64, taken_at: PgTimestampTz) -> TestEvent<Postgres> {
     TestEvent::<Postgres>::insert(
         table_id,
         vec![
             Value::Int(id),
             Value::TimestampTz(taken_at),
-            Value::Date(taken_at.date_naive()),
+            Value::Date(
+                PgDate::from_pg_days(
+                    i32::try_from(taken_at.pg_micros().div_euclid(86_400_000_000))
+                        .expect("date fits"),
+                )
+                .expect("valid date"),
+            ),
         ],
     )
     .with_pk_columns([0u16])
@@ -82,7 +85,11 @@ fn a_timestamptz_literal_spelled_as_postgres_prints_it_registers_and_matches() {
     assert!(
         matched(
             &mut engine,
-            &reading(table_id, 2, midnight() + chrono::Duration::seconds(1))
+            &reading(
+                table_id,
+                2,
+                parse_timestamp_tz("2026-01-01 00:00:01+00").expect("valid instant")
+            )
         )
         .is_empty(),
         "one second later is a different instant"
@@ -123,7 +130,11 @@ fn every_offset_spelling_of_one_instant_matches_the_same_row() {
     assert!(
         matched(
             &mut engine,
-            &reading(table_id, 2, midnight() - chrono::Duration::seconds(1))
+            &reading(
+                table_id,
+                2,
+                parse_timestamp_tz("2025-12-31 23:59:59+00").expect("valid instant")
+            )
         )
         .is_empty(),
         "no spelling names the instant one second earlier"

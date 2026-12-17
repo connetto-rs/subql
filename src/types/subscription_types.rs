@@ -304,7 +304,7 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
     /// use subql::testing::TestEvent;
     /// use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
     /// )
     /// .expect("the schema parses");
@@ -398,7 +398,7 @@ impl<I: IdTypes, B: Backend> RegistrationRequest<I, B> for PerConsumerDatabaseRe
 /// use subql::testing::TestEvent;
 /// use subql::{DefaultIds, EvictionPolicy, SubscriptionEngine, SubscriptionRequest};
 ///
-/// let database = ParserDB::parse::<PostgreSqlDialect>(
+/// let database = ParserDB::parse(&PostgreSqlDialect {},
 ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
 /// )?;
 ///
@@ -437,7 +437,7 @@ pub enum EvictionPolicy {
     ///     SubscriptionRequest,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
     /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -488,7 +488,7 @@ pub enum EvictionPolicy {
     ///     SubscriptionEngine, SubscriptionRequest,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
     /// let orders_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").unwrap();
@@ -554,7 +554,7 @@ pub enum EvictionPolicy {
     ///     SubscriptionEngine, SubscriptionRequest,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
     /// let orders_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").unwrap();
@@ -603,7 +603,7 @@ pub enum EvictionPolicy {
     ///     SubscriptionScope,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
     /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -642,7 +642,7 @@ pub enum EvictionPolicy {
     ///     DefaultIds, EvictionPolicy, SubscriptionEngine, SubscriptionRequest,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
     /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =

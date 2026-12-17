@@ -386,7 +386,7 @@ impl AsyncConnector for AsyncAggregateRecording {
 }
 
 fn registry() -> (Registry, TableId) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "notes")
         .expect("notes resolves");
     (
@@ -1139,7 +1139,7 @@ fn zero_row_group_read_removes_original_identity() {
 fn per_consumer_read_scope_survives_persistence() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_path_buf();
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let (mut registry, first) = Registry::with_storage(catalog, PostgreSqlDialect {}, path.clone())
         .expect("open store")
         .into_parts();
@@ -1149,7 +1149,7 @@ fn per_consumer_read_scope_survives_persistence() {
         .expect("per-consumer read registers");
     drop(registry);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let (restored, report) = Registry::with_storage(catalog, PostgreSqlDialect {}, path)
         .expect("restore store")
         .into_parts();

@@ -31,7 +31,7 @@ const DDL: &str =
     "CREATE TABLE readings (id INT PRIMARY KEY, single REAL, double DOUBLE PRECISION)";
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses")
+    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses")
 }
 
 /// One wal2json insert carrying `text` in both float columns, which is what
@@ -165,7 +165,8 @@ fn pg_real_times_an_integer_promotes_to_double() {
 /// nothing and the rule is PostgreSQL's alone.
 #[test]
 fn mysql_float_arithmetic_stays_double() {
-    let db = ParserDB::parse::<MySqlDialect>(
+    let db = ParserDB::parse(
+        &MySqlDialect {},
         "CREATE TABLE readings (id INT PRIMARY KEY, single FLOAT, double DOUBLE)",
     )
     .expect("DDL parses");
@@ -196,7 +197,8 @@ fn mysql_float_arithmetic_stays_double() {
 /// double.
 #[test]
 fn sqlite_real_arithmetic_is_never_narrowed() {
-    let db = ParserDB::parse::<SQLiteDialect>(
+    let db = ParserDB::parse(
+        &SQLiteDialect {},
         "CREATE TABLE readings (id INTEGER PRIMARY KEY, single REAL, double REAL)",
     )
     .expect("DDL parses");

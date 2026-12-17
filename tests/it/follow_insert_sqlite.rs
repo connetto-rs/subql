@@ -35,7 +35,7 @@ fn database(ddl: &str) -> SqliteConnection {
 /// An engine over a catalog declaring `ddl`.
 fn engine(ddl: &str) -> Engine {
     Engine::new(
-        ParserDB::parse::<SQLiteDialect>(ddl).expect("catalog"),
+        ParserDB::parse(&SQLiteDialect {}, ddl).expect("catalog"),
         SQLiteDialect {},
     )
 }

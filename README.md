@@ -32,7 +32,8 @@ diesel::table! {
     }
 }
 
-let catalog = ParserDB::parse::<PostgreSqlDialect>(
+let catalog = ParserDB::parse(
+    &PostgreSqlDialect {},
     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
 )?;
 let orders_id = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
@@ -97,7 +98,8 @@ diesel::table! {
     }
 }
 
-let catalog = ParserDB::parse::<PostgreSqlDialect>(
+let catalog = ParserDB::parse(
+    &PostgreSqlDialect {},
     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
 )
 .expect("the DDL parses");
@@ -197,7 +199,8 @@ use subql::backend::Postgres;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
-let catalog = ParserDB::parse::<PostgreSqlDialect>(
+let catalog = ParserDB::parse(
+    &PostgreSqlDialect {},
     "CREATE TABLE products (price REAL, name TEXT, id INT PRIMARY KEY);",
 )?;
 let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =

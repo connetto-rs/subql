@@ -27,7 +27,7 @@ impl RegistrationRequest<DefaultIds, Postgres> for DownstreamRequest {
 }
 
 fn engine() -> Engine {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     SubscriptionEngine::new(catalog, PostgreSqlDialect {})
 }
 
@@ -325,7 +325,7 @@ fn every_tier_draws_its_identity_from_one_counter() {
 /// A cause a caller can branch on, rather than prose it must parse.
 #[test]
 fn not_served_because_carries_structured_operands() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let orders =
         subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
             .expect("orders is known");
@@ -365,7 +365,8 @@ fn not_served_because_carries_structured_operands() {
 /// Row security forces a per-consumer read, and the cause names the table.
 #[test]
 fn a_row_security_read_names_its_table() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(
+    let catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE guarded (id INT PRIMARY KEY, amount INT);\
          ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;",
     )

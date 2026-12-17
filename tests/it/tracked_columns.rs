@@ -19,7 +19,7 @@ const DDL: &str =
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, subql::TableId) {
-    let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
     (
         SubscriptionEngine::new(database, PostgreSqlDialect {}),
@@ -112,7 +112,7 @@ fn subscriptions_over_one_statement_report_only_their_own_tracked_columns() {
 /// replica identity sends it, cannot show the column unchanged.
 #[test]
 fn an_old_image_lacking_a_tracked_cell_reports_the_update() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let bag = catalog_helpers::table_id::<Postgres, _>(&database, "bag").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
     engine
@@ -136,7 +136,7 @@ fn an_old_image_lacking_a_tracked_cell_reports_the_update() {
 #[test]
 fn an_undecodable_tracked_cell_stops_the_subscription() {
     for image in [RowKind::Old, RowKind::New] {
-        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
         let mut engine: SubscriptionEngine<AlteredCell<TestEvent<Postgres>>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(database, PostgreSqlDialect {});
@@ -217,7 +217,8 @@ fn a_subscription_answered_as_a_value_refuses_tracked_columns() {
 /// An aggregate on a row-security table read per consumer is still a value.
 #[test]
 fn a_value_read_per_consumer_refuses_tracked_columns() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE notes (id INT PRIMARY KEY, status TEXT); \
          ALTER TABLE notes ENABLE ROW LEVEL SECURITY;",
     )

@@ -246,7 +246,7 @@ pub fn orders_insert(id: i64) -> String {
     feature = "executor-diesel-async-mysql",
 ))]
 pub fn orders_catalog() -> sql_traits::structs::ParserDB {
-    sql_traits::structs::ParserDB::parse::<sqlparser::dialect::MySqlDialect>(ORDERS_DDL)
+    sql_traits::structs::ParserDB::parse(&sqlparser::dialect::MySqlDialect {}, ORDERS_DDL)
         .expect("parse DDL")
 }
 

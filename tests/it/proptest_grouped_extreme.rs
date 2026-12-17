@@ -77,7 +77,7 @@ proptest! {
     fn grouped_min_matches_a_reference_map(
         operations in prop::collection::vec((0u8..3, 0u8..12, any::<bool>(), -50i16..50), 1..100)
     ) {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(&PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT);",
         )
         .expect("parse DDL");
@@ -215,7 +215,7 @@ proptest! {
     fn grouped_min_with_a_threshold_matches_a_filtered_reference_map(
         operations in prop::collection::vec((0u8..3, 0u8..12, any::<bool>(), -50i16..50), 1..100)
     ) {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(&PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT);",
         )
         .expect("parse DDL");

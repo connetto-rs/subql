@@ -60,7 +60,7 @@ macro_rules! engine_selects {
 /// Run the generated cases against one engine and report how many subql
 /// served and compared.
 macro_rules! generated_filters_agree {
-    ($connection:expr, $engine:expr, $backend:ty, $dialect:ty) => {{
+    ($connection:expr, $engine:expr, $backend:ty $(,)?) => {{
         let connection = &mut $connection;
         // DDL, which the typed DSL does not build.
         diesel::sql_query("DROP TABLE IF EXISTS t")
@@ -69,7 +69,7 @@ macro_rules! generated_filters_agree {
         diesel::sql_query(predicate_grammar::ddl($engine))
             .execute(connection)
             .expect("the case table is created");
-        let catalog = predicate_grammar::catalog::<$dialect>($engine);
+        let catalog = predicate_grammar::catalog($engine);
         let mut runner = TestRunner::new(Config {
             cases: cases(),
             failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
@@ -112,12 +112,7 @@ fn generated_filters_agree_with_sqlite() {
 
     let mut connection = diesel::SqliteConnection::establish(":memory:")
         .expect("an in-memory SQLite database opens");
-    let compared = generated_filters_agree!(
-        connection,
-        Engine::Sqlite,
-        subql::backend::SQLite,
-        sqlparser::dialect::SQLiteDialect
-    );
+    let compared = generated_filters_agree!(connection, Engine::Sqlite, subql::backend::SQLite,);
     assert!(
         compared.saturating_mul(5) >= cases(),
         "{compared} of {} generated filters were served and compared",
@@ -131,12 +126,8 @@ fn generated_filters_agree_with_sqlite() {
 fn generated_filters_agree_with_postgres() {
     let db = crate::common::pg_database();
     let mut connection = db.connect();
-    let compared = generated_filters_agree!(
-        connection,
-        Engine::Postgres,
-        subql::backend::Postgres,
-        sqlparser::dialect::PostgreSqlDialect
-    );
+    let compared =
+        generated_filters_agree!(connection, Engine::Postgres, subql::backend::Postgres,);
     assert!(
         compared.saturating_mul(5) >= cases(),
         "{compared} of {} generated filters were served and compared",
@@ -275,12 +266,7 @@ fn generated_temporal_filters_agree_with_postgres() {
 fn generated_filters_agree_with_mysql() {
     let db = crate::common::mysql_database();
     let mut connection = db.connect();
-    let compared = generated_filters_agree!(
-        connection,
-        Engine::MySql,
-        subql::backend::MySql,
-        sqlparser::dialect::MySqlDialect
-    );
+    let compared = generated_filters_agree!(connection, Engine::MySql, subql::backend::MySql,);
     assert!(
         compared.saturating_mul(5) >= cases(),
         "{compared} of {} generated filters were served and compared",

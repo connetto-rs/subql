@@ -23,7 +23,7 @@ fn wide_catalog() -> ParserDB {
         let _ = write!(ddl, ", c{column} INT");
     }
     ddl.push_str(");");
-    ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("bench DDL parses")
+    ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("bench DDL parses")
 }
 
 /// A wal2json v2 UPDATE carrying both full images, with `changed` cells moved.

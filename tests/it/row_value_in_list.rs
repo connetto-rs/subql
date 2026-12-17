@@ -17,7 +17,7 @@ where
     B: Backend<Int = i64, String = String> + SqlLiteralParse + 'static,
     B::Dialect: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<B::Dialect>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<B::Dialect>(), ddl).unwrap();
     let table = catalog_helpers::table_id::<B, _>(&database, "orders").unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, B::Dialect::default());
@@ -80,7 +80,8 @@ fn a_positional_bind_list_matches_only_its_rows() {
 /// its rows nest as a balanced disjunction rather than a chain of `OR`s.
 #[test]
 fn a_list_past_the_depth_limit_matches_in_process() {
-    let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+    let database = ParserDB::parse(
+        &sqlparser::dialect::PostgreSqlDialect {},
         "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
     )
     .unwrap();
@@ -121,7 +122,7 @@ where
     B: Backend + SqlLiteralParse + 'static,
     B::Dialect: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<B::Dialect>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<B::Dialect>(), ddl).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, B::Dialect::default());
     match engine.register(SubscriptionRequest::new(1u64, sql)) {

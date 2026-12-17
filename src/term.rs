@@ -673,6 +673,7 @@ mod tests {
     use super::{kind_can_key, TermKey, TermLookup};
     use crate::backend::{Backend, MySql, Postgres, ScalarFamily, Value};
     use hashbrown::HashMap;
+    use sql_values::postgres::{parse_timestamp, parse_timestamp_tz, PgJsonb, PgTime, PgUuid};
 
     /// Both keys must go through the *same* hasher. `DefaultHashBuilder` is
     /// randomly seeded per instance, so hashing each key with its own builder
@@ -779,7 +780,7 @@ mod tests {
         for value in [
             Value::<Postgres>::Float(1.0),
             Value::<Postgres>::Json(serde_json::Value::Null),
-            Value::<Postgres>::Jsonb(serde_json::Value::Null),
+            Value::<Postgres>::Jsonb(PgJsonb::parse("null").expect("null is a jsonb document")),
         ] {
             assert!(
                 matches!(TermLookup::of(value), TermLookup::Unknown),
@@ -797,24 +798,36 @@ mod tests {
     /// wrong way, and a partial list here would not notice.
     #[test]
     fn the_registration_gate_matches_what_the_conversion_accepts() {
-        let epoch = chrono::DateTime::from_timestamp(0, 0).expect("epoch is a valid instant");
+        let epoch = parse_timestamp("1970-01-01 00:00:00").expect("the Unix epoch is a timestamp");
         let cases = [
             (ScalarFamily::Bool, Value::<Postgres>::Bool(true)),
             (ScalarFamily::Int, Value::Int(1)),
             (ScalarFamily::Float, Value::Float(1.0)),
             (ScalarFamily::String, Value::String("x".to_string())),
             (ScalarFamily::Bytes, Value::Bytes(vec![1])),
-            (ScalarFamily::Uuid, Value::Uuid(uuid::Uuid::nil())),
-            (ScalarFamily::Timestamp, Value::Timestamp(epoch.naive_utc())),
-            (ScalarFamily::TimestampTz, Value::TimestampTz(epoch)),
-            (ScalarFamily::Date, Value::Date(epoch.date_naive())),
-            (ScalarFamily::Time, Value::Time(epoch.time())),
+            (ScalarFamily::Uuid, Value::Uuid(PgUuid::from([0; 16]))),
+            (ScalarFamily::Timestamp, Value::Timestamp(epoch)),
+            (
+                ScalarFamily::TimestampTz,
+                Value::TimestampTz(
+                    parse_timestamp_tz("1970-01-01 00:00:00+00")
+                        .expect("the Unix epoch is an instant"),
+                ),
+            ),
+            (ScalarFamily::Date, Value::Date(epoch.date())),
+            (
+                ScalarFamily::Time,
+                Value::Time(PgTime::from_micros(0).expect("midnight is a time")),
+            ),
             (
                 ScalarFamily::Decimal,
                 Value::Decimal(sql_values::postgres::PgNumeric::from(1_i64)),
             ),
             (ScalarFamily::Json, Value::Json(serde_json::Value::Null)),
-            (ScalarFamily::Jsonb, Value::Jsonb(serde_json::Value::Null)),
+            (
+                ScalarFamily::Jsonb,
+                Value::Jsonb(PgJsonb::parse("null").expect("null is a jsonb document")),
+            ),
         ];
         assert_eq!(cases.len(), 13, "every builtin kind must appear here");
         for (kind, value) in cases {

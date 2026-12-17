@@ -341,7 +341,7 @@ fn live_column_names(ddl: Option<&str>) -> Arc<[String]> {
     let Some(ddl) = ddl else {
         return Arc::from(Vec::<String>::new());
     };
-    let Ok(database) = ParserDB::parse::<SQLiteDialect>(ddl) else {
+    let Ok(database) = ParserDB::parse(&SQLiteDialect {}, ddl) else {
         return Arc::from(Vec::<String>::new());
     };
     let mut names = Vec::new();
@@ -398,7 +398,8 @@ mod tests {
     // The session extension silently ignores changes to a table that
     // declares no primary key, so both tables key on `id`.
     fn open_orders_db() -> (SqliteConnection, ParserDB) {
-        let catalog = ParserDB::parse::<SQLiteDialect>(
+        let catalog = ParserDB::parse(
+            &SQLiteDialect {},
             "CREATE TABLE _pad (id INTEGER PRIMARY KEY);\n\
              CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER, status TEXT);",
         )
@@ -688,7 +689,7 @@ mod tests {
         use diesel::connection::SimpleConnection;
 
         let ddl = "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER, status TEXT)";
-        let catalog = ParserDB::parse::<SQLiteDialect>(ddl).expect("catalog");
+        let catalog = ParserDB::parse(&SQLiteDialect {}, ddl).expect("catalog");
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("source.sqlite");
         let url = path.to_str().expect("UTF-8 path");

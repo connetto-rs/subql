@@ -174,7 +174,7 @@ const JS_C: &str = r#"{"k":"c"}"#;
 const JS_B2: &str = r#"{"k":"b2"}"#;
 
 fn subql_catalog() -> ParserDB {
-    ParserDB::parse::<MySqlDialect>(SUBQL_MYSQL_DDL).unwrap()
+    ParserDB::parse(&MySqlDialect {}, SUBQL_MYSQL_DDL).unwrap()
 }
 
 fn load_mysql(my: &mut MysqlConnection) -> Vec<MyOrder> {
@@ -442,7 +442,7 @@ fn finish_loop(
     // Outgoing: seed then mutate the SQLite replica
     let mut sqlite = SqliteConnection::establish(":memory:").unwrap();
     sql_query(SQLITE_DDL).execute(&mut sqlite).unwrap();
-    let sqlite_catalog = ParserDB::parse::<SQLiteDialect>(SQLITE_DDL).unwrap();
+    let sqlite_catalog = ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).unwrap();
     let sqlite_engine: SubscriptionEngine<TestEvent<SqliteBackend>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(sqlite_catalog, SQLiteDialect {});
     let sqlite_adapter = SqliteAdapter::new(sqlite_engine.database()).expect("the catalog indexes");

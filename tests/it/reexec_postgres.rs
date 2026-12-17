@@ -376,9 +376,11 @@ fn execute_scalar_row_decodes_integer_aggregate_seed() {
     }
 
     // Register to obtain the seed bundle (sql + kinds).
-    let db =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE nums (id INT PRIMARY KEY, amount INT);")
-            .expect("parse nums DDL");
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE nums (id INT PRIMARY KEY, amount INT);",
+    )
+    .expect("parse nums DDL");
     let mut engine =
         SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(db, PostgreSqlDialect {});
     let bundle = engine
@@ -434,7 +436,8 @@ fn a_key_column_needing_quotes_is_still_readable() {
         .execute(&mut setup)
         .expect("seed");
 
-    let cat = ParserDB::parse::<PostgreSqlDialect>(
+    let cat = ParserDB::parse(
+        &PostgreSqlDialect {},
         r#"CREATE TABLE quoted ("OrderId" INT PRIMARY KEY, status TEXT);"#,
     )
     .expect("catalog");
@@ -495,7 +498,8 @@ fn a_reread_names_the_catalogs_columns_not_a_wildcard() {
         .execute(&mut setup)
         .expect("seed");
 
-    let cat = ParserDB::parse::<PostgreSqlDialect>(
+    let cat = ParserDB::parse(
+        &PostgreSqlDialect {},
         r#"CREATE TABLE quoted ("OrderId" INT PRIMARY KEY, status TEXT);"#,
     )
     .expect("catalog");

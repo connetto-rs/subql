@@ -67,7 +67,7 @@ where
     B: Matching<Dialect = D>,
     D: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<D>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "t").unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);
@@ -96,7 +96,7 @@ where
     B: Matching<Dialect = D>,
     D: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<D>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);
     engine

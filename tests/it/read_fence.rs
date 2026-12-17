@@ -32,7 +32,7 @@ type Event = TestEvent<Postgres, PgCommitPosition>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     (
         SubscriptionEngine::new(catalog, PostgreSqlDialect {}),
@@ -507,7 +507,7 @@ fn a_truncate_a_scoped_group_read_missed_empties_the_group_it_answers() {
 
 #[test]
 fn a_scalar_read_whose_kept_changes_overflowed_asks_again() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
         .with_max_changes_during_aggregate_read(1);
@@ -710,7 +710,7 @@ fn fenced_engine<M: subql::reexec::ResolverMode<Postgres, AuthContext = ()>>(
     TableId,
     u64,
 ) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine = AutoResolvingEngine::new(
         SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {}),
@@ -968,7 +968,7 @@ fn a_scoped_group_read_keeps_a_change_it_missed_that_arrived_before_it_was_asked
 /// A scalar extreme whose unseen changes are logged from its first install,
 /// under a cap of four so half of it is two changes.
 fn small_cap_engine() -> (Engine, TableId, u64) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
         .with_max_changes_during_aggregate_read(4);
@@ -1061,7 +1061,7 @@ fn a_shared_fence_leaves_a_value_with_an_older_read_outstanding_alone() {
 
 #[test]
 fn the_auto_resolving_engine_serves_a_fence_read_through_its_connector() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine = AutoResolvingEngine::new(
         SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {})
@@ -1099,7 +1099,7 @@ const GROUPED_MIN: &str =
 /// A grouped extreme seeded with north holding `rows` rows, the smallest
 /// worth `min`, under `cap`.
 fn grouped_engine(cap: usize, min: i64, rows: i64) -> (Engine, TableId, u64, Vec<u8>) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
         .with_max_changes_during_aggregate_read(cap);
@@ -1230,7 +1230,7 @@ fn sparse_delete_at(orders: TableId, lsn: u64) -> Event {
 
 #[test]
 fn the_async_engine_serves_a_fence_read_through_its_connector() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine = AutoResolvingEngine::new(
         SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {})
@@ -1325,7 +1325,7 @@ fn a_reset_grouped_total_keeps_a_change_its_new_seed_read_missed() {
 }
 
 fn count_engine(cap: usize) -> (Engine, TableId, u64) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
         .with_max_changes_during_aggregate_read(cap);
@@ -1423,7 +1423,7 @@ fn a_reset_after_its_kept_changes_overflowed_starts_over() {
 /// holds a whole transaction.
 #[test]
 fn a_seed_buffers_one_transaction_in_one_slot() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
         .with_max_changes_during_aggregate_read(1);
@@ -1449,7 +1449,7 @@ fn a_seed_buffers_one_transaction_in_one_slot() {
 }
 
 fn grouped_count_engine(cap: usize) -> (Engine, TableId, u64) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
         .with_max_changes_during_aggregate_read(cap);
@@ -1819,7 +1819,7 @@ fn a_read_asked_after_the_latest_fence_trims_by_it() {
 /// value's does.
 #[test]
 fn the_auto_resolving_engine_holds_a_second_group_read_until_the_next_drain() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine = AutoResolvingEngine::new(
         SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {}),
@@ -1866,7 +1866,7 @@ fn the_auto_resolving_engine_holds_a_second_group_read_until_the_next_drain() {
 /// groups' reads, which come out in key order however the event met them.
 #[test]
 fn one_event_asks_its_group_reads_in_key_order() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {});
     let sub = register(&mut engine, GROUPED_MIN);

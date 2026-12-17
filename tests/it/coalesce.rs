@@ -43,7 +43,7 @@ where
     B: Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
     D: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<D>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);
     engine
@@ -196,7 +196,7 @@ fn a_coalesce_carries_its_columns_facts() {
 #[test]
 fn a_missing_cell_before_the_answer_leaves_it_unanswered() {
     let dispatch = |predicate: &str, row: Vec<Value<Postgres>>| {
-        let database = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
         let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
         let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(database, PostgreSqlDialect {});
@@ -254,7 +254,7 @@ fn a_coalesce_outside_the_filter_is_routed() {
         "SELECT SUM(COALESCE(n, 0)) FROM t",
         "SELECT COUNT(*) FROM t GROUP BY COALESCE(n, 0)",
     ] {
-        let database = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
         let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(database, PostgreSqlDialect {});
         let reason = engine

@@ -862,7 +862,8 @@ mod tests {
     fn test_merge_rejects_shard_with_wrong_table_id() {
         // Build a catalog with two tables so we can serialize a shard for
         // table 1 and then attempt to merge it as table 0 (different ids).
-        let catalog = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let catalog = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             "CREATE TABLE a (id INT PRIMARY KEY); CREATE TABLE b (id INT PRIMARY KEY);",
         )
         .expect("two-table DDL parses");

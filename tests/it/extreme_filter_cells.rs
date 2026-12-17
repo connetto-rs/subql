@@ -15,7 +15,7 @@ type Event = TestEvent<Postgres, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let orders =
         catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
     (

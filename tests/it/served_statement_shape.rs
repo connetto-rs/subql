@@ -27,7 +27,7 @@ type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 type Wrapper = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn engine() -> Engine {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     SubscriptionEngine::new(db, PostgreSqlDialect {})
 }
 
@@ -227,7 +227,7 @@ fn a_wildcard_qualified_by_the_table_is_served_as_the_wildcard() {
             ))
             .unwrap();
         let table = subql::catalog_helpers::table_id::<Postgres, _>(
-            &ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap(),
+            &ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
             "t",
         )
         .unwrap();
@@ -263,7 +263,8 @@ fn a_wildcard_qualified_by_the_table_is_served_as_the_wildcard() {
 
     // Unaliased, the written name qualifies even where the search path cannot
     // resolve it to the table.
-    let db = ParserDB::parse::<PostgreSqlDialect>(
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE SCHEMA s; CREATE TABLE s.u (id INT PRIMARY KEY, amount INT);",
     )
     .unwrap();
@@ -353,7 +354,7 @@ fn an_expression_tested_by_in_or_between_is_served_or_routed() {
     let selects = |predicate: &str, amount: i64| {
         let mut engine = engine();
         let table = subql::catalog_helpers::table_id::<Postgres, _>(
-            &ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap(),
+            &ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
             "t",
         )
         .unwrap();
@@ -403,7 +404,7 @@ fn in_is_classified_as_equality_is() {
                             CREATE TABLE t (id INT PRIMARY KEY, label TEXT, \
                             strict TEXT COLLATE \"C\", folded TEXT COLLATE \"ci\")";
     let served = |predicate: &str| {
-        let database = ParserDB::parse::<PostgreSqlDialect>(COLLATED).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, COLLATED).unwrap();
         let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
         engine
             .register(SubscriptionRequest::new(
@@ -562,7 +563,7 @@ fn a_dropped_clause_never_rides_a_scalar_reexecution() {
         // The core engine's refusal is what routes it upward at all.
         refused_naming(sql, "not supported");
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let mut wrapper: Wrapper = SubscriptionEngine::new(db, PostgreSqlDialect {});
         match wrapper.register(SubscriptionRequest::new(1u64, sql)) {
             Ok(Registered {
@@ -584,7 +585,7 @@ fn a_dropped_clause_never_rides_a_scalar_reexecution() {
 /// clause refusal rather than a broken wrapper.
 #[test]
 fn the_reexecution_wrapper_still_captures_a_bare_scalar() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let mut wrapper: Wrapper = SubscriptionEngine::new(db, PostgreSqlDialect {});
     let outcome = wrapper.register(SubscriptionRequest::new(1u64, "SELECT MIN(amount) FROM t"));
     assert!(
@@ -642,7 +643,7 @@ fn a_mysql_only_clause_is_refused() {
             "an optimizer hint",
         ),
     ] {
-        let db = ParserDB::parse::<MySqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&MySqlDialect {}, DDL).unwrap();
         let mut engine: MySqlEngine = SubscriptionEngine::new(db, MySqlDialect {});
         match engine.register(SubscriptionRequest::new(1u64, sql)) {
             Ok(Registered {
@@ -668,7 +669,7 @@ fn a_mysql_only_clause_is_refused() {
 /// the dialect itself.
 #[test]
 fn the_served_shape_still_registers_on_mysql() {
-    let db = ParserDB::parse::<MySqlDialect>(DDL).unwrap();
+    let db = ParserDB::parse(&MySqlDialect {}, DDL).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, MySqlDialect {});
     let outcome = engine.register(SubscriptionRequest::new(
@@ -703,7 +704,7 @@ fn text_grouping_is_served_on_postgres_and_refused_on_mysql() {
         "Postgres groups text by bytes, so this is served, got {outcome:?}"
     );
 
-    let db = ParserDB::parse::<MySqlDialect>(DDL).unwrap();
+    let db = ParserDB::parse(&MySqlDialect {}, DDL).unwrap();
     let mut mysql: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, MySqlDialect {});
     match mysql.register(SubscriptionRequest::new(
@@ -727,7 +728,7 @@ fn text_grouping_is_served_on_postgres_and_refused_on_mysql() {
         Err(other) => panic!("MySQL should re-read it instead, got {other:?}"),
     }
 
-    let db = ParserDB::parse::<MySqlDialect>(DDL).unwrap();
+    let db = ParserDB::parse(&MySqlDialect {}, DDL).unwrap();
     let mut mysql: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, MySqlDialect {});
     let outcome = mysql.register(SubscriptionRequest::new(
@@ -746,7 +747,7 @@ fn text_grouping_is_served_on_postgres_and_refused_on_mysql() {
 /// refused to parse as text.
 #[test]
 fn arithmetic_over_columns_types_the_paired_literal() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
     let registered = engine

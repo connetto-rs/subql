@@ -582,7 +582,8 @@ mod cell_presence_tests {
 
     #[test]
     fn presence_distinguishes_missing_from_null() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE t (id INT PRIMARY KEY, absent TEXT, nulled TEXT);",
         )
         .expect("the DDL parses");
@@ -660,8 +661,11 @@ mod cell_presence_tests {
             }
         }
 
-        let db = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT PRIMARY KEY);")
-            .expect("the DDL parses");
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TABLE t (id INT PRIMARY KEY);",
+        )
+        .expect("the DDL parses");
         let table = crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "t")
             .expect("t is cataloged");
         assert_eq!(
@@ -696,6 +700,9 @@ mod value_key_tests {
     use crate::backend::Postgres;
     use crate::backend::Value;
     use alloc::vec;
+    use sql_values::postgres::{
+        parse_date, parse_time, parse_timestamp, parse_timestamp_tz, PgUuid,
+    };
 
     /// The transport encoding remains byte-for-byte stable.
     #[test]
@@ -720,49 +727,29 @@ mod value_key_tests {
             (vec![Value::Bytes(vec![1, 2])], &[1, 6, 2, 1, 2]),
             (
                 vec![Value::Uuid(
-                    uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000")
-                        .expect("valid UUID"),
+                    PgUuid::parse("550e8400-e29b-41d4-a716-446655440000").expect("valid UUID"),
                 )],
-                &[
-                    1, 7, 16, 85, 14, 132, 0, 226, 155, 65, 212, 167, 22, 68, 102, 85, 68, 0, 0,
-                ],
+                b"\x01\x07\x24550e8400-e29b-41d4-a716-446655440000",
             ),
             (
                 vec![Value::Timestamp(
-                    chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
-                        .expect("valid date")
-                        .and_hms_opt(3, 4, 5)
-                        .expect("valid time"),
+                    parse_timestamp("2026-01-02 03:04:05").expect("valid timestamp"),
                 )],
-                &[
-                    1, 8, 19, 50, 48, 50, 54, 45, 48, 49, 45, 48, 50, 84, 48, 51, 58, 48, 52, 58,
-                    48, 53,
-                ],
+                &[1, 8, 128, 205, 168, 177, 183, 151, 245, 2],
             ),
             (
                 vec![Value::TimestampTz(
-                    chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
-                        .expect("valid date")
-                        .and_hms_opt(3, 4, 5)
-                        .expect("valid time")
-                        .and_utc(),
+                    parse_timestamp_tz("2026-01-02 03:04:05+00").expect("valid timestamptz"),
                 )],
-                &[
-                    1, 9, 20, 50, 48, 50, 54, 45, 48, 49, 45, 48, 50, 84, 48, 51, 58, 48, 52, 58,
-                    48, 53, 90,
-                ],
+                &[1, 9, 128, 205, 168, 177, 183, 151, 245, 2],
             ),
             (
-                vec![Value::Date(
-                    chrono::NaiveDate::from_ymd_opt(2026, 1, 2).expect("valid date"),
-                )],
-                &[1, 10, 10, 50, 48, 50, 54, 45, 48, 49, 45, 48, 50],
+                vec![Value::Date(parse_date("2026-01-02").expect("valid date"))],
+                &[1, 10, 180, 148, 1],
             ),
             (
-                vec![Value::Time(
-                    chrono::NaiveTime::from_hms_opt(3, 4, 5).expect("valid time"),
-                )],
-                &[1, 11, 8, 48, 51, 58, 48, 52, 58, 48, 53],
+                vec![Value::Time(parse_time("03:04:05").expect("valid time"))],
+                &[1, 11, 128, 205, 170, 165, 82],
             ),
         ];
         for (tuple, want) in cases {
@@ -784,6 +771,7 @@ mod canonical_group_key_tests {
     };
     use alloc::{string::String, vec};
     use sql_traits::{structs::TargetName, traits::MySqlCollationPadding};
+    use sql_values::postgres::PgJsonb;
 
     fn column(kind: ScalarFamily) -> ColumnComparison<NoCustom> {
         column_with_collation(kind, ColumnCollation::DatabaseDefault)
@@ -1038,10 +1026,8 @@ mod canonical_group_key_tests {
     fn postgres_jsonb_keys_follow_structural_equality() {
         let encoder =
             Postgres::<Pg18>::group_key_encoder(vec![column(ScalarFamily::Jsonb)]).unwrap();
-        let left: serde_json::Value =
-            serde_json::from_str(r#"{"a": 1.0, "b": [true, null]}"#).unwrap();
-        let right: serde_json::Value =
-            serde_json::from_str(r#"{"b": [true, null], "a": 1.00}"#).unwrap();
+        let left = PgJsonb::parse(r#"{"a": 1.0, "b": [true, null]}"#).unwrap();
+        let right = PgJsonb::parse(r#"{"b": [true, null], "a": 1.00}"#).unwrap();
         assert_eq!(
             encoder.encode(&[Value::Jsonb(left.clone())]),
             encoder.encode(&[Value::Jsonb(right.clone())])
@@ -1126,7 +1112,8 @@ mod event_row_tests {
             old_row: Vec::new(),
             checkpoint: None,
         };
-        let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             "CREATE TABLE t (a INT, id INT PRIMARY KEY);",
         )
         .unwrap();

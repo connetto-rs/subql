@@ -88,8 +88,11 @@ mod tests {
     use super::SqliteAdapter;
 
     fn catalog() -> ParserDB {
-        ParserDB::parse::<SQLiteDialect>("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);")
-            .unwrap()
+        ParserDB::parse(
+            &SQLiteDialect {},
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);",
+        )
+        .unwrap()
     }
 
     /// A column or table the catalog does not know is refused at bind time

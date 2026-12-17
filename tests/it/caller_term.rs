@@ -845,7 +845,7 @@ mod uuid_caller {
     }
 
     fn uuid(text: &str) -> Value<Postgres> {
-        Value::Uuid(text.parse().unwrap())
+        Value::Uuid(sql_values::postgres::PgUuid::parse(text).unwrap())
     }
 
     fn note(id: i64, owner: &str) -> Vec<Value<Postgres>> {

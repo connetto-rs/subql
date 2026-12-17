@@ -33,7 +33,7 @@ where
     B: Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
     D: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<D>(DDL).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), DDL).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);
     engine
@@ -128,7 +128,7 @@ fn sqlite_reads_a_stored_nonzero_boolean_as_true() {
         ("NOT flag", false),
         ("flag = true", false),
     ] {
-        let database = ParserDB::parse::<SQLiteDialect>(DDL).unwrap();
+        let database = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
         let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
         let mut engine: SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(database, SQLiteDialect {});
@@ -177,7 +177,7 @@ fn a_non_boolean_operand_is_left_to_the_engine() {
 #[test]
 fn a_missing_cell_leaves_a_truth_test_unanswered() {
     let dispatch = |predicate: &str, row: Vec<Value<Postgres>>| {
-        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
         let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(database, PostgreSqlDialect {});

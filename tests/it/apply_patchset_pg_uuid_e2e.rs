@@ -55,7 +55,7 @@ fn apply_patchset_uuid_roundtrip_blob_and_text_clients() {
     let mut conn = db.connect();
     sql_query(PG_DDL).execute(&mut conn).expect("create table");
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse subql DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog, PostgreSqlDialect {});
 

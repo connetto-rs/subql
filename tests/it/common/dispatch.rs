@@ -448,7 +448,7 @@ mod schema_dml_fixtures {
     /// The subql catalog mirroring the Postgres table shape.
     #[must_use]
     pub fn subql_catalog() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(SUBQL_PG_DDL).unwrap()
+        ParserDB::parse(&PostgreSqlDialect {}, SUBQL_PG_DDL).unwrap()
     }
 
     /// Create the enum, domain, and table on the source, with `REPLICA
@@ -508,7 +508,7 @@ mod schema_dml_fixtures {
         // Outgoing: seed then mutate the SQLite replica
         let mut sqlite = SqliteConnection::establish(":memory:").unwrap();
         sql_query(SQLITE_DDL).execute(&mut sqlite).unwrap();
-        let sqlite_catalog = ParserDB::parse::<SQLiteDialect>(SQLITE_DDL).unwrap();
+        let sqlite_catalog = ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).unwrap();
         let sqlite_engine: SubscriptionEngine<TestEvent<SqliteBackend>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(sqlite_catalog, SQLiteDialect {});
         let sqlite_adapter =

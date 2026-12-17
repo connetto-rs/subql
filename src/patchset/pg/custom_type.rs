@@ -153,7 +153,7 @@ where
 ///     }
 /// }
 ///
-/// let catalog = ParserDB::parse::<PostgreSqlDialect>(
+/// let catalog = ParserDB::parse(&PostgreSqlDialect {},
 ///     "CREATE TABLE t (id INT PRIMARY KEY, feeling mood);",
 /// )
 /// .expect("valid DDL");
@@ -309,7 +309,8 @@ mod tests {
     }
 
     fn catalog() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(
+        ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, active BOOLEAN, feeling mood);",
         )
         .unwrap()
@@ -349,7 +350,8 @@ mod tests {
 
     #[test]
     fn type_name_match_is_case_insensitive() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, feeling MOOD);",
         )
         .unwrap();
@@ -378,7 +380,8 @@ mod tests {
     /// replica's JSON array text or NULL reaches the binder.
     #[test]
     fn an_array_of_a_registered_type_routes_to_bind_array() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, feelings mood[]);",
         )
         .unwrap();

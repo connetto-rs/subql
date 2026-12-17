@@ -93,7 +93,7 @@ fn arrays_and_vectors_bind_natively() {
             .expect("set up the schema");
     }
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(CATALOG).expect("parse the catalog");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG).expect("parse the catalog");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog, PostgreSqlDialect {});
     let emb: Vec<u8> = [1.0_f32, -2.5, 3.0]
@@ -165,7 +165,7 @@ fn malformed_arrays_and_vectors_are_refused() {
             .execute(&mut conn)
             .expect("set up the schema");
     }
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(CATALOG).expect("parse the catalog");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG).expect("parse the catalog");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog, PostgreSqlDialect {});
     let adapter = CustomTypePgAdapter::new(engine.database())

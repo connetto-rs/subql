@@ -129,7 +129,7 @@ where
     B: Folding<Dialect = D>,
     D: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<D>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);

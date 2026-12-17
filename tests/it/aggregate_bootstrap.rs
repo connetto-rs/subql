@@ -24,7 +24,7 @@ const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, amount INT, status TEXT, 
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn engine() -> Engine {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     SubscriptionEngine::new(db, PostgreSqlDialect {})
 }
 
@@ -343,7 +343,7 @@ const QUOTED_GROUPED_SQL: &str = "SELECT \"a\"\"b\", SUM(amount) FROM t GROUP BY
 const QUOTED_GROUPED_SQL_MYSQL: &str = "SELECT `a``b`, SUM(amount) FROM t GROUP BY `a``b`";
 
 fn quoted_bootstrap(ddl: &str, sql: &str) -> Option<AggregateBootstrap> {
-    let db = ParserDB::parse::<PostgreSqlDialect>(ddl).unwrap();
+    let db = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
     let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
     engine
         .register(SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql))
@@ -421,7 +421,7 @@ fn a_seeded_group_column_reparses() {
 fn a_group_column_carrying_a_backtick_still_seeds_on_mysql() {
     type MysqlEngine = SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB>;
 
-    let db = ParserDB::parse::<MySqlDialect>(QUOTED_DDL_MYSQL).unwrap();
+    let db = ParserDB::parse(&MySqlDialect {}, QUOTED_DDL_MYSQL).unwrap();
     let mut engine: MysqlEngine = SubscriptionEngine::new(db, MySqlDialect {});
     let bootstrap = engine
         .register(SubscriptionRequest::<DefaultIds, MySql>::new(

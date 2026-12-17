@@ -105,7 +105,7 @@ where
     B: Averaging<Dialect = D>,
     D: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<D>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);
@@ -207,7 +207,7 @@ fn mysql_avg_follows_the_declared_increment() {
 /// refused rather than answered from a guess. Same rule as `/`.
 #[test]
 fn mysql_avg_without_the_declared_increment_is_refused() {
-    let database = ParserDB::parse::<MySqlDialect>(MYSQL_DDL).unwrap();
+    let database = ParserDB::parse(&MySqlDialect {}, MYSQL_DDL).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<MySql, PgLsn>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, MySqlDialect {});
     let registered = engine

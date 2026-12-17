@@ -99,7 +99,7 @@ proptest! {
         rls_flags in proptest::collection::vec(any::<bool>(), 1..=6),
     ) {
         let ddl = build_ddl(&rls_flags);
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(&ddl).unwrap();
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl).unwrap();
 
         // Expected table ids captured before the engine consumes the catalog.
         let expected: Vec<TableId> = (0..rls_flags.len())

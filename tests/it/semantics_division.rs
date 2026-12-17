@@ -68,7 +68,7 @@ fn mysql_matches(
     increment: DivisionPrecisionIncrement,
     cells: Vec<Value<MySql>>,
 ) -> bool {
-    let db = ParserDB::parse::<MySqlDialect>(MYSQL_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&MySqlDialect {}, MYSQL_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
         .expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
@@ -130,7 +130,7 @@ fn mysql_scaled_pair(dividend: &str, divisor: &str, wide: bool) -> Vec<Value<MyS
 
 /// As [`mysql_matches`], for PostgreSQL, which needs no declared setting.
 fn pg_matches(predicate: &str, cells: Vec<Value<Postgres>>) -> bool {
-    let db = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
         .expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -289,7 +289,7 @@ fn mysql_increment_zero_has_no_fractional_digits() {
 /// tier that names the missing setting, rather than answered from a guess.
 #[test]
 fn mysql_division_without_the_declared_increment_is_refused() {
-    let db = ParserDB::parse::<MySqlDialect>(MYSQL_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&MySqlDialect {}, MYSQL_DDL).expect("DDL parses");
     let mut engine: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, MySqlDialect {});
     let registered = engine
@@ -312,7 +312,7 @@ fn mysql_division_without_the_declared_increment_is_refused() {
 /// setting was declared: the refusal is about the operator, not the engine.
 #[test]
 fn mysql_without_division_needs_no_declared_increment() {
-    let db = ParserDB::parse::<MySqlDialect>(MYSQL_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&MySqlDialect {}, MYSQL_DDL).expect("DDL parses");
     let mut engine: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, MySqlDialect {});
     engine
@@ -409,7 +409,7 @@ fn pg_integer_division_still_truncates() {
 /// So is SQLite's, which has no decimal type at all.
 #[test]
 fn sqlite_integer_division_still_truncates() {
-    let db = ParserDB::parse::<SQLiteDialect>(SQLITE_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
         .expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB> =

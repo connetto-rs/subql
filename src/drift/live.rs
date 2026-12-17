@@ -272,7 +272,7 @@ mod tests {
                 #[cfg(feature = "pg-streaming")]
                 Next::WaitFor(release) => release.recv().unwrap(),
             }
-            Ok(ParserDB::parse::<PostgreSqlDialect>(self.ddl).unwrap())
+            Ok(ParserDB::parse(&PostgreSqlDialect {}, self.ddl).unwrap())
         }
 
         /// Compares names as SQLite does, folding both sides.

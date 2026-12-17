@@ -40,7 +40,7 @@ pub mod shape;
 #[cfg(feature = "sqlite-cdc")]
 pub mod sqlite;
 #[cfg(test)]
-mod test_dialect;
+mod test_shape;
 pub mod verdict;
 
 #[cfg(feature = "std")]

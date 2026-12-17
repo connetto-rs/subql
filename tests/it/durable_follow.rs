@@ -69,9 +69,10 @@ fn restored(engine: &Engine, compiler: Compiler) -> Engine {
 fn following_rules_refuses_what_they_no_longer_admit_in_its_own_receipt() {
     const ITEMS: &str = "CREATE TABLE items (id INT PRIMARY KEY, cost INT);";
     let catalog = || {
-        ParserDB::parse::<PostgreSqlDialect>(&format!(
-            "{ITEMS} CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);"
-        ))
+        ParserDB::parse(
+            &PostgreSqlDialect {},
+            &format!("{ITEMS} CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);"),
+        )
         .expect("catalog")
     };
     let items = table(&catalog(), "items");
@@ -104,7 +105,7 @@ fn following_rules_refuses_what_they_no_longer_admit_in_its_own_receipt() {
             .expect("persist admission");
     }
     let items_only =
-        || Arc::new(ParserDB::parse::<PostgreSqlDialect>(ITEMS).expect("the rules parse"));
+        || Arc::new(ParserDB::parse(&PostgreSqlDialect {}, ITEMS).expect("the rules parse"));
 
     let revision = engine.revision();
     assert!(matches!(

@@ -29,7 +29,7 @@ where
     B: Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
     D: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<D>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);
     engine
@@ -119,7 +119,7 @@ fn null_safe_equality_is_classified_as_equality_is() {
                           doc JSON, bin JSONB)";
     // Served in process, left to a read, or refused, with the refusal's words.
     let outcome = |predicate: &str| -> Result<bool, String> {
-        let database = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
         let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(database, PostgreSqlDialect {});
         engine
@@ -156,7 +156,7 @@ fn a_missing_cell_leaves_null_safe_equality_unanswered() {
         "n IS DISTINCT FROM 3",
         "NOT (n IS NOT DISTINCT FROM m)",
     ] {
-        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
         let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(database, PostgreSqlDialect {});
@@ -194,7 +194,7 @@ fn spellings_of_one_null_safe_equality_share_a_predicate() {
         B: Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
         D: sqlparser::dialect::Dialect + Default,
     {
-        let database = ParserDB::parse::<D>(DDL).unwrap();
+        let database = ParserDB::parse(crate::common::parser_dialect::<D>(), DDL).unwrap();
         let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(database, dialect);
         spellings

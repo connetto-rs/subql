@@ -37,7 +37,8 @@ const SQLITE_DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, qty INTEGER, r
 /// the MySQL cases below would pass by never running.
 macro_rules! dispatch {
     ($backend:ty, $dialect:ty, $ddl:expr, $predicate:expr, $cells:expr) => {{
-        let db = ParserDB::parse::<$dialect>($ddl).expect("DDL parses");
+        let db =
+            ParserDB::parse(crate::common::parser_dialect::<$dialect>(), $ddl).expect("DDL parses");
         let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
             .expect("t is in the catalog");
         let mut engine: SubscriptionEngine<TestEvent<$backend>, DefaultIds, ParserDB> =
@@ -280,7 +281,7 @@ fn modulo_has_no_overflow_case() {
 /// old image's, as PostgreSQL raises the first error it reaches.
 #[test]
 fn an_aggregate_refused_on_both_images_reports_the_first_refusal() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, PostgreSqlDialect {});
@@ -321,7 +322,7 @@ fn an_aggregate_refused_on_both_images_reports_the_first_refusal() {
 /// consumer, rather than answering the event with nothing at all.
 #[test]
 fn dispatch_reports_a_refused_aggregate() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, PostgreSqlDialect {});

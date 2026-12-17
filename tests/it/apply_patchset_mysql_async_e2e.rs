@@ -53,7 +53,7 @@ fn apply_patchset_async_bool_roundtrip_insert_update_delete_mysql() {
 
         // subql catalog mirrors the MySQL DDL so the adapter can resolve
         // "things.active -> BOOLEAN" for dispatch.
-        let catalog = ParserDB::parse::<MySqlDialect>(DDL).expect("parse subql DDL");
+        let catalog = ParserDB::parse(&MySqlDialect {}, DDL).expect("parse subql DDL");
         let engine: SubscriptionEngine<MaxwellEvent, DefaultIds, ParserDB> =
             SubscriptionEngine::new(catalog, MySqlDialect {});
         let adapter = MysqlAdapter::new(engine.database()).expect("the catalog indexes");

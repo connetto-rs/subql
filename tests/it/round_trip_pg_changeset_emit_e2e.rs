@@ -120,14 +120,14 @@ fn changeset_emit_propagates_pk_change_to_replica() {
         .execute(&mut pg)
         .unwrap();
     common::create_slot(&mut pg, &slot);
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(SUBQL_PG_DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, SUBQL_PG_DDL).unwrap();
 
     // Replica engine and adapter over the SQLite catalog.
     let mut sqlite = SqliteConnection::establish(":memory:").unwrap();
     sql_query(SQLITE_DDL).execute(&mut sqlite).unwrap();
     let sqlite_engine: SubscriptionEngine<TestEvent<SqliteBackend>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(
-            ParserDB::parse::<SQLiteDialect>(SQLITE_DDL).unwrap(),
+            ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).unwrap(),
             SQLiteDialect {},
         );
     let sqlite_adapter = SqliteAdapter::new(sqlite_engine.database()).expect("the catalog indexes");

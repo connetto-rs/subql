@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn a_replica_identity_code_postgresql_does_not_document_is_refused() {
         let catalog =
-            ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t1 (id INT)").expect("DDL parses");
+            ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t1 (id INT)").expect("DDL parses");
         let table = catalog.tables().next().expect("one table");
         let shape = TableShape::from_table::<Postgres, _>(table, &catalog).expect("shape builds");
         let facts = LiveFacts {

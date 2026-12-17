@@ -43,7 +43,8 @@ const OVERFLOWS: &str = "SELECT * FROM t WHERE qty + 9223372036854775807 > 0";
 /// notification set, so a test can assert both what fired and what failed.
 macro_rules! dispatch {
     ($backend:ty, $dialect:ty, $ddl:expr, $predicate:expr, $qty:expr) => {{
-        let db = ParserDB::parse::<$dialect>($ddl).expect("DDL parses");
+        let db =
+            ParserDB::parse(crate::common::parser_dialect::<$dialect>(), $ddl).expect("DDL parses");
         let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
             .expect("t is in the catalog");
         let mut engine: SubscriptionEngine<TestEvent<$backend>, DefaultIds, ParserDB> =
@@ -179,7 +180,7 @@ fn sqlite_remainder_continues_on_the_promoted_real() {
 /// event still gets its answer.
 #[test]
 fn overflow_fails_only_its_own_subscription() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
         .expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -236,7 +237,7 @@ fn sound_arithmetic_still_answers() {
 /// sound one and told which of the two failed.
 #[test]
 fn one_consumer_with_two_subscriptions_fails_only_the_overflowing_one() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
         .expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -286,7 +287,7 @@ fn one_consumer_with_two_subscriptions_fails_only_the_overflowing_one() {
 /// not be computed.
 #[test]
 fn an_update_refused_on_one_version_reports_no_transition() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
         .expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -425,7 +426,7 @@ fn a_term_that_short_circuits_the_overflow_keeps_its_subscriber_answered() {
 /// this whole correction exists to remove.
 #[test]
 fn an_overflowing_aggregate_filter_stops_maintenance() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
         .expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -477,7 +478,7 @@ fn an_aggregate_update_refused_on_one_version_folds_nothing() {
         (-1i64, 1i64, "old served, new refused"),
         (1, -1, "the mirror"),
     ] {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
         let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
             .expect("t is in the catalog");
         let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =

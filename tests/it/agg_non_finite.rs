@@ -61,7 +61,7 @@ where
     B: Folding<Dialect = D>,
     D: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<D>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
     let table: TableId = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);
@@ -256,7 +256,7 @@ enum Change {
 /// Fold `changes` in order against `sql` and answer the value the engine
 /// last reported, so a removal can be asked about as well as an arrival.
 fn pg_stream(sql: &str, changes: &[Change], components: usize) -> Option<AggValue> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
     let table: TableId = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
     let mut engine: SubscriptionEngine<TestEvent<Postgres, PgLsn>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, PostgreSqlDialect {});
@@ -532,7 +532,7 @@ fn pg_mean_recovers_when_an_infinity_is_updated_away() {
 fn a_widened_count_counts_a_non_finite_float() {
     const GROUPED_DDL: &str =
         "CREATE TABLE t (id INT PRIMARY KEY, region TEXT, approx DOUBLE PRECISION)";
-    let database = ParserDB::parse::<PostgreSqlDialect>(GROUPED_DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, GROUPED_DDL).unwrap();
     let table: TableId = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
     let mut engine: SubscriptionEngine<TestEvent<Postgres, PgLsn>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, PostgreSqlDialect {});
@@ -631,7 +631,7 @@ fn a_seed_keeps_a_non_finite_total() {
         (f64::INFINITY, f64::INFINITY),
         (f64::NEG_INFINITY, f64::NEG_INFINITY),
     ] {
-        let database = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).unwrap();
+        let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
         let mut engine: SubscriptionEngine<TestEvent<Postgres, PgLsn>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(database, PostgreSqlDialect {});
         let registered = engine
@@ -662,7 +662,7 @@ fn a_seed_keeps_a_non_finite_total() {
 /// A NaN total survives the seed too, and is not confused with an infinity.
 #[test]
 fn a_seed_keeps_a_nan_total() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<Postgres, PgLsn>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, PostgreSqlDialect {});
     let registered = engine

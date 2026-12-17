@@ -3,8 +3,10 @@
 use std::str::FromStr;
 
 use bigdecimal::BigDecimal;
-use chrono::TimeZone;
 use sql_traits::structs::ParserDB;
+use sql_values::postgres::{
+    parse_date, parse_time, parse_timestamp, parse_timestamp_tz, PgJsonb, PgUuid,
+};
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Interval, Postgres, Value};
 use subql::testing::TestEvent;
@@ -56,7 +58,7 @@ const NAN_DDL: &str = "CREATE TABLE readings (id INT PRIMARY KEY, grp INT, qty I
                        CREATE TABLE unrelated (id INT PRIMARY KEY, x INT);";
 
 fn parse(ddl: &str) -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the DDL parses")
+    ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("the DDL parses")
 }
 
 fn table_of(db: &ParserDB, name: &str) -> TableId {
@@ -207,28 +209,17 @@ fn wide_row_a() -> Vec<Value<Postgres>> {
         Value::String("a".into()),
         Value::Bytes(vec![0, 1, 2]),
         Value::Uuid(
-            uuid::Uuid::parse_str("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
-                .expect("a fixed literal parses"),
+            PgUuid::parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8").expect("a fixed literal parses"),
         ),
-        Value::Timestamp(
-            chrono::NaiveDate::from_ymd_opt(2024, 3, 1)
-                .expect("a fixed date")
-                .and_hms_milli_opt(12, 34, 56, 789)
-                .expect("a fixed timestamp"),
-        ),
+        Value::Timestamp(parse_timestamp("2024-03-01 12:34:56.789").expect("a fixed timestamp")),
         Value::TimestampTz(
-            chrono::Utc
-                .timestamp_opt(1_709_296_096, 500_000_000)
-                .single()
-                .expect("a fixed instant"),
+            parse_timestamp_tz("2024-03-01 12:28:16.5+00").expect("a fixed instant"),
         ),
-        Value::Date(chrono::NaiveDate::from_ymd_opt(2024, 3, 1).expect("a fixed date")),
-        Value::Time(
-            chrono::NaiveTime::from_hms_milli_opt(13, 14, 15, 123).expect("a fixed time of day"),
-        ),
+        Value::Date(parse_date("2024-03-01").expect("a fixed date")),
+        Value::Time(parse_time("13:14:15.123").expect("a fixed time of day")),
         Value::Decimal(crate::common::decimal("0.30")),
         Value::Json(serde_json::json!({ "k": 1 })),
-        Value::Jsonb(serde_json::json!([1, 2.5, { "x": "y" }])),
+        Value::Jsonb(PgJsonb::parse(r#"[1, 2.5, {"x":"y"}]"#).expect("valid JSONB")),
     ]
 }
 
@@ -241,26 +232,17 @@ fn wide_row_b() -> Vec<Value<Postgres>> {
     row[3] = Value::String(String::new());
     row[4] = Value::Bytes(Vec::new());
     row[5] = Value::Uuid(
-        uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001")
-            .expect("a fixed literal parses"),
+        PgUuid::parse("00000000-0000-0000-0000-000000000001").expect("a fixed literal parses"),
     );
-    row[6] = Value::Timestamp(
-        chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-            .expect("a fixed date")
-            .and_hms_opt(0, 0, 1)
-            .expect("a fixed timestamp"),
-    );
+    row[6] = Value::Timestamp(parse_timestamp("1970-01-01 00:00:01").expect("a fixed timestamp"));
     row[7] = Value::TimestampTz(
-        chrono::Utc
-            .timestamp_opt(-62_135_596, 250_000_000)
-            .single()
-            .expect("a fixed instant"),
+        parse_timestamp_tz("1968-01-12 20:06:44.25+00").expect("a fixed instant"),
     );
-    row[8] = Value::Date(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("a fixed date"));
-    row[9] = Value::Time(chrono::NaiveTime::from_hms_opt(23, 59, 59).expect("a fixed time"));
+    row[8] = Value::Date(parse_date("1970-01-01").expect("a fixed date"));
+    row[9] = Value::Time(parse_time("23:59:59").expect("a fixed time"));
     row[10] = Value::Decimal(crate::common::decimal("-12345678901234567890.123000"));
     row[11] = Value::Json(serde_json::Value::Null);
-    row[12] = Value::Jsonb(serde_json::json!({ "x": true }));
+    row[12] = Value::Jsonb(PgJsonb::parse(r#"{"x":true}"#).expect("valid JSONB"));
     row
 }
 
@@ -1779,12 +1761,12 @@ fn projected_rows_merge_equal_decimal_jsonb_and_nan_values() {
     let first = vec![
         Value::Float(f64::NAN),
         Value::Decimal(crate::common::decimal("0.30")),
-        Value::Jsonb(serde_json::json!({"n": 1})),
+        Value::Jsonb(PgJsonb::parse(r#"{"n":1}"#).expect("valid JSONB")),
     ];
     let second = vec![
         Value::Float(f64::from_bits(0x7ff8_0000_0000_0001)),
         Value::Decimal(crate::common::decimal("0.3")),
-        Value::Jsonb(serde_json::json!({"n": 1.0})),
+        Value::Jsonb(PgJsonb::parse(r#"{"n":1.0}"#).expect("valid JSONB")),
     ];
     let mut detector = detector_of(
         &engine,

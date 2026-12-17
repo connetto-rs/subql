@@ -448,7 +448,7 @@ pub struct ResolvedTable {
 /// use sqlparser::dialect::PostgreSqlDialect;
 /// use subql::catalog_helpers;
 ///
-/// let db = ParserDB::parse::<PostgreSqlDialect>(
+/// let db = ParserDB::parse(&PostgreSqlDialect {},
 ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
 /// )?;
 /// let t = catalog_helpers::resolve_table::<subql::backend::Postgres, _, _>(
@@ -683,7 +683,8 @@ mod tests {
     use sqlparser::dialect::GenericDialect;
 
     fn make_db() -> ParserDB {
-        ParserDB::parse::<GenericDialect>(
+        ParserDB::parse(
+            &GenericDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
         )
         .expect("DDL parses")
@@ -721,9 +722,9 @@ mod tests {
         use crate::backend::{MySql, NamesFoldedAtLookup, NamesStoredAsWritten, SQLite};
 
         let ddl = "CREATE TABLE Docs (id INT PRIMARY KEY);";
-        let pg = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(ddl).unwrap();
-        let lite = ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(ddl).unwrap();
-        let my = ParserDB::parse::<sqlparser::dialect::MySqlDialect>(ddl).unwrap();
+        let pg = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+        let lite = ParserDB::parse(&sqlparser::dialect::SQLiteDialect {}, ddl).unwrap();
+        let my = ParserDB::parse(&sqlparser::dialect::MySqlDialect {}, ddl).unwrap();
 
         // Every engine reaches the table by the spelling it was declared
         // with, and by the folded one.
@@ -768,7 +769,8 @@ mod tests {
         // database names: "How table and database names are stored on disk
         // and used in MySQL is affected by the lower_case_table_names
         // system variable."
-        let qualified = ParserDB::parse::<sqlparser::dialect::MySqlDialect>(
+        let qualified = ParserDB::parse(
+            &sqlparser::dialect::MySqlDialect {},
             "CREATE SCHEMA App; CREATE TABLE App.Docs (id INT PRIMARY KEY);",
         )
         .unwrap();
@@ -804,7 +806,8 @@ mod tests {
     ))]
     #[test]
     fn a_diffset_name_two_tables_answer_is_refused() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             r#"CREATE TABLE "Docs" (id INT PRIMARY KEY); CREATE TABLE docs (id INT PRIMARY KEY);"#,
         )
         .unwrap();
@@ -834,7 +837,8 @@ mod tests {
     fn an_emitted_and_an_uploaded_name_reach_the_table() {
         use sqlite_diff_rs::DynTable;
 
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             "CREATE TABLE Ledger (id INT PRIMARY KEY);",
         )
         .unwrap();
@@ -859,7 +863,8 @@ mod tests {
     fn the_engine_rule_reaches_both_stored_spellings() {
         use crate::backend::{MySql, NamesStoredAsWritten, SQLite};
 
-        let lite = ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(
+        let lite = ParserDB::parse(
+            &sqlparser::dialect::SQLiteDialect {},
             r#"CREATE TABLE "Docs" (id INT PRIMARY KEY);"#,
         )
         .unwrap();
@@ -871,7 +876,8 @@ mod tests {
             );
         }
 
-        let my = ParserDB::parse::<sqlparser::dialect::MySqlDialect>(
+        let my = ParserDB::parse(
+            &sqlparser::dialect::MySqlDialect {},
             "CREATE TABLE Docs (id INT PRIMARY KEY);",
         )
         .unwrap();
@@ -949,7 +955,8 @@ mod tests {
         use crate::testing::TestEvent;
         use crate::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
-        let db = ParserDB::parse::<sqlparser::dialect::MySqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::MySqlDialect {},
             "CREATE TABLE Docs (id INT PRIMARY KEY, title TEXT);",
         )
         .unwrap();
@@ -987,7 +994,8 @@ mod tests {
     /// splitting on dots and quotes.
     #[test]
     fn table_id_resolves_quoted_qualified_name() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             r#"CREATE SCHEMA "App"; CREATE TABLE "App"."Items" (id INT PRIMARY KEY);"#,
         )
         .unwrap();
@@ -1001,7 +1009,8 @@ mod tests {
     /// qualifier separator.
     #[test]
     fn table_id_resolves_quoted_name_containing_a_dot() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             r#"CREATE TABLE "my.table" (id INT PRIMARY KEY);"#,
         )
         .unwrap();
@@ -1014,7 +1023,8 @@ mod tests {
     /// A doubled quote inside a quoted identifier stands for one quote.
     #[test]
     fn table_id_resolves_escaped_quotes() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             r#"CREATE TABLE "we""ird" (id INT PRIMARY KEY);"#,
         )
         .unwrap();
@@ -1028,7 +1038,7 @@ mod tests {
     /// catalog resolves every other written target.
     #[test]
     fn table_id_resolves_through_the_search_path() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {},
             "CREATE SCHEMA app; SET search_path TO app; CREATE TABLE app.docs (id INT PRIMARY KEY);",
         )
         .unwrap();
@@ -1070,7 +1080,8 @@ mod tests {
     /// still reach these two.
     #[test]
     fn table_id_refuses_text_that_is_not_one_written_name() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             r#"CREATE TABLE orders (id INT PRIMARY KEY);
                CREATE TABLE "a.b.c" (id INT PRIMARY KEY);
                CREATE TABLE "we""ird" (id INT PRIMARY KEY);"#,
@@ -1121,7 +1132,8 @@ mod tests {
     /// and a quoted part only matches what the catalog stored.
     #[test]
     fn table_id_reads_quoting_as_sql_would() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             r#"CREATE SCHEMA app; CREATE TABLE app."Items" (id INT PRIMARY KEY);"#,
         )
         .unwrap();
@@ -1168,7 +1180,8 @@ mod tests {
 
     #[test]
     fn table_id_in_schema_keeps_the_name_parts_separate() {
-        let db = ParserDB::parse::<GenericDialect>(
+        let db = ParserDB::parse(
+            &GenericDialect {},
             "CREATE SCHEMA east;
              CREATE SCHEMA west;
              CREATE TABLE east.orders (id INT);
@@ -1212,7 +1225,8 @@ mod tests {
     fn names_are_answered_as_each_engine_stores_them() {
         use crate::backend::{MySql, SQLite};
 
-        let db = ParserDB::parse::<GenericDialect>(
+        let db = ParserDB::parse(
+            &GenericDialect {},
             r#"CREATE TABLE Reports (Status TEXT, "Kind" TEXT); CREATE TABLE "Notes" (id INT);"#,
         )
         .expect("DDL parses");
@@ -1250,7 +1264,8 @@ mod tests {
     #[test]
     fn a_folded_engine_reaches_a_column_under_every_written_spelling() {
         use crate::backend::{MySql, NamesStoredAsWritten, SQLite};
-        let my = ParserDB::parse::<sqlparser::dialect::MySqlDialect>(
+        let my = ParserDB::parse(
+            &sqlparser::dialect::MySqlDialect {},
             "CREATE TABLE docs (Owner INT PRIMARY KEY);",
         )
         .expect("DDL parses");
@@ -1268,7 +1283,8 @@ mod tests {
             Some(0)
         );
 
-        let lite = ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(
+        let lite = ParserDB::parse(
+            &sqlparser::dialect::SQLiteDialect {},
             "CREATE TABLE docs (Owner INT PRIMARY KEY);",
         )
         .expect("DDL parses");
@@ -1281,7 +1297,8 @@ mod tests {
         // The folded text lookup above relies on the catalog refusing the
         // duplicate the engine itself refuses.
         assert!(
-            ParserDB::parse::<sqlparser::dialect::MySqlDialect>(
+            ParserDB::parse(
+                &sqlparser::dialect::MySqlDialect {},
                 "CREATE TABLE t (\"Col\" INT, \"COL\" INT);",
             )
             .is_err(),
@@ -1298,7 +1315,7 @@ mod tests {
 
     #[test]
     fn primary_key_columns_empty_when_no_pk() {
-        let db = ParserDB::parse::<GenericDialect>("CREATE TABLE t (a INT, b TEXT);")
+        let db = ParserDB::parse(&GenericDialect {}, "CREATE TABLE t (a INT, b TEXT);")
             .expect("DDL parses");
         let tid = table_id::<crate::backend::Postgres, _>(&db, "t").unwrap();
         assert_eq!(primary_key_columns(&db, tid), Ok(vec![]));
@@ -1311,7 +1328,8 @@ mod tests {
     /// declared quoted column beside it.
     #[test]
     fn column_id_reads_the_lookup_as_sql_would() {
-        let db = ParserDB::parse::<GenericDialect>(
+        let db = ParserDB::parse(
+            &GenericDialect {},
             r#"CREATE TABLE mixed (id INT, "ID" INT, amount INT);"#,
         )
         .expect("DDL parses");
@@ -1342,7 +1360,8 @@ mod tests {
     /// column.
     #[test]
     fn primary_key_columns_keeps_the_declared_key_order() {
-        let db = ParserDB::parse::<GenericDialect>(
+        let db = ParserDB::parse(
+            &GenericDialect {},
             "CREATE TABLE lots (id INT, amount INT, status TEXT, PRIMARY KEY (status, id));",
         )
         .expect("DDL parses");
@@ -1396,7 +1415,8 @@ mod tests {
     #[test]
     fn schema_fingerprint_differs_for_different_schemas() {
         let db_a = make_db();
-        let db_b = ParserDB::parse::<GenericDialect>(
+        let db_b = ParserDB::parse(
+            &GenericDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, total INT, status TEXT);",
         )
         .unwrap();
@@ -1417,7 +1437,8 @@ mod tests {
     fn column_scalar_kind_classifies_temporal_columns_through_ddl() {
         // Postgres spellings must classify precisely, because `PgAdapter`
         // dispatches native temporal binds off the resolved `ScalarKind`.
-        let pg = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let pg = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             "CREATE TABLE e (id INT PRIMARY KEY, ts TIMESTAMP, tstz TIMESTAMPTZ, d DATE, t TIME);",
         )
         .unwrap();
@@ -1442,7 +1463,7 @@ mod tests {
         // MySQL spellings, including `DATETIME` and `BIGINT UNSIGNED`.
         // `DATETIME` classifies as a wall-clock `Timestamp`, and `BIGINT
         // UNSIGNED` folds into the integer family.
-        let my = ParserDB::parse::<sqlparser::dialect::MySqlDialect>(
+        let my = ParserDB::parse(&sqlparser::dialect::MySqlDialect {},
             "CREATE TABLE e (id INT PRIMARY KEY, dt DATETIME, ts TIMESTAMP, d DATE, t TIME, big BIGINT UNSIGNED);",
         )
         .unwrap();
@@ -1473,7 +1494,7 @@ mod tests {
     fn an_enumerated_column_classifies_as_its_labels_in_declared_order() {
         use crate::backend::{ColumnComparisonOf, DeclaredType, ScalarKind};
 
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {},
             "CREATE SCHEMA authz;
              CREATE TYPE authz.team_role AS ENUM ('member', 'admin');
              CREATE TABLE team_members (team_id INT, user_id INT, team_role authz.team_role NOT NULL, roles authz.team_role[], PRIMARY KEY (team_id, user_id));",
@@ -1511,7 +1532,7 @@ mod tests {
     fn column_comparison_preserves_postgres_collation_facts() {
         use crate::backend::{ColumnCollation, ColumnComparisonOf};
 
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {},
             "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
              CREATE TABLE labels (name TEXT COLLATE ci);",
         )
@@ -1533,7 +1554,8 @@ mod tests {
     fn column_comparison_distinguishes_default_and_unknown_collations() {
         use crate::backend::{ColumnCollation, ColumnComparisonOf};
 
-        let default_db = ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(
+        let default_db = ParserDB::parse(
+            &sqlparser::dialect::SQLiteDialect {},
             "CREATE TABLE labels (name TEXT);",
         )
         .unwrap();
@@ -1542,7 +1564,8 @@ mod tests {
             column_comparison::<crate::backend::SQLite, _>(&default_db, table, 0).unwrap();
         assert_eq!(column.collation, ColumnCollation::DatabaseDefault);
 
-        let unknown_db = ParserDB::parse::<sqlparser::dialect::MySqlDialect>(
+        let unknown_db = ParserDB::parse(
+            &sqlparser::dialect::MySqlDialect {},
             "CREATE TABLE labels (name TEXT CHARACTER SET utf8mb4);",
         )
         .unwrap();

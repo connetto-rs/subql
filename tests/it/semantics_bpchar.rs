@@ -106,7 +106,7 @@ fn char_ordering_ignores_trailing_spaces() {
 /// be for the comparison to be answered in process.
 #[test]
 fn char_ordering_under_a_locale_collation_is_a_read() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, PostgreSqlDialect {});
     let registered = engine
@@ -231,7 +231,7 @@ fn mysql_binary_collation_padding_is_per_collation() {
 fn mysql_unknown_padding_is_classified_not_served() {
     let ddl = "CREATE TABLE codes (id INT PRIMARY KEY, \
                code CHAR(5) COLLATE utf8mb4_general_ci)";
-    let db = ParserDB::parse::<MySqlDialect>(ddl).expect("DDL parses");
+    let db = ParserDB::parse(&MySqlDialect {}, ddl).expect("DDL parses");
     let mut engine: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, MySqlDialect::default());
     let registered = engine

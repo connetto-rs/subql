@@ -88,7 +88,8 @@ mod tests {
 
     #[test]
     fn an_image_names_each_column_as_postgres_stores_it() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE docs (Id INT PRIMARY KEY, \"Owner\" TEXT);",
         )
         .expect("the schema parses");
@@ -130,7 +131,8 @@ mod tests {
             }
         }
 
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE docs (id INT PRIMARY KEY, tags TEXT[], scores INT[], extra INT[]);",
         )
         .expect("the schema parses");

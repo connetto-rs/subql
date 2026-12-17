@@ -386,7 +386,7 @@ pub fn orders_insert(id: i64) -> String {
     feature = "executor-diesel-postgres-r2d2",
 ))]
 pub fn orders_catalog() -> sql_traits::structs::ParserDB {
-    sql_traits::structs::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(ORDERS_DDL)
+    sql_traits::structs::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ORDERS_DDL)
         .expect("parse DDL")
 }
 

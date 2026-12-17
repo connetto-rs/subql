@@ -93,7 +93,7 @@ fn connect_against_real_pg() {
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_secs(10));
 
@@ -108,7 +108,7 @@ fn connect_against_real_pg() {
 
 #[test]
 fn invalid_connection_parameters_are_reported_as_postgres_errors() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(
         "subql_invalid_option=1",
         "unused_slot",
@@ -176,7 +176,7 @@ fn next_item_delivers_an_insert_without_waiting_for_a_tick() {
     const STATUS_INTERVAL: Duration = Duration::from_secs(30);
     const CEILING: Duration = Duration::from_secs(5);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config =
         PgStreamingConfig::new(db.url(), &slot, publication).status_interval(STATUS_INTERVAL);
 
@@ -239,7 +239,7 @@ fn a_fresh_slot_delivers_the_tables_relation_first() {
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication);
 
     current_thread_rt().block_on(async move {
@@ -634,7 +634,7 @@ fn acknowledging_the_first_of_interleaved_commits_releases_exactly_its_end() {
 async fn connect_when_free(config: &PgStreamingConfig) -> PgStreamingCdcSource {
     let deadline = Instant::now() + ARRIVAL;
     loop {
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let error = match PgStreamingCdcSource::connect(config.clone(), catalog).await {
             Ok(source) => return source,
             Err(error) => error,
@@ -920,7 +920,7 @@ fn a_cancelled_read_retains_wal_progress_above_the_slot_seed() {
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_millis(100));
 
@@ -983,7 +983,7 @@ fn connection_survives_wal_sender_timeout() {
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_millis(500));
 
@@ -1034,7 +1034,7 @@ fn a_slow_consumer_still_receives_every_item_in_commit_order() {
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_millis(500));
 
@@ -1052,7 +1052,7 @@ fn a_slow_consumer_still_receives_every_item_in_commit_order() {
                 .unwrap_or_else(|e| panic!("insert id={id}: {e}"));
         }
 
-        let schema = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let schema = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         for id in 1..=N {
             // A deliberate pause between reads, so the consumer lags the wire.
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1091,7 +1091,7 @@ fn drop_source_closes_the_connection_and_frees_the_slot() {
     let publication = "subql_pg_streaming_shutdown_pub";
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_millis(100));
     let slot_inner = slot.clone();
@@ -1155,7 +1155,7 @@ fn events_received_counter_tracks_pushed_events() {
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication);
 
     current_thread_rt().block_on(async move {
@@ -1207,7 +1207,7 @@ fn a_killed_backend_makes_the_source_terminal() {
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_millis(100));
     let slot_inner = slot.clone();
@@ -1365,7 +1365,7 @@ fn reopening_a_source_whose_slot_was_dropped_fails_typed() {
     common::drop_slot(&mut setup, &slot_inner);
     insert(&mut setup, &[2]);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let err = current_thread_rt().block_on(async move {
         match PgStreamingCdcSource::connect(config.start(Some(resume)), catalog).await {
             Ok(_) => panic!("a dropped slot must refuse the reconnect"),
@@ -1649,7 +1649,7 @@ fn cluster_identity_of_the_running_cluster() {
     common::create_pgoutput_slot(&mut setup, &slot);
     let (system_id, timeline) = control_system(&mut setup);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication);
     current_thread_rt().block_on(async move {
         let source = PgStreamingCdcSource::connect(config, catalog)
@@ -1687,7 +1687,7 @@ fn cluster_identity_of_a_promoted_point_in_time_clone() {
     assert!(!expected.is_empty(), "history file names the branch");
 
     let connect = |config: PgStreamingConfig| {
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         current_thread_rt().block_on(PgStreamingCdcSource::connect(config, catalog))
     };
     let config = PgStreamingConfig::new(clone.url(db.name()), &slot, publication);
@@ -1734,7 +1734,7 @@ fn a_physical_slot_of_the_configured_name_is_refused() {
     .execute(&mut setup)
     .expect("create physical slot");
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication);
     let result = current_thread_rt().block_on(PgStreamingCdcSource::connect(config, catalog));
     assert!(

@@ -507,7 +507,8 @@ fn a_joined_capture_is_triggered_by_either_table() {
         .execute(&mut conn_setup)
         .expect("seed courier");
 
-    let joined_catalog = ParserDB::parse::<PostgreSqlDialect>(
+    let joined_catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT); \
          CREATE TABLE couriers (status TEXT PRIMARY KEY, name TEXT);",
     )
@@ -1185,7 +1186,8 @@ fn grouped_min_snapshots_and_rereads_one_group_sync() {
         .expect("seed second group");
     let _ = common::drain_slot(&mut conn, &slot);
 
-    let grouped_catalog = ParserDB::parse::<PostgreSqlDialect>(
+    let grouped_catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE orders (
             id INT PRIMARY KEY,
             price FLOAT,

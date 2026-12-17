@@ -134,7 +134,8 @@ impl AsyncConnector for ConcurrencyProbingConnector {
 }
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(
+    ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);",
     )
     .unwrap()

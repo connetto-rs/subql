@@ -67,7 +67,8 @@ fn interval_aggregates_seed_and_fold_as_postgres_answers() {
     common::assert_docker_available();
     let db = common::pg_database();
     db.connect().batch_execute(SETUP).unwrap();
-    let catalog = sql_traits::structs::ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+    let catalog = sql_traits::structs::ParserDB::parse(
+        &sqlparser::dialect::PostgreSqlDialect {},
         "CREATE TABLE shifts (id INT PRIMARY KEY, span INTERVAL);",
     )
     .unwrap();

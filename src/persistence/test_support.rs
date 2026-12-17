@@ -13,14 +13,15 @@ const FIXTURE_DDL: &str = "CREATE TABLE _persistence_pad (id INT);\n\
 /// Build the standard persistence-test catalog as a [`ParserDB`].
 #[must_use]
 pub fn make_catalog() -> ParserDB {
-    ParserDB::parse::<GenericDialect>(FIXTURE_DDL).expect("fixture DDL parses")
+    ParserDB::parse(&GenericDialect {}, FIXTURE_DDL).expect("fixture DDL parses")
 }
 
 /// Build a divergent catalog that produces a different fingerprint for the
 /// same logical table id. Used by mismatch tests.
 #[must_use]
 pub fn make_divergent_catalog() -> ParserDB {
-    ParserDB::parse::<GenericDialect>(
+    ParserDB::parse(
+        &GenericDialect {},
         "CREATE TABLE _persistence_pad (id INT);\n\
          CREATE TABLE orders (id INT PRIMARY KEY, total INT, status TEXT);",
     )

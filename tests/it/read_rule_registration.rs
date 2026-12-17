@@ -2160,7 +2160,9 @@ fn a_deparsed_rule_folds_wherever_its_written_form_folds() {
 fn a_deparsed_uuid_caller_rule_folds_as_its_written_form_folds() {
     const ALICE: &str = "550e8400-e29b-41d4-a716-446655440000";
     const BOB: &str = "550e8400-e29b-41d4-a716-446655440001";
-    let uuid = |text: &str| Value::<Postgres>::Uuid(text.parse().expect("a uuid"));
+    let uuid = |text: &str| {
+        Value::<Postgres>::Uuid(sql_values::postgres::PgUuid::parse(text).expect("a uuid"))
+    };
     for rule in [
         "owner = NULLIF(current_setting('app.user_id', true), '')::uuid",
         "(owner = (NULLIF(current_setting('app.user_id'::text, true), ''::text))::uuid)",

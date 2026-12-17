@@ -98,7 +98,8 @@ where
 /// reads (`status`, position 3) or one it does not (`price`, position 1),
 /// and so that one column is absent from every projection.
 pub(super) fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(
+    ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);",
     )
     .expect("the fixture catalog parses")
