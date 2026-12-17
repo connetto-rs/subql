@@ -176,6 +176,20 @@ where
     }
 }
 
+/// An insert into `table` setting each column to the parsed value at its position.
+fn reconstruct_insert(
+    table: SimpleTable,
+    values: &[sqlite_diff_rs::Value<String, Vec<u8>>],
+) -> QueryResult<Insert<SimpleTable, String, Vec<u8>>> {
+    let mut insert = Insert::from(table);
+    for (index, value) in values.iter().enumerate() {
+        insert = insert
+            .set(index, value.clone())
+            .map_err(|error| op_error(&error))?;
+    }
+    Ok(insert)
+}
+
 /// Reconstruct an applyable [`PatchSet<SimpleTable>`] from a parsed
 /// patchset, resolving each op's table shape from `catalog`.
 ///
@@ -190,13 +204,7 @@ fn reconstruct_patchset<V: PgVersion + 'static, DB: DatabaseLike>(
         let table = catalog_table::<V, DB>(catalog, op.table().name())?;
         match op {
             PatchsetOp::Insert { values, .. } => {
-                let mut insert = Insert::from(table);
-                for (index, value) in values.iter().enumerate() {
-                    insert = insert
-                        .set(index, value.clone())
-                        .map_err(|err| op_error(&err))?;
-                }
-                builder = builder.insert(insert);
+                builder = builder.insert(reconstruct_insert(table, values)?);
             }
             PatchsetOp::Update { pk, entries, .. } => {
                 // The wire's key columns, in key order, so the zip below pairs
@@ -244,13 +252,7 @@ fn reconstruct_changeset<V: PgVersion + 'static, DB: DatabaseLike>(
         let table = catalog_table::<V, DB>(catalog, op.table().name())?;
         match op {
             ChangesetOp::Insert { values, .. } => {
-                let mut insert = Insert::from(table);
-                for (index, value) in values.iter().enumerate() {
-                    insert = insert
-                        .set(index, value.clone())
-                        .map_err(|err| op_error(&err))?;
-                }
-                builder = builder.insert(insert);
+                builder = builder.insert(reconstruct_insert(table, values)?);
             }
             ChangesetOp::Update { values, .. } => {
                 let mut update = Update::<_, ChangesetFormat, String, Vec<u8>>::from(table);

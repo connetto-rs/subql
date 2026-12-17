@@ -1,35 +1,21 @@
-//! `follow_row` + [`PgSqliteEmuSource`] end-to-end.
-//!
-//! Replaces the pre-Phase-8.1 `tests/follow_cdc_sqlite.rs`. The
-//! shape of the old test does not port directly: it used a shared
-//! temp-file database with a sibling writer connection so the
-//! trigger-installed shadow log would observe the INSERT. The
-//! session-extension emulator only sees writes routed through the
-//! connection it owns, so the follow's INSERT must run through
-//! `source.connection()` (or the [`PgSqliteEmuSource::execute_sql`]
-//! helper), and there is no need for a temp file.
-//!
-//! The old test also drove [`SubscriptionEngine::register_follow_insert`]
-//! to combine the follow registration with the INSERT execution.
-//! That helper requires the diesel connection's backend to match the
-//! engine's [`crate::backend::Backend`], which fails for the Postgres
-//! emulator over a SQLite diesel connection. The coverage the old
-//! test actually exercised (the follow's target row round-trips
-//! through the CDC event stream and reaches the subscriber) is still
-//! validated here by registering the follow through
-//! [`SubscriptionEngine::follow_row`] directly and running the INSERT
-//! through the emulator.
-//!
-//! Gated behind the `pg-sqlite-emu` feature.
+//! Follows inserted rows through [`PgSqliteEmuSource`]'s CDC stream using [`SubscriptionEngine::register_follow_insert`].
 
 #![allow(clippy::unwrap_used)]
 
+use diesel::prelude::*;
 use subql::backend::{CdcEvent, Value};
 use subql::{
     DefaultIds, EventKind, PgChangeEvent, PgSqliteEmuSource, SourceItem, SubscriptionEngine,
 };
 
 const PG_DDL: &str = "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);";
+
+diesel::table! {
+    users (id) {
+        id -> Integer,
+        name -> Text,
+    }
+}
 
 fn next_event(source: &mut PgSqliteEmuSource) -> PgChangeEvent {
     loop {
@@ -50,20 +36,18 @@ fn follow_row_receives_inserted_row_delta() {
     let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, _> =
         SubscriptionEngine::new(source.pg_catalog().clone());
 
-    // Registering a follow before the row exists is the interesting
-    // ordering: any INSERT arriving after this call should reach
-    // consumer 1, and any INSERT for a different id should not.
-    let ann = engine
-        .follow_row(1, "users", vec![Value::Int(1)])
-        .expect("register follow for id=1");
     let bob = engine
         .follow_row(2, "users", vec![Value::Int(2)])
         .expect("register follow for id=2");
-    assert_ne!(ann.subscription_id, bob.subscription_id);
-
-    source
-        .execute_sql("INSERT INTO users (id, name) VALUES (1, 'ann')")
-        .expect("insert ann");
+    let ann = engine
+        .register_follow_insert(
+            1,
+            diesel::insert_into(users::table).values((users::id.eq(1), users::name.eq("ann"))),
+            source.connection(),
+        )
+        .expect("follow insert ann");
+    assert_eq!(ann.len(), 1);
+    assert_ne!(ann[0].subscription_id, bob.subscription_id);
 
     let event = next_event(&mut source);
     assert_eq!(event.kind(), EventKind::Insert);

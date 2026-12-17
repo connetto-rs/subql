@@ -8,23 +8,6 @@ use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, Subscrip
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT)";
 
-/// Why `predicate` over `t` is not served in process, `None` when it is.
-fn not_served<V>(ddl: &str, predicate: &str) -> Option<NotServed<V>>
-where
-    V: PgVersion + 'static,
-{
-    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database);
-    engine
-        .register(SubscriptionRequest::new(
-            7u64,
-            format!("SELECT * FROM t WHERE {predicate}"),
-        ))
-        .unwrap_or_else(|error| panic!("{predicate} registers on some tier, got {error:?}"))
-        .not_served_because
-}
-
 /// The spelling an engine accepts is served in process and the one it
 /// rejects is routed to the database, whose own error then surfaces.
 #[test]
@@ -35,14 +18,23 @@ fn each_engine_routes_the_spelling_it_rejects() {
         "NOT (n IS DISTINCT FROM NULL)",
     ] {
         assert_eq!(
-            not_served::<Pg18>(DDL, predicate),
+            crate::common::semantics::register::<Pg18>(
+                DDL,
+                &format!("SELECT * FROM t WHERE {predicate}")
+            )
+            .not_served_because,
             None,
             "PostgreSQL serves {predicate}"
         );
     }
     for predicate in ["n <=> m", "NOT (n <=> 3)", "n <=> NULL"] {
         assert!(
-            not_served::<Pg18>(DDL, predicate).is_some(),
+            crate::common::semantics::register::<Pg18>(
+                DDL,
+                &format!("SELECT * FROM t WHERE {predicate}")
+            )
+            .not_served_because
+            .is_some(),
             "PostgreSQL rejects {predicate}"
         );
     }
@@ -51,7 +43,11 @@ fn each_engine_routes_the_spelling_it_rejects() {
 #[test]
 fn postgres_names_its_null_safe_equality_spelling() {
     for predicate in ["n <=> m", "NOT (n <=> 3)"] {
-        let postgres = not_served::<Pg18>(DDL, predicate);
+        let postgres = crate::common::semantics::register::<Pg18>(
+            DDL,
+            &format!("SELECT * FROM t WHERE {predicate}"),
+        )
+        .not_served_because;
         assert!(
             matches!(&postgres, Some(NotServed::UnsupportedSql(message)) if message.contains("IS [NOT] DISTINCT FROM")),
             "PostgreSQL is told its own spelling for {predicate}, got {postgres:?}"

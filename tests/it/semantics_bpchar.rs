@@ -21,6 +21,12 @@ fn row(code: &str, loose: &str, free: &str) -> Vec<Value<Postgres>> {
     ]
 }
 
+fn notifies(predicate: &str, code: &str) -> bool {
+    let ddl = "CREATE TABLE codes (id INT PRIMARY KEY, code CHAR(5) COLLATE \"C\")";
+    let cells = vec![Value::<Postgres>::Int(1), Value::String(code.to_string())];
+    crate::common::semantics::notifies::<Pg18>(ddl, "codes", predicate, cells)
+}
+
 fn pg_notifies(predicate: &str, cells: Vec<Value<Postgres>>) -> bool {
     crate::common::semantics::notifies::<Pg18>(PG_DDL, "codes", predicate, cells)
 }
@@ -58,11 +64,6 @@ fn char_comparison_ignores_trailing_spaces() {
 /// such a comparison is a database read and is asserted below.
 #[test]
 fn char_ordering_ignores_trailing_spaces() {
-    let ddl = "CREATE TABLE codes (id INT PRIMARY KEY, code CHAR(5) COLLATE \"C\")";
-    let notifies = |predicate: &str, code: &str| {
-        let cells = vec![Value::<Postgres>::Int(1), Value::String(code.to_string())];
-        crate::common::semantics::notifies::<Pg18>(ddl, "codes", predicate, cells)
-    };
     assert!(
         !notifies("SELECT * FROM codes WHERE code > 'ab'", "ab   "),
         "the padded value is not above the bound"
@@ -169,12 +170,6 @@ fn char_against_varchar_pads_but_against_text_strips() {
 /// dropped.
 #[test]
 fn between_applies_the_padding_rule_to_both_bounds() {
-    let ddl = "CREATE TABLE codes (id INT PRIMARY KEY, code CHAR(5) COLLATE \"C\")";
-    let notifies = |predicate: &str, code: &str| {
-        let cells = vec![Value::<Postgres>::Int(1), Value::String(code.to_string())];
-        crate::common::semantics::notifies::<Pg18>(ddl, "codes", predicate, cells)
-    };
-
     assert!(
         notifies(
             "SELECT * FROM codes WHERE code BETWEEN 'aa' AND 'ab'",

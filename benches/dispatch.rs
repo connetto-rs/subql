@@ -145,6 +145,21 @@ fn event_corpus(
         .collect()
 }
 
+#[inline]
+fn dispatch_next(
+    engine: &mut SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
+    events: &[TestEvent<Pg18>],
+    next_event_index: &mut usize,
+) {
+    let event = &events[*next_event_index];
+    *next_event_index = (*next_event_index + 1) % events.len();
+    let matched_consumers = engine
+        .consumers(black_box(event))
+        .unwrap()
+        .into_iter()
+        .count();
+    black_box(matched_consumers);
+}
 /// Benchmark: Dispatch scaling with increasing predicate count
 fn dispatch_scaling_benchmark(c: &mut Criterion) {
     let mut group = c.benchmark_group("dispatch_scaling");
@@ -164,14 +179,7 @@ fn dispatch_scaling_benchmark(c: &mut Criterion) {
             |b, &_count| {
                 // Benchmark dispatch
                 b.iter(|| {
-                    let event = &events[next_event_idx];
-                    next_event_idx = (next_event_idx + 1) % events.len();
-                    let matched_consumers = engine
-                        .consumers(black_box(event))
-                        .unwrap()
-                        .into_iter()
-                        .count();
-                    black_box(matched_consumers);
+                    dispatch_next(&mut engine, &events, &mut next_event_idx);
                 });
             },
         );
@@ -202,14 +210,11 @@ fn dispatch_kind_scaling_benchmark(c: &mut Criterion) {
             &predicate_count,
             |b, &_count| {
                 b.iter(|| {
-                    let event = &update_events[next_update_event_idx];
-                    next_update_event_idx = (next_update_event_idx + 1) % update_events.len();
-                    let matched_consumers = update_engine
-                        .consumers(black_box(event))
-                        .unwrap()
-                        .into_iter()
-                        .count();
-                    black_box(matched_consumers);
+                    dispatch_next(
+                        &mut update_engine,
+                        &update_events,
+                        &mut next_update_event_idx,
+                    );
                 });
             },
         );
@@ -227,14 +232,11 @@ fn dispatch_kind_scaling_benchmark(c: &mut Criterion) {
             &predicate_count,
             |b, &_count| {
                 b.iter(|| {
-                    let event = &delete_events[next_delete_event_idx];
-                    next_delete_event_idx = (next_delete_event_idx + 1) % delete_events.len();
-                    let matched_consumers = delete_engine
-                        .consumers(black_box(event))
-                        .unwrap()
-                        .into_iter()
-                        .count();
-                    black_box(matched_consumers);
+                    dispatch_next(
+                        &mut delete_engine,
+                        &delete_events,
+                        &mut next_delete_event_idx,
+                    );
                 });
             },
         );
@@ -271,14 +273,11 @@ fn index_efficiency_benchmark(c: &mut Criterion) {
     // Equality predicates (best case)
     group.bench_function("equality_predicates", |b| {
         b.iter(|| {
-            let event = &equality_events[equality_event_idx];
-            equality_event_idx = (equality_event_idx + 1) % equality_events.len();
-            let matched_consumers = equality_engine
-                .consumers(black_box(event))
-                .unwrap()
-                .into_iter()
-                .count();
-            black_box(matched_consumers);
+            dispatch_next(
+                &mut equality_engine,
+                &equality_events,
+                &mut equality_event_idx,
+            );
         });
     });
 
@@ -301,14 +300,7 @@ fn index_efficiency_benchmark(c: &mut Criterion) {
     // Range predicates (moderate case)
     group.bench_function("range_predicates", |b| {
         b.iter(|| {
-            let event = &range_events[range_event_idx];
-            range_event_idx = (range_event_idx + 1) % range_events.len();
-            let matched_consumers = range_engine
-                .consumers(black_box(event))
-                .unwrap()
-                .into_iter()
-                .count();
-            black_box(matched_consumers);
+            dispatch_next(&mut range_engine, &range_events, &mut range_event_idx);
         });
     });
 
@@ -334,14 +326,7 @@ fn index_efficiency_benchmark(c: &mut Criterion) {
     // Complex predicates (fallback case)
     group.bench_function("complex_predicates", |b| {
         b.iter(|| {
-            let event = &complex_events[complex_event_idx];
-            complex_event_idx = (complex_event_idx + 1) % complex_events.len();
-            let matched_consumers = complex_engine
-                .consumers(black_box(event))
-                .unwrap()
-                .into_iter()
-                .count();
-            black_box(matched_consumers);
+            dispatch_next(&mut complex_engine, &complex_events, &mut complex_event_idx);
         });
     });
 
@@ -462,14 +447,11 @@ fn deduplication_benchmark(c: &mut Criterion) {
     // Many users, same predicate (best dedup)
     group.bench_function("high_dedup_ratio", |b| {
         b.iter(|| {
-            let event = &high_dedup_events[high_dedup_event_idx];
-            high_dedup_event_idx = (high_dedup_event_idx + 1) % high_dedup_events.len();
-            let matched_consumers = high_dedup_engine
-                .consumers(black_box(event))
-                .unwrap()
-                .into_iter()
-                .count();
-            black_box(matched_consumers);
+            dispatch_next(
+                &mut high_dedup_engine,
+                &high_dedup_events,
+                &mut high_dedup_event_idx,
+            );
         });
     });
 
@@ -496,14 +478,11 @@ fn deduplication_benchmark(c: &mut Criterion) {
     // Every user has unique predicate (no dedup)
     group.bench_function("low_dedup_ratio", |b| {
         b.iter(|| {
-            let event = &low_dedup_events[low_dedup_event_idx];
-            low_dedup_event_idx = (low_dedup_event_idx + 1) % low_dedup_events.len();
-            let matched_consumers = low_dedup_engine
-                .consumers(black_box(event))
-                .unwrap()
-                .into_iter()
-                .count();
-            black_box(matched_consumers);
+            dispatch_next(
+                &mut low_dedup_engine,
+                &low_dedup_events,
+                &mut low_dedup_event_idx,
+            );
         });
     });
 
@@ -542,14 +521,7 @@ fn pattern_dispatch_benchmark(c: &mut Criterion) {
 
         group.bench_function(label, |b| {
             b.iter(|| {
-                let event = &events[next_event_idx];
-                next_event_idx = (next_event_idx + 1) % events.len();
-                let matched = engine
-                    .consumers(black_box(event))
-                    .unwrap()
-                    .into_iter()
-                    .count();
-                black_box(matched);
+                dispatch_next(&mut engine, &events, &mut next_event_idx);
             });
         });
     }

@@ -130,7 +130,7 @@ mod follow_insert_sqlite;
 
 // `follow_row` + emulator integration: PK-scoped follows observe
 // INSERT / DELETE events routed through the pgoutput wire.
-#[cfg(feature = "pg-sqlite-emu")]
+#[cfg(all(feature = "pg-sqlite-emu", feature = "diesel-typed-sqlite"))]
 mod follow_pg_sqlite_emu;
 
 // Binary pgoutput cells read and dispatch as text cells do.

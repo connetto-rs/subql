@@ -23,6 +23,36 @@ use alloc::vec::Vec;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 
+/// A stamped grouped read debounces its own group and leaves another group's read alone.
+pub(super) fn assert_grouped_debounce<Mode: crate::reexec::ResolverMode<Pg18>>(
+    engine: crate::reexec::AutoResolvingEngine<TestEvent<Pg18>, crate::DefaultIds, ParserDB, Mode>,
+) {
+    let clock = alloc::sync::Arc::new(crate::ManualClock::new(0));
+    let engine_clock: crate::ClockHandle = clock;
+    let mut engine = engine
+        .with_clock(engine_clock)
+        .with_debounce_per_query(core::time::Duration::from_secs(1));
+    let first = crate::reexec::ReExecutionRead::GroupedScalar {
+        group: alloc::vec![1],
+        query: crate::reexec::BoundQuery::new(alloc::string::String::new(), Vec::new()),
+        column_kinds: [
+            crate::backend::ScalarFamily::Int,
+            crate::backend::ScalarFamily::Int,
+        ],
+    };
+    let second = crate::reexec::ReExecutionRead::GroupedScalar {
+        group: alloc::vec![2],
+        query: crate::reexec::BoundQuery::new(alloc::string::String::new(), Vec::new()),
+        column_kinds: [
+            crate::backend::ScalarFamily::Int,
+            crate::backend::ScalarFamily::Int,
+        ],
+    };
+    engine.stamp_reexec(7, &first);
+    assert!(engine.debounce_skip(7, &first));
+    assert!(!engine.debounce_skip(7, &second));
+}
+
 /// Register `sql` for `consumer` and assert it landed on the scalar tier.
 ///
 /// Both suites open a test this way, 35 times between them, and the

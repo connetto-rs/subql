@@ -4086,16 +4086,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 }
                 continue;
             };
-            partition.mutate(|txn| {
-                for (predicate, bindings) in &entries {
-                    let pred_id = txn.add_predicate(Predicate::clone(predicate));
-                    for binding in bindings {
-                        let mut bound = *binding;
-                        bound.predicate_id = pred_id;
-                        txn.add_binding(bound, pred_id);
-                    }
-                }
-            });
+            Self::insert_partition_entries(partition, &entries);
             for (_, bindings) in &entries {
                 for binding in bindings {
                     self.subscription_to_table
@@ -5971,6 +5962,23 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         Some(rehashed)
     }
 
+    /// Add each predicate in `entries` to `partition` with its bindings pointed at it.
+    fn insert_partition_entries(
+        partition: &mut TablePartition<I, E::Version>,
+        entries: &[(Predicate<E::Version>, Vec<SubscriptionBinding<I>>)],
+    ) {
+        partition.mutate(|transaction| {
+            for (predicate, bindings) in entries {
+                let predicate_id = transaction.add_predicate(Predicate::clone(predicate));
+                for binding in bindings {
+                    let mut bound = *binding;
+                    bound.predicate_id = predicate_id;
+                    transaction.add_binding(bound, predicate_id);
+                }
+            }
+        });
+    }
+
     #[cfg(feature = "std")]
     fn rebuild_and_replace_table_state(
         &mut self,
@@ -5981,16 +5989,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         let payload = recanonicalized.as_ref().unwrap_or(payload);
         let (consumer_dict, entries) = self.rebuild_entries_from_payload(table_id, payload)?;
         let mut partition = TablePartition::new(table_id);
-        partition.mutate(|txn| {
-            for (predicate, bindings) in &entries {
-                let pred_id = txn.add_predicate(Predicate::clone(predicate));
-                for binding in bindings {
-                    let mut bound = *binding;
-                    bound.predicate_id = pred_id;
-                    txn.add_binding(bound, pred_id);
-                }
-            }
-        });
+        Self::insert_partition_entries(&mut partition, &entries);
         let watches = self.rebuild_term_state(table_id, payload, &consumer_dict, &mut partition)?;
         self.replace_table_state(table_id, partition, consumer_dict, &entries);
         self.watch_terms(watches);

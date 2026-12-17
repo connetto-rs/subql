@@ -12,14 +12,7 @@ use subql::test_harnesses::temporal_grammar;
 /// file so neither replays the other's seeds.
 const REGRESSIONS: &str = "tests/it/differential/generated.proptest-regressions";
 
-fn cases() -> u32 {
-    std::env::var("SUBQL_SWEEP_ROWS")
-        .ok()
-        .and_then(|rows| rows.parse::<u32>().ok())
-        .filter(|rows| *rows > 0)
-        .unwrap_or(48)
-        .saturating_mul(50)
-}
+use crate::common::generated_cases as cases;
 
 /// Store the row and count what the engine keeps. `None` when it refuses.
 macro_rules! engine_selects {

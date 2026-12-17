@@ -400,8 +400,8 @@ fn sync_aggregate_engine() -> (SyncAggregateEngine, TableId) {
     )
 }
 
-fn register_aggregate_pair(
-    engine: &mut SyncAggregateEngine,
+fn register_aggregate_pair<Mode: subql::reexec::ResolverMode<Pg18, AuthContext = String>>(
+    engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, Mode>,
     sql: &str,
 ) -> (subql::Registered, subql::Registered) {
     let alice = engine
@@ -552,26 +552,6 @@ fn async_aggregate_engine() -> (AsyncAggregateEngine, TableId) {
     )
 }
 
-fn register_async_aggregate_pair(
-    engine: &mut AsyncAggregateEngine,
-    sql: &str,
-) -> (subql::Registered, subql::Registered) {
-    let alice = engine
-        .register(
-            SubscriptionRequest::new(1u64, sql).database_reads_per_consumer(),
-            String::from("alice"),
-        )
-        .expect("alice registers");
-    let bob = engine
-        .register(
-            SubscriptionRequest::new(2u64, sql).database_reads_per_consumer(),
-            String::from("bob"),
-        )
-        .expect("bob registers");
-    assert_ne!(alice.subscription_id, bob.subscription_id);
-    (alice, bob)
-}
-
 async fn snapshot_async_pair(
     engine: &mut AsyncAggregateEngine,
     alice: subql::SubscriptionId,
@@ -592,7 +572,7 @@ async fn snapshot_async_pair(
 
 async fn assert_async_scalar_authorization() {
     let (mut engine, table) = async_aggregate_engine();
-    let (alice, bob) = register_async_aggregate_pair(&mut engine, "SELECT MIN(id) FROM notes");
+    let (alice, bob) = register_aggregate_pair(&mut engine, "SELECT MIN(id) FROM notes");
     snapshot_async_pair(&mut engine, alice.subscription_id, bob.subscription_id).await;
 
     let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
@@ -617,7 +597,7 @@ async fn assert_async_scalar_authorization() {
 
 async fn assert_async_grouped_authorization() {
     let (mut engine, table) = async_aggregate_engine();
-    let (alice, bob) = register_async_aggregate_pair(
+    let (alice, bob) = register_aggregate_pair(
         &mut engine,
         "SELECT status, MIN(id) FROM notes GROUP BY status",
     );
@@ -667,7 +647,7 @@ async fn assert_async_grouped_authorization() {
 
 async fn assert_async_count_authorization() {
     let (mut engine, table) = async_aggregate_engine();
-    let (alice, bob) = register_async_aggregate_pair(&mut engine, "SELECT COUNT(*) FROM notes");
+    let (alice, bob) = register_aggregate_pair(&mut engine, "SELECT COUNT(*) FROM notes");
     snapshot_async_pair(&mut engine, alice.subscription_id, bob.subscription_id).await;
 
     let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])

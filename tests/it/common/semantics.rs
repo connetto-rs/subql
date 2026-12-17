@@ -2,11 +2,44 @@
 
 use sql_traits::structs::ParserDB;
 
+use subql::backend::Pg18;
 use subql::backend::PgVersion;
 use subql::backend::Postgres;
 use subql::backend::Value;
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, Registered, SubscriptionEngine, SubscriptionRequest};
+
+/// Register `predicate` over `table` and insert `row`, answering the consumers it reached and the columns it left unanswered.
+pub fn dispatch(
+    ddl: &str,
+    table: &str,
+    predicate: &str,
+    row: Vec<Value<Postgres>>,
+) -> (Vec<u64>, Vec<u16>) {
+    let database =
+        ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).expect("DDL parses");
+    let table_id = catalog_helpers::table_id::<Postgres, _>(&database, table)
+        .expect("the table is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
+    engine
+        .register(SubscriptionRequest::new(
+            1u64,
+            format!("SELECT * FROM {table} WHERE {predicate}"),
+        ))
+        .expect("registration succeeds");
+    let notifications = engine
+        .consumers(&TestEvent::insert(table_id, row))
+        .expect("dispatch succeeds");
+    (
+        notifications.inserted().to_vec(),
+        notifications
+            .unanswered()
+            .iter()
+            .map(|entry| entry.column)
+            .collect(),
+    )
+}
 
 /// Register `predicate`, assert it is answered in process, and report
 /// whether an insert of `cells` into `table` reaches a consumer.

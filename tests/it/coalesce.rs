@@ -4,7 +4,7 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
-use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
+use subql::{DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT, big BIGINT, \
                       price DOUBLE PRECISION, label TEXT COLLATE \"C\", strict TEXT COLLATE \"POSIX\", \
@@ -138,25 +138,7 @@ fn a_coalesce_carries_its_columns_facts() {
 #[test]
 fn a_missing_cell_before_the_answer_leaves_it_unanswered() {
     let dispatch = |predicate: &str, row: Vec<Value<Postgres>>| {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
-        let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database);
-        engine
-            .register(SubscriptionRequest::new(
-                1u64,
-                format!("SELECT * FROM t WHERE {predicate}"),
-            ))
-            .unwrap();
-        let notifications = engine.consumers(&TestEvent::insert(table, row)).unwrap();
-        (
-            notifications.inserted().to_vec(),
-            notifications
-                .unanswered()
-                .iter()
-                .map(|entry| entry.column)
-                .collect::<Vec<_>>(),
-        )
+        crate::common::semantics::dispatch(PG_DDL, "t", predicate, row)
     };
     let row = |n: Value<Postgres>, m: Value<Postgres>| {
         let mut cells: Vec<Value<Postgres>> = (0..11).map(|_| Value::Null).collect();

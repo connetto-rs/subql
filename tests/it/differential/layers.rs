@@ -564,6 +564,18 @@ mod streamed_tests {
         catalog_helpers, CdcSource as _, EventKind, PgLsn, PgStreamingCdcSource, PgStreamingConfig,
     };
 
+    async fn next_event(source: &mut PgStreamingCdcSource) -> subql::PgChangeEvent {
+        loop {
+            let item = tokio::time::timeout(STREAM_HANG_GUARD, source.next_item())
+                .await
+                .expect("the server streams the event")
+                .expect("the stream does not error")
+                .expect("the source is still open");
+            if let Some(event) = item.into_event() {
+                break event;
+            }
+        }
+    }
     fn current_thread_rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -602,16 +614,7 @@ mod streamed_tests {
                 .await
                 .expect("the replication connection opens");
             sql_query(dml).execute(&mut writer).expect("the DML lands");
-            loop {
-                let item = tokio::time::timeout(STREAM_HANG_GUARD, source.next_item())
-                    .await
-                    .expect("the server streams the event")
-                    .expect("the stream does not error")
-                    .expect("the source is still open");
-                if let Some(ev) = item.into_event() {
-                    break ev;
-                }
-            }
+            next_event(&mut source).await
         });
         (setup, event)
     }
@@ -813,16 +816,7 @@ mod streamed_tests {
             sql_query("UPDATE t SET wide = 2 WHERE id = 1")
                 .execute(&mut writer)
                 .expect("the update lands");
-            loop {
-                let item = tokio::time::timeout(STREAM_HANG_GUARD, source.next_item())
-                    .await
-                    .expect("the server streams the event")
-                    .expect("the stream does not error")
-                    .expect("the source is still open");
-                if let Some(ev) = item.into_event() {
-                    break ev;
-                }
-            }
+            next_event(&mut source).await
         });
 
         let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");

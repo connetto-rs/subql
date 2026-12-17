@@ -477,6 +477,16 @@ mod tests {
         );
     }
 
+    fn bind_replica_cell(
+        adapter: &PgAdapter<'_, ParserDB>,
+        column: usize,
+        value: &Value<String, Vec<u8>>,
+    ) -> Result<(), String> {
+        Adapter::<Pg, String, Vec<u8>>::bind(adapter, "t", column, value)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// An array column takes only the replica's JSON array text of its
     /// element type, and a `vector(n)` column only a float32 BLOB of `n`
     /// elements, each refusal naming the column.
@@ -490,11 +500,7 @@ mod tests {
         )
         .unwrap();
         let adapter = PgAdapter::new(&db).expect("the catalog indexes");
-        let bind = |column: usize, value: Value<String, Vec<u8>>| {
-            Adapter::<Pg, String, Vec<u8>>::bind(&adapter, "t", column, &value)
-                .map(drop)
-                .map_err(|err| err.to_string())
-        };
+        let bind = |column, value| bind_replica_cell(&adapter, column, &value);
         let text = |text: &str| Value::Text(text.to_string());
         let floats = |count: usize| Value::Blob(1.0_f32.to_le_bytes().repeat(count));
 
@@ -542,11 +548,7 @@ mod tests {
         )
         .unwrap();
         let adapter = PgAdapter::new(&db).expect("the catalog indexes");
-        let bind = |column: usize, value: Value<String, Vec<u8>>| {
-            Adapter::<Pg, String, Vec<u8>>::bind(&adapter, "t", column, &value)
-                .map(drop)
-                .map_err(|err| err.to_string())
-        };
+        let bind = |column, value| bind_replica_cell(&adapter, column, &value);
         assert_eq!(
             bind(1, Value::Text("1 year -3 days +04:05:06.789".to_string())),
             Ok(())

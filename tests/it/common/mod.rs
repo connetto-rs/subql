@@ -47,6 +47,16 @@ pub mod semantics;
 pub mod store;
 pub mod throttle;
 
+/// Cases a generated sweep runs, fifty per row of `SUBQL_SWEEP_ROWS` (48 when unset).
+pub fn generated_cases() -> u32 {
+    std::env::var("SUBQL_SWEEP_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse::<u32>().ok())
+        .filter(|rows| *rows > 0)
+        .unwrap_or(48)
+        .saturating_mul(50)
+}
+
 /// `text` as a decimal on carrier `D`, for a literal every carrier holds.
 pub fn decimal<D: subql::backend::ScalarDecimal>(text: &str) -> D {
     D::parse_decimal(text).expect("a fixed decimal")

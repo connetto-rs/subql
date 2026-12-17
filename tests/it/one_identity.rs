@@ -51,12 +51,13 @@ fn captured(engine: &mut Engine, consumer: u64) -> SubscriptionId {
     }
 }
 
-/// Registering a capture after a served subscription must not reissue its id.
-#[test]
-fn a_capture_after_a_subscription_gets_its_own_id() {
+fn assert_distinct_registration_ids(
+    first: fn(&mut Engine, u64) -> SubscriptionId,
+    second: fn(&mut Engine, u64) -> SubscriptionId,
+) {
     let mut engine = engine();
-    let first = served(&mut engine, 1);
-    let second = captured(&mut engine, 2);
+    let first = first(&mut engine, 1);
+    let second = second(&mut engine, 2);
     assert_ne!(
         first, second,
         "a captured query and a subscription name different things, \
@@ -64,15 +65,14 @@ fn a_capture_after_a_subscription_gets_its_own_id() {
     );
 }
 
+/// Registering a capture after a served subscription must not reissue its id.
+#[test]
+fn a_capture_after_a_subscription_gets_its_own_id() {
+    assert_distinct_registration_ids(served, captured);
+}
+
 /// And in the other order, so neither counter can be the shared one by luck.
 #[test]
 fn a_subscription_after_a_capture_gets_its_own_id() {
-    let mut engine = engine();
-    let first = captured(&mut engine, 1);
-    let second = served(&mut engine, 2);
-    assert_ne!(
-        first, second,
-        "a captured query and a subscription name different things, \
-         so one number cannot mean both"
-    );
+    assert_distinct_registration_ids(captured, served);
 }

@@ -499,17 +499,17 @@ mod tests {
             .build()
     }
 
-    fn fixture() -> (Engine, SqliteConnection) {
-        let mut conn = SqliteConnection::establish(":memory:").unwrap();
-        sql_query(DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+    fn fixture(ddl: &str) -> (Engine, SqliteConnection) {
+        let mut connection = SqliteConnection::establish(":memory:").unwrap();
+        sql_query(ddl).execute(&mut connection).unwrap();
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
         let engine = Engine::new(catalog);
-        (engine, conn)
+        (engine, connection)
     }
 
     #[test]
     fn apply_diffset_bytes_inserts_updates_deletes() {
-        let (engine, mut conn) = fixture();
+        let (engine, mut conn) = fixture(DDL);
         let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
 
         let inserted = engine
@@ -572,7 +572,7 @@ mod tests {
 
     #[test]
     fn apply_diffset_bytes_rejects_unparseable_bytes() {
-        let (engine, mut conn) = fixture();
+        let (engine, mut conn) = fixture(DDL);
         let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
         let err = engine
             .apply_diffset_bytes(b"not a diffset", &NoRefusals, &mut conn, &adapter)
@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn apply_diffset_bytes_rejects_unknown_table() {
-        let (engine, mut conn) = fixture();
+        let (engine, mut conn) = fixture(DDL);
         let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
 
         let ghost = SimpleTable::new("ghosts", &[("id", "")], &[0]);
@@ -629,21 +629,13 @@ mod tests {
         SimpleTable::new("pairs", &[("a", ""), ("b", ""), ("v", "")], &[0, 1])
     }
 
-    fn composite_fixture() -> (Engine, SqliteConnection) {
-        let mut conn = SqliteConnection::establish(":memory:").unwrap();
-        sql_query(COMPOSITE_DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, COMPOSITE_DDL).unwrap();
-        let engine = Engine::new(catalog);
-        (engine, conn)
-    }
-
     /// A composite primary key must match on every key column, in both
     /// the update WHERE and the delete WHERE. The reconstruction resolves
     /// the multi-column pk from the catalog and zips it against the parsed
     /// op's pk values.
     #[test]
     fn apply_diffset_bytes_composite_pk_matches_all_key_columns() {
-        let (engine, mut conn) = composite_fixture();
+        let (engine, mut conn) = fixture(COMPOSITE_DDL);
         let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
 
         // Two rows share the first key column but differ in the second, so
@@ -727,7 +719,7 @@ mod tests {
     /// row. This pins the documented limitation from the apply side.
     #[test]
     fn apply_diffset_bytes_patchset_cannot_relocate_a_primary_key() {
-        let (engine, mut conn) = fixture();
+        let (engine, mut conn) = fixture(DDL);
         let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
         engine
             .apply_diffset_bytes(&insert_bytes(1, "a", 10), &NoRefusals, &mut conn, &adapter)
@@ -787,7 +779,7 @@ mod tests {
     /// the patchset path cannot do.
     #[test]
     fn apply_diffset_bytes_changeset_relocates_a_primary_key() {
-        let (engine, mut conn) = fixture();
+        let (engine, mut conn) = fixture(DDL);
         let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
         engine
             .apply_diffset_bytes(&insert_bytes(1, "a", 10), &NoRefusals, &mut conn, &adapter)
@@ -854,7 +846,7 @@ mod tests {
     /// and delete ops, not just the pk-relocating update.
     #[test]
     fn apply_diffset_bytes_changeset_insert_update_delete() {
-        let (engine, mut conn) = fixture();
+        let (engine, mut conn) = fixture(DDL);
         let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
         engine
             .apply_diffset_bytes(&insert_bytes(1, "a", 10), &NoRefusals, &mut conn, &adapter)

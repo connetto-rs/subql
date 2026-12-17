@@ -55,22 +55,25 @@ fn register(engine: &mut Engine, sql: &str) -> Result<Registered, RegisterError>
     engine.register(SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql))
 }
 
+fn assert_rls_aggregate_rejected(sql: &str, expected: TableId) {
+    let mut engine = engine_from(RLS_DDL);
+    match register(&mut engine, sql) {
+        Err(RegisterError::AggregatorOnRlsTable { table_id }) => {
+            assert_eq!(
+                table_id, expected,
+                "`{sql}` rejected for the wrong table id"
+            );
+        }
+        other => panic!("`{sql}` on RLS table should be rejected, got {other:?}"),
+    }
+}
 #[test]
 fn rejects_inprocess_aggregators_on_rls_table() {
     let expected = table_id_of(RLS_DDL);
     for sql in INPROCESS_AGGREGATES {
         // Fresh engine per case so a rejected registration in one case
         // cannot mask another via shared dedup/registry state.
-        let mut engine = engine_from(RLS_DDL);
-        match register(&mut engine, sql) {
-            Err(RegisterError::AggregatorOnRlsTable { table_id }) => {
-                assert_eq!(
-                    table_id, expected,
-                    "`{sql}` rejected for the wrong table id"
-                );
-            }
-            other => panic!("`{sql}` on RLS table should be rejected, got {other:?}"),
-        }
+        assert_rls_aggregate_rejected(sql, expected);
     }
 }
 
@@ -114,16 +117,7 @@ fn allows_row_subscription_on_rls_table() {
 fn min_max_on_rls_still_rejected() {
     let expected = table_id_of(RLS_DDL);
     for sql in ["SELECT MIN(amount) FROM t", "SELECT MAX(amount) FROM t"] {
-        let mut engine = engine_from(RLS_DDL);
-        match register(&mut engine, sql) {
-            Err(RegisterError::AggregatorOnRlsTable { table_id }) => {
-                assert_eq!(
-                    table_id, expected,
-                    "`{sql}` rejected for the wrong table id"
-                );
-            }
-            other => panic!("`{sql}` on RLS table should be rejected, got {other:?}"),
-        }
+        assert_rls_aggregate_rejected(sql, expected);
     }
 }
 
