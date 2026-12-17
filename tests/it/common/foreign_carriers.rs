@@ -32,7 +32,7 @@ impl Backend for ForeignCarriers {
     type Float = f64;
     type String = String;
     type Bytes = Vec<u8>;
-    type Uuid = uuid::Uuid;
+    type Uuid = sql_values::postgres::PgUuid;
     type Timestamp = i64;
     type TimestampTz = i64;
     type Date = i64;

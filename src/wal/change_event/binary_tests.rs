@@ -170,7 +170,7 @@ fn binary_order() -> PgOutputOrder {
 }
 
 fn kinds() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL")
+    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
 }
 
 fn int4(value: i32) -> ColumnValue {
@@ -480,7 +480,8 @@ fn vector_send(element: u32, items: &[Option<&[u8]>]) -> Vec<u8> {
 /// array element, reads as its label from either format.
 #[test]
 fn an_enumerated_cell_reads_its_label_from_text_and_binary() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TYPE mood AS ENUM ('sad', 'ok');
          CREATE TABLE kinds (id INT PRIMARY KEY, mood mood, moods mood[]);",
     )
@@ -527,7 +528,8 @@ fn an_enumerated_cell_reads_its_label_from_text_and_binary() {
 }
 
 fn lists() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(
+    ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE kinds (id INT PRIMARY KEY, editors TEXT[], scores INT[]);",
     )
     .expect("parse DDL")

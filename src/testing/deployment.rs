@@ -19,7 +19,7 @@ ALTER DEFAULT PRIVILEGES GRANT ALL PRIVILEGES ON TABLES TO app_user;";
 /// Panics if the fixture is invalid PostgreSQL DDL.
 #[must_use]
 pub fn db(sql: &str) -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(&format!("{ROLES}\n{sql}"))
+    ParserDB::parse(&PostgreSqlDialect {}, &format!("{ROLES}\n{sql}"))
         .expect("the authorization fixture parses")
 }
 

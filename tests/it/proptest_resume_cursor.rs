@@ -41,7 +41,11 @@ type Model = HashMap<(SessionId, SubscriptionId), OpaqueCheckpoint>;
 
 fn fresh_engine() -> Engine {
     SubscriptionEngine::new(
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE orders (id INT PRIMARY KEY);").unwrap(),
+        ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TABLE orders (id INT PRIMARY KEY);",
+        )
+        .unwrap(),
         PostgreSqlDialect {},
     )
 }

@@ -27,7 +27,8 @@ fn dispatch<B>(
 where
     B: Backend<Dialect = PostgreSqlDialect> + SqlLiteralParse,
 {
-    let db = ParserDB::parse::<PostgreSqlDialect>(
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT, d NUMERIC)",
     )
     .expect("DDL parses");
@@ -165,8 +166,11 @@ fn a_promoted_integer_the_backend_cannot_widen_beside_is_refused() {
 /// mismatched pair sits on.
 #[test]
 fn an_arithmetic_naming_two_literal_kinds_is_refused() {
-    let db = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT PRIMARY KEY, n BIGINT)")
-        .expect("DDL parses");
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT)",
+    )
+    .expect("DDL parses");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, PostgreSqlDialect {});
     for predicate in ["id = (1 + 'x') + 2", "id = 2 + (1 + 'x')"] {
@@ -188,7 +192,8 @@ fn an_arithmetic_naming_two_literal_kinds_is_refused() {
 
 #[test]
 fn replay_refuses_unserved_having_coercions_before_reading_inputs() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE t (id INT PRIMARY KEY, g INT, n BIGINT)",
     )
     .expect("DDL parses");

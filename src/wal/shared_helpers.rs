@@ -94,7 +94,8 @@ mod tests {
         // passes schema=`public`, table=`users`; the qualified `public.users`
         // resolves to one id, the bare `users` is also present (it has its
         // own ambient/no-schema entry via a second schema)..
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE SCHEMA other;\n\
              CREATE TABLE other.users (id INT PRIMARY KEY, name TEXT);\n\
              CREATE TABLE public.users (id INT PRIMARY KEY, name TEXT);",
@@ -141,9 +142,11 @@ mod tests {
 
     #[test]
     fn test_resolve_table_falls_back_to_unqualified_name() {
-        let catalog =
-            ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE users (id INT PRIMARY KEY);")
-                .expect("users DDL parses");
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TABLE users (id INT PRIMARY KEY);",
+        )
+        .expect("users DDL parses");
         let expected =
             crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&catalog, "users")
                 .expect("users id");
@@ -157,7 +160,8 @@ mod tests {
     fn test_resolve_table_uses_qualified_when_available() {
         // Declare the schema explicitly so the table is resolvable by
         // its qualified `public.users` name.
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE SCHEMA public;\n\
              CREATE TABLE public.users (id INT PRIMARY KEY);",
         )
@@ -175,7 +179,7 @@ mod tests {
 
     #[test]
     fn test_resolve_table_unknown_table() {
-        let catalog = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE other (id INT);")
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE other (id INT);")
             .expect("empty fixture DDL parses");
 
         let err = resolve_table::<crate::backend::Postgres, _>("public", "users", &catalog)

@@ -177,7 +177,7 @@ fn sqlite_has_no_default_like_escape() {
 /// missing was a channel to report it, which the overflow work built.
 #[test]
 fn a_pattern_ending_with_the_escape_fails_the_subscription() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "names")
         .expect("names is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -239,7 +239,7 @@ fn a_pattern_ending_with_the_escape_fails_the_subscription() {
 /// in process and answers no-match, as `like_escape_clause` pins.
 #[test]
 fn mysql_pattern_ending_with_the_escape_is_a_no_match() {
-    let db = ParserDB::parse::<MySqlDialect>(MYSQL_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&MySqlDialect {}, MYSQL_DDL).expect("DDL parses");
     let mut engine: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, MySqlDialect {});
     let registered = engine

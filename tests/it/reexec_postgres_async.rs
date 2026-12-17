@@ -405,9 +405,11 @@ fn execute_scalar_row_decodes_integer_aggregate_seed_async() {
         .expect("seed insert");
     }
 
-    let db =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE nums (id INT PRIMARY KEY, amount INT);")
-            .expect("parse nums DDL");
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE nums (id INT PRIMARY KEY, amount INT);",
+    )
+    .expect("parse nums DDL");
     let mut engine =
         SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(db, PostgreSqlDialect {});
     let bundle = engine

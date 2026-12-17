@@ -573,7 +573,7 @@ mod tests {
     fn fixture() -> (Engine, SqliteConnection) {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse::<SQLiteDialect>(DDL).unwrap();
+        let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
         let engine = Engine::new(catalog, SQLiteDialect {});
         (engine, conn)
     }
@@ -703,7 +703,7 @@ mod tests {
     fn composite_fixture() -> (Engine, SqliteConnection) {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(COMPOSITE_DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse::<SQLiteDialect>(COMPOSITE_DDL).unwrap();
+        let catalog = ParserDB::parse(&SQLiteDialect {}, COMPOSITE_DDL).unwrap();
         let engine = Engine::new(catalog, SQLiteDialect {});
         (engine, conn)
     }
@@ -967,7 +967,7 @@ mod tests {
     fn catalog_fixture() -> (ParserDB, SqliteConnection) {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse::<SQLiteDialect>(DDL).unwrap();
+        let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
         (catalog, conn)
     }
 
@@ -1059,7 +1059,8 @@ mod tests {
     #[test]
     fn an_upload_name_two_catalog_tables_answer_is_refused() {
         let (_, mut conn) = catalog_fixture();
-        let catalog = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let catalog = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT, qty BIGINT); \
              CREATE TABLE \"Items\" (id BIGINT PRIMARY KEY, name TEXT, qty BIGINT);",
         )
@@ -1108,7 +1109,7 @@ mod tests {
         sql_query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
             .execute(&mut conn)
             .unwrap();
-        let catalog = ParserDB::parse::<SQLiteDialect>(TWO_TABLE_DDL).unwrap();
+        let catalog = ParserDB::parse(&SQLiteDialect {}, TWO_TABLE_DDL).unwrap();
         let engine = Engine::new(catalog, SQLiteDialect {});
         (engine, conn)
     }

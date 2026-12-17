@@ -364,7 +364,8 @@ fn a_replayed_multi_column_group_keeps_its_identity() {
 
 #[test]
 fn an_unencodable_runtime_group_demotes_without_folding() {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(
+    let catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE readings (id INT PRIMARY KEY, region DOUBLE PRECISION, amount INT);",
     )
     .unwrap();

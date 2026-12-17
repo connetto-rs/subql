@@ -175,7 +175,7 @@ fn altered_change(orders: subql::TableId, at: PgLsn) -> AlteredFenced {
 
 #[test]
 fn a_stopped_subscription_takes_its_queued_reads_with_it() {
-    let catalog = ParserDB::parse::<SQLiteDialect>(DDL).expect("DDL parses");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("DDL parses");
     let orders =
         catalog_helpers::table_id::<SQLite, _>(&catalog, "orders").expect("orders resolves");
     // The wrapper records a read context for every registration it makes, so
@@ -277,7 +277,7 @@ fn a_stopped_subscription_takes_its_queued_reads_with_it() {
 
 #[test]
 fn a_stopped_subscription_takes_its_held_re_read_with_it() {
-    let catalog = ParserDB::parse::<SQLiteDialect>(DDL).expect("DDL parses");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("DDL parses");
     let orders =
         catalog_helpers::table_id::<SQLite, _>(&catalog, "orders").expect("orders resolves");
     let mut engine: FencedEngine = AutoResolvingEngine::new(

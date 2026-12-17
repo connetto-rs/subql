@@ -147,7 +147,7 @@ fn the_index_answers_as_rlsish_on_every_fixture() {
         let fixture = fixture.unwrap();
         let case = &fixture.case;
         let deployment = case.config.deployment().unwrap();
-        let Ok(database) = ParserDB::parse::<PostgreSqlDialect>(&case.schema) else {
+        let Ok(database) = ParserDB::parse(&PostgreSqlDialect {}, &case.schema) else {
             continue;
         };
         let database = Arc::new(database);

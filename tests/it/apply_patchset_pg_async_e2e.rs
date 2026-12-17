@@ -50,7 +50,7 @@ fn apply_patchset_async_bool_roundtrip_insert_update_delete() {
             .await
             .expect("async pg connect");
 
-        let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse subql DDL");
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
         let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
             SubscriptionEngine::new(catalog, PostgreSqlDialect {});
         let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");

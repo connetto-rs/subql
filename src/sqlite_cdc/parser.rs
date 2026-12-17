@@ -454,7 +454,8 @@ mod tests {
     use sqlite_diff_rs::{ChangeDelete, ChangeSet, DiffOps, Insert, SimpleTable, Update};
 
     fn orders_db() -> ParserDB {
-        ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(
+        ParserDB::parse(
+            &sqlparser::dialect::SQLiteDialect {},
             "CREATE TABLE _pad (id INT);\n\
              CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INT, status TEXT);",
         )
@@ -661,7 +662,8 @@ mod tests {
     /// pairs every key value with the wrong column.
     #[test]
     fn typed_sqlite_composite_key_keeps_its_declared_order() {
-        let db = ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::SQLiteDialect {},
             "CREATE TABLE lots (id INTEGER, amount INT, status TEXT, PRIMARY KEY (status, id));",
         )
         .expect("lots DDL parses");
@@ -707,7 +709,8 @@ mod tests {
     /// and reading it.
     #[test]
     fn typed_sqlite_wire_wider_than_the_catalog_is_refused() {
-        let db = ParserDB::parse::<sqlparser::dialect::SQLiteDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::SQLiteDialect {},
             "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INT);",
         )
         .expect("narrow orders DDL parses");

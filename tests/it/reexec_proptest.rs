@@ -28,7 +28,8 @@ const PRICE: ColumnId = 1;
 const STATUS: ColumnId = 3;
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(
+    ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);",
     )
     .unwrap()

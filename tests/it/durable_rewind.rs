@@ -21,7 +21,7 @@ const CATALOG: &str = "CREATE TABLE items (id INT PRIMARY KEY, cost INT, body TE
     CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);";
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(CATALOG).expect("catalog")
+    ParserDB::parse(&PostgreSqlDialect {}, CATALOG).expect("catalog")
 }
 
 fn table(name: &str) -> TableId {

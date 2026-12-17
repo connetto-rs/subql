@@ -229,10 +229,10 @@ fn binary_and_text_streams_read_and_dispatch_alike() {
     common::create_publication(&mut setup, publication, "kinds, plain");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(&format!(
-        "{}; {}; {TABLE}; {PLAIN};",
-        TYPES[0], TYPES[1]
-    ))
+    let catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("{}; {}; {TABLE}; {PLAIN};", TYPES[0], TYPES[1]),
+    )
     .expect("parse DDL");
     let config = || {
         PollingPgCdcConfig::new(db.url(), &slot, publication)
@@ -310,7 +310,8 @@ fn a_binary_source_refuses_a_column_nesting_a_type_without_send() {
     common::create_publication(&mut setup, "every_column", "grants");
     common::create_publication(&mut setup, "keys_only", "grants (id)");
     common::create_pgoutput_slot(&mut setup, &slot);
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(
+    let catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE grants (id INT PRIMARY KEY, acls ACLITEM[]);",
     )
     .expect("parse DDL");
@@ -490,7 +491,7 @@ fn a_binary_push_source_reports_a_column_added_mid_stream() {
     // second slot created at the same position.
     let text_slot = db.slot("subql_text_mid_stream");
     let mut setup = grants_before_acls(&db, &[&binary_slot, &text_slot]);
-    let catalog = || ParserDB::parse::<PostgreSqlDialect>(GRANTS_WITH_ACLS).expect("parse DDL");
+    let catalog = || ParserDB::parse(&PostgreSqlDialect {}, GRANTS_WITH_ACLS).expect("parse DDL");
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -537,7 +538,7 @@ fn a_binary_polling_source_reports_a_column_added_mid_stream() {
     let db = common::pg_database();
     let slot = db.slot("subql_binary_polling_mid_stream");
     let mut setup = grants_before_acls(&db, &[&slot]);
-    let catalog = || ParserDB::parse::<PostgreSqlDialect>(GRANTS_WITH_ACLS).expect("parse DDL");
+    let catalog = || ParserDB::parse(&PostgreSqlDialect {}, GRANTS_WITH_ACLS).expect("parse DDL");
     let config = || {
         PollingPgCdcConfig::new(db.url(), &slot, "grants_pub")
             .poll_interval(Duration::from_millis(20))

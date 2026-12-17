@@ -15,7 +15,7 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status 
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn engine() -> Engine {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     SubscriptionEngine::new(catalog, PostgreSqlDialect {})
 }
 

@@ -230,7 +230,7 @@ where
     ///     SubscriptionRequest,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT);",
     /// )
     /// .expect("the DDL parses");

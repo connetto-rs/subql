@@ -179,7 +179,7 @@ fn push_and_poll_observe_identical_event_streams() {
     common::create_pgoutput_slot(&mut setup, &push_slot);
     common::create_pgoutput_slot(&mut setup, &poll_slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let push_config = PgStreamingConfig::new(db.url(), &push_slot, publication);
     let poll_config = PollingPgCdcConfig::new(db.url(), &poll_slot, publication)
         .poll_interval(Duration::from_millis(50));
@@ -195,7 +195,7 @@ fn push_and_poll_observe_identical_event_streams() {
             .expect("connect push source");
         let mut poll_source = PollingPgCdcSource::connect(
             poll_config,
-            ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL"),
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
         )
         .await
         .expect("connect poll source");
@@ -233,7 +233,7 @@ fn push_and_poll_observe_identical_event_streams() {
         );
 
         let canon_catalog =
-            ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL for canonicalize");
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL for canonicalize");
         let push_canon: Vec<CanonicalEvent> =
             push_events.iter().map(|e| canonicalize(e, &canon_catalog)).collect();
         let poll_canon: Vec<CanonicalEvent> =

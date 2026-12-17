@@ -345,6 +345,9 @@ mod tests {
     use crate::backend::{Postgres, Value};
     use crate::DefaultIds;
     use proptest::prelude::*;
+    use sql_values::postgres::{
+        parse_timestamp, PgDate, PgJsonb, PgTime, PgTimestamp, PgTimestampTz, PgUuid,
+    };
 
     fn payload() -> ReadsPayload<DefaultIds, Postgres> {
         payload_with_binds(alloc::vec![Value::Float(5.0)])
@@ -419,26 +422,29 @@ mod tests {
                 })
     }
 
-    fn arb_date() -> BoxedStrategy<chrono::NaiveDate> {
-        (1970i32..=2100, 1u32..=12, 1u32..=28)
-            .prop_map(|(year, month, day)| {
-                chrono::NaiveDate::from_ymd_opt(year, month, day).expect("valid date")
+    fn arb_date() -> BoxedStrategy<PgDate> {
+        (1970i32..=2100, 1u8..=12, 1u8..=28)
+            .prop_map(|(year, month, day)| PgDate::from_ymd(year, month, day).expect("valid date"))
+            .boxed()
+    }
+
+    fn arb_time() -> BoxedStrategy<PgTime> {
+        (0u8..24, 0u8..60, 0u8..60, 0u32..1_000_000)
+            .prop_map(|(hour, minute, second, microsecond)| {
+                PgTime::from_hms_micro(hour, minute, second, microsecond).expect("valid time")
             })
             .boxed()
     }
 
-    fn arb_time() -> BoxedStrategy<chrono::NaiveTime> {
-        (0u32..24, 0u32..60, 0u32..60, 0u32..1_000_000_000)
-            .prop_map(|(hour, minute, second, nanosecond)| {
-                chrono::NaiveTime::from_hms_nano_opt(hour, minute, second, nanosecond)
-                    .expect("valid time")
-            })
-            .boxed()
-    }
-
-    fn arb_timestamp() -> BoxedStrategy<chrono::NaiveDateTime> {
+    fn arb_timestamp() -> BoxedStrategy<PgTimestamp> {
         (arb_date(), arb_time())
-            .prop_map(|(date, time)| date.and_time(time))
+            .prop_map(|(date, time)| PgTimestamp::new(date, time).expect("valid timestamp"))
+            .boxed()
+    }
+
+    fn arb_jsonb() -> BoxedStrategy<PgJsonb> {
+        arb_json()
+            .prop_map(|document| PgJsonb::parse(&document.to_string()).expect("valid jsonb"))
             .boxed()
     }
 
@@ -469,15 +475,19 @@ mod tests {
             (-10_000i32..=10_000).prop_map(|value| Value::Float(f64::from(value) / 10.0)),
             "[a-zA-Z0-9 _-]{0,16}".prop_map(Value::String),
             proptest::collection::vec(any::<u8>(), 0..=16).prop_map(Value::Bytes),
-            any::<[u8; 16]>().prop_map(|bytes| Value::Uuid(uuid::Uuid::from_bytes(bytes))),
+            any::<[u8; 16]>().prop_map(|bytes| Value::Uuid(PgUuid::from(bytes))),
             arb_timestamp().prop_map(Value::Timestamp),
-            arb_timestamp().prop_map(|value| Value::TimestampTz(value.and_utc())),
+            arb_timestamp().prop_map(|value| {
+                Value::TimestampTz(
+                    PgTimestampTz::from_pg_micros(value.pg_micros()).expect("valid timestamptz"),
+                )
+            }),
             arb_date().prop_map(Value::Date),
             arb_time().prop_map(Value::Time),
             any::<i64>()
                 .prop_map(|value| { Value::Decimal(sql_values::postgres::PgNumeric::from(value)) }),
             arb_json().prop_map(Value::Json),
-            arb_json().prop_map(Value::Jsonb),
+            arb_jsonb().prop_map(Value::Jsonb),
             any::<(i32, i32, i64)>().prop_map(|(months, days, microseconds)| {
                 Value::Interval(crate::backend::Interval::from(
                     sql_values::postgres::PgInterval {
@@ -492,10 +502,7 @@ mod tests {
     }
 
     fn every_builtin_bind() -> Vec<Value<Postgres>> {
-        let timestamp = chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
-            .expect("valid date")
-            .and_hms_micro_opt(3, 4, 5, 678_901)
-            .expect("valid timestamp");
+        let timestamp = parse_timestamp("2026-01-02 03:04:05.678901").expect("valid timestamp");
         alloc::vec![
             Value::Missing,
             Value::Null,
@@ -504,18 +511,18 @@ mod tests {
             Value::Float(-12.5),
             Value::String(String::from("fixed string")),
             Value::Bytes(alloc::vec![0, 1, 127, 255]),
-            Value::Uuid(
-                uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").expect("valid UUID"),
-            ),
+            Value::Uuid(PgUuid::parse("550e8400-e29b-41d4-a716-446655440000").expect("valid UUID"),),
             Value::Timestamp(timestamp),
-            Value::TimestampTz(timestamp.and_utc()),
+            Value::TimestampTz(
+                PgTimestampTz::from_pg_micros(timestamp.pg_micros()).expect("valid timestamptz"),
+            ),
             Value::Date(timestamp.date()),
-            Value::Time(timestamp.time()),
+            Value::Time(timestamp.time().expect("a finite timestamp has a time")),
             Value::Decimal(
                 sql_values::postgres::PgNumeric::parse("1234.5678").expect("valid decimal"),
             ),
             Value::Json(serde_json::json!({"bind": [1, true, null]})),
-            Value::Jsonb(serde_json::json!({"bindb": {"nested": "value"}})),
+            Value::Jsonb(PgJsonb::parse(r#"{"bindb": {"nested": "value"}}"#).expect("valid jsonb"),),
             Value::Interval(
                 crate::backend::Interval::parse("1 year 2 mons -3 days +04:05:06.789")
                     .expect("valid interval"),

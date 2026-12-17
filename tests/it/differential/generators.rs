@@ -991,7 +991,7 @@ mod tests {
         }
         // And the catalog agrees about which one pads, which is the fact
         // Phase C5 turned on.
-        let database = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(&ddl)
+        let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &ddl)
             .expect("the generated DDL parses");
         let table = subql::catalog_helpers::table_id::<Postgres, _>(&database, "t")
             .expect("t is cataloged");
@@ -1057,7 +1057,8 @@ mod tests {
         D: sqlparser::dialect::Dialect + Default + Clone,
     {
         let ddl = schema_catalog_ddl(engine);
-        let database = ParserDB::parse::<D>(&ddl).expect("the generated DDL parses");
+        let database = ParserDB::parse(crate::common::parser_dialect::<D>(), &ddl)
+            .expect("the generated DDL parses");
         let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
             cases: 256,
             ..ProptestConfig::default()

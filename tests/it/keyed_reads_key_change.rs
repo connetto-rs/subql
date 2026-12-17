@@ -28,7 +28,7 @@ fn a_moved_key_is_reported_gone_under_its_old_key() {
     // DDL and the model's writes, which the test drives as raw statements
     // so the event below mirrors them exactly.
     diesel::sql_query(DDL).execute(&mut model).unwrap();
-    let database = ParserDB::parse::<SQLiteDialect>(DDL).unwrap();
+    let database = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<SQLite, _>(&database, "t").unwrap();
     let mut engine = AutoResolvingEngine::new(
         SubscriptionEngine::<TestEvent<SQLite>, DefaultIds, ParserDB>::new(
@@ -88,7 +88,7 @@ fn a_read_a_truncate_moved_to_a_whole_reread_survives_a_restart() {
     let mut model = SqliteConnection::establish(url).unwrap();
     diesel::sql_query(DDL).execute(&mut model).unwrap();
     let store = tempfile::tempdir().expect("temp dir");
-    let database = ParserDB::parse::<SQLiteDialect>(DDL).unwrap();
+    let database = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<SQLite, _>(&database, "t").unwrap();
     let (inner, _) = Engine::with_storage(database, SQLiteDialect {}, store.path().to_path_buf())
         .unwrap()
@@ -118,7 +118,7 @@ fn a_read_a_truncate_moved_to_a_whole_reread_survives_a_restart() {
     drop(engine);
 
     let restored = Engine::with_storage(
-        ParserDB::parse::<SQLiteDialect>(DDL).unwrap(),
+        ParserDB::parse(&SQLiteDialect {}, DDL).unwrap(),
         SQLiteDialect {},
         store.path().to_path_buf(),
     )

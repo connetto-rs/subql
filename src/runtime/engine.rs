@@ -1610,7 +1610,7 @@ where
     /// use subql::testing::TestEvent;
     /// use subql::{DefaultIds, SubscriptionEngine};
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE orders (id INT);")
+    /// let database = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE orders (id INT);")
     ///     .expect("DDL parses");
     ///
     /// let engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -1732,11 +1732,11 @@ where
     /// use subql::{DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
     ///
     /// let ddl = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);";
-    /// let served = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the DDL parses");
+    /// let served = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("the DDL parses");
     /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
     ///     SubscriptionEngine::new(served, PostgreSqlDialect {});
     ///
-    /// let live = ParserDB::parse::<PostgreSqlDialect>(&format!(
+    /// let live = ParserDB::parse(&PostgreSqlDialect {}, &format!(
     ///     "{ddl} ALTER TABLE orders ENABLE ROW LEVEL SECURITY;"
     /// ))
     /// .expect("the DDL parses");
@@ -1849,7 +1849,7 @@ where
     ///     SubscriptionsView,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
     /// // Evict the subscription belonging to the lowest consumer id.
@@ -1957,7 +1957,7 @@ where
     ///     catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
     /// )?;
     /// let orders_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").unwrap();
@@ -3595,7 +3595,7 @@ where
     /// use subql::testing::TestEvent;
     /// use subql::{DefaultIds, SubscriptionEngine};
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
     /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
@@ -3780,7 +3780,7 @@ where
     ///     catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
     /// )?;
     /// let orders_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").unwrap();
@@ -4653,7 +4653,7 @@ where
     ///     SubscriptionRequest,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
     /// )?;
     /// let orders_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").unwrap();
@@ -5183,7 +5183,7 @@ where
     ///     SubscriptionRequest,
     /// };
     ///
-    /// let database = ParserDB::parse::<PostgreSqlDialect>(
+    /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
     /// )
     /// .expect("the DDL parses");
@@ -6483,7 +6483,7 @@ mod tests {
     type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
     fn assert_replay_leaves_activity_unstamped(replay: impl Fn(&mut Engine, &TestEvent<Postgres>)) {
-        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
         let table =
             catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders resolves");
         let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {})
@@ -6543,7 +6543,7 @@ mod tests {
     /// this reads it directly rather than through a dispatch.
     #[test]
     fn a_consumer_that_holds_nothing_loses_its_name() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("the DDL parses");
+        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
         let table =
             crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&database, "orders")
                 .expect("orders resolves");
@@ -6572,7 +6572,7 @@ mod tests {
     /// auto-resolving wrapper relies on by omitting both channels.
     #[test]
     fn the_core_delivers_no_read_answers() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("the DDL parses");
+        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
         let table =
             crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&database, "orders")
                 .expect("orders resolves");
@@ -6714,7 +6714,7 @@ mod tests {
 
     #[test]
     fn dispatch_resolves_the_event_table_once() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let table_id = catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "orders")
             .expect("orders exists");
         let mut engine: SubscriptionEngine<CountingEvent, DefaultIds, ParserDB> =
@@ -6768,7 +6768,7 @@ mod tests {
 
     #[test]
     fn dispatch_reads_primary_keys_through_the_resolved_event() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let table_id = catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "orders")
             .expect("orders exists");
         let mut engine: SubscriptionEngine<CountingEvent, DefaultIds, ParserDB> =
@@ -6813,7 +6813,7 @@ mod tests {
     }
 
     fn cap1_evict_oldest() -> Engine {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         SubscriptionEngine::new(db, PostgreSqlDialect {})
             .with_max_subscriptions(1, EvictionPolicy::EvictOldest)
     }
@@ -6829,7 +6829,7 @@ mod tests {
     /// is that it is not served in process, and that the reason says which
     /// shape stopped it.
     fn refusal(where_clause: &str) -> String {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
         let sql = format!("SELECT * FROM orders WHERE {where_clause}");
         match engine.register(SubscriptionRequest::new(1, sql)) {
@@ -6848,7 +6848,7 @@ mod tests {
     /// A membership subquery the engine cannot serve is refused as a term
     /// rather than as bad SQL, so the message carries why.
     fn term_refusal(where_clause: &str) -> String {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
         let sql = format!("SELECT * FROM orders WHERE {where_clause}");
         match engine.register(SubscriptionRequest::new(1, sql)) {
@@ -7153,7 +7153,7 @@ mod tests {
     ];
 
     fn rls_engine() -> (Engine, TableId) {
-        let db = ParserDB::parse::<PostgreSqlDialect>(RLS_DDL).expect("parse RLS DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, RLS_DDL).expect("parse RLS DDL");
         let table_id =
             crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "orders")
                 .expect("orders exists");
@@ -7224,7 +7224,7 @@ mod tests {
     #[test]
     fn register_allows_aggregators_without_rls() {
         for sql in INPROCESS_AGGREGATES {
-            let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+            let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
             let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
             let result = engine
                 .register(SubscriptionRequest::new(1u64, *sql))
@@ -7244,7 +7244,8 @@ mod tests {
     /// conflate force with enable.
     #[test]
     fn register_allows_aggregators_on_force_only_table() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, amount INT); \
              ALTER TABLE orders FORCE ROW LEVEL SECURITY;",
         )
@@ -7260,7 +7261,7 @@ mod tests {
     }
     #[test]
     fn aggregate_demotion_preserves_registration_binds_and_mode() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
         let registered = engine
             .register(
@@ -7295,7 +7296,7 @@ mod tests {
     /// instead of coming back shared.
     #[test]
     fn restored_aggregate_demotion_keeps_per_consumer_reads() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let table = catalog_helpers::table_id::<Postgres, _>(&db, "orders").expect("orders");
         let store = tempfile::tempdir().expect("a temp store");
         let mut first = Engine::with_storage(db, PostgreSqlDialect {}, store.path().to_path_buf())
@@ -7312,7 +7313,7 @@ mod tests {
         first.snapshot_table(table).expect("the store is written");
         drop(first);
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let mut engine = Engine::with_storage(db, PostgreSqlDialect {}, store.path().to_path_buf())
             .expect("the store reopens")
             .into_parts()
@@ -7338,7 +7339,7 @@ mod tests {
     /// stored mode is a round trip rather than a flip to one side.
     #[test]
     fn restored_aggregate_demotion_keeps_shared_reads() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let table = catalog_helpers::table_id::<Postgres, _>(&db, "orders").expect("orders");
         let store = tempfile::tempdir().expect("a temp store");
         let mut first = Engine::with_storage(db, PostgreSqlDialect {}, store.path().to_path_buf())
@@ -7355,7 +7356,7 @@ mod tests {
         first.snapshot_table(table).expect("the store is written");
         drop(first);
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let mut engine = Engine::with_storage(db, PostgreSqlDialect {}, store.path().to_path_buf())
             .expect("the store reopens")
             .into_parts()
@@ -7379,7 +7380,7 @@ mod tests {
 
     #[test]
     fn keyed_transition_preserves_registration_binds_and_mode() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
         let table =
             catalog_helpers::table_id::<crate::backend::Postgres, _>(engine.database(), "orders")
@@ -7413,7 +7414,7 @@ mod tests {
     /// together, never as separate publications each paying a store clone.
     #[test]
     fn one_registration_publishes_one_partition_snapshot() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
         engine.register(spec(1, 1)).expect("registers");
         let partition = engine

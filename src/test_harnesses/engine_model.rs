@@ -481,7 +481,7 @@ impl Run {
             .expect("the model table is created");
         let reads = SqliteConnection::establish(&url).expect("the read connection opens");
         let seeds = SqliteConnection::establish(&url).expect("the seed connection opens");
-        let database = predicate_grammar::catalog::<SQLiteDialect>(Engine::Sqlite);
+        let database = predicate_grammar::catalog(Engine::Sqlite);
         let table = catalog_helpers::table_id::<SQLite, _>(&database, "t")
             .expect("the model table is in the catalog");
         let store = super::store_dir().expect("the store directory is created");
@@ -607,17 +607,14 @@ impl Run {
         self.script.push(String::from("-- restart"));
         let reads = SqliteConnection::establish(&self.url).expect("the read connection opens");
         let placeholder = AutoResolvingEngine::new(
-            SubscriptionEngine::new(
-                predicate_grammar::catalog::<SQLiteDialect>(Engine::Sqlite),
-                SQLiteDialect {},
-            ),
+            SubscriptionEngine::new(predicate_grammar::catalog(Engine::Sqlite), SQLiteDialect {}),
             SyncMode(DieselConnector::new(
                 SqliteConnection::establish(&self.url).expect("a connection opens"),
             )),
         );
         drop(core::mem::replace(&mut self.engine, placeholder));
         let restored = SubscriptionEngine::with_storage(
-            predicate_grammar::catalog::<SQLiteDialect>(Engine::Sqlite),
+            predicate_grammar::catalog(Engine::Sqlite),
             SQLiteDialect {},
             self.store.path().to_path_buf(),
         )

@@ -243,7 +243,8 @@ mod tests {
                 .collect()
         }
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE SCHEMA a; CREATE SCHEMA b; \
              CREATE TABLE a.items (id INT PRIMARY KEY, left_text TEXT); \
              CREATE TABLE b.items (id INT PRIMARY KEY, right_num INT);",
@@ -280,7 +281,8 @@ mod tests {
     /// messages carry.
     #[test]
     fn a_postgres_index_answers_the_folded_name_only() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(MIXED_CASE).expect("the fixture DDL parses");
+        let db =
+            ParserDB::parse(&PostgreSqlDialect {}, MIXED_CASE).expect("the fixture DDL parses");
         let index = ColumnIndex::new::<crate::backend::Postgres>(&db).expect("the catalog indexes");
         assert_eq!(index.column_name_at("orders", 1), Some("status"));
         assert!(
@@ -292,7 +294,8 @@ mod tests {
     /// SQLite keeps the written name and compares names without ASCII case.
     #[test]
     fn a_sqlite_index_answers_any_ascii_case_and_keeps_the_written_name() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(MIXED_CASE).expect("the fixture DDL parses");
+        let db =
+            ParserDB::parse(&PostgreSqlDialect {}, MIXED_CASE).expect("the fixture DDL parses");
         let index = ColumnIndex::new::<crate::backend::SQLite>(&db).expect("the catalog indexes");
         assert_eq!(index.column_name_at("ORDERS", 1), Some("Status"));
         assert_eq!(index.column_name_at("orders", 1), Some("Status"));
@@ -302,7 +305,8 @@ mod tests {
     /// case afterwards.
     #[test]
     fn every_table_is_found_after_the_index_grows() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE Alpha (A INT); CREATE TABLE Beta (B INT); \
              CREATE TABLE Gamma (C INT); CREATE TABLE Delta (D INT); \
              CREATE TABLE Epsilon (E INT);",

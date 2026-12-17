@@ -22,7 +22,7 @@ type Event = TestEvent<Postgres, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 fn engine(group_limit: usize) -> (Engine, TableId) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let table =
         catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
     (
@@ -387,7 +387,7 @@ fn a_stopped_aggregate_comes_back_as_its_whole_reread() {
     let store = tempfile::tempdir().expect("temp dir");
     let open = || {
         Engine::with_storage(
-            ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap(),
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
             PostgreSqlDialect {},
             store.path().to_path_buf(),
         )

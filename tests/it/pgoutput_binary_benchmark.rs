@@ -206,7 +206,7 @@ fn pgoutput_binary_benchmark() {
         .execute(&mut conn)
         .expect("load batch");
     }
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(&format!("{TABLE};")).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, &format!("{TABLE};")).unwrap();
 
     println!(
         "server {} ssl {} protocol 1, {rows} rows inserted in transactions of {BATCH}",

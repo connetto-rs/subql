@@ -18,7 +18,7 @@ use crate::common::store::TempStore;
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL")
+    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
 }
 
 fn orders() -> subql::TableId {

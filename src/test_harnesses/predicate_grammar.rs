@@ -18,6 +18,8 @@ use alloc::vec::Vec;
 
 use arbitrary::{Arbitrary as _, Unstructured};
 use sql_traits::structs::ParserDB;
+use sql_traits::traits::ParserDialect;
+use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 
 use crate::backend::{Backend, Value};
 use crate::compiler::SqlLiteralParse;
@@ -734,8 +736,13 @@ const fn bool_literal(flag: bool, engine: Engine) -> &'static str {
 ///
 /// If the fixed DDL stops parsing.
 #[must_use]
-pub fn catalog<D: sqlparser::dialect::Dialect + Default>(engine: Engine) -> ParserDB {
-    ParserDB::parse::<D>(ddl(engine)).expect("the case table parses")
+pub fn catalog(engine: Engine) -> ParserDB {
+    let dialect: &'static dyn ParserDialect<ParserDB> = match engine {
+        Engine::Postgres => &PostgreSqlDialect {},
+        Engine::MySql => &MySqlDialect {},
+        Engine::Sqlite => &SQLiteDialect {},
+    };
+    ParserDB::parse(dialect, ddl(engine)).expect("the case table parses")
 }
 
 /// Whether subql, serving the filter in process, delivers the row.
@@ -908,7 +915,7 @@ pub fn harness_predicate_verdict_sqlite(data: &[u8]) {
     use diesel::{Connection as _, RunQueryDsl as _};
 
     std::thread_local! {
-        static CATALOG: ParserDB = catalog::<sqlparser::dialect::SQLiteDialect>(Engine::Sqlite);
+        static CATALOG: ParserDB = catalog(Engine::Sqlite);
         static SQLITE: RefCell<diesel::SqliteConnection> = RefCell::new({
             let mut connection = diesel::SqliteConnection::establish(":memory:")
                 .expect("an in-memory SQLite database opens");

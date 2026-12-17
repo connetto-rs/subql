@@ -160,7 +160,7 @@ where
     B: Summing<Dialect = D>,
     D: sqlparser::dialect::Dialect + Default,
 {
-    let database = ParserDB::parse::<D>(ddl).unwrap();
+    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);
@@ -383,7 +383,7 @@ fn float_sum_stays_double() {
 /// it loses is the one this asserts.
 #[test]
 fn a_decimal_seed_decodes_exactly() {
-    let database = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<Postgres, PgLsn>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, PostgreSqlDialect {});
     let registered = engine

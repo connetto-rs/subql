@@ -27,7 +27,7 @@ fn update(
     new: Vec<Value<Postgres>>,
     changed: &[u16],
 ) -> ConsumerNotifications<DefaultIds, subql::NoCheckpoint, Postgres> {
-    let database = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").expect("t resolves");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, PostgreSqlDialect {});

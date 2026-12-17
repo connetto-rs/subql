@@ -50,9 +50,11 @@ impl SqlLiteralParse for Promoting {
 /// Register `predicate` over a row whose `qty` is the smallest integer and
 /// dispatch that row.
 fn dispatch(predicate: &str) -> ConsumerNotifications<DefaultIds, subql::NoCheckpoint, Promoting> {
-    let db =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT PRIMARY KEY, qty BIGINT)")
-            .expect("DDL parses");
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE t (id INT PRIMARY KEY, qty BIGINT)",
+    )
+    .expect("DDL parses");
     let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<Promoting>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, PostgreSqlDialect {});

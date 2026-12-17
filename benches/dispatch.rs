@@ -573,7 +573,8 @@ fn shared_predicate_engine(
     SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>,
     TestEvent<Postgres>,
 ) {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(
+    let catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL, label TEXT);",
     )
     .unwrap();

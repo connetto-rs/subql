@@ -1743,7 +1743,7 @@ mod acting_role {
     }
 
     fn engine() -> (Engine, TableId) {
-        let db = ParserDB::parse::<PostgreSqlDialect>(TEAMS).expect("the fixture parses");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, TEAMS).expect("the fixture parses");
         let notes = catalog_helpers::table_id::<Postgres, _>(&db, "team_notes")
             .expect("team_notes is in the catalog");
         let engine =
@@ -1793,7 +1793,7 @@ mod acting_role {
 
     fn note(id: &str, team: &str) -> Vec<Value<Postgres>> {
         vec![
-            Value::Uuid(id.parse().unwrap()),
+            Value::Uuid(sql_values::postgres::PgUuid::parse(id).unwrap()),
             Value::String(team.into()),
             Value::String("bob".into()),
             Value::String("hello".into()),

@@ -19,7 +19,7 @@ use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL")
+    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
 }
 
 fn insert_event(table_id: subql::TableId, id: i64, amount: i64) -> TestEvent<Postgres> {

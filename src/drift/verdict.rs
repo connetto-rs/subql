@@ -403,29 +403,21 @@ pub fn refusal_reasons(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::drift::test_dialect::TestDialect;
+    use crate::drift::test_shape::shape_of;
     use alloc::{format, vec};
-    use sql_traits::prelude::DatabaseLike;
-    use sql_traits::structs::ParserDB;
     use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-
-    fn shape_of<D: TestDialect>(ddl: &str) -> TableShape {
-        let db = ParserDB::parse::<D>(ddl).expect("DDL parses");
-        let table = db.tables().next().expect("one table");
-        TableShape::from_table::<D::Backend, _>(table, &db).expect("shape builds")
-    }
 
     fn sqlite(catalog: &str, live: &str) -> (TableShape, Option<TableShape>) {
         (
-            shape_of::<SQLiteDialect>(catalog),
-            Some(shape_of::<SQLiteDialect>(live)),
+            shape_of(&SQLiteDialect {}, catalog),
+            Some(shape_of(&SQLiteDialect {}, live)),
         )
     }
 
     fn postgres(catalog: &str, live: &str) -> (TableShape, Option<TableShape>) {
         (
-            shape_of::<PostgreSqlDialect>(catalog),
-            Some(shape_of::<PostgreSqlDialect>(live)),
+            shape_of(&PostgreSqlDialect {}, catalog),
+            Some(shape_of(&PostgreSqlDialect {}, live)),
         )
     }
 
@@ -613,8 +605,11 @@ mod tests {
     #[test]
     fn a_nullability_change_is_incompatible_in_either_direction() {
         let (catalog, live) = (
-            shape_of::<PostgreSqlDialect>("CREATE TABLE t1 (note TEXT NOT NULL)"),
-            shape_of::<PostgreSqlDialect>("CREATE TABLE t1 (note TEXT)"),
+            shape_of(
+                &PostgreSqlDialect {},
+                "CREATE TABLE t1 (note TEXT NOT NULL)",
+            ),
+            shape_of(&PostgreSqlDialect {}, "CREATE TABLE t1 (note TEXT)"),
         );
         assert_eq!(
             judge(&catalog, Some(&live)),
@@ -627,8 +622,11 @@ mod tests {
             }
         );
         let (catalog, live) = (
-            shape_of::<PostgreSqlDialect>("CREATE TABLE t1 (note TEXT)"),
-            shape_of::<PostgreSqlDialect>("CREATE TABLE t1 (note TEXT NOT NULL)"),
+            shape_of(&PostgreSqlDialect {}, "CREATE TABLE t1 (note TEXT)"),
+            shape_of(
+                &PostgreSqlDialect {},
+                "CREATE TABLE t1 (note TEXT NOT NULL)",
+            ),
         );
         assert_eq!(
             judge(&catalog, Some(&live)),
@@ -836,8 +834,14 @@ mod tests {
 
     #[test]
     fn mysql_keeps_a_single_precision_float_apart_from_double() {
-        let catalog = shape_of::<MySqlDialect>("CREATE TABLE t1 (id INT PRIMARY KEY, v FLOAT)");
-        let live = shape_of::<MySqlDialect>("CREATE TABLE t1 (id INT PRIMARY KEY, v DOUBLE)");
+        let catalog = shape_of(
+            &MySqlDialect {},
+            "CREATE TABLE t1 (id INT PRIMARY KEY, v FLOAT)",
+        );
+        let live = shape_of(
+            &MySqlDialect {},
+            "CREATE TABLE t1 (id INT PRIMARY KEY, v DOUBLE)",
+        );
         assert_eq!(
             judge(&catalog, Some(&live)),
             Verdict::Incompatible {
@@ -1000,7 +1004,7 @@ mod tests {
 
     #[test]
     fn a_missing_table_is_incompatible() {
-        let catalog = shape_of::<SQLiteDialect>(BASE);
+        let catalog = shape_of(&SQLiteDialect {}, BASE);
         assert_eq!(
             judge(&catalog, None),
             Verdict::Incompatible {
@@ -1011,8 +1015,9 @@ mod tests {
 
     #[test]
     fn a_weakened_identity_is_a_weakened_verdict() {
-        let catalog = shape_of::<SQLiteDialect>(BASE);
-        let live = shape_of::<SQLiteDialect>(BASE).with_replica_identity(ReplicaIdentity::Default);
+        let catalog = shape_of(&SQLiteDialect {}, BASE);
+        let live =
+            shape_of(&SQLiteDialect {}, BASE).with_replica_identity(ReplicaIdentity::Default);
         assert_eq!(
             judge(&catalog, Some(&live)),
             Verdict::IdentityWeakened(ReplicaIdentity::Default)
@@ -1021,8 +1026,8 @@ mod tests {
 
     #[test]
     fn a_full_identity_is_not_weakened() {
-        let catalog = shape_of::<SQLiteDialect>(BASE);
-        let live = shape_of::<SQLiteDialect>(BASE).with_replica_identity(ReplicaIdentity::Full);
+        let catalog = shape_of(&SQLiteDialect {}, BASE);
+        let live = shape_of(&SQLiteDialect {}, BASE).with_replica_identity(ReplicaIdentity::Full);
         assert_eq!(judge(&catalog, Some(&live)), Verdict::Unchanged);
     }
 
@@ -1037,8 +1042,8 @@ mod tests {
 
     #[test]
     fn an_unpublished_table_is_an_unpublished_verdict() {
-        let catalog = shape_of::<PostgreSqlDialect>(BASE);
-        let live = shape_of::<PostgreSqlDialect>(BASE);
+        let catalog = shape_of(&PostgreSqlDialect {}, BASE);
+        let live = shape_of(&PostgreSqlDialect {}, BASE);
         assert_eq!(
             judge(
                 &catalog,
@@ -1054,8 +1059,9 @@ mod tests {
 
     #[test]
     fn a_catalog_column_the_column_list_leaves_out_is_unpublished() {
-        let catalog = shape_of::<PostgreSqlDialect>(BASE);
-        let live = shape_of::<PostgreSqlDialect>(
+        let catalog = shape_of(&PostgreSqlDialect {}, BASE);
+        let live = shape_of(
+            &PostgreSqlDialect {},
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, extra TEXT)",
         )
         .with_publication(Publication::Published {
@@ -1078,7 +1084,7 @@ mod tests {
 
     /// `ddl` as a source whose publication streams column `a` alone.
     fn streaming_a(ddl: &str) -> TableShape {
-        shape_of::<PostgreSqlDialect>(ddl).with_publication(Publication::Published {
+        shape_of(&PostgreSqlDialect {}, ddl).with_publication(Publication::Published {
             operations: PublishedChange::ALL.to_vec(),
             columns: Some(vec!["a".into()]),
             row_filter: None,
@@ -1087,7 +1093,7 @@ mod tests {
 
     #[test]
     fn a_computed_column_the_column_list_leaves_out_keeps_the_table() {
-        let catalog = shape_of::<PostgreSqlDialect>(COMPUTED);
+        let catalog = shape_of(&PostgreSqlDialect {}, COMPUTED);
         assert_eq!(
             judge(&catalog, Some(&streaming_a(COMPUTED))),
             Verdict::Unchanged
@@ -1096,7 +1102,8 @@ mod tests {
 
     #[test]
     fn a_column_computed_only_at_the_source_the_column_list_leaves_out_is_unpublished() {
-        let catalog = shape_of::<PostgreSqlDialect>(
+        let catalog = shape_of(
+            &PostgreSqlDialect {},
             "CREATE TABLE r (a INTEGER PRIMARY KEY, archived BOOLEAN)",
         );
         assert_eq!(
@@ -1112,8 +1119,8 @@ mod tests {
     #[test]
     fn a_column_list_names_an_unquoted_catalog_column_by_its_stored_name() {
         let ddl = "CREATE TABLE t1 (ID INTEGER PRIMARY KEY, Amount INTEGER)";
-        let catalog = shape_of::<PostgreSqlDialect>(ddl);
-        let live = shape_of::<PostgreSqlDialect>(ddl).with_publication(Publication::Published {
+        let catalog = shape_of(&PostgreSqlDialect {}, ddl);
+        let live = shape_of(&PostgreSqlDialect {}, ddl).with_publication(Publication::Published {
             operations: PublishedChange::ALL.to_vec(),
             columns: Some(vec!["id".into(), "amount".into()]),
             row_filter: None,
@@ -1123,14 +1130,16 @@ mod tests {
 
     #[test]
     fn publication_reasons_follow_the_shape_reasons() {
-        let catalog = shape_of::<PostgreSqlDialect>(BASE);
-        let live =
-            shape_of::<PostgreSqlDialect>("CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)")
-                .with_publication(Publication::Published {
-                    operations: vec![PublishedChange::Update, PublishedChange::Insert],
-                    columns: Some(vec!["id".into()]),
-                    row_filter: Some("(v > 0)".into()),
-                });
+        let catalog = shape_of(&PostgreSqlDialect {}, BASE);
+        let live = shape_of(
+            &PostgreSqlDialect {},
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)",
+        )
+        .with_publication(Publication::Published {
+            operations: vec![PublishedChange::Update, PublishedChange::Insert],
+            columns: Some(vec!["id".into()]),
+            row_filter: Some("(v > 0)".into()),
+        });
         assert_eq!(
             judge(&catalog, Some(&live)),
             Verdict::Incompatible {
@@ -1196,8 +1205,11 @@ mod tests {
 
     #[test]
     fn refusal_reasons_preserve_each_weakened_identity_before_shape_changes() {
-        let catalog = shape_of::<PostgreSqlDialect>(BASE);
-        let changed = shape_of::<PostgreSqlDialect>("CREATE TABLE t1 (id INTEGER PRIMARY KEY)");
+        let catalog = shape_of(&PostgreSqlDialect {}, BASE);
+        let changed = shape_of(
+            &PostgreSqlDialect {},
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY)",
+        );
         for identity in [
             ReplicaIdentity::Default,
             ReplicaIdentity::Nothing,
@@ -1225,9 +1237,12 @@ mod tests {
 
     #[test]
     fn refusal_reasons_report_an_unpublished_table_before_its_identity_and_shape() {
-        let catalog = shape_of::<PostgreSqlDialect>(BASE);
-        let changed = shape_of::<PostgreSqlDialect>("CREATE TABLE t1 (id INTEGER PRIMARY KEY)")
-            .with_replica_identity(ReplicaIdentity::Default);
+        let catalog = shape_of(&PostgreSqlDialect {}, BASE);
+        let changed = shape_of(
+            &PostgreSqlDialect {},
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY)",
+        )
+        .with_replica_identity(ReplicaIdentity::Default);
         assert_eq!(
             refusal_reasons(
                 &catalog,

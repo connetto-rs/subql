@@ -2509,7 +2509,8 @@ fn restore_refuses_mismatched_receipts_and_retires_unfit_instances() {
     assert_eq!(engine.unread(71), Some(&at1));
 
     // A drifted catalog retires the operator it no longer fits, not the receipt
-    let drifted = ParserDB::parse::<PostgreSqlDialect>(
+    let drifted = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE items (id INTEGER PRIMARY KEY, cost TEXT, qty INTEGER, status TEXT);",
     )
     .expect("the drifted catalog parses");

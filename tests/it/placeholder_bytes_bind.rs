@@ -18,9 +18,11 @@ use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest
 type PgEngine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn pg_engine() -> (PgEngine, TableId) {
-    let db =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT PRIMARY KEY, payload BYTEA);")
-            .expect("parse DDL");
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE t (id INT PRIMARY KEY, payload BYTEA);",
+    )
+    .expect("parse DDL");
     let table_id = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("table t exists");
     (SubscriptionEngine::new(db, PostgreSqlDialect {}), table_id)
 }
@@ -304,9 +306,11 @@ fn delete_event_matches_on_old_row() {
 /// positional path there.
 #[test]
 fn positional_bytes_bind_matches_identically() {
-    let db =
-        ParserDB::parse::<SQLiteDialect>("CREATE TABLE t (id INTEGER PRIMARY KEY, payload BLOB);")
-            .expect("parse DDL");
+    let db = ParserDB::parse(
+        &SQLiteDialect {},
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, payload BLOB);",
+    )
+    .expect("parse DDL");
     let table_id: TableId =
         catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("table t exists");
     let mut engine: SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB> =
@@ -403,7 +407,7 @@ fn a_placeholder_without_a_bind_is_refused_by_name() {
         B: subql::backend::Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
         D: sqlparser::dialect::Dialect + Default,
     {
-        let db = ParserDB::parse::<D>(ddl).expect("DDL parses");
+        let db = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).expect("DDL parses");
         let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(db, dialect);
         match engine.register(SubscriptionRequest::new(1u64, sql).binds(binds)) {
@@ -463,8 +467,11 @@ fn a_placeholder_without_a_bind_is_refused_by_name() {
 /// names no predicate the resolved registration hashed to, and ends nothing.
 #[test]
 fn ending_by_a_statement_with_placeholders_is_not_refused() {
-    let db = ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE t (id INT PRIMARY KEY, qty INT)")
-        .expect("DDL parses");
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE t (id INT PRIMARY KEY, qty INT)",
+    )
+    .expect("DDL parses");
     let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, PostgreSqlDialect {});
     let sql = "SELECT * FROM t WHERE qty = $1";

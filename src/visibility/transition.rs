@@ -462,7 +462,8 @@ mod tests {
     }
 
     fn catalog() -> (ParserDB, TableId) {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);",
         )
         .unwrap();
@@ -878,7 +879,8 @@ mod tests {
     /// and must not be refused.
     #[test]
     fn one_absent_column_beside_a_present_one_is_not_key_only() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE docs (id INT PRIMARY KEY, owner INT, body TEXT);",
         )
         .unwrap();
@@ -897,7 +899,8 @@ mod tests {
     /// its old image is complete by construction and must not be refused.
     #[test]
     fn an_all_key_table_is_never_refused() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE edges (src INT, dst INT, PRIMARY KEY (src, dst));",
         )
         .unwrap();

@@ -599,6 +599,7 @@ const fn is_literal(expr: &Expr) -> bool {
 mod tests {
     use super::*;
     use crate::backend::{Postgres, SQLite};
+    use sql_values::postgres::PgUuid;
 
     /// The four payloads the bitmap indexes can hold keep a key, and every
     /// other payload has none, so its comparison reaches the VM instead of
@@ -623,7 +624,7 @@ mod tests {
         );
         for value in [
             Value::<Postgres>::Bytes(alloc::vec![0xde, 0xad]),
-            Value::<Postgres>::Uuid(uuid::Uuid::nil()),
+            Value::<Postgres>::Uuid(PgUuid::from([0; 16])),
             Value::<Postgres>::Json(serde_json::Value::Null),
             Value::<Postgres>::Null,
             Value::<Postgres>::Missing,
@@ -651,7 +652,8 @@ mod tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::PostgreSqlDialect;
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE bins (id INT PRIMARY KEY, n INT, b BYTEA);",
         )
         .unwrap();
@@ -686,7 +688,8 @@ mod tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::PostgreSqlDialect;
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE shifts (id INT PRIMARY KEY, span INTERVAL, n INT);",
         )
         .unwrap();
@@ -720,7 +723,8 @@ mod tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::PostgreSqlDialect;
 
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
         )
         .unwrap();

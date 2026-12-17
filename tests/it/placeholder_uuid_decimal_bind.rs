@@ -17,7 +17,8 @@ const PRICE: &str = "12345678901234567890.123456789";
 const NEIGHBOUR_PRICE: &str = "12345678901234567890.123456788";
 
 fn pg_engine() -> (PgEngine, TableId) {
-    let db = ParserDB::parse::<PostgreSqlDialect>(
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE t (id INT PRIMARY KEY, key UUID, price NUMERIC);",
     )
     .expect("parse DDL");
@@ -30,7 +31,7 @@ fn pg_row(table_id: TableId, id: i64, key: &str, price: &str) -> TestEvent<Postg
         table_id,
         vec![
             Value::Int(id),
-            Value::Uuid(key.parse().unwrap()),
+            Value::Uuid(sql_values::postgres::PgUuid::parse(key).unwrap()),
             Value::Decimal(crate::common::decimal(price)),
         ],
     )
@@ -53,8 +54,9 @@ fn uuid_and_decimal_binds_match_as_their_inline_literals() {
     let (mut engine, table_id) = pg_engine();
     let requests = [
         SubscriptionRequest::new(1u64, format!("SELECT * FROM t WHERE key = '{KEY}'")),
-        SubscriptionRequest::new(2u64, "SELECT * FROM t WHERE key = $1")
-            .binds(vec![Value::Uuid(KEY.parse().unwrap())]),
+        SubscriptionRequest::new(2u64, "SELECT * FROM t WHERE key = $1").binds(vec![Value::Uuid(
+            sql_values::postgres::PgUuid::parse(KEY).unwrap(),
+        )]),
         SubscriptionRequest::new(3u64, format!("SELECT * FROM t WHERE price = {PRICE}")),
         SubscriptionRequest::new(4u64, "SELECT * FROM t WHERE price = $1")
             .binds(vec![Value::Decimal(crate::common::decimal(PRICE))]),
@@ -102,8 +104,11 @@ fn an_ordered_decimal_bind_compares_without_rounding() {
 /// SQLite carries a uuid as its text and binds it through a positional `?`.
 #[test]
 fn a_positional_uuid_bind_matches_on_sqlite() {
-    let db = ParserDB::parse::<SQLiteDialect>("CREATE TABLE u (id UUID PRIMARY KEY, name TEXT);")
-        .expect("parse DDL");
+    let db = ParserDB::parse(
+        &SQLiteDialect {},
+        "CREATE TABLE u (id UUID PRIMARY KEY, name TEXT);",
+    )
+    .expect("parse DDL");
     let table_id = catalog_helpers::table_id::<Postgres, _>(&db, "u").expect("table u exists");
     let mut engine: SqliteEngine = SubscriptionEngine::new(db, SQLiteDialect {});
     engine

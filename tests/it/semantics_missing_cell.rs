@@ -39,7 +39,7 @@ const DDL: &str = "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, tag TEXT)";
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, subql::TableId) {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "docs")
         .expect("docs is in the catalog");
     (SubscriptionEngine::new(db, PostgreSqlDialect {}), table)
@@ -226,9 +226,11 @@ fn arithmetic_over_a_missing_cell_leaves_a_null_test_unanswered() {
         ("(NULL + n) IS NULL", Some(true)),
         ("(- (n - NULL)) IS NOT NULL", Some(false)),
     ] {
-        let db =
-            ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE nums (id INT PRIMARY KEY, n INT)")
-                .expect("DDL parses");
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TABLE nums (id INT PRIMARY KEY, n INT)",
+        )
+        .expect("DDL parses");
         let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "nums")
             .expect("nums is in the catalog");
         let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
@@ -648,7 +650,7 @@ fn unchanged_toast_does_not_drop_a_subscription() {
         .execute(&mut dml)
         .expect("insert the toasted row");
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "docs")
         .expect("docs is cataloged");
     let column = catalog_helpers::column_id::<Postgres, _>(&catalog, table, "body")
@@ -656,7 +658,7 @@ fn unchanged_toast_does_not_drop_a_subscription() {
     let config = PgStreamingConfig::new(db.url(), &slot, publication);
 
     let mut engine: SubscriptionEngine<_, DefaultIds, ParserDB> = SubscriptionEngine::new(
-        ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap(),
+        ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
         PostgreSqlDialect {},
     );
     let registered = engine

@@ -17,9 +17,11 @@ fn compiler() -> (
     SubscriptionEngine<Event, DefaultIds, ParserDB>,
     subql::TableId,
 ) {
-    let db =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE items (id INT PRIMARY KEY, cost INT);")
-            .expect("catalog");
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE items (id INT PRIMARY KEY, cost INT);",
+    )
+    .expect("catalog");
     let table = catalog_helpers::table_id::<Postgres, _>(&db, "items").expect("items");
     (SubscriptionEngine::new(db, PostgreSqlDialect {}), table)
 }
@@ -275,9 +277,11 @@ fn restore_refuses_only_the_instances_that_no_longer_authorize_or_fit() {
     assert_eq!(survivor.revision(), revision);
 
     // A catalog the stored operators no longer fit refuses each of them alone.
-    let drifted =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE items (id INT PRIMARY KEY, cost TEXT);")
-            .expect("drifted catalog");
+    let drifted = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE items (id INT PRIMARY KEY, cost TEXT);",
+    )
+    .expect("drifted catalog");
     let restored = Engine::restore(
         SubscriptionEngine::new(drifted, PostgreSqlDialect {}),
         context(),

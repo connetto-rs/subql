@@ -87,7 +87,8 @@ pub fn agg_row_values(id: i64, row: &VirtRow) -> Vec<Value<Postgres>> {
 /// column INT PK. Distinct from `fuzz_catalog()` so the column-id
 /// mapping is predictable (id=0, amount=1, status=2).
 pub fn agg_catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(
+    ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
     )
     .expect("agg fuzz fixture DDL parses")
@@ -181,7 +182,8 @@ const RLS_GUARD_FLAVORS: &[&str] = &[
 /// `agg_catalog()`'s `orders` table with row-level security enabled, so
 /// [`catalog_helpers::table_has_rls`] returns true for it.
 fn rls_agg_catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(
+    ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT); \
          ALTER TABLE orders ENABLE ROW LEVEL SECURITY;",
     )

@@ -20,7 +20,8 @@ mod test_schema {
 
     /// Build the proptest fixture: a single 3-column `items` table.
     pub(super) fn proptest_catalog() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(
+        ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE _items_pad (id INT);\n\
          CREATE TABLE items (id INT PRIMARY KEY, amount INT, status TEXT);",
         )

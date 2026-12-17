@@ -66,7 +66,8 @@ type Event = TestEvent<Postgres, PgLsn>;
 type Engine = DurableEngine<Event, DefaultIds, ParserDB>;
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(
+    ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE items (id INT PRIMARY KEY, cost INT);",
     )
     .unwrap()

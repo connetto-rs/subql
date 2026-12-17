@@ -258,9 +258,13 @@ fn canonically_alike<DB: DatabaseLike>(
         SemanticProofs::for_expression(expr, &scope, database, IdentifierCase::Folded)
             .ok()
             .and_then(|mut proofs| {
-                Canonicalizer::new(&PostgreSqlDialect {})
-                    .normalize_with_context(expr, &mut proofs.view(), Site::Value)
-                    .ok()
+                Canonicalizer::normalize_with_context(
+                    &PostgreSqlDialect {},
+                    expr,
+                    &mut proofs.view(),
+                    Site::Value,
+                )
+                .ok()
             })
     };
     canonical(respelled).is_some_and(|text| canonical(deparsed).is_some_and(|other| text == other))
@@ -286,7 +290,8 @@ mod tests {
     /// PostgreSQL refuses the read.
     #[test]
     fn an_open_table_adds_nothing_and_an_unreadable_one_admits_no_row() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE ROLE reader;
              CREATE TABLE open(id INTEGER PRIMARY KEY);
              CREATE TABLE closed(id INTEGER PRIMARY KEY);

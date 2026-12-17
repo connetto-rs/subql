@@ -15,7 +15,7 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status T
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL")
+    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
 }
 
 /// Dispatching through the trait answers every kind of subscription.

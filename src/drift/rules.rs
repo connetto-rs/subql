@@ -211,7 +211,8 @@ fn grant_fact<G: GrantLike>(grant: &G, database: &G::DB) -> String {
 mod tests {
     use super::*;
     use sql_traits::structs::{IdentifierCase, ParserDB, TargetName};
-    use sqlparser::dialect::{BigQueryDialect, Dialect, MsSqlDialect, PostgreSqlDialect};
+    use sql_traits::traits::ParserDialect;
+    use sqlparser::dialect::{BigQueryDialect, MsSqlDialect, PostgreSqlDialect};
 
     /// Two tables under row security, one policy reaching a helper through
     /// another, and an unrelated function.
@@ -232,9 +233,13 @@ mod tests {
         GRANT SELECT ON docs TO app_user;
     ";
 
-    /// The rules of `table` in the database `ddl` declares in `D`.
-    fn rules_in<D: Dialect + Default>(ddl: &str, table: &str) -> TableRules {
-        let database = ParserDB::parse::<D>(ddl).unwrap();
+    /// The rules of `table` in the database `ddl` declares in `dialect`.
+    fn rules_in(
+        dialect: &'static dyn ParserDialect<ParserDB>,
+        ddl: &str,
+        table: &str,
+    ) -> TableRules {
+        let database = ParserDB::parse(dialect, ddl).unwrap();
         let found = database
             .table_by_target(TargetName::new(table, false), IdentifierCase::AsWritten)
             .unwrap()
@@ -244,7 +249,7 @@ mod tests {
 
     /// The rules of `table` in the PostgreSQL database `ddl` declares.
     fn rules(ddl: &str, table: &str) -> TableRules {
-        rules_in::<PostgreSqlDialect>(ddl, table)
+        rules_in(&PostgreSqlDialect {}, ddl, table)
     }
 
     /// `BASE` with `from` replaced by `to`, asserting the text held `from`.
@@ -311,7 +316,7 @@ mod tests {
             CREATE FOREIGN TABLE feed (id INT, title TEXT) SERVER remote;
         ";
         let rules = |ddl: &str| {
-            let database = ParserDB::parse::<PostgreSqlDialect>(ddl).unwrap();
+            let database = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
             let found = database
                 .foreign_table_by_target(TargetName::new("feed", false), IdentifierCase::AsWritten)
                 .unwrap()
@@ -355,43 +360,42 @@ mod tests {
             CREATE TABLE docs (id INT PRIMARY KEY);
             CREATE POLICY docs_read ON docs FOR SELECT USING (can_read(id));
         ";
-        type Read = fn(&str, &str) -> TableRules;
-        let forms: [(Read, &str, &str); 6] = [
+        let forms: [(&'static dyn ParserDialect<ParserDB>, &str, &str); 6] = [
             (
-                rules_in::<PostgreSqlDialect>,
+                &PostgreSqlDialect {},
                 "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql;",
                 "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql AS $$ SELECT d > 0 $$;",
             ),
             (
-                rules_in::<PostgreSqlDialect>,
+                &PostgreSqlDialect {},
                 "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql RETURN d > 0;",
                 "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql RETURN d > 1;",
             ),
             (
-                rules_in::<PostgreSqlDialect>,
+                &PostgreSqlDialect {},
                 "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql BEGIN ATOMIC SELECT d > 0; END;",
                 "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql BEGIN ATOMIC SELECT d > 1; END;",
             ),
             (
-                rules_in::<BigQueryDialect>,
+                &BigQueryDialect {},
                 "CREATE FUNCTION can_read(d INT64) RETURNS BOOL AS (d > 0);",
                 "CREATE FUNCTION can_read(d INT64) RETURNS BOOL AS (d > 1);",
             ),
             (
-                rules_in::<MsSqlDialect>,
+                &MsSqlDialect {},
                 "CREATE FUNCTION can_read(@d INT) RETURNS TABLE AS RETURN SELECT 1 AS x;",
                 "CREATE FUNCTION can_read(@d INT) RETURNS TABLE AS RETURN SELECT 2 AS x;",
             ),
             (
-                rules_in::<MsSqlDialect>,
+                &MsSqlDialect {},
                 "CREATE FUNCTION can_read(@d INT) RETURNS BIT AS BEGIN RETURN 1; END;",
                 "CREATE FUNCTION can_read(@d INT) RETURNS BIT AS BEGIN RETURN 0; END;",
             ),
         ];
-        for (read, before, after) in forms {
+        for (dialect, before, after) in forms {
             assert_ne!(
-                read(&format!("{before} {POLICY}"), "docs"),
-                read(&format!("{after} {POLICY}"), "docs"),
+                rules_in(dialect, &format!("{before} {POLICY}"), "docs"),
+                rules_in(dialect, &format!("{after} {POLICY}"), "docs"),
                 "{before}"
             );
         }

@@ -37,7 +37,8 @@ use crate::DefaultIds;
 #[must_use]
 pub fn fuzz_catalog() -> &'static ParserDB {
     static CATALOG: LazyLock<ParserDB> = LazyLock::new(|| {
-        ParserDB::parse::<PostgreSqlDialect>(
+        ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (\
                  id INT PRIMARY KEY, amount INT, status TEXT, \
                  c0 INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, \

@@ -41,7 +41,7 @@ const CATALOG_DDL: &str = "CREATE TABLE orders (\
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn fresh_engine() -> Engine {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(CATALOG_DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).unwrap();
     SubscriptionEngine::new(catalog, PostgreSqlDialect {})
 }
 

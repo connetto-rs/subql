@@ -40,7 +40,8 @@ pub fn setup(connection: &mut diesel::MysqlConnection) -> (ParserDB, [TableId; 2
         .values((dropped::id.eq(1), dropped::price.eq(5.0)))
         .execute(connection)
         .expect("insert initial minimum");
-    let catalog = ParserDB::parse::<MySqlDialect>(
+    let catalog = ParserDB::parse(
+        &MySqlDialect {},
         "CREATE TABLE dropped (id INT PRIMARY KEY, price FLOAT); \
          CREATE TABLE healthy (id INT PRIMARY KEY, price FLOAT);",
     )

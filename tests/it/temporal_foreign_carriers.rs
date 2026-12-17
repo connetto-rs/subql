@@ -45,7 +45,7 @@ fn row() -> Vec<Value<ForeignCarriers>> {
 fn dispatch(
     predicate: &str,
 ) -> ConsumerNotifications<DefaultIds, subql::NoCheckpoint, ForeignCarriers> {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
     let mut engine: SubscriptionEngine<TestEvent<ForeignCarriers>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, PostgreSqlDialect {});
@@ -122,7 +122,7 @@ fn a_span_scaled_by_a_foreign_decimal_reads_its_text() {
 /// registration routes it to a read rather than answering an unknown scale.
 #[test]
 fn a_span_divided_over_foreign_carriers_is_routed_to_a_read() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let mut engine: SubscriptionEngine<TestEvent<ForeignCarriers>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, PostgreSqlDialect {});
     let registered = engine

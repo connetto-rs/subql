@@ -38,7 +38,7 @@ use crate::{ColumnId, TableId};
 /// use subql::{catalog_helpers, ParserDB};
 ///
 /// let database = Arc::new(
-///     ParserDB::parse::<PostgreSqlDialect>(
+///     ParserDB::parse(&PostgreSqlDialect {},
 ///         "CREATE ROLE app;
 ///          CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
 ///          GRANT SELECT ON docs TO app;

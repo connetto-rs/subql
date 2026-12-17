@@ -25,7 +25,7 @@ const ITEMS_ONLY_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, amount 
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn parse(ddl: &str) -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(ddl).unwrap()
+    ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap()
 }
 
 fn served() -> (Engine, TableId, TableId) {
@@ -92,7 +92,7 @@ fn a_resolving_engine_follows_rules_read_under_another_dialect() {
     use subql::backend::SQLite;
     use subql::reexec::{AutoResolvingEngine, DieselConnector, SyncMode};
 
-    let served = ParserDB::parse::<SQLiteDialect>(SERVED_DDL).unwrap();
+    let served = ParserDB::parse(&SQLiteDialect {}, SERVED_DDL).unwrap();
     let items = catalog_helpers::table_id::<SQLite, _>(&served, "items").unwrap();
     let mut engine: AutoResolvingEngine<TestEvent<SQLite>, DefaultIds, ParserDB, _> =
         AutoResolvingEngine::new(

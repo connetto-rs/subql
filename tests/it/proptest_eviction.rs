@@ -42,7 +42,7 @@ const CATALOG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, 
 type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 fn fresh_engine(cap: usize, policy: EvictionPolicy) -> Engine {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(CATALOG_DDL).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).unwrap();
     SubscriptionEngine::new(catalog, PostgreSqlDialect {}).with_max_subscriptions(cap, policy)
 }
 

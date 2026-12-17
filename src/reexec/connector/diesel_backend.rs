@@ -57,9 +57,9 @@ pub enum DieselReadBind<'a> {
     Float(&'a f64),
     Text(&'a str),
     Bytes(&'a [u8]),
-    Timestamp(&'a chrono::NaiveDateTime),
-    Date(&'a chrono::NaiveDate),
-    Time(&'a chrono::NaiveTime),
+    Timestamp(chrono::NaiveDateTime),
+    Date(chrono::NaiveDate),
+    Time(chrono::NaiveTime),
     Decimal(alloc::borrow::Cow<'a, bigdecimal::BigDecimal>),
     Json(&'a serde_json::Value),
 }
@@ -73,9 +73,15 @@ impl DieselBackend for crate::backend::Postgres {
             Value::Float(value) => DieselReadBind::Float(value),
             Value::String(value) => DieselReadBind::Text(value),
             Value::Bytes(value) => DieselReadBind::Bytes(value),
-            Value::Timestamp(value) => DieselReadBind::Timestamp(value),
-            Value::Date(value) => DieselReadBind::Date(value),
-            Value::Time(value) => DieselReadBind::Time(value),
+            Value::Timestamp(value) => DieselReadBind::Timestamp(
+                crate::diesel_decode::pg_chrono::timestamp_from_pg(*value)?,
+            ),
+            Value::Date(value) => {
+                DieselReadBind::Date(crate::diesel_decode::pg_chrono::date_from_pg(*value)?)
+            }
+            Value::Time(value) => {
+                DieselReadBind::Time(crate::diesel_decode::pg_chrono::time_from_pg(*value)?)
+            }
             Value::Decimal(value) => {
                 DieselReadBind::Decimal(crate::backend::ScalarDecimal::to_big_decimal(value)?)
             }
@@ -100,9 +106,9 @@ impl<C: crate::backend::MySqlTableNameCase> DieselBackend for crate::backend::My
             Value::Float(value) => DieselReadBind::Float(value),
             Value::String(value) | Value::Uuid(value) => DieselReadBind::Text(value),
             Value::Bytes(value) => DieselReadBind::Bytes(value),
-            Value::Timestamp(value) => DieselReadBind::Timestamp(value),
-            Value::Date(value) => DieselReadBind::Date(value),
-            Value::Time(value) => DieselReadBind::Time(value),
+            Value::Timestamp(value) => DieselReadBind::Timestamp(*value),
+            Value::Date(value) => DieselReadBind::Date(*value),
+            Value::Time(value) => DieselReadBind::Time(*value),
             Value::Decimal(value) => DieselReadBind::Decimal(alloc::borrow::Cow::Borrowed(value)),
             Value::Json(value) | Value::Jsonb(value) => DieselReadBind::Json(value),
             Value::Missing
@@ -125,9 +131,9 @@ impl DieselBackend for crate::backend::SQLite {
             Value::Float(value) => DieselReadBind::Float(value),
             Value::String(value) | Value::Uuid(value) => DieselReadBind::Text(value),
             Value::Bytes(value) => DieselReadBind::Bytes(value),
-            Value::Timestamp(value) => DieselReadBind::Timestamp(value),
-            Value::Date(value) => DieselReadBind::Date(value),
-            Value::Time(value) => DieselReadBind::Time(value),
+            Value::Timestamp(value) => DieselReadBind::Timestamp(*value),
+            Value::Date(value) => DieselReadBind::Date(*value),
+            Value::Time(value) => DieselReadBind::Time(*value),
             Value::Decimal(value) => DieselReadBind::Decimal(alloc::borrow::Cow::Borrowed(value)),
             Value::Json(value) | Value::Jsonb(value) => match value.storage() {
                 crate::backend::SqliteJsonStorage::Text(value) => DieselReadBind::Text(value),
@@ -213,9 +219,9 @@ where
     f64: diesel::serialize::ToSql<Double, DB>,
     for<'b> &'b str: diesel::serialize::ToSql<Text, DB>,
     for<'b> &'b [u8]: diesel::serialize::ToSql<Binary, DB>,
-    for<'b> &'b chrono::NaiveDateTime: diesel::serialize::ToSql<Timestamp, DB>,
-    for<'b> &'b chrono::NaiveDate: diesel::serialize::ToSql<Date, DB>,
-    for<'b> &'b chrono::NaiveTime: diesel::serialize::ToSql<Time, DB>,
+    chrono::NaiveDateTime: diesel::serialize::ToSql<Timestamp, DB>,
+    chrono::NaiveDate: diesel::serialize::ToSql<Date, DB>,
+    chrono::NaiveTime: diesel::serialize::ToSql<Time, DB>,
     for<'b> &'b bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, DB>,
     bigdecimal::BigDecimal: diesel::serialize::ToSql<Numeric, DB>,
     for<'b> &'b serde_json::Value: diesel::serialize::ToSql<Json, DB>,
@@ -247,6 +253,31 @@ where
     }
     Ok(boxed)
 }
+
+/// diesel's form of a `uuid` bind.
+#[cfg(any(
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres"
+))]
+const fn diesel_uuid(uuid: sql_values::postgres::PgUuid) -> uuid::Uuid {
+    uuid::Uuid::from_bytes(*uuid.as_bytes())
+}
+
+/// diesel's form of a `jsonb` bind, the document `jsonb_out` prints.
+#[cfg(any(
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres"
+))]
+fn diesel_jsonb(jsonb: &sql_values::postgres::PgJsonb) -> QueryResult<serde_json::Value> {
+    serde_json::from_str(&jsonb.to_string())
+        .map_err(|error| diesel::result::Error::SerializationError(Box::new(error)))
+}
+
+#[cfg(any(
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres"
+))]
+use diesel::pg::data_types::PgTimestamp;
 
 /// diesel's form of an interval bind, the same three fields.
 #[cfg(any(
@@ -283,11 +314,17 @@ pub(super) fn boxed_postgres_read_query<'a>(
             Value::Float(value) => boxed.bind::<Double, _>(*value),
             Value::String(value) => boxed.bind::<Text, _>(value.as_str()),
             Value::Bytes(value) => boxed.bind::<Binary, _>(value.as_slice()),
-            Value::Uuid(value) => boxed.bind::<diesel::sql_types::Uuid, _>(value),
-            Value::Timestamp(value) => boxed.bind::<Timestamp, _>(value),
-            Value::TimestampTz(value) => boxed.bind::<diesel::sql_types::Timestamptz, _>(value),
-            Value::Date(value) => boxed.bind::<Date, _>(value),
-            Value::Time(value) => boxed.bind::<Time, _>(value),
+            Value::Uuid(value) => boxed.bind::<diesel::sql_types::Uuid, _>(diesel_uuid(*value)),
+            Value::Timestamp(value) => boxed.bind::<Timestamp, _>(PgTimestamp(value.pg_micros())),
+            Value::TimestampTz(value) => {
+                boxed.bind::<diesel::sql_types::Timestamptz, _>(PgTimestamp(value.pg_micros()))
+            }
+            Value::Date(value) => {
+                boxed.bind::<Date, _>(diesel::pg::data_types::PgDate(value.pg_days()))
+            }
+            Value::Time(value) => {
+                boxed.bind::<Time, _>(diesel::pg::data_types::PgTime(value.micros()))
+            }
             Value::Decimal(value) => match diesel_numeric(value) {
                 Some(numeric) => boxed.bind::<Numeric, _>(numeric),
                 None => {
@@ -297,7 +334,7 @@ pub(super) fn boxed_postgres_read_query<'a>(
                 }
             },
             Value::Json(value) => boxed.bind::<Json, _>(value),
-            Value::Jsonb(value) => boxed.bind::<diesel::sql_types::Jsonb, _>(value),
+            Value::Jsonb(value) => boxed.bind::<diesel::sql_types::Jsonb, _>(diesel_jsonb(value)?),
             Value::Interval(value) => {
                 boxed.bind::<diesel::sql_types::Interval, _>(diesel_interval(*value))
             }
@@ -327,11 +364,17 @@ pub fn boxed_postgres_read_query_owned(
             Value::Float(value) => boxed.bind::<Double, _>(*value),
             Value::String(value) => boxed.bind::<Text, _>(value.clone()),
             Value::Bytes(value) => boxed.bind::<Binary, _>(value.clone()),
-            Value::Uuid(value) => boxed.bind::<diesel::sql_types::Uuid, _>(*value),
-            Value::Timestamp(value) => boxed.bind::<Timestamp, _>(*value),
-            Value::TimestampTz(value) => boxed.bind::<diesel::sql_types::Timestamptz, _>(*value),
-            Value::Date(value) => boxed.bind::<Date, _>(*value),
-            Value::Time(value) => boxed.bind::<Time, _>(*value),
+            Value::Uuid(value) => boxed.bind::<diesel::sql_types::Uuid, _>(diesel_uuid(*value)),
+            Value::Timestamp(value) => boxed.bind::<Timestamp, _>(PgTimestamp(value.pg_micros())),
+            Value::TimestampTz(value) => {
+                boxed.bind::<diesel::sql_types::Timestamptz, _>(PgTimestamp(value.pg_micros()))
+            }
+            Value::Date(value) => {
+                boxed.bind::<Date, _>(diesel::pg::data_types::PgDate(value.pg_days()))
+            }
+            Value::Time(value) => {
+                boxed.bind::<Time, _>(diesel::pg::data_types::PgTime(value.micros()))
+            }
             Value::Decimal(value) => match diesel_numeric(value) {
                 Some(numeric) => boxed.bind::<Numeric, _>(numeric),
                 None => {
@@ -341,7 +384,7 @@ pub fn boxed_postgres_read_query_owned(
                 }
             },
             Value::Json(value) => boxed.bind::<Json, _>(value.clone()),
-            Value::Jsonb(value) => boxed.bind::<diesel::sql_types::Jsonb, _>(value.clone()),
+            Value::Jsonb(value) => boxed.bind::<diesel::sql_types::Jsonb, _>(diesel_jsonb(value)?),
             Value::Interval(value) => {
                 boxed.bind::<diesel::sql_types::Interval, _>(diesel_interval(*value))
             }

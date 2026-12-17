@@ -1381,7 +1381,7 @@ mod tests {
     }
 
     fn parse(ddl: &str) -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(ddl).unwrap()
+        ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap()
     }
 
     fn orders_and_ledger() -> ParserDB {

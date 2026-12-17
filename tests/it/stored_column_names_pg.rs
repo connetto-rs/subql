@@ -44,7 +44,7 @@ fn ledger(db: &common::pg::PgDatabase, slot: &str) -> (PgConnection, Engine) {
         sql_query(statement).execute(&mut conn).expect(statement);
     }
     common::create_slot(&mut conn, slot);
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(LEDGER).expect("catalog");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, LEDGER).expect("catalog");
     let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(
         catalog,
         PostgreSqlDialect {},

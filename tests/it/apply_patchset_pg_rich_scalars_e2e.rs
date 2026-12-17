@@ -72,7 +72,7 @@ fn apply_patchset_binds_every_rich_scalar_natively() {
         .execute(&mut conn)
         .expect("set the session zone");
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse subql DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog, PostgreSqlDialect {});
 

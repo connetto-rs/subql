@@ -38,7 +38,7 @@ fn apply_patchset_bool_roundtrip_insert_update_delete() {
 
     // subql catalog mirrors the PG DDL so the adapter can resolve
     // "things.active -> BOOLEAN" for dispatch.
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse subql DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog, PostgreSqlDialect {});
     let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
@@ -93,7 +93,7 @@ fn apply_patchset_names_unquoted_mixed_case_identifiers_as_postgres_stores_them(
     let db = common::pg_database();
     let mut conn = db.connect();
     sql_query(MIXED).execute(&mut conn).expect("create table");
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(MIXED).expect("parse subql DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, MIXED).expect("parse subql DDL");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog, PostgreSqlDialect {});
     let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");

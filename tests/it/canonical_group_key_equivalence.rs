@@ -194,6 +194,11 @@ fn pg_rows() -> [NewPgGroup; 12] {
 }
 
 #[cfg(feature = "executor-diesel-postgres")]
+fn pg_jsonb(value: &serde_json::Value) -> Value<Postgres> {
+    Value::Jsonb(sql_values::postgres::PgJsonb::parse(&value.to_string()).unwrap())
+}
+
+#[cfg(feature = "executor-diesel-postgres")]
 #[test]
 #[ignore = "requires Docker"]
 fn postgres_keys_match_group_by_equality() {
@@ -275,33 +280,33 @@ fn postgres_keys_match_group_by_equality() {
     )])
     .unwrap();
     assert_eq!(
-        jsonb_encoder.encode(&[Value::Jsonb(rows[0].jsonb_value.clone())]),
-        jsonb_encoder.encode(&[Value::Jsonb(rows[1].jsonb_value.clone())])
+        jsonb_encoder.encode(&[pg_jsonb(&rows[0].jsonb_value)]),
+        jsonb_encoder.encode(&[pg_jsonb(&rows[1].jsonb_value)])
     );
     assert_eq!(
-        jsonb_encoder.encode(&[Value::Jsonb(rows[4].jsonb_value.clone())]),
-        jsonb_encoder.encode(&[Value::Jsonb(rows[5].jsonb_value.clone())])
+        jsonb_encoder.encode(&[pg_jsonb(&rows[4].jsonb_value)]),
+        jsonb_encoder.encode(&[pg_jsonb(&rows[5].jsonb_value)])
     );
     assert_eq!(
-        jsonb_encoder.encode(&[Value::Jsonb(rows[6].jsonb_value.clone())]),
-        jsonb_encoder.encode(&[Value::Jsonb(rows[7].jsonb_value.clone())])
+        jsonb_encoder.encode(&[pg_jsonb(&rows[6].jsonb_value)]),
+        jsonb_encoder.encode(&[pg_jsonb(&rows[7].jsonb_value)])
     );
     // Exponent spellings of one value fold together.
     assert_eq!(
-        jsonb_encoder.encode(&[Value::Jsonb(rows[8].jsonb_value.clone())]),
-        jsonb_encoder.encode(&[Value::Jsonb(rows[9].jsonb_value.clone())])
+        jsonb_encoder.encode(&[pg_jsonb(&rows[8].jsonb_value)]),
+        jsonb_encoder.encode(&[pg_jsonb(&rows[9].jsonb_value)])
     );
     // Differing in the twenty-fifth significant digit, which an f64 cannot hold, so a
     // lossy path would fold these and PostgreSQL does not.
     assert_ne!(
-        jsonb_encoder.encode(&[Value::Jsonb(rows[10].jsonb_value.clone())]),
-        jsonb_encoder.encode(&[Value::Jsonb(rows[11].jsonb_value.clone())])
+        jsonb_encoder.encode(&[pg_jsonb(&rows[10].jsonb_value)]),
+        jsonb_encoder.encode(&[pg_jsonb(&rows[11].jsonb_value)])
     );
 
     let connector = PgDieselConnector::new(db.connect());
     let query = ReadQuery::owned(
         String::from("SELECT id FROM pg_groups WHERE jsonb_value = $1 ORDER BY id"),
-        vec![Value::Jsonb(rows[0].jsonb_value.clone())],
+        vec![pg_jsonb(&rows[0].jsonb_value)],
     );
     let page = connector.read_page(&query, 4096, &()).unwrap();
     assert_eq!(page.value.rows.len(), 2);

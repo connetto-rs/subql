@@ -15,8 +15,8 @@
 //! required.
 #![allow(clippy::unwrap_used)]
 
-use chrono::{NaiveDate, NaiveTime};
 use sql_traits::structs::ParserDB;
+use sql_values::postgres::{PgDate, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
 use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use subql::backend::{Postgres, SQLite, Value};
 use subql::testing::TestEvent;
@@ -47,7 +47,7 @@ const FILTERS: &[(u64, &str)] = &[
 ];
 
 fn pg_engine() -> (PgEngine, TableId) {
-    let db = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).expect("parse DDL");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("parse DDL");
     let table_id =
         catalog_helpers::table_id::<Postgres, _>(&db, "cells").expect("table cells exists");
     (SubscriptionEngine::new(db, PostgreSqlDialect {}), table_id)
@@ -75,32 +75,36 @@ fn cells_row(table_id: TableId, id: i64, shift: bool) -> TestEvent<Postgres> {
                 vec![0xde, 0xad, 0xbe, 0xef]
             }),
             Value::Uuid(
-                if shift {
+                PgUuid::parse(if shift {
                     "550e8400-e29b-41d4-a716-44665544ffff"
                 } else {
                     "550e8400-e29b-41d4-a716-446655440000"
-                }
-                .parse()
+                })
                 .unwrap(),
             ),
             Value::Decimal(crate::common::decimal(if shift { "2.5" } else { "1.5" })),
             Value::Timestamp(
-                NaiveDate::from_ymd_opt(2026, 1, 1)
-                    .unwrap()
-                    .and_hms_opt(u32::from(shift), 0, 0)
-                    .unwrap(),
+                PgTimestamp::new(
+                    PgDate::from_ymd(2026, 1, 1).unwrap(),
+                    PgTime::from_hms_micro(u8::from(shift), 0, 0, 0).unwrap(),
+                )
+                .unwrap(),
             ),
             Value::TimestampTz(
-                NaiveDate::from_ymd_opt(2026, 1, 1)
+                PgTimestampTz::from_pg_micros(
+                    PgTimestamp::new(
+                        PgDate::from_ymd(2026, 1, 1).unwrap(),
+                        PgTime::from_hms_micro(u8::from(shift), 0, 0, 0).unwrap(),
+                    )
                     .unwrap()
-                    .and_hms_opt(u32::from(shift), 0, 0)
-                    .unwrap()
-                    .and_utc(),
+                    .pg_micros(),
+                )
+                .unwrap(),
             ),
-            Value::Date(NaiveDate::from_ymd_opt(2026, 1, 1 + u32::from(shift)).unwrap()),
-            Value::Time(NaiveTime::from_hms_opt(12 + u32::from(shift), 34, 56).unwrap()),
+            Value::Date(PgDate::from_ymd(2026, 1, 1 + u8::from(shift)).unwrap()),
+            Value::Time(PgTime::from_hms_micro(12 + u8::from(shift), 34, 56, 0).unwrap()),
             Value::Json(doc.clone()),
-            Value::Jsonb(doc),
+            Value::Jsonb(sql_values::postgres::PgJsonb::parse(&doc.to_string()).unwrap()),
         ],
     )
     .with_pk_columns([0u16])
@@ -190,7 +194,8 @@ fn postgres_jsonb_equality_normalizes_numbers() {
 /// or a `flag = true` subscriber never hears about its row.
 #[test]
 fn a_sqlite_bool_equality_filter_fires_although_the_cell_is_an_integer() {
-    let db = ParserDB::parse::<SQLiteDialect>(
+    let db = ParserDB::parse(
+        &SQLiteDialect {},
         "CREATE TABLE flags (id INTEGER PRIMARY KEY, flag BOOLEAN);",
     )
     .expect("parse DDL");

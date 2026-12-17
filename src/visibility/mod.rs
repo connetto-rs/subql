@@ -99,7 +99,8 @@ mod tests {
     }
 
     fn catalog() -> (ParserDB, TableId) {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);",
         )
         .expect("catalog DDL parses");

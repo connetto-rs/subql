@@ -274,7 +274,8 @@ mod tests {
     use sqlparser::dialect::MySqlDialect;
 
     fn orders() -> ParserDB {
-        ParserDB::parse::<MySqlDialect>(
+        ParserDB::parse(
+            &MySqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
         )
         .expect("parse DDL")
@@ -412,7 +413,8 @@ mod tests {
         // A MySQL BIGINT UNSIGNED cell above i64::MAX cannot be
         // represented as subql's i64-backed Int, so value_at surfaces a
         // decode error rather than silently dropping the cell.
-        let db = ParserDB::parse::<MySqlDialect>(
+        let db = ParserDB::parse(
+            &MySqlDialect {},
             "CREATE TABLE t (id INT PRIMARY KEY, big BIGINT UNSIGNED);",
         )
         .expect("parse DDL");
@@ -430,7 +432,8 @@ mod tests {
     }
 
     fn binary_and_json() -> ParserDB {
-        ParserDB::parse::<MySqlDialect>(
+        ParserDB::parse(
+            &MySqlDialect {},
             "CREATE TABLE t (id INT PRIMARY KEY, blob VARBINARY(8), doc JSON);",
         )
         .expect("parse DDL")
@@ -453,7 +456,8 @@ mod tests {
     /// A `VARBINARY` value keeps its zeros and is never padded.
     #[test]
     fn a_fixed_binary_cell_is_padded_to_its_length() {
-        let db = ParserDB::parse::<MySqlDialect>(
+        let db = ParserDB::parse(
+            &MySqlDialect {},
             "CREATE TABLE t (id INT PRIMARY KEY, token BINARY(4), one BINARY, blob VARBINARY(8));",
         )
         .expect("parse DDL");

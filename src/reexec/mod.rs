@@ -25,7 +25,7 @@
 //! use subql::testing::TestEvent;
 //! use subql::{DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
 //!
-//! let database = ParserDB::parse::<PostgreSqlDialect>(
+//! let database = ParserDB::parse(&PostgreSqlDialect {},
 //!     "CREATE TABLE t (id INT PRIMARY KEY, amount INT); \
 //!      ALTER TABLE t ENABLE ROW LEVEL SECURITY;",
 //! )

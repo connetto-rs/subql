@@ -408,7 +408,8 @@ mod tests {
     use super::PgAdapter;
 
     fn catalog() -> ParserDB {
-        ParserDB::parse::<PostgreSqlDialect>(
+        ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE things (id BIGINT PRIMARY KEY, active BOOLEAN);",
         )
         .unwrap()
@@ -445,7 +446,8 @@ mod tests {
     /// naming the column, rather than binding a value off by `10^s`.
     #[test]
     fn a_scaled_numeric_binds_minor_units_and_refuses_text() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE ledger (id BIGINT PRIMARY KEY, price NUMERIC(10,2), bare NUMERIC);",
         )
         .unwrap();
@@ -480,7 +482,8 @@ mod tests {
     /// elements, each refusal naming the column.
     #[test]
     fn array_and_vector_columns_take_only_their_replica_forms() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE EXTENSION vector; CREATE TYPE mood AS ENUM ('happy'); \
              CREATE TABLE t (id INT PRIMARY KEY, nums INT[], moods mood[], emb vector(2), \
              half halfvec(2));",
@@ -533,7 +536,8 @@ mod tests {
     /// a restricted interval type, and refuses text that is no interval.
     #[test]
     fn an_interval_column_binds_its_printed_text() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE t (id INT PRIMARY KEY, span INTERVAL, clock INTERVAL HOUR TO MINUTE);",
         )
         .unwrap();

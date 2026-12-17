@@ -32,7 +32,7 @@ impl IdTypes for UuidIds {
 }
 
 fn catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL")
+    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
 }
 
 /// `orders.id` is the PK; columns are `id=0, amount=1, status=2`.

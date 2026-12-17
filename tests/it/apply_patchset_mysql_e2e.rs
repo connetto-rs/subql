@@ -45,7 +45,7 @@ fn apply_patchset_bool_roundtrip_insert_update_delete_mysql() {
 
     // subql catalog mirrors the MySQL DDL so the adapter can resolve
     // "things.active -> BOOLEAN" for dispatch.
-    let catalog = ParserDB::parse::<MySqlDialect>(DDL).expect("parse subql DDL");
+    let catalog = ParserDB::parse(&MySqlDialect {}, DDL).expect("parse subql DDL");
     let engine: SubscriptionEngine<MaxwellEvent, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog, MySqlDialect {});
     let adapter = MysqlAdapter::new(engine.database()).expect("the catalog indexes");
@@ -114,7 +114,7 @@ fn apply_patchset_boolean_column_takes_any_nonzero_integer_and_null_mysql() {
         .execute(&mut conn)
         .expect("create table");
 
-    let catalog = ParserDB::parse::<MySqlDialect>(DDL).expect("parse subql DDL");
+    let catalog = ParserDB::parse(&MySqlDialect {}, DDL).expect("parse subql DDL");
     let engine: SubscriptionEngine<MaxwellEvent, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog, MySqlDialect {});
     let things = SimpleTable::new("things", &[("id", ""), ("active", "")], &[0]);

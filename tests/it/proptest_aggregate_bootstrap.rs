@@ -197,7 +197,7 @@ proptest! {
             0..=50,
         ),
     ) {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let c = components(&amounts);
         for (sql, spec) in all_specs() {
             prop_assert_eq!(

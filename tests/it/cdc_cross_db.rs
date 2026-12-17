@@ -47,7 +47,7 @@ struct NewReading {
 /// - wal2json (sends `schema="public"`, resolved as `public.readings`
 ///   which Postgres aliases to bare `readings`).
 fn iot_catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(
+    ParserDB::parse(&PostgreSqlDialect {},
         "CREATE TABLE readings (sensor_id INT PRIMARY KEY, temperature DOUBLE PRECISION, humidity DOUBLE PRECISION, location VARCHAR(100));",
     )
     .expect("iot fixture DDL parses")
@@ -65,7 +65,7 @@ fn iot_catalog() -> ParserDB {
 /// really is byte equality, and the parity this test is about becomes
 /// meaningful rather than accidental.
 fn iot_catalog_mysql() -> ParserDB {
-    ParserDB::parse::<sqlparser::dialect::MySqlDialect>(
+    ParserDB::parse(&sqlparser::dialect::MySqlDialect {},
         "CREATE TABLE readings (sensor_id INT PRIMARY KEY, temperature DOUBLE, humidity DOUBLE, location VARCHAR(100) COLLATE utf8mb4_bin);",
     )
     .expect("iot fixture MySQL DDL parses")

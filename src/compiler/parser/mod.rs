@@ -670,13 +670,9 @@ where
 /// (see `sql_shape::derive_update_follow_sql`), so the caller can register
 /// it as a standing subscription. Any `$N`/`?` placeholders in the WHERE
 /// are preserved and resolved later against the request's binds.
-///
-/// This function stays generic over `D: Dialect` rather than `B: Backend`
-/// because it produces SQL text, not bytecode, so no literal coercion is
-/// involved.
-pub fn derive_update_follow_select<D: Dialect>(
+pub fn derive_update_follow_select(
     sql: &str,
-    dialect: &D,
+    dialect: &dyn Dialect,
 ) -> Result<String, RegisterError> {
     let stmt = sql_shape::parse_single_statement(sql, dialect)?;
     sql_shape::derive_update_follow_sql(&stmt)
@@ -688,9 +684,9 @@ pub fn derive_update_follow_select<D: Dialect>(
 /// The caller uses that count to trim SET binds from a diesel-collected bind
 /// list before compiling the follow SELECT. `$N` placeholders in the returned
 /// SELECT are already renumbered so the first surviving one is `$1`.
-pub fn derive_update_follow_select_with_set_binds<D: Dialect>(
+pub fn derive_update_follow_select_with_set_binds(
     sql: &str,
-    dialect: &D,
+    dialect: &dyn Dialect,
 ) -> Result<(String, usize), RegisterError> {
     let stmt = sql_shape::parse_single_statement(sql, dialect)?;
     sql_shape::derive_update_follow_sql_and_set_binds(&stmt)
@@ -755,7 +751,7 @@ mod tests {
     #[test]
     fn uuid_round_trips_on_every_backend() {
         const TEXT: &str = "550e8400-e29b-41d4-a716-446655440000";
-        let uuid: uuid::Uuid = TEXT.parse().unwrap();
+        let uuid = sql_values::postgres::PgUuid::parse(TEXT).unwrap();
         let sql = value_to_sql_value(&Value::<Postgres>::Uuid(uuid)).unwrap();
         assert_eq!(sql, SqlValue::SingleQuotedString(TEXT.into()));
         assert_eq!(
@@ -889,7 +885,8 @@ mod tests {
         use sql_traits::structs::ParserDB;
         use sqlparser::dialect::{ClickHouseDialect, PostgreSqlDialect};
 
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE orders (id INT PRIMARY KEY); \
              CREATE TABLE members (order_id INT, user_id TEXT);",
         )

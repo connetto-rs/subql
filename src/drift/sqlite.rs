@@ -70,7 +70,7 @@ impl LiveCatalog for SqliteConnection {
             .select((sqlite_schema::name, sqlite_schema::sql.assume_not_null()))
             .load(self)?;
         let ddl: Vec<&str> = stored.iter().map(|(_, sql)| sql.as_str()).collect();
-        let database = ParserDB::parse::<SQLiteDialect>(&ddl.join(";\n"))?;
+        let database = ParserDB::parse(&SQLiteDialect {}, &ddl.join(";\n"))?;
         if let Some((name, _)) = stored.iter().find(|(name, _)| {
             !database
                 .tables()
@@ -328,8 +328,11 @@ mod tests {
 
     #[test]
     fn schema_signals_resolve_tracked_tables_and_distinguish_lost_changes() {
-        let catalog = ParserDB::parse::<SQLiteDialect>("CREATE TABLE t1 (id INTEGER PRIMARY KEY)")
-            .expect("catalog");
+        let catalog = ParserDB::parse(
+            &SQLiteDialect {},
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY)",
+        )
+        .expect("catalog");
         let id =
             crate::catalog_helpers::table_id::<SQLite, _>(&catalog, "t1").expect("tracked table");
         for (name, expected) in [("t1", Some(id)), ("untracked", None)] {
@@ -351,7 +354,8 @@ mod tests {
     /// would have to quote still reaches the table.
     #[test]
     fn a_schema_signal_reaches_a_table_whose_name_sql_would_quote() {
-        let catalog = ParserDB::parse::<SQLiteDialect>(
+        let catalog = ParserDB::parse(
+            &SQLiteDialect {},
             r#"CREATE TABLE "line items" (id INTEGER PRIMARY KEY);
                CREATE TABLE "my.reports" (id INTEGER PRIMARY KEY);
                CREATE TABLE "a""b" (id INTEGER PRIMARY KEY);"#,

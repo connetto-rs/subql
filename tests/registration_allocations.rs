@@ -9,7 +9,8 @@ use subql::{DefaultIds, PgChangeEvent, SubscriptionEngine, SubscriptionRequest};
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 fn blocks_for_registration(subscriptions: u64) -> u64 {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(
+    let catalog = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL);",
     )
     .expect("catalog");

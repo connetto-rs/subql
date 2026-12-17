@@ -1351,7 +1351,8 @@ mod key_projection_tests {
 
     #[test]
     fn a_quoted_projection_name_does_not_reach_the_bare_key() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             r#"CREATE TABLE t (id INT PRIMARY KEY, "Id" INT);"#,
         )
         .expect("DDL parses");
@@ -1374,7 +1375,8 @@ mod key_projection_tests {
 
     #[test]
     fn a_folded_engine_reads_the_key_under_any_spelling() {
-        let db = ParserDB::parse::<sqlparser::dialect::MySqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::MySqlDialect {},
             "CREATE TABLE t (Owner INT PRIMARY KEY);",
         )
         .expect("DDL parses");
@@ -1395,7 +1397,8 @@ mod key_projection_tests {
 
     #[test]
     fn a_wildcard_of_the_read_table_carries_the_key_at_its_ordinal() {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(
+        let db = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
             "CREATE TABLE t (a INT, id INT PRIMARY KEY);",
         )
         .expect("DDL parses");
@@ -1440,7 +1443,7 @@ mod quoted_table_tests {
 
     #[test]
     fn a_read_tier_reads_the_quoted_table_and_not_its_folded_twin() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(TWINS).expect("DDL parses");
+        let database = ParserDB::parse(&PostgreSqlDialect {}, TWINS).expect("DDL parses");
         let quoted = crate::catalog_helpers::table_id::<Postgres, _>(&database, r#""Reports""#)
             .expect("Reports is in the catalog");
 
@@ -1458,7 +1461,7 @@ mod quoted_table_tests {
     /// ways watches it once.
     #[test]
     fn a_table_spelled_two_ways_is_one_table_read() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(TWINS).expect("DDL parses");
+        let database = ParserDB::parse(&PostgreSqlDialect {}, TWINS).expect("DDL parses");
         let folded = crate::catalog_helpers::table_id::<Postgres, _>(&database, "reports")
             .expect("reports is in the catalog");
 

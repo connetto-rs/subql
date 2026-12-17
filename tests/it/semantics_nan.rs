@@ -28,7 +28,7 @@ const MYSQL_DDL: &str = "CREATE TABLE readings (id INT PRIMARY KEY, value DOUBLE
 const SQLITE_DDL: &str = "CREATE TABLE readings (id INTEGER PRIMARY KEY, value REAL)";
 
 fn pg_engine() -> (PgEngine, TableId) {
-    let db = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
         .expect("readings is in the catalog");
     (SubscriptionEngine::new(db, PostgreSqlDialect {}), table)
@@ -119,7 +119,7 @@ fn pg_nan_range_probe_agrees_with_the_comparator() {
 /// split, so a PostgreSQL rule applied to every backend fails here.
 #[test]
 fn mysql_keeps_the_ieee_rule() {
-    let db = ParserDB::parse::<MySqlDialect>(MYSQL_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&MySqlDialect {}, MYSQL_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
         .expect("readings is in the catalog");
     let mut engine: MySqlEngine = SubscriptionEngine::new(db, MySqlDialect {});
@@ -144,7 +144,7 @@ fn mysql_keeps_the_ieee_rule() {
 /// really be handed.
 #[test]
 fn sqlite_stores_a_nan_as_null_and_null_is_not_self_equal() {
-    let db = ParserDB::parse::<SQLiteDialect>(SQLITE_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
         .expect("readings is in the catalog");
     let mut engine: SqliteEngine = SubscriptionEngine::new(db, SQLiteDialect {});
@@ -168,7 +168,7 @@ fn sqlite_stores_a_nan_as_null_and_null_is_not_self_equal() {
 /// too. No SQLite stream can produce this row.
 #[test]
 fn sqlite_keeps_the_ieee_rule() {
-    let db = ParserDB::parse::<SQLiteDialect>(SQLITE_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
         .expect("readings is in the catalog");
     let mut engine: SqliteEngine = SubscriptionEngine::new(db, SQLiteDialect {});

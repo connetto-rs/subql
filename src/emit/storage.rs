@@ -13,11 +13,13 @@
 //! [`pgoutput_patchset`]: super::pgoutput_patchset
 
 use alloc::borrow::Cow;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use bigdecimal::num_bigint::Sign;
 use bigdecimal::BigDecimal;
+use sql_values::postgres::PgJsonb;
 use sqlite_diff_rs::pg_walstream::{ColumnValue, PgBinaryStream, PgWalstreamColumn};
 use sqlite_diff_rs::{
     DecodeError, PgBinary, PgBinaryColumn, TypeMap, Value as WireValue, WireAdapter, WireType,
@@ -42,8 +44,7 @@ pub enum StorageError {
         wire_type: WireType,
     },
     /// The value lies outside what PostgreSQL's binary form of its type
-    /// carries, such as a decimal scale above 16383 or a `jsonb` number
-    /// exponent past `i64`.
+    /// carries, such as a decimal scale above 16383.
     #[error("a {0:?} value outside PostgreSQL's range for its type")]
     OutOfRange(ScalarFamily),
     /// The decoder refused the value, as it would refuse the same value in
@@ -99,10 +100,10 @@ impl StorageEncoder {
             Value::String(text) => Cell::Text(text),
             Value::Bytes(bytes) => Cell::Bytes(bytes),
             Value::Uuid(uuid) => Cell::Uuid(uuid.as_bytes()),
-            Value::Timestamp(timestamp) => Cell::Timestamp(*timestamp),
-            Value::TimestampTz(timestamp) => Cell::TimestampTz(timestamp.naive_utc()),
-            Value::Date(date) => Cell::Date(*date),
-            Value::Time(time) => Cell::Time(*time),
+            Value::Timestamp(timestamp) => Cell::Timestamp(timestamp.pg_micros()),
+            Value::TimestampTz(timestamp) => Cell::TimestampTz(timestamp.pg_micros()),
+            Value::Date(date) => Cell::Date(date.pg_days()),
+            Value::Time(time) => Cell::Time(time.micros()),
             Value::Decimal(decimal) => crate::backend::ScalarDecimal::to_big_decimal(decimal)
                 .map_or_else(
                     || Cell::NonFiniteDecimal(non_finite_sign(decimal)),
@@ -213,16 +214,20 @@ enum Cell<'a> {
     Text(&'a str),
     Bytes(&'a [u8]),
     Uuid(&'a [u8; 16]),
-    Timestamp(chrono::NaiveDateTime),
-    /// The instant in UTC, which is what `timestamptz_send` counts from.
-    TimestampTz(chrono::NaiveDateTime),
-    Date(chrono::NaiveDate),
-    Time(chrono::NaiveTime),
+    /// Microseconds from PostgreSQL's epoch, as `timestamp_send` writes them.
+    Timestamp(i64),
+    /// Microseconds of the UTC instant from PostgreSQL's epoch, as
+    /// `timestamptz_send` writes them.
+    TimestampTz(i64),
+    /// Days from PostgreSQL's epoch, as `date_send` writes them.
+    Date(i32),
+    /// Microseconds from midnight, as `time_send` writes them.
+    Time(i64),
     Decimal(Cow<'a, BigDecimal>),
     /// `NaN` or an infinity, as the sign word `numeric_send` writes for it.
     NonFiniteDecimal(u16),
     Json(&'a serde_json::Value),
-    Jsonb(&'a serde_json::Value),
+    Jsonb(&'a PgJsonb),
     Interval(Interval),
 }
 
@@ -253,12 +258,6 @@ impl Sent<'_> {
     }
 }
 
-/// PostgreSQL's epoch, which its binary temporal forms count from.
-const PG_EPOCH: chrono::NaiveDate = match chrono::NaiveDate::from_ymd_opt(2000, 1, 1) {
-    Some(date) => date,
-    None => panic!("2000-01-01 is a date"),
-};
-
 impl<'a> Cell<'a> {
     const fn family(&self) -> ScalarFamily {
         match self {
@@ -282,8 +281,6 @@ impl<'a> Cell<'a> {
     /// The value in its type's PostgreSQL send form, a float in `float4`'s
     /// when `single_precision`.
     fn send(&self, single_precision: bool) -> Result<Sent<'a>, StorageError> {
-        use chrono::{Datelike as _, Timelike as _};
-
         Ok(match *self {
             Self::Bool(flag) => Sent::fixed(&[&[u8::from(flag)]]),
             Self::Int(integer) => Sent::fixed(&[&integer.to_be_bytes()]),
@@ -299,25 +296,10 @@ impl<'a> Cell<'a> {
             Self::Text(text) => Sent::Borrowed(text.as_bytes()),
             Self::Bytes(bytes) => Sent::Borrowed(bytes),
             Self::Uuid(uuid) => Sent::Borrowed(uuid),
-            // chrono's range of dates is narrower than what `i64`
-            // microseconds and `i32` days reach, so neither count overflows.
-            Self::Timestamp(timestamp) | Self::TimestampTz(timestamp) => {
-                let micros = timestamp.and_utc().timestamp_micros()
-                    - PG_EPOCH
-                        .and_time(chrono::NaiveTime::MIN)
-                        .and_utc()
-                        .timestamp_micros();
+            Self::Timestamp(micros) | Self::TimestampTz(micros) | Self::Time(micros) => {
                 Sent::fixed(&[&micros.to_be_bytes()])
             }
-            Self::Date(date) => {
-                let days = date.num_days_from_ce() - PG_EPOCH.num_days_from_ce();
-                Sent::fixed(&[&days.to_be_bytes()])
-            }
-            Self::Time(time) => {
-                let micros = i64::from(time.num_seconds_from_midnight()) * 1_000_000
-                    + i64::from(time.nanosecond() / 1_000);
-                Sent::fixed(&[&micros.to_be_bytes()])
-            }
+            Self::Date(days) => Sent::fixed(&[&days.to_be_bytes()]),
             Self::Interval(interval) => Sent::fixed(&[
                 &interval.microseconds().to_be_bytes(),
                 &interval.days().to_be_bytes(),
@@ -327,83 +309,10 @@ impl<'a> Cell<'a> {
             // No digits, weight or display scale, only the sign word.
             Self::NonFiniteDecimal(sign) => Sent::fixed(&[&[0; 4], &sign.to_be_bytes(), &[0; 2]]),
             Self::Json(json) => Sent::Owned(json.to_string().into_bytes()),
-            Self::Jsonb(jsonb) => {
-                // `jsonb_send` is version byte 1 and then `jsonb_out`'s text.
-                let mut sent = String::from('\u{1}');
-                jsonb_out(jsonb, &mut sent)?;
-                Sent::Owned(sent.into_bytes())
-            }
+            // `jsonb_send` is version byte 1 and then `jsonb_out`'s text.
+            Self::Jsonb(jsonb) => Sent::Owned(format!("\u{1}{jsonb}").into_bytes()),
         })
     }
-}
-
-/// Appends `jsonb_out`'s text of `value`: keys ordered by byte length and
-/// then bytes, `", "` between items, `": "` after a key, and each number as
-/// `numeric_out` prints the `numeric` jsonb stores it as.
-fn jsonb_out(value: &serde_json::Value, out: &mut String) -> Result<(), StorageError> {
-    match value {
-        serde_json::Value::Null => out.push_str("null"),
-        serde_json::Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-        serde_json::Value::Number(number) => {
-            let decimal: BigDecimal = number
-                .as_str()
-                .parse()
-                .map_err(|_| StorageError::OutOfRange(ScalarFamily::Jsonb))?;
-            // Writing to a `String` cannot fail.
-            let _ = decimal.write_plain_string(out);
-        }
-        serde_json::Value::String(text) => escape_json(text, out),
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                jsonb_out(item, out)?;
-            }
-            out.push(']');
-        }
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_unstable_by(|(left, _), (right, _)| {
-                left.len().cmp(&right.len()).then_with(|| left.cmp(right))
-            });
-            out.push('{');
-            for (index, (key, item)) in entries.into_iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                escape_json(key, out);
-                out.push_str(": ");
-                jsonb_out(item, out)?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
-}
-
-/// Appends `text` quoted as PostgreSQL's `escape_json` writes it.
-fn escape_json(text: &str, out: &mut String) {
-    use core::fmt::Write as _;
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            control if control < ' ' => {
-                // Writing to a `String` cannot fail.
-                let _ = write!(out, "\\u{:04x}", u32::from(control));
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('"');
 }
 
 /// The sign word `numeric_send` writes for a `NaN` or an infinity.
@@ -552,7 +461,7 @@ mod tests {
             write!(ddl, ", c{index} {declared}").unwrap();
         }
         ddl.push_str(");");
-        ParserDB::parse::<PostgreSqlDialect>(&ddl).unwrap()
+        ParserDB::parse(&PostgreSqlDialect {}, &ddl).unwrap()
     }
 
     /// What the replica stores for each column of one pgoutput insert.
@@ -669,7 +578,8 @@ mod tests {
     /// the same value.
     #[test]
     fn folded_results_store_as_their_answer_type_does() {
-        let database = ParserDB::parse::<PostgreSqlDialect>(
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
             "CREATE TABLE t (id INT PRIMARY KEY, i INT, n NUMERIC, r REAL, d DOUBLE PRECISION, \
              v INTERVAL);",
         )
@@ -766,12 +676,13 @@ mod tests {
     /// reason.
     #[test]
     fn values_without_a_storage_form_are_refused() {
-        let database =
-            ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE a (id INT PRIMARY KEY, x INT[]);")
-                .unwrap();
+        let database = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TABLE a (id INT PRIMARY KEY, x INT[]);",
+        )
+        .unwrap();
         let array = layout(&database, "SELECT x FROM a").outputs()[0];
         let uuid = Some(StorageType::new(sqlite_diff_rs::WireType::Uuid));
-        let jsonb = Some(StorageType::new(sqlite_diff_rs::WireType::Jsonb));
         let encoder = StorageEncoder::default();
         assert_eq!(
             encoder.value(&Value::<Postgres>::Missing, uuid),
@@ -790,15 +701,6 @@ mod tests {
                 None
             ),
             Err(StorageError::OutOfRange(ScalarFamily::Decimal))
-        );
-        assert_eq!(
-            encoder.value(
-                &Value::<Postgres>::Jsonb(
-                    serde_json::from_str("[1e99999999999999999999]").unwrap()
-                ),
-                jsonb
-            ),
-            Err(StorageError::OutOfRange(ScalarFamily::Jsonb))
         );
         assert!(matches!(
             encoder.value(&Value::<Postgres>::String("{1,".into()), array),

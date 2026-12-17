@@ -41,7 +41,7 @@ fn polling_source_drains_insert_and_updates_counters() {
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     // Polling uses the regular SQL URL; replication mode is push-source only.
     let config = PollingPgCdcConfig::new(db.url(), &slot, publication)
         .poll_interval(Duration::from_millis(50));

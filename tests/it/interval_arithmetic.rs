@@ -8,7 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::common::semantics::{notifies, register};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use sql_values::postgres::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
 use subql::backend::{Interval, Postgres, Value};
 use subql::compiler::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 
@@ -30,7 +30,7 @@ struct Shift {
 
 const SHIFT: Shift = Shift {
     start: "2024-01-31 10:00:00",
-    zoned: "2024-03-01 00:00:00",
+    zoned: "2024-03-01 00:00:00+00",
     day: "2024-01-31",
     clock: "23:30:00",
     span: "1 mon 1 day 00:00:01",
@@ -41,23 +41,12 @@ const SHIFT: Shift = Shift {
 
 impl Shift {
     fn cells(&self) -> Vec<Value<Postgres>> {
-        // `chrono` reads a year past 9999 only after a sign.
-        let at = |text: &str| {
-            NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
-                .or_else(|_| {
-                    NaiveDateTime::parse_from_str(&format!("+{text}"), "%Y-%m-%d %H:%M:%S")
-                })
-                .unwrap()
-        };
         vec![
             Value::Int(1),
-            Value::Timestamp(at(self.start)),
-            Value::TimestampTz(DateTime::<Utc>::from_naive_utc_and_offset(
-                at(self.zoned),
-                Utc,
-            )),
-            Value::Date(NaiveDate::parse_from_str(self.day, "%Y-%m-%d").unwrap()),
-            Value::Time(NaiveTime::parse_from_str(self.clock, "%H:%M:%S").unwrap()),
+            Value::Timestamp(parse_timestamp(self.start).expect("valid timestamp")),
+            Value::TimestampTz(parse_timestamp_tz(self.zoned).expect("valid instant")),
+            Value::Date(parse_date(self.day).expect("valid date")),
+            Value::Time(parse_time(self.clock).expect("valid time")),
             Value::Interval(Interval::parse(self.span).unwrap()),
             Value::Float(self.factor),
             Value::Int(self.units),
@@ -202,7 +191,7 @@ fn refusals(shift: &Shift, predicates: &[&str]) -> Vec<EvaluationRefusal> {
     use sqlparser::dialect::PostgreSqlDialect;
     use subql::testing::TestEvent;
 
-    let database = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = subql::catalog_helpers::table_id::<Postgres, _>(&database, "shifts").unwrap();
     let mut engine: subql::SubscriptionEngine<TestEvent<Postgres>, subql::DefaultIds, ParserDB> =
         subql::SubscriptionEngine::new(database, PostgreSqlDialect {});
@@ -266,16 +255,15 @@ fn a_result_postgres_raises_on_is_refused() {
     );
 }
 
-/// A timestamp before PostgreSQL's first, 4714-11-24 BC, which `chrono`
-/// holds and PostgreSQL never sends, has no difference to answer.
+/// Subtraction before PostgreSQL's first timestamp is refused.
 #[test]
-fn a_difference_from_before_the_first_timestamp_is_refused() {
+fn subtracting_before_the_first_timestamp_is_refused() {
     let shift = Shift {
-        start: "-10000-01-01 00:00:00",
+        start: "4713-01-01 00:00:00 BC",
         ..SHIFT
     };
     assert_eq!(
-        refusals(&shift, &["start - '2024-01-01 00:00:00' > '1 day'"]),
+        refusals(&shift, &["start - interval '1 year' IS NOT NULL"]),
         [EvaluationRefusal::DatetimeOutOfRange {
             operation: ArithmeticOp::Subtract
         }]
@@ -341,42 +329,33 @@ fn a_time_moved_past_the_clock_range_wraps() {
     }
 }
 
-/// PostgreSQL holds timestamps to the year 294276 and `chrono` to 262142,
-/// so a result between the two is refused for the row. Answering it as a
-/// null would leave `IS NOT NULL` false where PostgreSQL keeps the row.
+/// Timestamps within PostgreSQL's range remain answerable.
 #[test]
-fn a_timestamp_past_the_last_chrono_year_is_refused() {
+fn a_timestamp_within_postgres_range_is_answered() {
     let late = Shift {
         start: "262000-12-31 00:00:00",
         ..SHIFT
     };
     assert_eq!(
-        refusals(
-            &late,
-            &[
-                "start + interval '1000 years' IS NOT NULL",
-                "(start - span) + '1000 years' > '2024-01-01 00:00:00'",
-            ]
-        ),
-        [
-            EvaluationRefusal::DatetimeUnrepresentable {
-                operation: ArithmeticOp::Add
-            },
-            EvaluationRefusal::DatetimeUnrepresentable {
-                operation: ArithmeticOp::Add
-            },
-        ]
-    );
-    let late_zoned = Shift {
-        zoned: "262142-12-31 23:59:59",
-        ..SHIFT
-    };
-    assert_eq!(
-        refusals(&late_zoned, &["zoned + interval '1 hour' IS NOT NULL"]),
-        [EvaluationRefusal::DatetimeUnrepresentable {
+        refusals(&late, &["start + interval '33000 years' IS NOT NULL"]),
+        [EvaluationRefusal::DatetimeOutOfRange {
             operation: ArithmeticOp::Add
         }]
     );
+    for predicate in [
+        "start + interval '1000 years' = '263000-12-31 00:00:00'",
+        "(start - span) + '1000 years' > '2024-01-01 00:00:00'",
+    ] {
+        assert!(holds(&late, predicate), "{predicate}");
+    }
+    let late_zoned = Shift {
+        zoned: "262142-12-31 23:59:59+00",
+        ..SHIFT
+    };
+    assert!(holds(
+        &late_zoned,
+        "zoned + interval '1 hour' = '262143-01-01 00:59:59+00'"
+    ));
 }
 
 /// A number no double precision holds, on which PostgreSQL raises scaling

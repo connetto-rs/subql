@@ -180,8 +180,11 @@ impl OracleCase<'_> {
             O::ENGINE,
             "an oracle judges only the backend that targets its engine"
         );
-        let database = ParserDB::parse::<<O::Backend as Backend>::Dialect>(&self.catalog_ddl())
-            .expect("DDL parses");
+        let database = ParserDB::parse(
+            crate::common::parser_dialect::<<O::Backend as Backend>::Dialect>(),
+            &self.catalog_ddl(),
+        )
+        .expect("DDL parses");
         let mut engine: SubscriptionEngine<TestEvent<O::Backend>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(database, O::dialect());
         engine

@@ -19,7 +19,7 @@ type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 type Match = ConsumerMatch<DefaultIds, NoCheckpoint>;
 
 fn build(specs: &[(u64, &str)]) -> (Engine, TableId) {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").unwrap();
     let mut engine = Engine::new(db, PostgreSqlDialect {});
     for &(consumer, sql) in specs {
@@ -392,8 +392,11 @@ fn truncate_targets_rows_and_known_tables_without_bindings_are_empty() {
 fn positioned_events_keep_the_checkpoint_for_matched_and_absent_consumers() {
     use pg_walstream::{ChangeEvent, ColumnValue, Lsn, RowData};
     use subql::{PgChangeEvent, PgCommitPosition, PgLsn, PgXid};
-    let db =
-        ParserDB::parse::<PostgreSqlDialect>("CREATE TABLE items (id INT PRIMARY KEY);").unwrap();
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
+        "CREATE TABLE items (id INT PRIMARY KEY);",
+    )
+    .unwrap();
     let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
         SubscriptionEngine::new(db, PostgreSqlDialect {});
     engine

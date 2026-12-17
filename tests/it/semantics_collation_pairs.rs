@@ -38,7 +38,7 @@ use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 macro_rules! registers {
     ($backend:ty, $ddl:expr, $predicate:expr) => {{
         type D = <$backend as subql::backend::Backend>::Dialect;
-        let db = ParserDB::parse::<D>($ddl).expect("DDL parses");
+        let db = ParserDB::parse(crate::common::parser_dialect::<D>(), $ddl).expect("DDL parses");
         let mut engine: SubscriptionEngine<TestEvent<$backend>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(db, <D as Default>::default());
         engine.register(SubscriptionRequest::new(1u64, $predicate))

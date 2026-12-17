@@ -17,7 +17,6 @@ extern crate std;
 use std::io::Write;
 
 use bigdecimal::BigDecimal;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use diesel::pg::data_types::PgNumeric;
 use diesel::pg::Pg;
 use diesel::serialize::{self, IsNull, Output, ToSql};
@@ -26,7 +25,10 @@ use diesel::sql_types::{
     Numeric, Text, Time, Timestamp, Timestamptz,
 };
 use serde_json::Value as Json;
-use sql_values::postgres::PgInterval;
+use sql_values::postgres::{
+    parse_date, parse_time, parse_timestamp, parse_timestamp_tz, PgDate, PgInterval, PgJsonb,
+    PgTime, PgTimestamp, PgTimestampTz,
+};
 use sqlite_diff_rs::Binder;
 
 use super::bind_as;
@@ -240,7 +242,10 @@ fn replica_element(item: &Json, declared: DeclaredType) -> Value<Postgres> {
         DeclaredType::Timestamp => timestamp_element(item).map(Value::Timestamp),
         DeclaredType::TimestampTz => timestamptz_element(item).map(Value::TimestampTz),
         DeclaredType::Json => json_element(item).map(|(_, document)| Value::Json(document)),
-        DeclaredType::Jsonb => json_element(item).map(|(_, document)| Value::Jsonb(document)),
+        DeclaredType::Jsonb => item
+            .as_str()
+            .and_then(|text| PgJsonb::parse(text).ok())
+            .map(Value::Jsonb),
         DeclaredType::Interval => {
             interval_element(item).map(|interval| Value::Interval(Interval::from(interval)))
         }
@@ -262,24 +267,24 @@ fn text_element(item: &Json) -> Option<&str> {
     item.as_str()
 }
 
-fn date_element(item: &Json) -> Option<NaiveDate> {
-    crate::backend::chrono_bridge::parse_date(item.as_str()?)
+fn date_element(item: &Json) -> Option<PgDate> {
+    parse_date(item.as_str()?)
 }
 
 fn interval_element(item: &Json) -> Option<PgInterval> {
     sql_values::postgres::parse_interval(item.as_str()?).ok()
 }
 
-fn time_element(item: &Json) -> Option<NaiveTime> {
-    crate::backend::chrono_bridge::parse_time(item.as_str()?)
+fn time_element(item: &Json) -> Option<PgTime> {
+    parse_time(item.as_str()?)
 }
 
-fn timestamp_element(item: &Json) -> Option<NaiveDateTime> {
-    crate::backend::chrono_bridge::parse_timestamp(item.as_str()?)
+fn timestamp_element(item: &Json) -> Option<PgTimestamp> {
+    parse_timestamp(item.as_str()?)
 }
 
-fn timestamptz_element(item: &Json) -> Option<DateTime<Utc>> {
-    crate::backend::chrono_bridge::parse_timestamp_tz(item.as_str()?)
+fn timestamptz_element(item: &Json) -> Option<PgTimestampTz> {
+    parse_timestamp_tz(item.as_str()?)
 }
 
 /// A JSON element, which the replica holds as a JSON string of its text,
@@ -324,8 +329,7 @@ fn encode_text(value: &Json) -> Option<Vec<u8>> {
 }
 
 fn encode_date(value: &Json) -> Option<Vec<u8>> {
-    let days = (date_element(value)? - pg_epoch_date()).num_days();
-    Some(i32::try_from(days).ok()?.to_be_bytes().to_vec())
+    Some(date_element(value)?.pg_days().to_be_bytes().to_vec())
 }
 
 /// An interval element, its binary format being microseconds, days, then months.
@@ -339,20 +343,20 @@ fn encode_interval(value: &Json) -> Option<Vec<u8>> {
 }
 
 fn encode_time(value: &Json) -> Option<Vec<u8>> {
-    Some(
-        (time_element(value)? - NaiveTime::MIN)
-            .num_microseconds()?
-            .to_be_bytes()
-            .to_vec(),
-    )
+    Some(time_element(value)?.micros().to_be_bytes().to_vec())
 }
 
 fn encode_timestamp(value: &Json) -> Option<Vec<u8>> {
-    micros_since_pg_epoch(timestamp_element(value)?)
+    Some(timestamp_element(value)?.pg_micros().to_be_bytes().to_vec())
 }
 
 fn encode_timestamptz(value: &Json) -> Option<Vec<u8>> {
-    micros_since_pg_epoch(timestamptz_element(value)?.naive_utc())
+    Some(
+        timestamptz_element(value)?
+            .pg_micros()
+            .to_be_bytes()
+            .to_vec(),
+    )
 }
 
 /// A JSON element, bound as the text the replica holds.
@@ -401,21 +405,6 @@ fn encode_decimal(value: &Json) -> Option<Vec<u8>> {
         bytes.extend_from_slice(&digit.to_be_bytes());
     }
     Some(bytes)
-}
-
-/// PostgreSQL's epoch, which its binary date and timestamp formats count from.
-fn pg_epoch_date() -> NaiveDate {
-    NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or_default()
-}
-
-fn micros_since_pg_epoch(timestamp: NaiveDateTime) -> Option<Vec<u8>> {
-    let epoch = pg_epoch_date().and_time(NaiveTime::MIN);
-    Some(
-        (timestamp - epoch)
-            .num_microseconds()?
-            .to_be_bytes()
-            .to_vec(),
-    )
 }
 
 /// pgvector's `vector` type, resolved by name so its OID comes from the
@@ -740,8 +729,10 @@ mod tests {
     /// Each family's elements read as the values its array bind sends.
     #[test]
     fn every_builtin_family_reads_its_replica_elements() {
-        let date = NaiveDate::from_ymd_opt(2024, 3, 4).unwrap();
-        let time = NaiveTime::from_hms_opt(5, 6, 7).unwrap();
+        let date = parse_date("2024-03-04").unwrap();
+        let time = parse_time("05:06:07").unwrap();
+        let stamp = parse_timestamp("2024-03-04 05:06:07").unwrap();
+        let instant = parse_timestamp_tz("2024-03-04 05:06:07+00").unwrap();
         let cases: [(DeclaredType, &str, Value<Postgres>); 14] = [
             (DeclaredType::Bool, "[0]", Value::Bool(false)),
             (BIGINT, "[-2]", Value::Int(-2)),
@@ -775,19 +766,23 @@ mod tests {
             (
                 DeclaredType::Timestamp,
                 "[\"2024-03-04 05:06:07\"]",
-                Value::Timestamp(date.and_time(time)),
+                Value::Timestamp(stamp),
             ),
             (
                 DeclaredType::TimestampTz,
                 "[\"2024-03-04 06:06:07+01:00\"]",
-                Value::TimestampTz(date.and_time(time).and_utc()),
+                Value::TimestampTz(instant),
             ),
             (
                 DeclaredType::Json,
                 r#"["{\"a\":1}"]"#,
                 Value::Json(json!({"a": 1})),
             ),
-            (DeclaredType::Jsonb, r#"["[1]"]"#, Value::Jsonb(json!([1]))),
+            (
+                DeclaredType::Jsonb,
+                r#"["[1]"]"#,
+                Value::Jsonb(PgJsonb::parse("[1]").unwrap()),
+            ),
             (
                 DeclaredType::Interval,
                 "[\"00:15:00\"]",

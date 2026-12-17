@@ -347,8 +347,11 @@ fn execute_scalar_row_decodes_integer_aggregate_seed_async() {
         .expect("seed insert");
     }
 
-    let db = ParserDB::parse::<MySqlDialect>("CREATE TABLE nums (id INT PRIMARY KEY, amount INT);")
-        .expect("parse nums DDL");
+    let db = ParserDB::parse(
+        &MySqlDialect {},
+        "CREATE TABLE nums (id INT PRIMARY KEY, amount INT);",
+    )
+    .expect("parse nums DDL");
     let mut engine =
         SubscriptionEngine::<TestEvent<MySql>, DefaultIds, ParserDB>::new(db, MySqlDialect {});
     let bundle = engine

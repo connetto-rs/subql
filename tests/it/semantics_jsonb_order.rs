@@ -29,7 +29,7 @@ type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 const DDL: &str = "CREATE TABLE docs (id INT PRIMARY KEY, doc JSONB)";
 
 fn engine() -> (Engine, TableId, ColumnId) {
-    let db = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "docs")
         .expect("docs is in the catalog");
     let column = catalog_helpers::column_id::<Postgres, _>(&db, table, "doc")
@@ -97,7 +97,8 @@ fn jsonb_between_is_classified_too() {
 /// would hand the database a query the database itself rejects.
 #[test]
 fn json_comparison_is_refused_not_read() {
-    let db = ParserDB::parse::<PostgreSqlDialect>(
+    let db = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE TABLE payloads (id INT PRIMARY KEY, payload JSON)",
     )
     .expect("DDL parses");
@@ -135,7 +136,10 @@ fn jsonb_equality_still_folds_in_process() {
 
     // Key order and whitespace differ from the literal: equality is
     // equivalence of the canonical form, not of the text.
-    let row = vec![Value::Int(1), Value::Jsonb(serde_json::json!({ "a": 1 }))];
+    let row = vec![
+        Value::Int(1),
+        Value::Jsonb(sql_values::postgres::PgJsonb::parse(r#"{"a":1}"#).unwrap()),
+    ];
     let notifications = engine
         .consumers(&TestEvent::insert(table, row))
         .expect("dispatch succeeds");

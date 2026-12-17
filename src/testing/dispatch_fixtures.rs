@@ -193,7 +193,7 @@ pub const fn realistic_workload_seed(subscription_ix: u64) -> u64 {
 /// Panics when the fixture DDL stops parsing.
 #[must_use]
 pub fn bench_catalog() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(BASE_ORDERS_DDL).expect("bench fixture DDL parses")
+    ParserDB::parse(&PostgreSqlDialect {}, BASE_ORDERS_DDL).expect("bench fixture DDL parses")
 }
 
 /// The `dispatch` benchmark catalog: [`bench_catalog`] plus the `folded`
@@ -207,7 +207,7 @@ pub fn bench_catalog() -> ParserDB {
 /// Panics when the fixture DDL stops parsing.
 #[must_use]
 pub fn bench_catalog_folded() -> ParserDB {
-    ParserDB::parse::<PostgreSqlDialect>(FOLDED_ORDERS_DDL).expect("bench fixture DDL parses")
+    ParserDB::parse(&PostgreSqlDialect {}, FOLDED_ORDERS_DDL).expect("bench fixture DDL parses")
 }
 
 const BASE_ORDERS_DDL: &str = "CREATE TABLE _bench_pad (id INT);\n\

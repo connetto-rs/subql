@@ -155,7 +155,8 @@ fn both_policies_answer_as_postgres_reads() {
     let mut pg = server.connect();
     pg.batch_execute(&format!("{ddl} {ROWS}"))
         .expect("the schema and rows load");
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let table =
         |name: &str| catalog_helpers::table_id::<Postgres, _>(&*database, name).expect(name);
 
@@ -272,7 +273,8 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
          INSERT INTO cards VALUES (1, 1), (2, 2);"
     ))
     .expect("the schema and rows load");
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let cards = catalog_helpers::table_id::<Postgres, _>(&*database, "cards").expect("cards");
     let squad = SessionSetting::value("app.squad", SettingValue::Scalar(DataType::Text))
         .expect("a scalar setting");
@@ -354,7 +356,8 @@ fn an_insert_whose_check_raises_is_denied_as_postgres_refuses_it() {
     let ddl = tickets_schema(&role);
     let mut pg = server.connect();
     pg.batch_execute(&ddl).expect("the schema loads");
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let tickets = catalog_helpers::table_id::<Postgres, _>(&*database, "tickets").expect("tickets");
     let inserts = [(4, "alice", "x"), (5, "bob", "x"), (6, "bob", "5")];
     let postgres: Vec<bool> = inserts
@@ -411,7 +414,8 @@ fn a_row_the_plan_may_return_or_raise_on_is_denied() {
         .connect()
         .batch_execute(&ddl)
         .expect("the schema loads");
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let tickets = catalog_helpers::table_id::<Postgres, _>(&*database, "tickets").expect("tickets");
     let rows: Rows = [(1, "alice", "x"), (2, "bob", "7"), (3, "carol", "0")]
         .into_iter()
@@ -526,7 +530,8 @@ fn every_column_type_reaches_the_loop_back_as_postgres_stores_it() {
     let mut pg = server.connect();
     pg.batch_execute(&format!("{ddl} {KIND_ROWS}"))
         .expect("the schema and rows load");
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let texts = KINDS
         .iter()
         // `concat` spells a value with its type's output function, as the
@@ -654,7 +659,8 @@ fn both_policies_judge_writes_as_postgres_applies_them() {
          INSERT INTO tasks VALUES (1, 'alice', 1), (2, 'bob', 2), (3, 'carol', 1);"
     ))
     .expect("the schema and rows load");
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let tasks = catalog_helpers::table_id::<Postgres, _>(&*database, "tasks").expect("tasks");
 
     common::multi_thread_rt().block_on(async {
@@ -790,7 +796,8 @@ fn a_handle_reads_the_columns_its_watcher_names() {
          CREATE TABLE notes(id INT PRIMARY KEY, body TEXT NOT NULL);
          GRANT SELECT (id) ON notes TO {role};"
     );
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
     let event =
         TestEvent::<Postgres>::insert(notes, vec![Value::Int(1), Value::String("hello".into())])
@@ -832,7 +839,8 @@ fn a_watcher_naming_a_column_the_table_lacks_is_refused() {
          CREATE TABLE notes(id INT PRIMARY KEY, body TEXT NOT NULL);
          GRANT SELECT ON notes TO {role};"
     );
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
     let event =
         TestEvent::<Postgres>::insert(notes, vec![Value::Int(1), Value::String("hello".into())])
@@ -870,7 +878,8 @@ fn unreachable_pool() -> Pool<AsyncPgConnection> {
 
 /// A loop-back over [`unreachable_pool`].
 fn unreachable_policy(ddl: &str, role: &str) -> (Arc<ParserDB>, PostgresPolicy<ParserDB, Request>) {
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("the schema parses"));
     let policy = PostgresPolicy::new(Arc::clone(&database), deployment(role), unreachable_pool())
         .expect("the policies walk");
     (database, policy)
@@ -987,7 +996,8 @@ fn a_setting_postgres_reads_on_its_own_is_set_per_watcher() {
          INSERT INTO boards VALUES (1, 1), (2, 2), (3, 9);"
     ))
     .expect("the schema and rows load");
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let boards = catalog_helpers::table_id::<Postgres, _>(&*database, "boards").expect("boards");
     let rows: Rows = [(1, 1), (2, 2), (3, 9)]
         .into_iter()
@@ -1042,7 +1052,8 @@ fn a_connection_closed_under_the_loop_back_leaves_the_undecided_watchers_denied(
         "{ddl} {ROWS} INSERT INTO team_members VALUES (2, 'carol');"
     ))
     .expect("the schema and rows load");
-    let database = Arc::new(ParserDB::parse::<PostgreSqlDialect>(&ddl).expect("the schema parses"));
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let team_two_draft = || {
         vec![
             Value::Int(3),
@@ -1092,14 +1103,16 @@ fn a_connection_closed_under_the_loop_back_leaves_the_undecided_watchers_denied(
 /// a column the server does not serve, which its policy reads beside a
 /// read of the unserved `accounts`.
 fn followed_catalogs() -> (ParserDB, Arc<ParserDB>) {
-    let served = ParserDB::parse::<PostgreSqlDialect>(
+    let served = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE ROLE app;
          CREATE TABLE items(id INT PRIMARY KEY, team INT, owner TEXT);
          CREATE TABLE members(team INT, person TEXT);
          CREATE TABLE drafts(id INT PRIMARY KEY);",
     )
     .expect("the served catalog parses");
-    let live = ParserDB::parse::<PostgreSqlDialect>(
+    let live = ParserDB::parse(
+        &PostgreSqlDialect {},
         "CREATE ROLE app;
          CREATE TABLE accounts(id INT PRIMARY KEY, team INT);
          CREATE TABLE members(person TEXT, team INT);

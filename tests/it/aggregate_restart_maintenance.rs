@@ -38,7 +38,7 @@ const URL: &str = "file:agg_restart_maintenance?mode=memory&cache=shared";
 
 /// The parsed catalog and the table id its one table resolves to.
 fn catalog() -> (ParserDB, TableId) {
-    let catalog = ParserDB::parse::<SQLiteDialect>(DDL).unwrap();
+    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<SQLite, _>(&catalog, "t").unwrap();
     (catalog, table)
 }

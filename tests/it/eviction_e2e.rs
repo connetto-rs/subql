@@ -55,11 +55,11 @@ fn evict_oldest_drops_subscription_from_dispatch_path() {
     let slot = db.slot("subql_evict_oldest_slot");
     common::create_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let _orders_id = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine: SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> =
         SubscriptionEngine::new(
-            ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL"),
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
             PostgreSqlDialect {},
         )
         .with_max_subscriptions(2, EvictionPolicy::EvictOldest);
@@ -150,7 +150,7 @@ fn evict_least_active_uses_real_wal_dispatch_timestamps() {
     let handle: ClockHandle = clock.clone();
     let mut engine: SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> =
         SubscriptionEngine::new(
-            ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL"),
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
             PostgreSqlDialect {},
         )
         .with_max_subscriptions(2, EvictionPolicy::EvictLeastActive)
@@ -253,7 +253,7 @@ fn register_batch_cap_eviction_round_trips_through_wal() {
 
     let mut engine: SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> =
         SubscriptionEngine::new(
-            ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL"),
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
             PostgreSqlDialect {},
         )
         .with_max_subscriptions(2, EvictionPolicy::EvictOldest);
@@ -347,7 +347,7 @@ fn reject_keeps_existing_subscriptions_intact() {
 
     let mut engine: SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> =
         SubscriptionEngine::new(
-            ParserDB::parse::<PostgreSqlDialect>(DDL).expect("parse DDL"),
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
             PostgreSqlDialect {},
         )
         .with_max_subscriptions(1, EvictionPolicy::Reject);

@@ -236,14 +236,14 @@ macro_rules! postgres_like_backend {
             type Float = f64;
             type String = String;
             type Bytes = Vec<u8>;
-            type Uuid = uuid::Uuid;
-            type Timestamp = chrono::NaiveDateTime;
-            type TimestampTz = chrono::DateTime<chrono::Utc>;
-            type Date = chrono::NaiveDate;
-            type Time = chrono::NaiveTime;
+            type Uuid = sql_values::postgres::PgUuid;
+            type Timestamp = sql_values::postgres::PgTimestamp;
+            type TimestampTz = sql_values::postgres::PgTimestampTz;
+            type Date = sql_values::postgres::PgDate;
+            type Time = sql_values::postgres::PgTime;
             type Decimal = bigdecimal::BigDecimal;
             type Json = serde_json::Value;
-            type Jsonb = serde_json::Value;
+            type Jsonb = sql_values::postgres::PgJsonb;
             type JsonbVersion = subql::backend::Pg18;
         }
 

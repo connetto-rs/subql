@@ -134,7 +134,8 @@ mod tests {
     use super::MysqlAdapter;
 
     fn catalog() -> ParserDB {
-        ParserDB::parse::<MySqlDialect>(
+        ParserDB::parse(
+            &MySqlDialect {},
             "CREATE TABLE things (id BIGINT PRIMARY KEY, active TINYINT(1));",
         )
         .unwrap()
@@ -212,7 +213,8 @@ mod tests {
     /// the column, rather than storing a value off by `10^s`.
     #[test]
     fn a_scaled_decimal_binds_minor_units_and_refuses_text() {
-        let db = ParserDB::parse::<MySqlDialect>(
+        let db = ParserDB::parse(
+            &MySqlDialect {},
             "CREATE TABLE ledger (id BIGINT PRIMARY KEY, price DECIMAL(10,2));",
         )
         .unwrap();

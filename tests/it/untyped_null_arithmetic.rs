@@ -35,7 +35,7 @@ const AMBIGUOUS: [&str; 7] = [
 #[test]
 fn postgres_refuses_arithmetic_over_null_alone() {
     for predicate in AMBIGUOUS {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL).unwrap();
         let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(db, sqlparser::dialect::PostgreSqlDialect {});
         match engine.register(SubscriptionRequest::new(

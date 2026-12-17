@@ -8,8 +8,7 @@
 
 use alloc::string::ToString;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use uuid::Uuid;
+use sql_values::postgres::{PgJsonb, PgUuid};
 
 use crate::backend::{at_float4, DeclaredType, FloatWidth, MySql, Postgres, ScalarFamily, Value};
 
@@ -52,19 +51,13 @@ pub fn text_to_pg_value_by_kind(text: &str, kind: DeclaredType) -> Value<Postgre
         ScalarFamily::Bytes => {
             sql_values::parse_pg_bytea_hex(text).map_or(Value::Missing, Value::Bytes)
         }
-        ScalarFamily::Uuid => Uuid::parse_str(text).map_or(Value::Missing, Value::Uuid),
-        ScalarFamily::Timestamp => crate::backend::chrono_bridge::parse_timestamp(text)
-            .map_or(Value::Missing, Value::Timestamp),
-        ScalarFamily::TimestampTz => crate::backend::chrono_bridge::parse_timestamp_tz(text)
-            .map_or(Value::Missing, Value::TimestampTz),
-        ScalarFamily::Date => {
-            crate::backend::chrono_bridge::parse_date(text).map_or(Value::Missing, Value::Date)
-        }
-        ScalarFamily::Time => {
-            crate::backend::chrono_bridge::parse_time(text).map_or(Value::Missing, Value::Time)
-        }
+        ScalarFamily::Uuid => PgUuid::parse(text).map_or(Value::Missing, Value::Uuid),
+        ScalarFamily::Timestamp
+        | ScalarFamily::TimestampTz
+        | ScalarFamily::Date
+        | ScalarFamily::Time => Postgres::temporal_cell(text, kind.family()),
         ScalarFamily::Json => serde_json::from_str(text).map_or(Value::Missing, Value::Json),
-        ScalarFamily::Jsonb => serde_json::from_str(text).map_or(Value::Missing, Value::Jsonb),
+        ScalarFamily::Jsonb => PgJsonb::parse(text).map_or(Value::Missing, Value::Jsonb),
         // Answered above, where the width decides.
         ScalarFamily::Float => Value::Missing,
         ScalarFamily::Interval => {
@@ -130,12 +123,7 @@ trait JsonWireScalars:
         Float = f64,
         String = alloc::string::String,
         Bytes = alloc::vec::Vec<u8>,
-        Timestamp = NaiveDateTime,
-        TimestampTz = DateTime<Utc>,
-        Date = NaiveDate,
-        Time = NaiveTime,
         Json = serde_json::Value,
-        Jsonb = serde_json::Value,
     >
 {
     /// PostgreSQL carries a native `uuid`, MySQL stores one as text.
@@ -148,13 +136,20 @@ trait JsonWireScalars:
     /// wal2json writes a `json` or `jsonb` cell as the document's text in a
     /// string, and Maxwell writes a `JSON` cell as the document itself.
     fn document(value: &serde_json::Value) -> Option<serde_json::Value>;
+
+    /// A `jsonb` cell, the document [`Self::document`] reads.
+    fn jsonb_cell(value: &serde_json::Value) -> Value<Self>;
+
+    /// A cell of the temporal `family`, written in PostgreSQL's input text on
+    /// both wires.
+    fn temporal_cell(text: &str, family: ScalarFamily) -> Value<Self>;
 }
 
 impl JsonWireScalars for Postgres {
     fn uuid_cell(value: &serde_json::Value) -> Value<Self> {
         value
             .as_str()
-            .and_then(|text| Uuid::parse_str(text).ok())
+            .and_then(|text| PgUuid::parse(text).ok())
             .map_or(Value::Missing, Value::Uuid)
     }
 
@@ -166,6 +161,29 @@ impl JsonWireScalars for Postgres {
         match value {
             serde_json::Value::String(s) => serde_json::from_str(s).ok(),
             other => Some(other.clone()),
+        }
+    }
+
+    fn jsonb_cell(value: &serde_json::Value) -> Value<Self> {
+        let parsed = match value {
+            serde_json::Value::String(text) => PgJsonb::parse(text),
+            other => PgJsonb::parse(&other.to_string()),
+        };
+        parsed.map_or(Value::Missing, Value::Jsonb)
+    }
+
+    fn temporal_cell(text: &str, family: ScalarFamily) -> Value<Self> {
+        use sql_values::postgres::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
+        match family {
+            ScalarFamily::Timestamp => {
+                parse_timestamp(text).map_or(Value::Missing, Value::Timestamp)
+            }
+            ScalarFamily::TimestampTz => {
+                parse_timestamp_tz(text).map_or(Value::Missing, Value::TimestampTz)
+            }
+            ScalarFamily::Date => parse_date(text).map_or(Value::Missing, Value::Date),
+            ScalarFamily::Time => parse_time(text).map_or(Value::Missing, Value::Time),
+            _ => Value::Missing,
         }
     }
 }
@@ -186,6 +204,27 @@ impl<C: crate::backend::MySqlTableNameCase> JsonWireScalars for MySql<C> {
 
     fn document(value: &serde_json::Value) -> Option<serde_json::Value> {
         Some(value.clone())
+    }
+
+    fn jsonb_cell(value: &serde_json::Value) -> Value<Self> {
+        Value::Jsonb(value.clone())
+    }
+
+    fn temporal_cell(text: &str, family: ScalarFamily) -> Value<Self> {
+        use crate::backend::chrono_bridge::{
+            parse_date, parse_time, parse_timestamp, parse_timestamp_tz,
+        };
+        match family {
+            ScalarFamily::Timestamp => {
+                parse_timestamp(text).map_or(Value::Missing, Value::Timestamp)
+            }
+            ScalarFamily::TimestampTz => {
+                parse_timestamp_tz(text).map_or(Value::Missing, Value::TimestampTz)
+            }
+            ScalarFamily::Date => parse_date(text).map_or(Value::Missing, Value::Date),
+            ScalarFamily::Time => parse_time(text).map_or(Value::Missing, Value::Time),
+            _ => Value::Missing,
+        }
     }
 }
 
@@ -221,14 +260,14 @@ fn json_value_by_kind<B: JsonWireScalars>(
         ScalarFamily::String => Value::String(json_string(value)),
         ScalarFamily::Bytes => B::bytes_cell(value),
         ScalarFamily::Uuid => B::uuid_cell(value),
-        ScalarFamily::Timestamp => json_timestamp(value).map_or(Value::Missing, Value::Timestamp),
-        ScalarFamily::TimestampTz => {
-            json_timestamptz(value).map_or(Value::Missing, Value::TimestampTz)
-        }
-        ScalarFamily::Date => json_date(value).map_or(Value::Missing, Value::Date),
-        ScalarFamily::Time => json_time(value).map_or(Value::Missing, Value::Time),
+        family @ (ScalarFamily::Timestamp
+        | ScalarFamily::TimestampTz
+        | ScalarFamily::Date
+        | ScalarFamily::Time) => value
+            .as_str()
+            .map_or(Value::Missing, |text| B::temporal_cell(text, family)),
         ScalarFamily::Json => B::document(value).map_or(Value::Missing, Value::Json),
-        ScalarFamily::Jsonb => B::document(value).map_or(Value::Missing, Value::Jsonb),
+        ScalarFamily::Jsonb => B::jsonb_cell(value),
         // Answered above, where the width decides.
         ScalarFamily::Float => Value::Missing,
         ScalarFamily::Interval => value
@@ -361,30 +400,6 @@ fn decode_base64(text: &str) -> Option<alloc::vec::Vec<u8>> {
     Some(out)
 }
 
-fn json_timestamp(value: &serde_json::Value) -> Option<NaiveDateTime> {
-    value
-        .as_str()
-        .and_then(crate::backend::chrono_bridge::parse_timestamp)
-}
-
-fn json_timestamptz(value: &serde_json::Value) -> Option<DateTime<Utc>> {
-    value
-        .as_str()
-        .and_then(crate::backend::chrono_bridge::parse_timestamp_tz)
-}
-
-fn json_date(value: &serde_json::Value) -> Option<NaiveDate> {
-    value
-        .as_str()
-        .and_then(crate::backend::chrono_bridge::parse_date)
-}
-
-fn json_time(value: &serde_json::Value) -> Option<NaiveTime> {
-    value
-        .as_str()
-        .and_then(crate::backend::chrono_bridge::parse_time)
-}
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -451,7 +466,7 @@ mod tests {
         );
     }
     use super::*;
-    use sql_values::postgres::PgNumeric;
+    use sql_values::postgres::{parse_date, parse_timestamp, parse_timestamp_tz, PgNumeric};
 
     // Sub-block E: text_to_pg_value_by_kind (pgoutput catalog-driven decode)
 
@@ -593,7 +608,7 @@ mod tests {
         let u = "550e8400-e29b-41d4-a716-446655440000";
         assert_eq!(
             text_to_pg_value_by_kind(u, declared(ScalarFamily::Uuid)),
-            Value::Uuid(Uuid::parse_str(u).unwrap())
+            Value::Uuid(PgUuid::parse(u).unwrap())
         );
         assert_eq!(
             text_to_pg_value_by_kind("not-a-uuid", declared(ScalarFamily::Uuid)),
@@ -626,16 +641,14 @@ mod tests {
         let j = text_to_pg_value_by_kind(r#"{"k":1}"#, declared(ScalarFamily::Json));
         let jb = text_to_pg_value_by_kind(r#"{"k":1}"#, declared(ScalarFamily::Jsonb));
         assert_eq!(j, Value::Json(serde_json::json!({"k": 1})));
-        assert_eq!(jb, Value::Jsonb(serde_json::json!({"k": 1})));
-        // Identical payload, different SQL type: different Value variant.
-        assert_ne!(j, jb);
+        assert_eq!(jb, Value::Jsonb(PgJsonb::parse(r#"{"k":1}"#).unwrap()));
         assert_eq!(
             text_to_pg_value_by_kind("5", declared(ScalarFamily::Json)),
             Value::Json(serde_json::json!(5))
         );
         assert_eq!(
             text_to_pg_value_by_kind("[1,2]", declared(ScalarFamily::Jsonb)),
-            Value::Jsonb(serde_json::json!([1, 2]))
+            Value::Jsonb(PgJsonb::parse("[1,2]").unwrap())
         );
         assert_eq!(
             text_to_pg_value_by_kind("{bad", declared(ScalarFamily::Json)),
@@ -643,27 +656,80 @@ mod tests {
         );
     }
 
+    /// A binary temporal cell holding what `chrono` cannot, an infinity,
+    /// 24:00:00 or a year past 262142, reads as its text does.
+    #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+    #[test]
+    fn a_binary_temporal_cell_reads_as_its_text_does() {
+        use crate::diesel_decode::oid;
+        let far = parse_timestamp("263000-01-01 00:00:00")
+            .unwrap()
+            .pg_micros();
+        let cases: [(alloc::vec::Vec<u8>, u32, ScalarFamily, &str); 6] = [
+            (
+                i64::MAX.to_be_bytes().to_vec(),
+                oid::TIMESTAMP,
+                ScalarFamily::Timestamp,
+                "infinity",
+            ),
+            (
+                i64::MIN.to_be_bytes().to_vec(),
+                oid::TIMESTAMPTZ,
+                ScalarFamily::TimestampTz,
+                "-infinity",
+            ),
+            (
+                i32::MAX.to_be_bytes().to_vec(),
+                oid::DATE,
+                ScalarFamily::Date,
+                "infinity",
+            ),
+            (
+                86_400_000_000_i64.to_be_bytes().to_vec(),
+                oid::TIME,
+                ScalarFamily::Time,
+                "24:00:00",
+            ),
+            (
+                far.to_be_bytes().to_vec(),
+                oid::TIMESTAMP,
+                ScalarFamily::Timestamp,
+                "263000-01-01 00:00:00",
+            ),
+            (
+                far.to_be_bytes().to_vec(),
+                oid::TIMESTAMPTZ,
+                ScalarFamily::TimestampTz,
+                "263000-01-01 00:00:00+00",
+            ),
+        ];
+        for (bytes, reader_oid, family, text) in cases {
+            let from_text = text_to_pg_value_by_kind(text, declared(family));
+            assert_ne!(from_text, Value::Missing, "{text} is a value");
+            assert_eq!(
+                binary_to_pg_value_by_kind(&bytes, reader_oid, declared(family)),
+                from_text,
+                "the binary {text}"
+            );
+        }
+    }
+
     #[test]
     fn kind_temporal_including_offset_normalization() {
         assert_eq!(
             text_to_pg_value_by_kind("2021-02-03", declared(ScalarFamily::Date)),
-            Value::Date(NaiveDate::from_ymd_opt(2021, 2, 3).unwrap())
+            Value::Date(parse_date("2021-02-03").unwrap())
         );
         assert_eq!(
             text_to_pg_value_by_kind("2021-02-03 04:05:06", declared(ScalarFamily::Timestamp)),
-            Value::Timestamp(
-                NaiveDate::from_ymd_opt(2021, 2, 3)
-                    .unwrap()
-                    .and_hms_opt(4, 5, 6)
-                    .unwrap()
-            )
+            Value::Timestamp(parse_timestamp("2021-02-03 04:05:06").unwrap())
         );
         match text_to_pg_value_by_kind("04:05:06", declared(ScalarFamily::Time)) {
             Value::Time(_) => {}
             other => panic!("expected time, got {other:?}"),
         }
         // pg timestamptz text carries an offset; result normalizes to UTC.
-        let expected: DateTime<Utc> = "2021-02-03T02:05:06Z".parse().unwrap();
+        let expected = parse_timestamp_tz("2021-02-03 02:05:06+00").unwrap();
         assert_eq!(
             text_to_pg_value_by_kind(
                 "2021-02-03 04:05:06+02",
@@ -978,7 +1044,7 @@ mod tests {
         );
         assert_eq!(
             json_value_to_pg_value_by_kind(&nested, declared(ScalarFamily::Jsonb)),
-            Value::Jsonb(serde_json::json!({"a": 1}))
+            Value::Jsonb(PgJsonb::parse(r#"{"a": 1}"#).unwrap())
         );
         // A stringified JSON payload is parsed.
         assert_eq!(
@@ -1036,7 +1102,7 @@ mod tests {
             ),
             Value::Timestamp(_)
         ));
-        let expected: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let expected = parse_timestamp_tz("2026-01-01 00:00:00+00").unwrap();
         assert_eq!(
             text_to_pg_value_by_kind(
                 "2025-12-31 22:00:00-02",

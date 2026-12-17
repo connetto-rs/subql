@@ -183,7 +183,7 @@ impl PgSqliteEmuSource {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new(mut connection: SqliteConnection, pg_ddl: &str) -> Result<Self, PgSqliteEmuError> {
-        let pg_catalog = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(pg_ddl)
+        let pg_catalog = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, pg_ddl)
             .map_err(|e| PgSqliteEmuError::Catalog(alloc::format!("{e:?}")))?;
 
         let jsonb_functions = JsonbFunctions::new("pg_jsonb", "pg_jsonb_text", "pg_jsonb");

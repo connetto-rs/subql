@@ -553,7 +553,7 @@ mod tests {
         Option<alloc::vec::Vec<ColumnId>>,
         Option<alloc::vec::Vec<ColumnId>>,
     ) {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
         let members = catalog_helpers::table_id::<Postgres, _>(&db, "members").unwrap();
         let statements = sqlparser::parser::Parser::parse_sql(dialect, sql).unwrap();

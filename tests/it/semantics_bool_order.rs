@@ -28,7 +28,7 @@ const SQLITE_DDL: &str = "CREATE TABLE flags (id INTEGER PRIMARY KEY, flag BOOLE
 /// Whether the one subscription registered for `predicate` sees a row whose
 /// `flag` cell is `cell`.
 fn pg_notifies(predicate: &str, cell: Value<Postgres>) -> bool {
-    let db = ParserDB::parse::<PostgreSqlDialect>(PG_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "flags")
         .expect("flags is in the catalog");
     let mut engine: PgEngine = SubscriptionEngine::new(db, PostgreSqlDialect {});
@@ -67,7 +67,7 @@ fn bool_ordering_matches_the_engine() {
 /// comparison.
 #[test]
 fn mysql_bool_ordering_matches_the_engine() {
-    let db = ParserDB::parse::<MySqlDialect>(MYSQL_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&MySqlDialect {}, MYSQL_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "flags")
         .expect("flags is in the catalog");
     let mut engine: MySqlEngine = SubscriptionEngine::new(db, MySqlDialect {});
@@ -94,7 +94,7 @@ fn mysql_bool_ordering_matches_the_engine() {
 /// comparison cannot be reduced to truth: that would call the two equal.
 #[test]
 fn sqlite_bool_ordering_is_integer_comparison() {
-    let db = ParserDB::parse::<SQLiteDialect>(SQLITE_DDL).expect("DDL parses");
+    let db = ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "flags")
         .expect("flags is in the catalog");
     let notifies = |predicate: &str, cell: Value<SQLite>| {

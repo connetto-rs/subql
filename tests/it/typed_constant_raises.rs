@@ -32,7 +32,7 @@ fn postgres_refuses_a_constant_it_raises_on_with_its_sqlstate() {
             "CAST(40000 AS SMALLINT)",
         ),
     ] {
-        let db = ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL).unwrap();
         let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(db, sqlparser::dialect::PostgreSqlDialect {});
         match engine.register(SubscriptionRequest::new(

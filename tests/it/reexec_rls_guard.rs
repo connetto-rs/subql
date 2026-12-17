@@ -40,13 +40,13 @@ const INPROCESS_AGGREGATES: &[&str] = &[
 ];
 
 fn engine_from(ddl: &str) -> Engine {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(ddl).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
     SubscriptionEngine::new(catalog, PostgreSqlDialect {})
 }
 
 /// Deterministic `table_id` for `t` in a catalog parsed from `ddl`.
 fn table_id_of(ddl: &str) -> TableId {
-    let catalog = ParserDB::parse::<PostgreSqlDialect>(ddl).unwrap();
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
     subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "t").unwrap()
 }
 

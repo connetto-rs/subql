@@ -49,7 +49,7 @@ fn apply_patchset_sqlite_roundtrip_insert_update_delete() {
     let mut conn = SqliteConnection::establish(":memory:").expect("open in-memory sqlite");
     sql_query(DDL).execute(&mut conn).expect("create table");
 
-    let catalog = ParserDB::parse::<SQLiteDialect>(DDL).expect("parse subql DDL");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("parse subql DDL");
     let engine: SubscriptionEngine<TestEvent<subql::backend::SQLite>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog, SQLiteDialect {});
     let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
@@ -194,7 +194,7 @@ fn apply_patchset_sqlite_binds_real_and_null_cells() {
         .execute(&mut conn)
         .expect("create table");
 
-    let catalog = ParserDB::parse::<SQLiteDialect>(READINGS_DDL).expect("parse subql DDL");
+    let catalog = ParserDB::parse(&SQLiteDialect {}, READINGS_DDL).expect("parse subql DDL");
     let engine: SubscriptionEngine<TestEvent<subql::backend::SQLite>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(catalog, SQLiteDialect {});
     let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
