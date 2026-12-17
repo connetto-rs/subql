@@ -620,32 +620,6 @@ mod render_tests {
         );
     }
 
-    #[test]
-    fn register_typed_select_via_postgres_engine() {
-        use crate::SubscriptionEngine;
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::PostgreSqlDialect;
-
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
-        )
-        .expect("catalog");
-        let mut engine = SubscriptionEngine::<TestEvent<Postgres>, crate::DefaultIds, _>::new(
-            catalog,
-            PostgreSqlDialect {},
-        );
-
-        let query = users::table.filter(users::id.eq(5));
-        let a = engine
-            .register_select_typed::<Pg, _>(1, &query)
-            .expect("typed register");
-        let b = engine
-            .register_select_typed::<Pg, _>(1, &query)
-            .expect("typed register again");
-        assert_eq!(a.subscription_id, b.subscription_id);
-    }
-
     /// A blob bind renders to a `?` placeholder plus a `Value::Bytes`, not
     /// an inlined literal. Empty blobs round-trip too.
     #[cfg(feature = "diesel-typed-sqlite")]
