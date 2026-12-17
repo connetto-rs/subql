@@ -291,12 +291,6 @@ impl From<sql_predicate_vm::CompileError> for RegisterError {
 }
 
 /// Error decoding a carried CDC cell into its typed [`crate::backend::Value`].
-///
-/// [`crate::backend::CdcEvent::value_at`] returns this when the source
-/// carried a cell subql cannot represent (for example a MySQL `BIGINT
-/// UNSIGNED` above `i64::MAX`) or that is malformed for the column's
-/// declared type. A cell the source did not carry is `Ok(Value::Missing)`,
-/// not an error.
 #[derive(Error, Clone, Debug, PartialEq, Eq)]
 pub enum ValueError {
     /// A cell malformed for the builtin type its column declares.

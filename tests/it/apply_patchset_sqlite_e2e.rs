@@ -1,16 +1,4 @@
-//! E2E test for [`subql::SubscriptionEngine::apply_patchset`] against a
-//! SQLite target.
-//!
-//! The trivial round-trip: source (SQLite session-extension bytes) and
-//! target (SQLite database) speak the same affinity-based type system,
-//! so every value falls through
-//! [`sqlite_diff_rs::DefaultBinder`] with no per-type dispatch. This test
-//! confirms the wiring: the [`SqliteAdapter`] resolves column names from
-//! the subql catalog, the engine method drives the batch through diesel,
-//! and INSERT / UPDATE / DELETE round-trip through an in-memory SQLite
-//! database.
-//!
-//! No Docker required; runs on the default `cargo test` path.
+//! Applies patchsets to SQLite storage using a PostgreSQL catalog.
 
 #![allow(clippy::unwrap_used)]
 
@@ -19,17 +7,16 @@ use sql_traits::structs::ParserDB;
 use sqlite_diff_rs::{
     DiffOps, Insert, PatchDelete, PatchSet, PatchsetFormat, SimpleTable, Update, Value,
 };
-use sqlparser::dialect::SQLiteDialect;
+use sqlparser::dialect::PostgreSqlDialect;
 use subql::drift::NoRefusals;
 use subql::patchset::SqliteAdapter;
-use subql::{DefaultIds, SubscriptionEngine};
-// SQLite CDC changeset event is the natural E: CdcEvent for a
-// SQLite-target engine. Any CdcEvent whose Backend is SQLite works,
-// including the test-only TestEvent<SQLite>.
 use subql::testing::TestEvent;
+use subql::{DefaultIds, SubscriptionEngine};
 
 const DDL: &str =
     "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT, active INTEGER, blob_col BLOB);";
+const CATALOG_DDL: &str =
+    "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT, active INTEGER, blob_col BYTEA);";
 
 #[derive(QueryableByName, Debug, PartialEq)]
 struct ThingRow {
@@ -49,9 +36,9 @@ fn apply_patchset_sqlite_roundtrip_insert_update_delete() {
     let mut conn = SqliteConnection::establish(":memory:").expect("open in-memory sqlite");
     sql_query(DDL).execute(&mut conn).expect("create table");
 
-    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("parse subql DDL");
-    let engine: SubscriptionEngine<TestEvent<subql::backend::SQLite>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, SQLiteDialect {});
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).expect("parse subql DDL");
+    let engine: SubscriptionEngine<TestEvent<subql::backend::Postgres>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
     let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
 
     let things = SimpleTable::new(
@@ -194,9 +181,9 @@ fn apply_patchset_sqlite_binds_real_and_null_cells() {
         .execute(&mut conn)
         .expect("create table");
 
-    let catalog = ParserDB::parse(&SQLiteDialect {}, READINGS_DDL).expect("parse subql DDL");
-    let engine: SubscriptionEngine<TestEvent<subql::backend::SQLite>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, SQLiteDialect {});
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, READINGS_DDL).expect("parse subql DDL");
+    let engine: SubscriptionEngine<TestEvent<subql::backend::Postgres>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
     let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
 
     let readings = SimpleTable::new("readings", &[("id", ""), ("score", ""), ("note", "")], &[0]);

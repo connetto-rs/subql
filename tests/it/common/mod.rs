@@ -17,7 +17,7 @@ use core::any::TypeId;
 
 use sql_traits::structs::ParserDB;
 use sql_traits::traits::ParserDialect;
-use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{Dialect, PostgreSqlDialect};
 use subql::backend::{CdcEvent, Postgres};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, TableId};
 use testcontainers::core::IntoContainerPort;
@@ -27,22 +27,11 @@ use testcontainers::{ContainerRequest, GenericImage, ImageExt, ReuseDirective};
 // Shared round-trip dispatch machinery, only for test crates that enable
 // the full apply stack. Empty (undeclared) for every other test.
 pub mod altered_cell;
-#[cfg(all(
-    feature = "apply-patchset-postgres",
-    feature = "apply-patchset-sqlite",
-    feature = "sqlite-cdc"
-))]
+#[cfg(all(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite",))]
 pub mod dispatch;
 #[cfg(any(
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql",
-))]
-pub mod mysql_read_failures;
-#[cfg(any(
     feature = "apply-patchset-postgres",
-    feature = "apply-patchset-mysql",
     feature = "apply-patchset-postgres-async",
-    feature = "apply-patchset-mysql-async",
 ))]
 pub mod patchset;
 #[cfg(any(
@@ -54,30 +43,22 @@ pub mod postgres_read_failures;
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-postgres-r2d2",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql",
 ))]
 pub mod reexec;
 pub mod semantics;
 pub mod store;
 pub mod throttle;
 
-/// The parser dialect object for dialect type `D`, one of the three a
-/// shipped backend parses with.
+/// The parser dialect object for dialect type `D`, the PostgreSQL dialect
+/// every backend parses with.
 pub fn parser_dialect<D: Dialect>() -> &'static dyn ParserDialect<ParserDB> {
-    let dialect = TypeId::of::<D>();
-    if dialect == TypeId::of::<PostgreSqlDialect>() {
-        &PostgreSqlDialect {}
-    } else if dialect == TypeId::of::<MySqlDialect>() {
-        &MySqlDialect {}
-    } else if dialect == TypeId::of::<SQLiteDialect>() {
-        &SQLiteDialect {}
-    } else {
-        panic!(
-            "no shipped backend parses with {}",
-            core::any::type_name::<D>()
-        )
-    }
+    assert_eq!(
+        TypeId::of::<D>(),
+        TypeId::of::<PostgreSqlDialect>(),
+        "no backend parses with {}",
+        core::any::type_name::<D>()
+    );
+    &PostgreSqlDialect {}
 }
 
 /// `text` as a decimal on carrier `D`, for a literal every carrier holds.
@@ -174,9 +155,7 @@ pub fn pg_image_ref() -> String {
 /// the connectors' `Send` futures are exercised across worker threads.
 #[cfg(any(
     feature = "apply-patchset-postgres-async",
-    feature = "apply-patchset-mysql-async",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-async-mysql",
     feature = "pg-streaming",
 ))]
 pub fn multi_thread_rt() -> tokio::runtime::Runtime {
@@ -290,27 +269,21 @@ fn fresh_db_name() -> String {
 }
 
 pub mod foreign_carriers;
-pub mod mysql;
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
     feature = "executor-diesel-postgres-r2d2",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql",
 ))]
 mod parked_reads;
 pub mod pg;
 pub mod postgres_like;
 
-pub use mysql::{maxwell_collect, mysql_database, start_maxwell};
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
     feature = "executor-diesel-postgres-r2d2",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql",
 ))]
-pub use parked_reads::{park_a_mysql_read, park_a_read, PARK};
+pub use parked_reads::{park_a_read, PARK};
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres"

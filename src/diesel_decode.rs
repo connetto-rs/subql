@@ -29,10 +29,7 @@ use diesel::backend::Backend;
     feature = "diesel-typed",
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "pgoutput-binary",
-    feature = "diesel-typed-mysql",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql"
+    feature = "pgoutput-binary"
 ))]
 use diesel::deserialize::FromSql;
 #[cfg(any(
@@ -82,11 +79,7 @@ pub mod oid {
     pub const JSONB: u32 = 3802;
 }
 
-/// Map an owned SQLite bind value to a `Value<SQLite>`.
-///
-/// SQLite has no boolean or uuid storage class, so those arrive as integer or
-/// text, and a BLOB maps to [`Value::Bytes`]. The mapping is total over
-/// `OwnedSqliteBindValue`.
+/// Decode an owned SQLite storage-class bind.
 #[cfg(feature = "diesel-typed-sqlite")]
 #[must_use]
 pub fn owned_sqlite_canonical(value: &diesel::sqlite::OwnedSqliteBindValue) -> Canonical {
@@ -99,137 +92,6 @@ pub fn owned_sqlite_canonical(value: &diesel::sqlite::OwnedSqliteBindValue) -> C
         V::Binary(b) => Canonical::Bytes(b.to_vec()),
         V::Null => Canonical::Null,
     }
-}
-
-/// Decode one MySQL bind into a `Value<MySql>` by its `MysqlType`.
-///
-/// The buffer is a native-endian client buffer, and `None` bytes are a SQL
-/// NULL. Integers read by their actual byte length, which also handles `bool`
-/// (serialized as a 4-byte `i32`).
-#[cfg(any(
-    feature = "diesel-typed-mysql",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql"
-))]
-pub fn mysql_canonical(
-    bytes: Option<&[u8]>,
-    ty: diesel::mysql::MysqlType,
-) -> Result<Canonical, RegisterError> {
-    use diesel::mysql::MysqlType as T;
-    let Some(b) = bytes else {
-        return Ok(Canonical::Null);
-    };
-    let value = match ty {
-        T::Tiny | T::Short | T::Long | T::LongLong => Canonical::Int(mysql_int_ne(b, true)?),
-        T::UnsignedTiny | T::UnsignedShort | T::UnsignedLong | T::UnsignedLongLong => {
-            Canonical::Int(mysql_int_ne(b, false)?)
-        }
-        T::Float => Canonical::Float(f64::from(f32::from_ne_bytes(fixed(b, "mysql float")?))),
-        T::Double => Canonical::Float(f64::from_ne_bytes(fixed(b, "mysql double")?)),
-        T::String | T::Enum | T::Set => {
-            let s = core::str::from_utf8(b).map_err(|_| {
-                RegisterError::UnsupportedSql(
-                    "diesel MySQL text bind is not valid UTF-8".to_string(),
-                )
-            })?;
-            Canonical::Text(s.to_string())
-        }
-        T::Blob => Canonical::Bytes(mysql_from_sql::<
-            diesel::sql_types::Binary,
-            alloc::vec::Vec<u8>,
-        >(b, ty, "blob")?),
-        T::Numeric => Canonical::Decimal(mysql_from_sql::<
-            diesel::sql_types::Numeric,
-            bigdecimal::BigDecimal,
-        >(b, ty, "numeric")?),
-        T::Date => Canonical::Date(in_pg_range(
-            pg_chrono::date_to_pg(
-                mysql_from_sql::<diesel::sql_types::Date, chrono::NaiveDate>(b, ty, "date")?,
-            ),
-            "date",
-        )?),
-        T::Time => Canonical::Time(in_pg_range(
-            pg_chrono::time_to_pg(
-                mysql_from_sql::<diesel::sql_types::Time, chrono::NaiveTime>(b, ty, "time")?,
-            ),
-            "time",
-        )?),
-        T::DateTime => Canonical::Timestamp(in_pg_range(
-            pg_chrono::timestamp_to_pg(mysql_from_sql::<
-                diesel::sql_types::Datetime,
-                chrono::NaiveDateTime,
-            >(b, ty, "datetime")?),
-            "datetime",
-        )?),
-        T::Timestamp => Canonical::Timestamp(in_pg_range(
-            pg_chrono::timestamp_to_pg(mysql_from_sql::<
-                diesel::sql_types::Timestamp,
-                chrono::NaiveDateTime,
-            >(b, ty, "timestamp")?),
-            "timestamp",
-        )?),
-        // MySQL has no JSON bind tag: a JSON column binds as `String` and the
-        // arm above reads it. `Bit` is the one tag today with no `Value`
-        // payload, and `MysqlType` is `#[non_exhaustive]`, so a tag diesel adds
-        // later lands here too and is refused by name rather than mis-decoded.
-        other => {
-            return Err(RegisterError::UnsupportedSql(format!(
-                "unsupported diesel MySQL bind type ({other:?}); SubQL's `Value` has no payload \
-                 for it to become"
-            )))
-        }
-    };
-    Ok(value)
-}
-
-/// Read one MySQL client bind through diesel's `FromSql` for `T`.
-///
-/// The peer of [`pg_from_sql`], and for the same reason: diesel wrote the
-/// readers for the buffer shapes it also serializes, so a second reader here
-/// would only be a second place for the two to disagree. Notably the temporal
-/// tags carry diesel's `MysqlTime` struct rather than text or an integer.
-#[cfg(any(
-    feature = "diesel-typed-mysql",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql"
-))]
-fn mysql_from_sql<ST, T>(
-    bytes: &[u8],
-    ty: diesel::mysql::MysqlType,
-    what: &str,
-) -> Result<T, RegisterError>
-where
-    T: FromSql<ST, diesel::mysql::Mysql>,
-{
-    T::from_sql(diesel::mysql::MysqlValue::new(bytes, ty))
-        .map_err(|e| RegisterError::UnsupportedSql(format!("diesel MySQL {what} bind: {e}")))
-}
-
-/// Read a native-endian MySQL integer bind of 1/2/4/8 bytes into an `i64`,
-/// interpreting the bytes as signed or unsigned per the `MysqlType`.
-#[cfg(any(
-    feature = "diesel-typed-mysql",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql"
-))]
-fn mysql_int_ne(b: &[u8], signed: bool) -> Result<i64, RegisterError> {
-    Ok(match (b.len(), signed) {
-        (1, true) => i64::from(i8::from_ne_bytes(fixed(b, "mysql tiny")?)),
-        (1, false) => i64::from(u8::from_ne_bytes(fixed(b, "mysql utiny")?)),
-        (2, true) => i64::from(i16::from_ne_bytes(fixed(b, "mysql short")?)),
-        (2, false) => i64::from(u16::from_ne_bytes(fixed(b, "mysql ushort")?)),
-        (4, true) => i64::from(i32::from_ne_bytes(fixed(b, "mysql long")?)),
-        (4, false) => i64::from(u32::from_ne_bytes(fixed(b, "mysql ulong")?)),
-        (8, true) => i64::from_ne_bytes(fixed(b, "mysql longlong")?),
-        (8, false) => {
-            i64::try_from(u64::from_ne_bytes(fixed(b, "mysql ulonglong")?)).map_err(|_| {
-                RegisterError::UnsupportedSql(
-                    "diesel MySQL unsigned bind exceeds i64 range".to_string(),
-                )
-            })?
-        }
-        (n, _) => return Err(bad_len("mysql integer", n)),
-    })
 }
 
 /// Decode one Postgres binary-format bind value into a `Value<Postgres>`.
@@ -501,15 +363,6 @@ pub fn pg_send(
             "{value:?} has no binary form for Postgres OID {type_oid}"
         ))),
     }
-}
-
-#[must_use]
-pub fn bad_len(ty: &str, got: usize) -> RegisterError {
-    RegisterError::UnsupportedSql(format!("diesel {ty} bind has unexpected byte length {got}"))
-}
-
-pub fn fixed<const N: usize>(b: &[u8], ty: &str) -> Result<[u8; N], RegisterError> {
-    b.try_into().map_err(|_| bad_len(ty, b.len()))
 }
 
 /// One row of a result whose shape is not known at compile time, decoded
@@ -803,10 +656,7 @@ mod tests {
         );
     }
 
-    /// An interval's binary form is microseconds, days and months, read
-    /// apart rather than folded into one span. PostgreSQL spells it as an
-    /// interval, and the engines without the type as the text it prints. A
-    /// value too short to hold the three is refused.
+    /// An interval preserves microseconds, days and months.
     #[test]
     fn decode_interval_keeps_its_three_fields() {
         let mut bytes = 14_706_789_000_i64.to_be_bytes().to_vec();
@@ -817,17 +667,8 @@ mod tests {
         let canonical = pg_canonical(Some(&bytes), oid::INTERVAL).unwrap();
         assert_eq!(canonical, Canonical::Interval(interval));
         assert_eq!(
-            Postgres::value_from_canonical(canonical.clone()),
+            Postgres::value_from_canonical(canonical),
             Value::Interval(interval)
-        );
-        let printed = String::from("1 year 2 mons -3 days +04:05:06.789");
-        assert_eq!(
-            <crate::backend::MySql>::value_from_canonical(canonical.clone()),
-            Value::String(printed.clone())
-        );
-        assert_eq!(
-            crate::backend::SQLite::value_from_canonical(canonical),
-            Value::String(printed)
         );
         assert!(pg_canonical(Some(&bytes[..4]), oid::INTERVAL).is_err());
     }
@@ -1026,7 +867,7 @@ mod tests {
             alloc::vec![70_000],
         )
         .unwrap();
-        let mut rows = [unresolved_row::<crate::backend::SQLite>(b"admin")];
+        let mut rows = [unresolved_row::<Postgres>(b"admin")];
         let refusal = resolve_rows(&mut rows, &enumerated)
             .unwrap_err()
             .to_string();
@@ -1042,10 +883,7 @@ mod tests {
     feature = "diesel-typed",
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "pgoutput-binary",
-    feature = "diesel-typed-mysql",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql"
+    feature = "pgoutput-binary"
 ))]
 fn in_pg_range<T>(value: Option<T>, ty: &str) -> Result<T, RegisterError> {
     value.ok_or_else(|| {
@@ -1056,65 +894,15 @@ fn in_pg_range<T>(value: Option<T>, ty: &str) -> Result<T, RegisterError> {
 /// PostgreSQL's date and time carriers as `chrono` holds them and back, for
 /// the engines that carry `chrono` values. A value one side does not hold,
 /// such as an infinity or 24:00:00 in `chrono`, is `None`.
+#[cfg(feature = "executor-diesel")]
 pub(crate) mod pg_chrono {
-    use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-    #[cfg(any(
-        feature = "diesel-typed-mysql",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql"
-    ))]
-    use chrono::{Datelike as _, Timelike as _};
-    use sql_values::postgres::{PgDate, PgTime, PgTimestamp, PgTimestampTz};
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
+    use sql_values::postgres::{PgDate, PgTime, PgTimestamp};
 
     /// Microseconds from the Unix epoch to PostgreSQL's, 2000-01-01.
     const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
     /// `NaiveDate::num_days_from_ce` of 2000-01-01.
     const PG_EPOCH_DAYS_FROM_CE: i32 = 730_120;
-
-    /// Microseconds from midnight to `time`.
-    #[cfg(any(
-        feature = "diesel-typed-mysql",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql"
-    ))]
-    fn micros_of_day(time: NaiveTime) -> i64 {
-        i64::from(time.num_seconds_from_midnight()) * 1_000_000
-            + i64::from(time.nanosecond() / 1_000)
-    }
-
-    /// `timestamp` as PostgreSQL carries it.
-    #[cfg(any(
-        feature = "diesel-typed-mysql",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql"
-    ))]
-    pub fn timestamp_to_pg(timestamp: NaiveDateTime) -> Option<PgTimestamp> {
-        let days = i64::from(date_to_pg(timestamp.date())?.pg_days());
-        PgTimestamp::from_pg_micros(
-            days.checked_mul(86_400_000_000)?
-                .checked_add(micros_of_day(timestamp.time()))?,
-        )
-    }
-
-    /// `date` as PostgreSQL carries it.
-    #[cfg(any(
-        feature = "diesel-typed-mysql",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql"
-    ))]
-    pub fn date_to_pg(date: NaiveDate) -> Option<PgDate> {
-        PgDate::from_pg_days(date.num_days_from_ce().checked_sub(PG_EPOCH_DAYS_FROM_CE)?)
-    }
-
-    /// `time` as PostgreSQL carries it.
-    #[cfg(any(
-        feature = "diesel-typed-mysql",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql"
-    ))]
-    pub fn time_to_pg(time: NaiveTime) -> Option<PgTime> {
-        PgTime::from_micros(micros_of_day(time))
-    }
 
     /// A `timestamp` as `chrono` carries it.
     pub fn timestamp_from_pg(timestamp: PgTimestamp) -> Option<NaiveDateTime> {
@@ -1123,14 +911,6 @@ pub(crate) mod pg_chrono {
         }
         let unix = timestamp.pg_micros().checked_add(PG_EPOCH_UNIX_MICROS)?;
         DateTime::from_timestamp_micros(unix).map(|instant| instant.naive_utc())
-    }
-
-    /// A `timestamptz` as `chrono` carries it.
-    pub fn timestamp_tz_from_pg(timestamp: PgTimestampTz) -> Option<DateTime<Utc>> {
-        if !timestamp.is_finite() {
-            return None;
-        }
-        DateTime::from_timestamp_micros(timestamp.pg_micros().checked_add(PG_EPOCH_UNIX_MICROS)?)
     }
 
     /// A `date` as `chrono` carries it.
@@ -1234,24 +1014,11 @@ pub trait RowFieldDecode: Backend {
 }
 
 /// Spell a [`Canonical`] as this backend's own [`Value`].
-///
-/// The half of decoding that belongs to the backend a caller declared rather
-/// than to the connection it read through. A backend that spells a payload
-/// differently says so here once: SQLite has no boolean or uuid storage class,
-/// so both arrive as the shape it does carry.
 pub trait SpellCanonical: crate::backend::Backend + Sized {
     /// Turn a canonical field value into this backend's `Value`.
     fn value_from_canonical(value: Canonical) -> Value<Self>;
 }
 
-/// [`SpellCanonical`] for [`Postgres`], whose dates, times, `uuid` and `jsonb`
-/// travel as PostgreSQL carriers.
-#[cfg(any(
-    feature = "diesel-typed",
-    feature = "executor-diesel-postgres",
-    feature = "executor-diesel-async-postgres",
-    feature = "pgoutput-binary"
-))]
 mod postgres_spelling {
     use sql_values::postgres::{PgJsonb, PgUuid};
 
@@ -1280,64 +1047,6 @@ mod postgres_spelling {
                 }
                 Canonical::Interval(i) => Value::Interval(i),
             }
-        }
-    }
-}
-
-impl<C: crate::backend::MySqlTableNameCase> SpellCanonical for crate::backend::MySql<C> {
-    fn value_from_canonical(value: Canonical) -> Value<Self> {
-        match value {
-            Canonical::Bool(b) => Value::Bool(b),
-            Canonical::Null => Value::Null,
-            Canonical::Int(i) => Value::Int(i),
-            Canonical::Float(f) => Value::Float(f),
-            Canonical::Text(s) => Value::String(s),
-            Canonical::Bytes(b) => Value::Bytes(b),
-            Canonical::Timestamp(t) => {
-                pg_chrono::timestamp_from_pg(t).map_or(Value::Missing, Value::Timestamp)
-            }
-            Canonical::TimestampTz(t) => {
-                pg_chrono::timestamp_tz_from_pg(t).map_or(Value::Missing, Value::TimestampTz)
-            }
-            Canonical::Date(d) => pg_chrono::date_from_pg(d).map_or(Value::Missing, Value::Date),
-            Canonical::Time(t) => pg_chrono::time_from_pg(t).map_or(Value::Missing, Value::Time),
-            Canonical::Decimal(d) => Value::Decimal(d),
-            Canonical::Json(j) => Value::Json(j),
-            Canonical::Jsonb(j) => Value::Jsonb(j),
-            // MySQL stores a UUID as CHAR(36) or BINARY(16), never natively, so
-            // the backend spells it as the text it carries on the wire.
-            Canonical::Uuid(u) => Value::Uuid(u.to_string()),
-            // MySQL has no interval type, so a column holding one holds its text.
-            Canonical::Interval(i) => Value::String(i.to_string()),
-        }
-    }
-}
-
-impl SpellCanonical for crate::backend::SQLite {
-    fn value_from_canonical(value: Canonical) -> Value<Self> {
-        match value {
-            // SQLite has no boolean storage class: the column contract is 0/1
-            // in an INTEGER, so the backend surfaces the wire shape honestly.
-            Canonical::Bool(b) => Value::Bool(i64::from(b)),
-            Canonical::Uuid(u) => Value::Uuid(u.to_string()),
-            Canonical::Null => Value::Null,
-            Canonical::Int(i) => Value::Int(i),
-            Canonical::Float(f) => Value::Float(f),
-            Canonical::Text(s) => Value::String(s),
-            Canonical::Bytes(b) => Value::Bytes(b),
-            Canonical::Timestamp(t) => {
-                pg_chrono::timestamp_from_pg(t).map_or(Value::Missing, Value::Timestamp)
-            }
-            Canonical::TimestampTz(t) => {
-                pg_chrono::timestamp_tz_from_pg(t).map_or(Value::Missing, Value::TimestampTz)
-            }
-            Canonical::Date(d) => pg_chrono::date_from_pg(d).map_or(Value::Missing, Value::Date),
-            Canonical::Time(t) => pg_chrono::time_from_pg(t).map_or(Value::Missing, Value::Time),
-            Canonical::Decimal(d) => Value::Decimal(d),
-            Canonical::Json(j) => Value::Json(j.into()),
-            Canonical::Jsonb(j) => Value::Jsonb(j.into()),
-            // SQLite stores an interval as the text PostgreSQL prints.
-            Canonical::Interval(i) => Value::String(i.to_string()),
         }
     }
 }
@@ -1400,19 +1109,6 @@ impl RowFieldDecode for diesel::sqlite::Sqlite {
             Some(SqliteType::Float | SqliteType::Double) => Canonical::Float(v.read_double()),
             Some(SqliteType::Text) => Canonical::Text(v.read_text().to_string()),
             Some(SqliteType::Binary) => Canonical::Bytes(v.read_blob().to_vec()),
-        })
-    }
-}
-
-#[cfg(any(
-    feature = "diesel-typed-mysql",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql"
-))]
-impl RowFieldDecode for diesel::mysql::Mysql {
-    fn field_to_canonical(value: Option<Self::RawValue<'_>>) -> Result<Canonical, RegisterError> {
-        value.map_or(Ok(Canonical::Null), |v| {
-            mysql_canonical(Some(v.as_bytes()), v.value_type())
         })
     }
 }

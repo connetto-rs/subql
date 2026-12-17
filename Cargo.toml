@@ -162,13 +162,6 @@ tempfile = { version = "3", optional = true }
 # Default features off keep the `--no-default-features` build `no_std + alloc` without `tokio`.
 pg_walstream = { version = "0.11", default-features = false }
 
-# Optional diesel-backed Connector for the auto-resolving re-execution
-# engine. Off by default - the lib's no_std + alloc / wasm32 surface stays
-# clean unless `executor-diesel` is enabled. Diesel's default features
-# (`with-deprecated` + its internal hashbrown wiring) are kept on. The
-# downstream user activates whichever backend feature their diesel needs
-# (`postgres`, `mysql`, `sqlite`) on their own dep. Here we stay
-# backend-agnostic.
 diesel = { version = "2", optional = true }
 
 # Connection-pool dep used by `PgR2D2DieselConnector`. Activated by the
@@ -182,21 +175,10 @@ diesel-async = { version = "0.10", optional = true, default-features = false }
 # The PostgreSQL live catalog the drift guard reads, enabled by `postgres-14` to `postgres-18`.
 pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, optional = true }
 
-# SQLite patchsets and digest conversion for both CDC wire formats.
-sqlite-diff-rs = { version = "0.20", default-features = false, features = ["wal2json", "maxwell"] }
+sqlite-diff-rs = { version = "0.20", default-features = false, features = ["wal2json"] }
 # PostgreSQL wal2json parser and model.
 wal2json-events = { version = "0.1.0", default-features = false }
-# MySQL Maxwell parser and model. Direct, like `wal2json-events` and for the
-# same reason: `sqlite-diff-rs` re-exports the model and `parse` but not
-# `ParseError`, and subql needs that error to tell a message type it does not
-# model (skip it) from malformed JSON (report it).
-maxwell-cdc = { version = "0.1.0", default-features = false }
 
-# Diesel wrapper around SQLite's session extension. Backs the Phase 8
-# `SqliteCdcSource`: owns a live `SqliteConnection`, attaches tables
-# to a session, and calls `.changeset()` to surface accumulated change
-# bytes for `SqliteChangesetParser` to decode. Its git diesel dependency is
-# the one the top-level `[patch.crates-io]` names, so both share one diesel.
 diesel-sqlite-session = { git = "https://github.com/connetto-rs/diesel-sqlite-session", optional = true }
 
 # Runtime-named tables and columns through diesel's own query builder, used by
@@ -290,7 +272,7 @@ arbitrary = { version = "1", features = ["derive"] }
 # enables. `uuid` is here for the same reason: the records parity test
 # seeds a `UUID` primary key through the typed DSL and must not depend on
 # an apply feature to get the column type.
-diesel = { version = "2", features = ["postgres", "mysql", "sqlite", "numeric", "chrono", "serde_json", "uuid"] }
+diesel = { version = "2", features = ["postgres", "sqlite", "numeric", "chrono", "serde_json", "uuid"] }
 testcontainers = { version = "0.27", features = ["blocking", "reusable-containers"] }
 
 # Constructing the `UUID` keys that parity test seeds. Already in the
@@ -298,13 +280,7 @@ testcontainers = { version = "0.27", features = ["blocking", "reusable-container
 # dev-dependencies.
 uuid = { version = "1", features = ["v4"] }
 
-# Async diesel execution for the async apply and async re-exec e2e tests
-# (`apply_patchset_pg_async_e2e`, `reexec_postgres_async`, and the MySQL
-# peers). The `bb8` feature provides the pool type the connectors wrap,
-# reached through diesel-async's re-export. Both backends are enabled so a
-# test can target whichever backend regardless of the single library
-# feature it turns on.
-diesel-async = { version = "0.10", default-features = false, features = ["postgres", "mysql", "bb8"] }
+diesel-async = { version = "0.10", default-features = false, features = ["postgres", "bb8"] }
 
 # Property-based testing
 proptest = "1"
@@ -342,19 +318,6 @@ std = [
 # `std` because the harnesses replay persisted shards, which is std-only I/O.
 testing = ["std", "dep:arbitrary", "dep:tempfile", "sql-predicate-vm/testing"]
 observability = ["dep:tracing", "tracing/std"]
-# Opt-in: ship `DieselConnector` plus the auto-resolving engine's diesel
-# bindings. Does NOT imply `std`: diesel's core is `no_std` and carries no
-# `std` gate even on its `connection` module, and `DieselConnector` compiles
-# under `--no-default-features`, verified by planting a type error in it and
-# watching that build report it. Any diesel backend feature
-# (`postgres_backend`, `mysql_backend`, `sqlite`) does list diesel's own
-# `std`, so a configuration that actually connects has it, which is why the
-# `std` that used to sit here read as necessary. The user activates their
-# backend on their own diesel dep.
-# Row reading needs diesel's raw-value accessors, which sit behind the
-# third-party-backend flag, so a connector that decodes a returned row carries
-# it just as `diesel-typed` does for binds. The flag gates diesel's own API
-# surface only and pulls in no crate.
 executor-diesel = [
     "dep:diesel",
     "diesel?/chrono",
@@ -362,13 +325,6 @@ executor-diesel = [
     "diesel?/serde_json",
     "diesel?/i-implement-a-third-party-backend-and-opt-into-breaking-changes",
 ]
-# Opt-in: the diesel-typed subscription/follow API. Renders a typed diesel
-# query to placeholder SQL plus a list of bind `Value<B>`s and registers it
-# via the string+binds core. This base feature covers the Postgres backend
-# (byte-decoded from Pg's binary wire format via `postgres_backend`, pure Rust,
-# no libpq, plus the opt-in-unstable collector fields to read the serialized
-# binds). SQLite and MySQL extend it via `diesel-typed-sqlite` /
-# `diesel-typed-mysql`.
 diesel-typed = [
     "dep:diesel",
     "diesel?/postgres_backend",
@@ -390,15 +346,6 @@ diesel-typed-sqlite = [
     "diesel-typed",
     "diesel?/sqlite",
     "diesel?/returning_clauses_for_sqlite_3_35",
-]
-# Opt-in: extend the diesel-typed subscription API to MySQL. Adds `BindDecode for
-# Mysql`, which decodes MySQL's native-endian client bind buffers by `MysqlType`.
-# Uses `mysql_backend` (pure Rust, no libmysqlclient), like `diesel-typed`'s
-# `postgres_backend`. MySQL has no RETURNING, so this covers typed SELECT/UPDATE
-# subscriptions only; the follow-insert path uses `execute_returning_id`.
-diesel-typed-mysql = [
-    "diesel-typed",
-    "diesel?/mysql_backend",
 ]
 # Opt-in: ship `PgDieselConnector`, an LSN-aware sync connector built on
 # top of `executor-diesel` + diesel's `postgres` feature. Snapshots taken
@@ -439,28 +386,6 @@ apply-patchset-postgres = [
     "diesel?/chrono",
     "diesel?/serde_json",
 ]
-# Opt-in: ship `MysqlDieselConnector`, a binlog-position-aware sync connector
-# built on `executor-diesel` + diesel's `mysql` feature. Snapshots taken through
-# it carry a `MysqlBinlogPos` read from `SHOW MASTER STATUS` inside the same
-# transaction as the user query. Requires `libmysqlclient` at build time.
-executor-diesel-mysql = ["executor-diesel", "diesel?/mysql"]
-# Opt-in: ship the `patchset::MysqlAdapter` for executing a
-# client-uploaded SQLite session patchset against a MySQL target via
-# the diesel connection. Enables `sqlite-diff-rs`'s `diesel` feature
-# and pulls in diesel's `mysql` backend. Bool (`TINYINT(1)`) is the
-# MVP dispatch; other native MySQL types land as follow-up work.
-apply-patchset-mysql = [
-    "executor-diesel-mysql",
-    "sqlite-diff-rs/diesel",
-]
-# Opt-in: async execution base. Ships the async re-exec connectors and the
-# async patchset apply methods, both driven by `diesel-async`. Builds on
-# the backend-agnostic `executor-diesel` base (which brings `std` plus the
-# `DieselBackend` trait and the scalar row types the async connectors
-# reuse) and adds `diesel-async`. The base pulls only diesel's
-# backend-agnostic surface, no libpq or libmysqlclient. First-class peer of
-# the sync `executor-diesel` ladder, additive: the sync surface is
-# unchanged. The user activates a backend below.
 executor-diesel-async = ["executor-diesel", "dep:diesel-async", "dep:parking_lot"]
 # Opt-in: ship `PgAsyncDieselConnector`, the async LSN-aware analogue of
 # `PgDieselConnector`. Wraps a `bb8` pool over `AsyncPgConnection`, is
@@ -474,15 +399,6 @@ executor-diesel-async-postgres = [
     # The row decoder reads a `uuid` column through diesel's own reader.
     "diesel?/uuid",
 ]
-# Opt-in: ship `MysqlAsyncDieselConnector`, the async binlog-position-aware
-# analogue of `MysqlDieselConnector`. Wraps a `bb8` pool over
-# `AsyncMysqlConnection` and reads `performance_schema.log_status` in the
-# same transaction as the user query.
-executor-diesel-async-mysql = [
-    "executor-diesel-async",
-    "diesel-async/mysql",
-    "diesel-async/bb8",
-]
 # Opt-in: async peer of `apply-patchset-postgres`. Adds the
 # `apply_patchset_async` / `apply_changeset_async` / `apply_diffset_bytes_async`
 # entry points against an async Postgres connection, driven by
@@ -492,15 +408,6 @@ apply-patchset-postgres-async = [
     "apply-patchset-postgres",
     "dep:diesel-async",
     "diesel-async/postgres",
-    "sqlite-diff-rs/diesel-async",
-]
-# Opt-in: async peer of `apply-patchset-mysql`. Adds the async apply entry
-# points against an async MySQL connection. Reuses `MysqlAdapter`
-# unchanged. std-only.
-apply-patchset-mysql-async = [
-    "apply-patchset-mysql",
-    "dep:diesel-async",
-    "diesel-async/mysql",
     "sqlite-diff-rs/diesel-async",
 ]
 # Opt-in: ship the `patchset::SqliteAdapter` for executing a
@@ -539,21 +446,6 @@ pgoutput-binary = [
     "diesel?/numeric",
     "diesel?/serde_json",
     "diesel?/i-implement-a-third-party-backend-and-opt-into-breaking-changes",
-]
-
-# Opt-in: the live SqliteCdcSource that owns a diesel SqliteConnection
-# with the session extension attached (via `diesel-sqlite-session`),
-# generates changesets on demand, and feeds them to
-# `SqliteChangesetParser` to emit typed `CdcEvent`s through the
-# [`CdcSource`] trait. Base changeset parsing (`SqliteChangesetParser`)
-# stays unconditional alongside the wal-format parsers; this feature
-# only adds the live connection wrapper. Mirrors how `pg-streaming`
-# gates `PgStreamingCdcSource` while `PgOutputParser` is unconditional.
-sqlite-cdc = [
-    "std",
-    "dep:diesel",
-    "diesel?/sqlite",
-    "dep:diesel-sqlite-session",
 ]
 
 # Opt-in: the drift guard's PostgreSQL live catalog over pg_diesel. Each

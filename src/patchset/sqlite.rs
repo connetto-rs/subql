@@ -44,7 +44,7 @@ impl<'db, DB: DatabaseLike> SqliteAdapter<'db, DB> {
     /// yield a table's columns.
     pub fn new(catalog: &'db DB) -> Result<Self, crate::CatalogError> {
         Ok(Self {
-            columns: ColumnIndex::new::<crate::backend::SQLite>(catalog)?,
+            columns: ColumnIndex::new::<crate::backend::Postgres>(catalog)?,
         })
     }
 }
@@ -83,13 +83,13 @@ mod tests {
     use diesel::sqlite::Sqlite;
     use sql_traits::structs::ParserDB;
     use sqlite_diff_rs::{Adapter, Value};
-    use sqlparser::dialect::SQLiteDialect;
+    use sqlparser::dialect::PostgreSqlDialect;
 
     use super::SqliteAdapter;
 
     fn catalog() -> ParserDB {
         ParserDB::parse(
-            &SQLiteDialect {},
+            &PostgreSqlDialect {},
             "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);",
         )
         .unwrap()

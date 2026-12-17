@@ -4,7 +4,7 @@
 //! `resolve_collect`, `unregister_*`), with the methods that touch the
 //! connector returning `Send` futures. Pick this engine when the database
 //! driver is async (sqlx, tokio-postgres, diesel-async). Pick the sync
-//! engine when the driver is sync (diesel, rusqlite) or when you want the
+//! engine when the driver is sync (diesel) or when you want the
 //! simpler testing surface.
 
 use super::async_connector::AsyncConnector;

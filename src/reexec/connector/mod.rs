@@ -50,11 +50,6 @@ mod diesel_connector;
 #[cfg(feature = "executor-diesel")]
 mod diesel_failure_class;
 #[cfg(any(
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql"
-))]
-mod mysql_diesel_connector;
-#[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres"
 ))]
@@ -69,24 +64,10 @@ pub use diesel_backend::decoded_group_values;
 pub use diesel_backend::{DieselBackend, ScalarSqlBackend};
 #[cfg(feature = "executor-diesel")]
 pub use diesel_connector::DieselConnector;
-#[cfg(any(
-    feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-async-mysql"
-))]
+#[cfg(feature = "executor-diesel-async-postgres")]
 pub use diesel_connector::ReadShapeError;
 #[cfg(feature = "executor-diesel")]
 pub use diesel_failure_class::DieselFailureClass;
-#[cfg(feature = "executor-diesel-async-mysql")]
-pub use mysql_diesel_connector::LogStatusRow;
-// The parse is shared with the async MySQL connector, which reads the same
-// two `log_status` columns.
-#[cfg(any(
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql"
-))]
-pub(super) use mysql_diesel_connector::binlog_pos_from;
-#[cfg(feature = "executor-diesel-mysql")]
-pub use mysql_diesel_connector::MysqlDieselConnector;
 #[cfg(feature = "executor-diesel-postgres")]
 pub use pg_diesel_connector::PgDieselConnector;
 #[cfg(feature = "executor-diesel-async-postgres")]
@@ -96,8 +77,6 @@ pub use pg_r2d2_diesel_connector::{PgR2D2DieselConnector, PgR2D2Error};
 
 // Helpers that async_diesel and other reexec siblings import directly.
 // pub(super) = visible to reexec and all its submodules.
-#[cfg(feature = "executor-diesel-async-mysql")]
-pub(super) use diesel_backend::boxed_mysql_read_query_owned;
 #[cfg(feature = "executor-diesel-async-postgres")]
 pub(super) use diesel_backend::boxed_postgres_read_query_owned;
 
@@ -248,7 +227,7 @@ impl<B: Backend> PartialEq for ReadQuery<'_, B> {
 /// [`AutoResolvingEngine::snapshot`](super::AutoResolvingEngine::snapshot)
 /// so downstream replay layers (oplogs, client cursors) can judge which
 /// stream changes the snapshot's rows already hold. The `fence` is `None`
-/// when the backend has no notion of a read fence (e.g. in-memory SQLite).
+/// when the connector has no read fence.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::derive_partial_eq_without_eq)]
 pub struct Snapshot<T, C: Checkpoint> {
@@ -459,18 +438,6 @@ pub trait Connector {
     /// Classify a failed read for retry or subscription termination.
     fn failure_class(&self, error: &Self::Error) -> FailureClass;
 
-    /// The change-stream domain the read's fence lives in.
-    ///
-    /// Every read reports the fence of the snapshot that served it, so a
-    /// caller can judge each stream change against those rows with
-    /// [`Checkpoint::seen_by`]. The rule is to report what the snapshot saw,
-    /// not a position taken beside it. Postgres-aware connectors read the
-    /// transaction's own snapshot and report a [`crate::PgSnapshotFence`].
-    /// MySQL connectors report the binlog position read just before the
-    /// read's transaction opens, a positional fence whose window the
-    /// checkpoint's own docs state. Backends with no notion of a read fence
-    /// (in-memory SQLite) choose [`crate::NoCheckpoint`], whose fence type
-    /// has no values, and report `None`.
     type Checkpoint: Checkpoint;
     /// Subql backend whose [`Value`] shape this connector produces.
     type Backend: Backend;

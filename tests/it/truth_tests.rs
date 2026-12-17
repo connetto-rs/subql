@@ -1,27 +1,8 @@
-//! Truth tests, `IS [NOT] TRUE`, `IS [NOT] FALSE` and `IS [NOT] UNKNOWN`.
-//!
-//! Each maps a condition's three values onto two, so `NULL` answers
-//! decisively where the condition alone would not. Measured 2026-09-24 on
-//! PostgreSQL 16, MySQL 8.0.46 and SQLite 3.51:
-//!
-//! ```text
-//! condition value         IS TRUE  IS NOT TRUE  IS FALSE  IS NOT FALSE  IS UNKNOWN  IS NOT UNKNOWN
-//! true                    true     false        false     true          false       true
-//! false                   false    true         true      false         false       true
-//! null                    false    true         false     true          true        false
-//! ```
-//!
-//! SQLite has no `IS [NOT] UNKNOWN` at all: it reads `UNKNOWN` as a column
-//! name. And the engines disagree on a non-boolean operand: PostgreSQL
-//! raises `argument of IS TRUE must be type boolean`, while MySQL and SQLite
-//! read `5 IS TRUE` as true. So each engine serves only the tests it
-//! accepts, and only over a condition or a boolean column. Agreement with
-//! the engines is the differential sweep's job.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{Backend, MySql, Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Backend, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
@@ -31,9 +12,9 @@ const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT, flag BOOLEA
 fn not_served<B, D>(dialect: D, predicate: &str) -> Option<NotServed<B>>
 where
     B: Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
-    D: sqlparser::dialect::Dialect + Default,
+    D: sqlparser::dialect::Dialect,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), DDL).unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
         SubscriptionEngine::new(database, dialect);
     engine
@@ -60,10 +41,6 @@ const UNKNOWN: [&str; 3] = [
     "flag IS NOT UNKNOWN",
 ];
 
-/// Each engine serves the tests it accepts over a condition or a boolean
-/// column. SQLite's dialect reads `IS [NOT]` as a binary operator rather
-/// than a truth test, so SQLite routes every `IS [NOT] UNKNOWN`, and the
-/// engine raises there for the column it reads `UNKNOWN` as.
 #[test]
 fn each_engine_serves_the_truth_tests_it_accepts() {
     for predicate in EVERYWHERE.iter().chain(&UNKNOWN) {
@@ -72,76 +49,6 @@ fn each_engine_serves_the_truth_tests_it_accepts() {
             None,
             "PostgreSQL serves {predicate}"
         );
-        assert_eq!(
-            not_served::<MySql, _>(MySqlDialect {}, predicate),
-            None,
-            "MySQL serves {predicate}"
-        );
-    }
-    for predicate in EVERYWHERE {
-        assert_eq!(
-            not_served::<SQLite, _>(SQLiteDialect {}, predicate),
-            None,
-            "SQLite serves {predicate}"
-        );
-    }
-    for predicate in &UNKNOWN {
-        assert!(
-            not_served::<SQLite, _>(SQLiteDialect {}, predicate).is_some(),
-            "SQLite routes {predicate}"
-        );
-    }
-}
-
-/// The SQLite dialect parses `IS [NOT]` as a binary operator, so the
-/// compiler refuses the operator before the operand walk, where the name
-/// `UNKNOWN` is an unknown column.
-#[test]
-fn sqlite_routes_the_is_operator_with_the_operators_refusal() {
-    for (predicate, operator) in [("flag IS UNKNOWN", "Is"), ("flag IS NOT UNKNOWN", "IsNot")] {
-        let because = not_served::<SQLite, _>(SQLiteDialect {}, predicate)
-            .expect("the operator refusal routes the predicate");
-        assert_eq!(
-            because,
-            NotServed::UnsupportedSql(format!("Binary operator {operator} not supported")),
-            "{predicate}"
-        );
-    }
-}
-
-/// SQLite keeps a boolean column as the integer stored in it, and reads any
-/// nonzero integer as true where a condition is read, while `= true` compares
-/// the integer with `1`. Measured on 3.51 over a stored `5`:
-///
-/// ```text
-/// WHERE flag   flag IS TRUE   flag IS NOT FALSE   NOT flag   flag = true
-/// selected     1              1                   0          0
-/// ```
-#[test]
-fn sqlite_reads_a_stored_nonzero_boolean_as_true() {
-    for (predicate, selected) in [
-        ("flag", true),
-        ("flag IS TRUE", true),
-        ("flag IS NOT FALSE", true),
-        ("n = 1 AND flag", true),
-        ("COALESCE(flag, false)", true),
-        ("NOT flag", false),
-        ("flag = true", false),
-    ] {
-        let database = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
-        let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, SQLiteDialect {});
-        engine
-            .register(SubscriptionRequest::new(
-                1u64,
-                format!("SELECT * FROM t WHERE {predicate}"),
-            ))
-            .unwrap();
-        // The decoder hands a `BOOLEAN` integer over as the integer it is.
-        let row = vec![Value::Int(1), Value::Int(1), Value::Int(3), Value::Bool(5)];
-        let inserted = engine.consumers(&TestEvent::insert(table, row)).unwrap();
-        assert_eq!(!inserted.inserted().is_empty(), selected, "{predicate}");
     }
 }
 
@@ -159,14 +66,6 @@ fn a_non_boolean_operand_is_left_to_the_engine() {
         assert!(
             not_served::<Postgres, _>(PostgreSqlDialect {}, predicate).is_some(),
             "PostgreSQL routes {predicate}"
-        );
-        assert!(
-            not_served::<MySql, _>(MySqlDialect {}, predicate).is_some(),
-            "MySQL routes {predicate}"
-        );
-        assert!(
-            not_served::<SQLite, _>(SQLiteDialect {}, predicate).is_some(),
-            "SQLite routes {predicate}"
         );
     }
 }

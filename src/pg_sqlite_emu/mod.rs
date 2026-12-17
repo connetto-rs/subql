@@ -14,10 +14,7 @@
 //!
 //! Doctests and fuzz harnesses that need to exercise the pgoutput
 //! decode + engine dispatch path end-to-end without spinning up a
-//! Docker Postgres. The source is deliberately named `PgSqliteEmu`
-//! (not `SqliteCdc`) to keep it distinct from
-//! [`crate::SqliteCdcSource`], which is the honest `Backend = SQLite`
-//! source and consumes changesets directly without a wire round trip.
+//! Docker Postgres.
 //!
 //! # What it does NOT do
 //!
@@ -62,22 +59,6 @@
 //! assert_eq!(notifs.inserted(), &[1]);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
-//!
-//! # Test coverage
-//!
-//! This module is the replacement for the pre-Phase-8.1
-//! `sqlite_cdc` surface that shipped a `SqliteCdcSource` +
-//! `PgOutputBridge` pair. Phase 8.1 deleted all six integration
-//! tests plus four doctests that exercised that pair. The rebuilt
-//! integration coverage lives under `tests/pg_sqlite_emu_*.rs` and
-//! `tests/proptest_pg_sqlite_emu_*.rs`; the doctest coverage lives
-//! on the public items in this module. When you touch any of the
-//! items below, keep the tests in lockstep or extend the plan in
-//! `docs/emulator-coverage-restoration.md`.
-//!
-//! Anything with a `TODO(coverage-restoration)` marker in the tree
-//! is on the plan doc's checklist and should not ship without a
-//! matching test.
 
 mod error;
 mod source;

@@ -1,17 +1,9 @@
-//! `Value::Bytes` bind through placeholder resolution, end to end.
-//!
-//! A `Value::Bytes` bound to a `$N` or `?` placeholder compiles and
-//! matches exactly as if the caller had written the equivalent `X'...'`
-//! hex literal inline, across the WHERE shapes placeholder resolution
-//! supports (equality, ordered comparison, `IN` lists, and binds mixed
-//! with other scalar types). Runs fully in process against the
-//! parser-backed catalog and the `TestEvent` harness, so no database is
-//! required.
+//! PostgreSQL `Value::Bytes` binds match inline hex literals.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
@@ -301,48 +293,6 @@ fn delete_event_matches_on_old_row() {
     );
 }
 
-/// A bare `?` placeholder resolves the same bytes bind identically to `$1`.
-/// SQLite uses `?` positional binds and `BLOB` columns, so exercise the
-/// positional path there.
-#[test]
-fn positional_bytes_bind_matches_identically() {
-    let db = ParserDB::parse(
-        &SQLiteDialect {},
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, payload BLOB);",
-    )
-    .expect("parse DDL");
-    let table_id: TableId =
-        catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("table t exists");
-    let mut engine: SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, SQLiteDialect {});
-
-    let payload = vec![0x01, 0x02, 0x03];
-    engine
-        .register(
-            SubscriptionRequest::new(7u64, "SELECT * FROM t WHERE payload = ?")
-                .binds(vec![Value::Bytes(payload.clone())]),
-        )
-        .expect("positional bytes bind registers");
-
-    let hit = TestEvent::<SQLite>::insert(table_id, vec![Value::Int(1), Value::Bytes(payload)])
-        .with_pk_columns([0u16]);
-    assert_eq!(
-        engine.consumers(&hit).expect("dispatch hit").inserted(),
-        &[7u64],
-    );
-
-    let miss = TestEvent::<SQLite>::insert(table_id, vec![Value::Int(2), Value::Bytes(vec![0xff])])
-        .with_pk_columns([0u16]);
-    assert!(
-        engine
-            .consumers(&miss)
-            .expect("dispatch miss")
-            .inserted()
-            .is_empty(),
-        "different payload does not match through the positional bind",
-    );
-}
-
 /// The bind path and the inline hex-literal path converge: a subscription
 /// written as `payload = X'DEADBEEF'` and one written as `payload = $1`
 /// bound to the same bytes both fire on the same row and both stay silent
@@ -398,16 +348,15 @@ fn not_equal_bytes_bind_matches_complement() {
     );
 }
 
-/// A placeholder no bind resolves is refused by name, whether the request
-/// carries no binds or too few, on every dialect's spelling.
+/// An unbound PostgreSQL placeholder is refused by name.
 #[test]
 fn a_placeholder_without_a_bind_is_refused_by_name() {
     fn refusal<B, D>(dialect: D, ddl: &str, sql: &str, binds: Vec<Value<B>>) -> subql::RegisterError
     where
         B: subql::backend::Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
-        D: sqlparser::dialect::Dialect + Default,
+        D: sqlparser::dialect::Dialect,
     {
-        let db = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).expect("DDL parses");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("DDL parses");
         let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
             SubscriptionEngine::new(db, dialect);
         match engine.register(SubscriptionRequest::new(1u64, sql).binds(binds)) {
@@ -434,24 +383,6 @@ fn a_placeholder_without_a_bind_is_refused_by_name() {
                 vec![Value::Int(1)],
             ),
             "$2",
-        ),
-        (
-            refusal::<subql::backend::MySql, _>(
-                sqlparser::dialect::MySqlDialect {},
-                DDL,
-                "SELECT * FROM t WHERE qty = ?",
-                vec![],
-            ),
-            "?",
-        ),
-        (
-            refusal::<SQLite, _>(
-                SQLiteDialect {},
-                DDL,
-                "SELECT * FROM t WHERE qty = ?",
-                vec![],
-            ),
-            "?",
         ),
     ] {
         assert!(

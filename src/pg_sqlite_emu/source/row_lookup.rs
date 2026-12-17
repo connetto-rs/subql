@@ -37,11 +37,7 @@ pub(super) type FallbackRow = Vec<WireValue<String, Vec<u8>>>;
 /// `push_identifier` is what escapes a name carrying its own delimiter. The key
 /// values ride as binds for the same reason.
 ///
-/// The row comes back through [`crate::diesel_decode::DynamicRow`], which reads
-/// each field by its real SQLite storage class. The previous shape projected
-/// `json_array(...)` and decoded the JSON, which could not represent a BLOB at
-/// all: SQLite answers `json_array` over a BLOB column with "JSON cannot hold
-/// BLOB values" and the whole read failed.
+/// [`crate::diesel_decode::DynamicRow`] reads each field by its SQLite storage class.
 pub(super) fn fetch_current_row(
     connection: &mut SqliteConnection,
     meta: &TableMeta,
@@ -83,7 +79,7 @@ pub(super) fn fetch_current_row(
         )));
     };
 
-    let row: crate::diesel_decode::DynamicRow<crate::backend::SQLite> = table
+    let row: crate::diesel_decode::DynamicRow<crate::backend::Postgres> = table
         .select(projection)
         .filter(predicate)
         .get_result(connection)?;
@@ -134,7 +130,7 @@ pub(super) fn key_predicate(
 /// variant means the decode convention grew a shape this emulator has not been
 /// taught, so it refuses rather than guessing.
 fn wire_from_value(
-    value: &crate::backend::Value<crate::backend::SQLite>,
+    value: &crate::backend::Value<crate::backend::Postgres>,
 ) -> Option<WireValue<String, Vec<u8>>> {
     use crate::backend::Value;
 

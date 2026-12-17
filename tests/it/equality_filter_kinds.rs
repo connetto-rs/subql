@@ -17,13 +17,12 @@
 
 use sql_traits::structs::ParserDB;
 use sql_values::postgres::{PgDate, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
-use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
 type PgEngine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
-type SqliteEngine = SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB>;
 
 const PG_DDL: &str = "CREATE TABLE cells (id INT PRIMARY KEY, flag BOOL, tally BIGINT, \
                       ratio DOUBLE PRECISION, label TEXT, payload BYTEA, key UUID, \
@@ -185,45 +184,5 @@ fn postgres_jsonb_equality_normalizes_numbers() {
     assert_eq!(
         matched(&mut engine, &cells_row(table_id, 1, false)),
         vec![21]
-    );
-}
-
-/// SQLite stores a boolean as an integer, so its `Backend::Bool` payload is
-/// `i64` while the literal `true` arrives as a SQL boolean. The index key and
-/// the probe key have to agree on which of the two representations they use,
-/// or a `flag = true` subscriber never hears about its row.
-#[test]
-fn a_sqlite_bool_equality_filter_fires_although_the_cell_is_an_integer() {
-    let db = ParserDB::parse(
-        &SQLiteDialect {},
-        "CREATE TABLE flags (id INTEGER PRIMARY KEY, flag BOOLEAN);",
-    )
-    .expect("parse DDL");
-    let table_id =
-        catalog_helpers::table_id::<Postgres, _>(&db, "flags").expect("table flags exists");
-    let mut engine: SqliteEngine = SubscriptionEngine::new(db, SQLiteDialect {});
-    engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM flags WHERE flag = true",
-        ))
-        .expect("a sqlite bool equality registers");
-
-    let on = TestEvent::<SQLite>::insert(table_id, vec![Value::Int(1), Value::Bool(1)])
-        .with_pk_columns([0u16]);
-    let off = TestEvent::<SQLite>::insert(table_id, vec![Value::Int(2), Value::Bool(0)])
-        .with_pk_columns([0u16]);
-
-    assert_eq!(
-        engine.consumers(&on).expect("dispatch").inserted().to_vec(),
-        vec![1u64]
-    );
-    assert!(
-        engine
-            .consumers(&off)
-            .expect("dispatch")
-            .inserted()
-            .is_empty(),
-        "flag = 0 does not satisfy flag = true"
     );
 }

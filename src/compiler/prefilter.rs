@@ -49,25 +49,13 @@ pub enum PlannerValue {
 }
 
 impl PlannerValue {
-    /// The index key for a typed cell, or `None` for a payload the bitmap
-    /// indexes cannot hold.
-    ///
-    /// Runtime dispatch derives a row cell's probe key through this same
-    /// function (see `IndexableCell::from_value`), which is what keeps a
-    /// filed atom reachable. Two derivations of one key is how an atom
-    /// becomes unprobeable and its predicate silently missed.
-    ///
-    /// The payload types are checked rather than the variants, because a
-    /// backend chooses them: SQLite spells `Bool` as `i64`, so its boolean
-    /// cell keys as the integer the row actually carries.
     #[must_use]
     pub fn from_value<B: Backend>(v: &Value<B>) -> Option<Self> {
         use core::any::Any;
         match v {
             Value::Bool(x) => (x as &dyn Any)
                 .downcast_ref::<bool>()
-                .map(|b| Self::Bool(*b))
-                .or_else(|| (x as &dyn Any).downcast_ref::<i64>().map(|i| Self::Int(*i))),
+                .map(|b| Self::Bool(*b)),
             Value::Int(x) => (x as &dyn Any).downcast_ref::<i64>().map(|i| Self::Int(*i)),
             Value::Float(x) => (x as &dyn Any)
                 .downcast_ref::<f64>()
@@ -598,7 +586,7 @@ const fn is_literal(expr: &Expr) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::backend::{Postgres, SQLite};
+    use crate::backend::Postgres;
     use sql_values::postgres::PgUuid;
 
     /// The four payloads the bitmap indexes can hold keep a key, and every
@@ -631,17 +619,6 @@ mod tests {
         ] {
             assert_eq!(PlannerValue::from_value(&value), None, "{value:?}");
         }
-    }
-
-    /// SQLite spells a boolean cell as an integer, so its key is that
-    /// integer. Filing a `Bool` key for a `flag = true` filter would leave
-    /// the subscriber unreachable, since the row probes with `Int`.
-    #[test]
-    fn a_sqlite_bool_keys_as_the_integer_it_is_stored_as() {
-        assert_eq!(
-            PlannerValue::from_value(&Value::<SQLite>::Bool(1)),
-            Some(PlannerValue::Int(1))
-        );
     }
 
     /// A literal that reads at the column's kind keeps a key only when the

@@ -1,14 +1,4 @@
 //! Smoke test for [`PgSqliteEmuSource`].
-//!
-//! Replaces the pre-Phase-8.1 `tests/sqlite_cdc_smoke.rs`. Builds a
-//! source over an in-memory diesel connection, applies one INSERT,
-//! drains one event through the pgoutput wire round trip, and
-//! asserts every typed accessor sees the row we wrote. If this fails,
-//! the whole emulator pipeline (pg2sqlite -> session extension ->
-//! `sqlite_diff_rs::pg_walstream_reverse::op_to_message` ->
-//! `pg_walstream::encode_message` -> `PgOutputParser`) is broken.
-//!
-//! Gated behind the `pg-sqlite-emu` feature.
 
 #![allow(clippy::unwrap_used)]
 

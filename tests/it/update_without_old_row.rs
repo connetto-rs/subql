@@ -1,11 +1,4 @@
-//! An update whose old row the stream does not fully carry.
-//!
-//! PostgreSQL under its default replica identity sends no old row, and
-//! Maxwell sends the old values of the changed columns only. A subscriber of
-//! `a = 0` holding the row has to learn when `a` changed, so an old cell the
-//! filter reads that the event does not carry, for a column that changed,
-//! leaves the subscriber unanswered, whether or not the new row matches. A column the event lists as unchanged
-//! holds its new value in the old row too, so it costs nothing.
+//! Updates with missing old cells preserve unanswered and unchanged-column semantics.
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Postgres, Value};
@@ -85,9 +78,7 @@ fn a_changed_column_missing_from_the_old_row_leaves_a_still_matching_subscriber_
     assert_eq!(notifications.updated(), &[] as &[u64]);
 }
 
-/// Maxwell's old row carries `b` alone, and `a` did not change and does not
-/// match. The row was never in the answer, so nothing is reported and no read
-/// is asked for.
+/// An unchanged, nonmatching column needs no old cell.
 #[test]
 fn an_unchanged_column_missing_from_the_old_row_costs_nothing() {
     let notifications = update(

@@ -18,9 +18,7 @@
 //! upload naming a refused table is refused with the typed reason before
 //! any op applies. The [`live` module](live) turns a connection that loads
 //! its own catalog into the guard's live reader. The
-//! [`sqlite` module](sqlite) implements that load for SQLite behind the
-//! `sqlite-cdc` feature, and the [`postgres` module](postgres) for
-//! PostgreSQL behind the `postgres-14` to `postgres-18` features.
+//! [`postgres` module](postgres) loads PostgreSQL catalogs behind the `postgres-14` to `postgres-18` features.
 
 #[cfg(feature = "std")]
 pub mod guard;
@@ -37,8 +35,6 @@ pub mod postgres;
 pub mod refusal;
 pub mod rules;
 pub mod shape;
-#[cfg(feature = "sqlite-cdc")]
-pub mod sqlite;
 #[cfg(test)]
 mod test_shape;
 pub mod verdict;
@@ -63,6 +59,4 @@ pub use postgres::{PgLiveCatalog, PgShapeError};
 pub use refusal::{NoRefusals, RefusalView};
 pub use rules::TableRules;
 pub use shape::{ColumnShape, Publication, PublishedChange, ReplicaIdentity, TableShape};
-#[cfg(feature = "sqlite-cdc")]
-pub use sqlite::SqliteShapeError;
 pub use verdict::{judge, refusal_reasons, CollationPathStep, Incompatibility, Verdict};

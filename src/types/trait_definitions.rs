@@ -137,35 +137,7 @@ pub trait DurableShardStore: Send {
     fn snapshot_table(&self, table_id: TableId) -> Result<(), crate::StorageError>;
 }
 
-/// Current value of an aggregate subscription, as the engine reports it on
-/// [`AggregateValueUpdate`].
-///
-/// One variant per aggregate, so a reported value says which aggregate
-/// produced it. `Real` used to carry all four of the variance family, and
-/// that lost the question: measured on PostgreSQL 16, MySQL 8.4 and
-/// SQLite 3.51.1, the two rows 5 and 7 give a population variance of 1
-/// and a population standard deviation of 1, so the two answers were
-/// byte-identical and no care at the call site could recover which had
-/// been asked for.
-///
-/// `None` means the engine answers NULL, and what makes it NULL differs
-/// by aggregate. Measured on all three engines over an `int` column:
-///
-/// ```text
-/// rows          count(*) count(v)  sum   avg  var_pop  var_samp
-/// none                 0        0  NULL  NULL  NULL     NULL
-/// one NULL             1        0  NULL  NULL  NULL     NULL
-/// one value            1        1     5     5  0        NULL
-/// two values           2        2    12     6  1        2
-/// ```
-///
-/// So a count is never NULL, a sum and a mean are NULL until one row
-/// contributes a value, the population pair is NULL until one does and
-/// answers zero at exactly one, and the sample pair is NULL until two do.
-/// No engine distinguishes no rows from rows that are all NULL: both
-/// answer NULL, so neither does this type.
-///
-/// Not `Copy`: an exact decimal total owns its digits.
+/// Current aggregate value reported through [`AggregateValueUpdate`], with `None` representing SQL `NULL`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AggValue {
     /// `COUNT(*)`: rows matched, NULL included. Never NULL itself.
@@ -186,24 +158,12 @@ pub enum AggValue {
     StddevSamp(Option<f64>),
 }
 
-/// A number in the type its engine answers, for a total or a mean.
-///
-/// Measured on PostgreSQL 16.15, MySQL 8.4.11 and SQLite 3.51.1: a sum
-/// over an `int` column is a `bigint` there, a `decimal(32,0)` there and
-/// an `integer` there, and none of the three sums in `f64`, so a single
-/// row of `9007199254740993` is itself rather than the nearest double. A
-/// mean over the same column is a `numeric`, a `decimal(14,4)` and a
-/// real. Which one a subscription answers is
-/// [`Backend::sum_rule`](crate::backend::Backend::sum_rule)'s to say for
-/// a total and [`Backend::MEAN`](crate::backend::Backend::MEAN)'s for a
-/// mean.
+/// A total or mean in its PostgreSQL result type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NumericValue {
-    /// A 64-bit integer total: PostgreSQL's `sum(int)`, SQLite's integer
-    /// sum.
+    /// A 64-bit integer total from PostgreSQL's `sum(int)`.
     Integer(i64),
-    /// An exact decimal total, scale included: PostgreSQL's `numeric` and
-    /// every MySQL integer or decimal sum.
+    /// An exact `numeric` total, including its scale.
     Decimal(bigdecimal::BigDecimal),
     /// A double, which is what a floating column sums into everywhere.
     Double(f64),
@@ -683,13 +643,7 @@ pub enum MaintenanceStopReason {
         /// Source table carrying the value.
         table_id: TableId,
     },
-    /// A total left what its engine can represent, which is where the
-    /// engine itself raises.
-    ///
-    /// Measured: SQLite answers `integer overflow` past 64 bits and
-    /// PostgreSQL answers `value overflows numeric format` past 131072
-    /// integer digits, each reachable from two rows. A re-read cannot
-    /// answer either, so the tier changes and the caller learns why.
+    /// A total exceeds its PostgreSQL result type's range.
     SumOutOfRange {
         /// Source table whose column is summed.
         table_id: TableId,

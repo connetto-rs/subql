@@ -336,12 +336,7 @@ fn publication_reasons(live: &TableShape, reasons: &mut Vec<Incompatibility>) {
     }
 }
 
-/// Pair the catalog's and the live `CHECK` expressions and report every
-/// difference. SQLite names no constraint, so the two sides compare as a
-/// multiset of expressions, each occurrence matching one equal occurrence
-/// on the other side: a reordered equal set costs no reason, the unmatched
-/// ones pair by position as changes, and whatever is left over is a drop
-/// or an add.
+/// Pair `CHECK` expressions as a multiset and report unmatched occurrences.
 fn check_reasons(catalog: &TableShape, live: &TableShape, reasons: &mut Vec<Incompatibility>) {
     let catalog_checks = catalog.checks();
     let live_checks = live.checks();
@@ -405,14 +400,7 @@ mod tests {
     use super::*;
     use crate::drift::test_shape::shape_of;
     use alloc::{format, vec};
-    use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-
-    fn sqlite(catalog: &str, live: &str) -> (TableShape, Option<TableShape>) {
-        (
-            shape_of(&SQLiteDialect {}, catalog),
-            Some(shape_of(&SQLiteDialect {}, live)),
-        )
-    }
+    use sqlparser::dialect::PostgreSqlDialect;
 
     fn postgres(catalog: &str, live: &str) -> (TableShape, Option<TableShape>) {
         (
@@ -447,21 +435,21 @@ mod tests {
 
     #[test]
     fn an_unchanged_table_is_unchanged() {
-        let (catalog, live) = sqlite(BASE, BASE);
+        let (catalog, live) = postgres(BASE, BASE);
         assert_eq!(judge(&catalog, live.as_ref()), Verdict::Unchanged);
     }
 
     #[test]
     fn an_unchanged_check_keeps_its_verdict() {
         let ddl = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > 0))";
-        let (catalog, live) = sqlite(ddl, ddl);
+        let (catalog, live) = postgres(ddl, ddl);
         assert_eq!(judge(&catalog, live.as_ref()), Verdict::Unchanged);
     }
 
     #[test]
     fn an_added_nullable_column_is_an_allowed_addition() {
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, extra TEXT)";
-        let (catalog, live) = sqlite(BASE, live);
+        let (catalog, live) = postgres(BASE, live);
         assert_eq!(judge(&catalog, live.as_ref()), Verdict::AllowedAdditions);
     }
 
@@ -469,7 +457,7 @@ mod tests {
     fn an_added_not_null_column_with_a_default_is_allowed() {
         let live =
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, extra INTEGER NOT NULL DEFAULT 1)";
-        let (catalog, live) = sqlite(BASE, live);
+        let (catalog, live) = postgres(BASE, live);
         assert_eq!(judge(&catalog, live.as_ref()), Verdict::AllowedAdditions);
     }
 
@@ -477,7 +465,7 @@ mod tests {
     fn an_added_not_null_column_without_a_default_is_incompatible() {
         let live =
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, extra INTEGER NOT NULL)";
-        let (catalog, live) = sqlite(BASE, live);
+        let (catalog, live) = postgres(BASE, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
@@ -491,7 +479,7 @@ mod tests {
     #[test]
     fn a_dropped_column_is_incompatible() {
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)";
-        let (catalog, live) = sqlite(BASE, live);
+        let (catalog, live) = postgres(BASE, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
@@ -505,7 +493,7 @@ mod tests {
     #[test]
     fn a_renamed_column_is_a_drop_plus_an_add() {
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, renamed TEXT NOT NULL)";
-        let (catalog, live) = sqlite(BASE, live);
+        let (catalog, live) = postgres(BASE, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
@@ -524,7 +512,7 @@ mod tests {
     #[test]
     fn a_retyped_column_is_incompatible_in_either_direction() {
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v TEXT, note TEXT)";
-        let (catalog, live) = sqlite(BASE, live);
+        let (catalog, live) = postgres(BASE, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
@@ -642,7 +630,7 @@ mod tests {
 
     #[test]
     fn a_default_dropped_from_a_not_null_column_is_incompatible() {
-        let (catalog, live) = sqlite(
+        let (catalog, live) = postgres(
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
         );
@@ -656,7 +644,7 @@ mod tests {
 
     #[test]
     fn a_default_dropped_from_a_nullable_column_keeps_the_table() {
-        let (catalog, live) = sqlite(
+        let (catalog, live) = postgres(
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER DEFAULT 0)",
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)",
         );
@@ -666,12 +654,12 @@ mod tests {
     #[test]
     fn an_added_check_is_incompatible() {
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > 0), note TEXT)";
-        let (catalog, live) = sqlite(BASE, live);
+        let (catalog, live) = postgres(BASE, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
                 reasons: vec![Incompatibility::CheckAdded {
-                    expression: "v > 0".into(),
+                    expression: "(v > 0)".into(),
                 }]
             }
         );
@@ -682,13 +670,13 @@ mod tests {
         let catalog =
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > 0), note TEXT)";
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > -5), note TEXT)";
-        let (catalog, live) = sqlite(catalog, live);
+        let (catalog, live) = postgres(catalog, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
                 reasons: vec![Incompatibility::CheckChanged {
-                    catalog: "v > 0".into(),
-                    live: "v > -5".into(),
+                    catalog: "(v > 0)".into(),
+                    live: "(v > CAST('-5' AS INTEGER))".into(),
                 }]
             }
         );
@@ -698,27 +686,24 @@ mod tests {
     fn a_dropped_check_is_incompatible() {
         let catalog =
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > 0), note TEXT)";
-        let (catalog, live) = sqlite(catalog, BASE);
+        let (catalog, live) = postgres(catalog, BASE);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
                 reasons: vec![Incompatibility::CheckDropped {
-                    expression: "v > 0".into(),
+                    expression: "(v > 0)".into(),
                 }]
             }
         );
     }
 
-    /// SQLite names no `CHECK` constraint, so the judgment compares the
-    /// expressions as a multiset: a reordered equal set is unchanged, and
-    /// any added, removed or changed expression is reported.
     #[test]
     fn a_reordered_check_set_is_unchanged() {
         let catalog = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, \
                        CHECK (v > 0), CHECK (note IS NOT NULL))";
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, \
                     CHECK (note IS NOT NULL), CHECK (v > 0))";
-        let (catalog, live) = sqlite(catalog, live);
+        let (catalog, live) = postgres(catalog, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Unchanged,
@@ -732,12 +717,12 @@ mod tests {
                        CHECK (v > 0), CHECK (v > 0))";
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, \
                     CHECK (v > 0))";
-        let (catalog, live) = sqlite(catalog, live);
+        let (catalog, live) = postgres(catalog, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
                 reasons: vec![Incompatibility::CheckDropped {
-                    expression: "v > 0".into()
+                    expression: "(v > 0)".into()
                 }]
             }
         );
@@ -749,12 +734,12 @@ mod tests {
                        CHECK (v > 0))";
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, \
                     CHECK (v > 0), CHECK (v > 0))";
-        let (catalog, live) = sqlite(catalog, live);
+        let (catalog, live) = postgres(catalog, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
                 reasons: vec![Incompatibility::CheckAdded {
-                    expression: "v > 0".into()
+                    expression: "(v > 0)".into()
                 }]
             }
         );
@@ -766,14 +751,14 @@ mod tests {
                        CHECK (v > 0), CHECK (v > 0), CHECK (note IS NOT NULL))";
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, \
                     CHECK (v > 0), CHECK (note IS NOT NULL), CHECK (note IS NOT NULL))";
-        let (catalog, live) = sqlite(catalog, live);
+        let (catalog, live) = postgres(catalog, live);
         // Each side holds one unmatched expression, and they pair into the
         // one change the multiset difference leaves.
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
                 reasons: vec![Incompatibility::CheckChanged {
-                    catalog: "v > 0".into(),
+                    catalog: "(v > 0)".into(),
                     live: "note IS NOT NULL".into()
                 }]
             }
@@ -786,13 +771,13 @@ mod tests {
                        CHECK (v > 0), CHECK (note IS NOT NULL))";
         let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, \
                     CHECK (note IS NOT NULL), CHECK (v > -5))";
-        let (catalog, live) = sqlite(catalog, live);
+        let (catalog, live) = postgres(catalog, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
                 reasons: vec![Incompatibility::CheckChanged {
-                    catalog: "v > 0".into(),
-                    live: "v > -5".into()
+                    catalog: "(v > 0)".into(),
+                    live: "(v > CAST('-5' AS INTEGER))".into()
                 }]
             }
         );
@@ -801,18 +786,15 @@ mod tests {
     #[test]
     fn a_changed_primary_key_is_incompatible() {
         let live = "CREATE TABLE t1 (id INTEGER, v INTEGER, note TEXT, PRIMARY KEY (id, v))";
-        let (catalog, live) = sqlite(BASE, live);
-        // SQLite admits NULL in a key column of a rowid table unless it is the
-        // rowid alias, so `id`, the catalog's alias, turns nullable beside the
-        // key change, and both reasons are reported.
+        let (catalog, live) = postgres(BASE, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
                 reasons: vec![
                     Incompatibility::ColumnNullabilityChanged {
-                        column: "id".into(),
-                        catalog_nullable: false,
-                        live_nullable: true,
+                        column: "v".into(),
+                        catalog_nullable: true,
+                        live_nullable: false,
                     },
                     Incompatibility::PrimaryKeyChanged {
                         catalog: vec!["id".into()],
@@ -830,28 +812,6 @@ mod tests {
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, at TIMESTAMP WITH TIME ZONE, ratio DOUBLE PRECISION, share DOUBLE PRECISION)",
         );
         assert_eq!(judge(&catalog, live.as_ref()), Verdict::Unchanged);
-    }
-
-    #[test]
-    fn mysql_keeps_a_single_precision_float_apart_from_double() {
-        let catalog = shape_of(
-            &MySqlDialect {},
-            "CREATE TABLE t1 (id INT PRIMARY KEY, v FLOAT)",
-        );
-        let live = shape_of(
-            &MySqlDialect {},
-            "CREATE TABLE t1 (id INT PRIMARY KEY, v DOUBLE)",
-        );
-        assert_eq!(
-            judge(&catalog, Some(&live)),
-            Verdict::Incompatible {
-                reasons: vec![Incompatibility::ColumnRetyped {
-                    column: "v".into(),
-                    catalog: "FLOAT".into(),
-                    live: "DOUBLE".into(),
-                }]
-            }
-        );
     }
 
     #[test]
@@ -916,68 +876,6 @@ mod tests {
         }
     }
 
-    /// SQLite compares two columns under the left one's collation, "with
-    /// precedence to the left operand" (<https://www.sqlite.org/datatype3.html#collation>),
-    /// so swapped operands make another `CHECK`.
-    #[test]
-    fn sqlite_keeps_the_operand_order_of_a_check() {
-        let (catalog, live) = sqlite(
-            "CREATE TABLE t1 (id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, b TEXT, CHECK (a = b))",
-            "CREATE TABLE t1 (id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, b TEXT, CHECK (b = a))",
-        );
-        assert_eq!(
-            judge(&catalog, live.as_ref()),
-            Verdict::Incompatible {
-                reasons: vec![Incompatibility::CheckChanged {
-                    catalog: "a = b".into(),
-                    live: "b = a".into(),
-                }]
-            }
-        );
-    }
-
-    #[test]
-    fn sqlite_collation_names_compare_without_case() {
-        let (catalog, live) = sqlite(
-            "CREATE TABLE t (value TEXT COLLATE NOCASE)",
-            "CREATE TABLE t (value TEXT COLLATE nocase)",
-        );
-        assert_eq!(judge(&catalog, live.as_ref()), Verdict::Unchanged);
-    }
-
-    #[test]
-    fn sqlite_default_collation_matches_explicit_binary() {
-        let (catalog, live) = sqlite(
-            "CREATE TABLE t (value TEXT)",
-            "CREATE TABLE t (value TEXT COLLATE BINARY)",
-        );
-        assert_eq!(judge(&catalog, live.as_ref()), Verdict::Unchanged);
-    }
-
-    #[test]
-    fn sqlite_different_collation_rules_are_reported() {
-        let (catalog, live) = sqlite(
-            "CREATE TABLE t (value TEXT COLLATE NOCASE)",
-            "CREATE TABLE t (value TEXT COLLATE RTRIM)",
-        );
-        assert!(matches!(
-            judge(&catalog, live.as_ref()),
-            Verdict::Incompatible { reasons }
-                if matches!(&reasons[..], [Incompatibility::ColumnCollationChanged {
-                    column, field, ..
-                }] if column == "value" && field.is_empty())
-        ));
-    }
-
-    #[test]
-    fn sqlite_matches_column_and_key_names_whatever_their_case_or_quoting() {
-        let (catalog, live) = sqlite(
-            "CREATE TABLE t1 (\"ID\" INTEGER PRIMARY KEY, \"Amount\" INTEGER)",
-            "CREATE TABLE t1 (id INTEGER PRIMARY KEY, amount INTEGER)",
-        );
-        assert_eq!(judge(&catalog, live.as_ref()), Verdict::Unchanged);
-    }
-
     #[test]
     fn quoted_names_differing_in_whitespace_or_composition_stay_apart() {
         for (catalog_column, live_column) in [
@@ -988,23 +886,22 @@ mod tests {
                 format!("CREATE TABLE t1 (id INTEGER PRIMARY KEY, {catalog_column} INTEGER)");
             let live = format!("CREATE TABLE t1 (id INTEGER PRIMARY KEY, {live_column} INTEGER)");
             let dropped = catalog_column.trim_matches('"');
-            for (catalog, live) in [postgres(&catalog, &live), sqlite(&catalog, &live)] {
-                assert_eq!(
-                    judge(&catalog, live.as_ref()),
-                    Verdict::Incompatible {
-                        reasons: vec![Incompatibility::ColumnDropped {
-                            column: dropped.into()
-                        }]
-                    },
-                    "{catalog_column} against {live_column}"
-                );
-            }
+            let (catalog, live) = postgres(&catalog, &live);
+            assert_eq!(
+                judge(&catalog, live.as_ref()),
+                Verdict::Incompatible {
+                    reasons: vec![Incompatibility::ColumnDropped {
+                        column: dropped.into()
+                    }]
+                },
+                "{catalog_column} against {live_column}"
+            );
         }
     }
 
     #[test]
     fn a_missing_table_is_incompatible() {
-        let catalog = shape_of(&SQLiteDialect {}, BASE);
+        let catalog = shape_of(&PostgreSqlDialect {}, BASE);
         assert_eq!(
             judge(&catalog, None),
             Verdict::Incompatible {
@@ -1015,9 +912,9 @@ mod tests {
 
     #[test]
     fn a_weakened_identity_is_a_weakened_verdict() {
-        let catalog = shape_of(&SQLiteDialect {}, BASE);
+        let catalog = shape_of(&PostgreSqlDialect {}, BASE);
         let live =
-            shape_of(&SQLiteDialect {}, BASE).with_replica_identity(ReplicaIdentity::Default);
+            shape_of(&PostgreSqlDialect {}, BASE).with_replica_identity(ReplicaIdentity::Default);
         assert_eq!(
             judge(&catalog, Some(&live)),
             Verdict::IdentityWeakened(ReplicaIdentity::Default)
@@ -1026,8 +923,9 @@ mod tests {
 
     #[test]
     fn a_full_identity_is_not_weakened() {
-        let catalog = shape_of(&SQLiteDialect {}, BASE);
-        let live = shape_of(&SQLiteDialect {}, BASE).with_replica_identity(ReplicaIdentity::Full);
+        let catalog = shape_of(&PostgreSqlDialect {}, BASE);
+        let live =
+            shape_of(&PostgreSqlDialect {}, BASE).with_replica_identity(ReplicaIdentity::Full);
         assert_eq!(judge(&catalog, Some(&live)), Verdict::Unchanged);
     }
 
@@ -1161,8 +1059,9 @@ mod tests {
 
     #[test]
     fn every_reason_survives_in_one_verdict() {
-        let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v TEXT, extra INTEGER NOT NULL, PRIMARY KEY (id, extra))";
-        let (catalog, live) = sqlite(BASE, live);
+        let live =
+            "CREATE TABLE t1 (id INTEGER, v TEXT, extra INTEGER NOT NULL, PRIMARY KEY (id, extra))";
+        let (catalog, live) = postgres(BASE, live);
         assert_eq!(
             judge(&catalog, live.as_ref()),
             Verdict::Incompatible {
@@ -1189,12 +1088,12 @@ mod tests {
 
     #[test]
     fn refusal_reasons_follow_the_verdict() {
-        let (catalog, live) = sqlite(
+        let (catalog, live) = postgres(
             BASE,
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, extra TEXT)",
         );
         assert_eq!(refusal_reasons(&catalog, live.as_ref()), None);
-        let (catalog, live) = sqlite(BASE, "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)");
+        let (catalog, live) = postgres(BASE, "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)");
         assert_eq!(
             refusal_reasons(&catalog, live.as_ref()),
             Some(vec![Incompatibility::ColumnDropped {

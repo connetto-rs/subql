@@ -1,16 +1,11 @@
 #![allow(clippy::match_same_arms)]
-//! PostgreSQL wire encoding to typed [`Value<Postgres>`] and
-//! [`Value<MySql>`] conversion.
-//!
-//! Shared by all JSON-based WAL parsers (wal2json, Maxwell)
-//! and the pgoutput binary wire path. Every consumer is Phase-7 typed.
-//! The legacy untyped-scalar decoders were retired in Phase 7F.
+//! PostgreSQL wire values.
 
 use alloc::string::ToString;
 
 use sql_values::postgres::{PgJsonb, PgUuid};
 
-use crate::backend::{at_float4, DeclaredType, FloatWidth, MySql, Postgres, ScalarFamily, Value};
+use crate::backend::{at_float4, DeclaredType, FloatWidth, Postgres, ScalarFamily, Value};
 
 /// Parse float text at the width the column declares.
 ///
@@ -126,15 +121,10 @@ trait JsonWireScalars:
         Json = serde_json::Value,
     >
 {
-    /// PostgreSQL carries a native `uuid`, MySQL stores one as text.
     fn uuid_cell(value: &serde_json::Value) -> Value<Self>;
 
-    /// wal2json writes `bytea` as bare hex, and Maxwell writes a binary
-    /// column in base64.
     fn bytes_cell(value: &serde_json::Value) -> Value<Self>;
 
-    /// wal2json writes a `json` or `jsonb` cell as the document's text in a
-    /// string, and Maxwell writes a `JSON` cell as the document itself.
     fn document(value: &serde_json::Value) -> Option<serde_json::Value>;
 
     /// A `jsonb` cell, the document [`Self::document`] reads.
@@ -188,56 +178,6 @@ impl JsonWireScalars for Postgres {
     }
 }
 
-impl<C: crate::backend::MySqlTableNameCase> JsonWireScalars for MySql<C> {
-    fn uuid_cell(value: &serde_json::Value) -> Value<Self> {
-        value
-            .as_str()
-            .map_or(Value::Missing, |text| Value::Uuid(text.to_string()))
-    }
-
-    fn bytes_cell(value: &serde_json::Value) -> Value<Self> {
-        value
-            .as_str()
-            .and_then(decode_base64)
-            .map_or(Value::Missing, Value::Bytes)
-    }
-
-    fn document(value: &serde_json::Value) -> Option<serde_json::Value> {
-        Some(value.clone())
-    }
-
-    fn jsonb_cell(value: &serde_json::Value) -> Value<Self> {
-        Value::Jsonb(value.clone())
-    }
-
-    fn temporal_cell(text: &str, family: ScalarFamily) -> Value<Self> {
-        use crate::backend::chrono_bridge::{
-            parse_date, parse_time, parse_timestamp, parse_timestamp_tz,
-        };
-        match family {
-            ScalarFamily::Timestamp => {
-                parse_timestamp(text).map_or(Value::Missing, Value::Timestamp)
-            }
-            ScalarFamily::TimestampTz => {
-                parse_timestamp_tz(text).map_or(Value::Missing, Value::TimestampTz)
-            }
-            ScalarFamily::Date => parse_date(text).map_or(Value::Missing, Value::Date),
-            ScalarFamily::Time => parse_time(text).map_or(Value::Missing, Value::Time),
-            _ => Value::Missing,
-        }
-    }
-}
-
-/// Decode a JSON wire value into a typed [`Value<B>`] routed by the column's
-/// catalog [`ScalarFamily`], the schema-driven path for wal2json and Maxwell.
-///
-/// A wire-carried JSON null becomes [`Value::Null`]. Any shape the kind cannot
-/// accept collapses to [`Value::Missing`], matching the `value_at` contract: a
-/// corrupt cell escalates to re-execution.
-///
-/// The width decides what a float cell means, for the same reason
-/// [`parse_float_at_width`] gives: both wires print the float4 value's own
-/// shortest text, and MySQL's `FLOAT` is float4 as PostgreSQL's `real` is.
 fn json_value_by_kind<B: JsonWireScalars>(
     value: &serde_json::Value,
     kind: DeclaredType,
@@ -282,14 +222,6 @@ pub(super) fn json_value_to_pg_value_by_kind(
     value: &serde_json::Value,
     kind: DeclaredType,
 ) -> Value<Postgres> {
-    json_value_by_kind(value, kind)
-}
-
-/// [`json_value_by_kind`] for the Maxwell path.
-pub(super) fn json_value_to_mysql_value_by_kind<C: crate::backend::MySqlTableNameCase>(
-    value: &serde_json::Value,
-    kind: DeclaredType,
-) -> Value<MySql<C>> {
     json_value_by_kind(value, kind)
 }
 
@@ -367,39 +299,6 @@ fn json_pg_bytea(value: &serde_json::Value) -> Option<alloc::vec::Vec<u8>> {
         .and_then(|text| sql_values::parse_pg_bytea_hex(text).or_else(|| decode_hex_bytes(text)))
 }
 
-/// Standard base64 with its `=` padding, as Java's encoder writes it.
-fn decode_base64(text: &str) -> Option<alloc::vec::Vec<u8>> {
-    let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    let sextet = |c: u8| match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    };
-    let mut out = alloc::vec::Vec::with_capacity(bytes.len() / 4 * 3);
-    let (quads, _) = bytes.as_chunks::<4>();
-    let last = quads.len().saturating_sub(1);
-    for (index, quad) in quads.iter().enumerate() {
-        let padding = quad.iter().rev().take_while(|&&c| c == b'=').count();
-        if padding > 2 || (padding > 0 && index != last) {
-            return None;
-        }
-        let mut word = 0u32;
-        for &c in &quad[..4 - padding] {
-            word = word << 6 | u32::from(sextet(c)?);
-        }
-        word <<= 6 * padding;
-        let [_, a, b, c] = word.to_be_bytes();
-        out.extend_from_slice(&[a, b, c][..3 - padding]);
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -450,14 +349,6 @@ mod tests {
         assert_eq!(
             json_value_to_pg_value_by_kind(&serde_json::json!(0.1), double),
             Value::Float(0.1)
-        );
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!(0.1),
-                single
-            ),
-            Value::Float(f64::from(0.1_f32)),
-            "MySQL's FLOAT is float4 too, and Maxwell prints it the same way"
         );
         assert_eq!(
             text_to_pg_value_by_kind("not a number", single),
@@ -743,11 +634,6 @@ mod tests {
         );
     }
 
-    // Sub-block F: json_value_to_{pg,mysql}_value_by_kind. Catalog-driven
-    // decode for the JSON wire parsers (wal2json = Postgres, Maxwell =
-    // MySQL). Decode is infallible: a shape the kind cannot accept
-    // collapses to Value::Missing, matching the value_at re-exec contract.
-
     #[test]
     fn json_kind_null_is_sql_null_not_missing() {
         // A wire-carried JSON null is SQL NULL under any catalog kind.
@@ -760,13 +646,6 @@ mod tests {
             assert_eq!(
                 json_value_to_pg_value_by_kind(&serde_json::json!(null), declared(kind)),
                 Value::<Postgres>::Null
-            );
-            assert_eq!(
-                json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                    &serde_json::json!(null),
-                    declared(kind)
-                ),
-                Value::<MySql>::Null
             );
         }
     }
@@ -781,13 +660,6 @@ mod tests {
         assert_eq!(
             json_value_to_pg_value_by_kind(&serde_json::json!("250"), declared(ScalarFamily::Int)),
             Value::Int(250)
-        );
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!(-7),
-                declared(ScalarFamily::Int)
-            ),
-            Value::Int(-7)
         );
     }
 
@@ -822,13 +694,6 @@ mod tests {
             json_value_to_pg_value_by_kind(&serde_json::json!(250), declared(ScalarFamily::Float)),
             Value::Float(250.0)
         );
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!("3.5"),
-                declared(ScalarFamily::Float)
-            ),
-            Value::Float(3.5)
-        );
     }
 
     #[test]
@@ -840,14 +705,6 @@ mod tests {
             panic!("decimal kind must decode a numeric string");
         };
         assert_eq!(d, PgNumeric::parse(s).unwrap());
-        // A bare JSON number also decodes through its lexical form.
-        assert!(matches!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!(1.5),
-                declared(ScalarFamily::Decimal)
-            ),
-            Value::Decimal(_)
-        ));
     }
 
     #[test]
@@ -855,21 +712,6 @@ mod tests {
         assert_eq!(
             json_value_to_pg_value_by_kind(&serde_json::json!(true), declared(ScalarFamily::Bool)),
             Value::Bool(true)
-        );
-        // MySQL tinyint(1) arrives as a bare 0 / 1 number.
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!(1),
-                declared(ScalarFamily::Bool)
-            ),
-            Value::Bool(true)
-        );
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!(0),
-                declared(ScalarFamily::Bool)
-            ),
-            Value::Bool(false)
         );
         assert_eq!(
             json_value_to_pg_value_by_kind(&serde_json::json!("t"), declared(ScalarFamily::Bool)),
@@ -893,14 +735,6 @@ mod tests {
                 "{text}"
             );
         }
-        // 2 is neither true nor false.
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!(2),
-                declared(ScalarFamily::Bool)
-            ),
-            Value::Missing
-        );
     }
 
     #[test]
@@ -935,33 +769,10 @@ mod tests {
             ),
             Value::Bytes(alloc::vec![0x01, 0x02, 0xff])
         );
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!("0102ff"),
-                declared(ScalarFamily::Bytes)
-            ),
-            Value::Missing
-        );
-        // Maxwell writes binary in base64, so hex in either spelling is not
-        // a Maxwell cell.
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!(r"\x00"),
-                declared(ScalarFamily::Bytes)
-            ),
-            Value::Missing
-        );
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!("AA=="),
-                declared(ScalarFamily::Bytes)
-            ),
-            Value::Bytes(alloc::vec![0])
-        );
     }
 
     #[test]
-    fn json_kind_uuid_diverges_by_backend() {
+    fn json_kind_uuid_requires_a_valid_uuid() {
         let u = "550e8400-e29b-41d4-a716-446655440000";
         let Value::Uuid(parsed) =
             json_value_to_pg_value_by_kind(&serde_json::json!(u), declared(ScalarFamily::Uuid))
@@ -969,28 +780,12 @@ mod tests {
             panic!("pg uuid kind must parse a native uuid");
         };
         assert_eq!(parsed.to_string(), u);
-        // MySQL keeps the textual form verbatim.
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!(u),
-                declared(ScalarFamily::Uuid)
-            ),
-            Value::Uuid(u.to_string())
-        );
-        // Malformed uuid: Postgres -> Missing; MySQL takes the raw text.
         assert_eq!(
             json_value_to_pg_value_by_kind(
                 &serde_json::json!("not-a-uuid"),
                 declared(ScalarFamily::Uuid)
             ),
             Value::Missing
-        );
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!("not-a-uuid"),
-                declared(ScalarFamily::Uuid)
-            ),
-            Value::Uuid("not-a-uuid".to_string())
         );
     }
 
@@ -1069,14 +864,6 @@ mod tests {
         // Int kind but a JSON bool -> Missing (escalates to re-exec).
         assert_eq!(
             json_value_to_pg_value_by_kind(&serde_json::json!(true), declared(ScalarFamily::Int)),
-            Value::Missing
-        );
-        // Float kind but a JSON object -> Missing.
-        assert_eq!(
-            json_value_to_mysql_value_by_kind::<crate::backend::NamesStoredAsWritten>(
-                &serde_json::json!({"x": 1}),
-                declared(ScalarFamily::Float)
-            ),
             Value::Missing
         );
         // Timestamp kind but a JSON number (not a string) -> Missing.

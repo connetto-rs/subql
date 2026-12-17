@@ -1,25 +1,5 @@
-//! A cell the event does not carry stops being a silent no-match.
-//!
-//! `Value::Missing` is not `Value::Null`. Null is a value the database
-//! holds; missing means the change stream did not carry the cell, so the
-//! predicate has no answer rather than a false one. Three decoders already
-//! document that this must escalate: `src/wal/change_event.rs`,
-//! `src/wal/pg_type.rs` and `src/sqlite_cdc/parser.rs`.
-//!
-//! Today it does not escalate. The cell reads `Missing`, the comparison
-//! answers `Tri::Unknown`, and unknown collapses to no-match with no
-//! trigger, no report and no error, which is indistinguishable from a row
-//! the filter genuinely rejected.
-//!
-//! The case that produces it in production is narrow and real: PostgreSQL
-//! omits an unchanged TOASTed column from a logical replication message,
-//! `pg_walstream` drops it, and `REPLICA IDENTITY FULL` does not restore
-//! it.
-//!
-//! What the core does about it is report, per subscription. It cannot
-//! re-execute: it holds no connector, and an in-process subscription
-//! retains no bound query to re-execute. Turning the report into a read is
-//! the auto wrapper's job, which is where the connector lives.
+//! Missing CDC cells report an unanswered predicate.
+
 #![allow(clippy::unwrap_used)]
 
 // Only the streaming test reads a live slot, so only it needs the

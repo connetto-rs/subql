@@ -1,23 +1,8 @@
-//! The default `LIKE` escape character, measured against each engine.
-//!
-//! PostgreSQL and MySQL both give `LIKE` a default escape character,
-//! backslash, with no `ESCAPE` clause present: `'a%b' LIKE 'a\%b'` is a row
-//! in PostgreSQL and `1` in MySQL, because the escaped `%` is a literal
-//! percent sign. SubQL served the form in process and treated the backslash
-//! as an ordinary character, so it answered no-match.
-//!
-//! SQLite has no default escape at all. There the backslash is literal, so
-//! the same pattern matches a string that really contains one, and the fix
-//! is per dialect rather than global.
-//!
-//! Measured on PostgreSQL 16.11, MySQL 8.4.11 and SQLite 3.51.1. The
-//! escape applies to any following character, not only to a wildcard:
-//! `'ab' LIKE 'a\b'` is true on both engines that have the escape.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect};
-use subql::backend::{MySql, Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, EvaluationRefusal, SubscriptionEngine, SubscriptionRequest,
@@ -29,11 +14,6 @@ const DDL: &str = "CREATE TABLE names (id INT PRIMARY KEY, name TEXT)";
 /// reproducible, so the case-insensitive escape is asserted on a `C`
 /// column. Phase D5 records the measurements behind that.
 const PG_FOLDING_DDL: &str = "CREATE TABLE names (id INT PRIMARY KEY, name TEXT COLLATE \"C\")";
-
-/// MySQL matches `LIKE` under the column's collation, and its server
-/// default folds case, which no in-process comparison reproduces. A binary
-/// collation is reproducible, so that is where the escape rule is asserted.
-const MYSQL_DDL: &str = "CREATE TABLE names (id INT PRIMARY KEY, name TEXT COLLATE utf8mb4_bin)";
 
 fn pg_notifies(predicate: &str, name: &str) -> bool {
     crate::common::semantics::notifies::<Postgres>(
@@ -48,24 +28,6 @@ fn pg_notifies(predicate: &str, name: &str) -> bool {
 fn pg_folding_notifies(predicate: &str, name: &str) -> bool {
     crate::common::semantics::notifies::<Postgres>(
         PG_FOLDING_DDL,
-        "names",
-        predicate,
-        vec![Value::Int(1), Value::String(name.to_string())],
-    )
-}
-
-fn mysql_notifies(predicate: &str, name: &str) -> bool {
-    crate::common::semantics::notifies::<MySql>(
-        MYSQL_DDL,
-        "names",
-        predicate,
-        vec![Value::Int(1), Value::String(name.to_string())],
-    )
-}
-
-fn sqlite_notifies(predicate: &str, name: &str) -> bool {
-    crate::common::semantics::notifies::<SQLite>(
-        DDL,
         "names",
         predicate,
         vec![Value::Int(1), Value::String(name.to_string())],
@@ -138,34 +100,6 @@ fn case_insensitive_like_honours_the_escape() {
     );
 }
 
-/// MySQL has the same default escape and answers `1` for the same pattern.
-#[test]
-fn mysql_has_the_same_default_escape() {
-    assert!(
-        mysql_notifies(r"SELECT * FROM names WHERE name LIKE 'a\%b'", "a%b"),
-        "MySQL answers 1 for the escaped wildcard"
-    );
-    assert!(
-        !mysql_notifies(r"SELECT * FROM names WHERE name LIKE 'a\%b'", "axxb"),
-        "and 0 once the wildcard is escaped"
-    );
-}
-
-/// SQLite has no default escape: the backslash is an ordinary character
-/// there, so the pattern matches a string that contains one and not the
-/// string PostgreSQL matches.
-#[test]
-fn sqlite_has_no_default_like_escape() {
-    assert!(
-        !sqlite_notifies(r"SELECT * FROM names WHERE name LIKE 'a\%b'", "a%b"),
-        "SQLite does not escape, so a literal percent sign is not a match"
-    );
-    assert!(
-        sqlite_notifies(r"SELECT * FROM names WHERE name LIKE 'a\%b'", r"a\%b"),
-        "the backslash is matched literally and the percent sign is a wildcard"
-    );
-}
-
 /// A pattern whose last character is the escape character escapes nothing.
 /// Measured on 16.11: PostgreSQL raises `LIKE pattern must not end with
 /// escape character` once its matcher reaches that character with input
@@ -221,44 +155,4 @@ fn a_pattern_ending_with_the_escape_fails_the_subscription() {
         "PostgreSQL answers false here rather than raising"
     );
     assert_eq!(exhausted.inserted(), &[] as &[u64]);
-}
-
-/// MySQL never raises for a dangling escape: measured, it answers 0
-/// whether or not input remains, so its rule is no-match rather than
-/// PostgreSQL's refusal. `like_escape_clause` pins that rule for every
-/// engine through a written escape.
-///
-/// This test's answer differs from PostgreSQL's, and it is not the escape
-/// rule that decides it. MySQL's own literal rules make a
-/// backslash escape the closing quote, so the pattern is written `'a\\'`
-/// there, and rendering that back out yields SQL MySQL itself rejects,
-/// which the server confirms with error 1064. subql's canonicalizer sees
-/// exactly that and declines to serve a predicate whose spelling does not
-/// read back as itself, so a written backslash escape stays a database
-/// read. An `ESCAPE` clause naming another character does reach the matcher
-/// in process and answers no-match, as `like_escape_clause` pins.
-#[test]
-fn mysql_pattern_ending_with_the_escape_is_a_no_match() {
-    let db = ParserDB::parse(&MySqlDialect {}, MYSQL_DDL).expect("DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, MySqlDialect {});
-    let registered = engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM names WHERE name LIKE 'a\\\\'",
-        ))
-        .expect("a read answers it, so registration succeeds");
-    assert!(
-        registered.served().is_none(),
-        "the pattern has no canonical spelling MySQL would accept back"
-    );
-    assert!(
-        registered
-            .not_served_because
-            .as_ref()
-            .map(std::string::ToString::to_string)
-            .is_some_and(|reason| reason.contains("canonical spelling")),
-        "got {:?}",
-        registered.not_served_because
-    );
 }

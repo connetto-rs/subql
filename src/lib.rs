@@ -11,8 +11,6 @@ pub use compiler::vm::refusal::EvaluationRefusal;
 pub use compiler::{
     AggHaving, AggSpec, ColumnsRead, HavingFunction, HavingOp, HavingSubject, QueryProjection,
 };
-#[cfg(feature = "sqlite-cdc")]
-pub use drift::SqliteShapeError;
 pub use drift::{
     judge, refusal_reasons, CollationPathStep, Incompatibility, NoRefusals, Publication,
     PublishedChange, RefusalView, ReplicaIdentity, TableRules, TableShape, Verdict,
@@ -43,14 +41,11 @@ pub use runtime::engine::replay::{
 #[cfg(feature = "std")]
 pub use runtime::Restored;
 pub use runtime::SubscriptionEngine;
-#[cfg(feature = "sqlite-cdc")]
-pub use sqlite_cdc::{SqliteCdcError, SqliteCdcSource};
-pub use sqlite_cdc::{SqliteChangesetEvent, SqliteChangesetParser};
 pub use types::*;
 pub use wal::{
-    parse_maxwell, parse_wal2json_v1, ChangeEvent, ChangeV1, MaxwellEvent, MaxwellMessage,
-    MessageV2, PgCellFormat, PgChangeEvent, PgCommit, PgRelation, PgRelationColumn,
-    TransactionOrderError, Wal2JsonV2Event, Wal2JsonV2Reader, WalParseError, WalParser,
+    parse_wal2json_v1, ChangeEvent, ChangeV1, MessageV2, PgCellFormat, PgChangeEvent, PgCommit,
+    PgRelation, PgRelationColumn, TransactionOrderError, Wal2JsonV2Event, Wal2JsonV2Reader,
+    WalParseError,
 };
 #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
 pub use wal::{BinaryUnavailable, PgTypeRegistry, PgTypeRegistryError, UnsendableColumn};
@@ -65,8 +60,8 @@ pub use wal::{
 // at call sites: trait bounds for generic code, the canonical schema
 // fingerprint and its envelope error, and the parser-backed default DB impl.
 pub use checkpoint::{
-    Checkpoint, MysqlBinlogPos, NoCheckpoint, OpaqueCheckpoint, PgCommitPosition, PgLsn,
-    PgSnapshotFence, PgXid, Seen,
+    Checkpoint, NoCheckpoint, OpaqueCheckpoint, PgCommitPosition, PgLsn, PgSnapshotFence, PgXid,
+    Seen,
 };
 #[cfg(feature = "std")]
 pub use clock::StdClock;
@@ -100,11 +95,7 @@ pub mod testing;
 // the shipping API surface.
 #[cfg(feature = "dhat-heap")]
 pub mod memory_profile_workload;
-#[cfg(any(
-    feature = "apply-patchset-postgres",
-    feature = "apply-patchset-mysql",
-    feature = "apply-patchset-sqlite"
-))]
+#[cfg(any(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite"))]
 pub mod patchset;
 #[cfg(feature = "std")]
 pub mod persistence;
@@ -117,7 +108,6 @@ mod read_rule;
 pub mod reexec;
 pub mod row_set;
 pub mod runtime;
-pub mod sqlite_cdc;
 pub mod term;
 #[cfg(feature = "membership-term")]
 mod term_compile;

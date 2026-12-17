@@ -131,7 +131,6 @@ pub fn build_plan<B, DB>(
     query: &crate::reexec::BoundQuery<B>,
     dialect: &B::Dialect,
     database: &DB,
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
 ) -> Result<QueryPlan<B>, RegisterError>
 where
     B: Backend + SqlLiteralParse,
@@ -142,11 +141,11 @@ where
     // re-read for everything else. An intermediate tier's error only means the
     // query belongs to the next tier, so it surfaces only when every tier
     // refused, where each tier's own reason is the whole diagnosis.
-    let grouped = match grouped_scalar_plan::<B, DB>(query, dialect, database, increment) {
+    let grouped = match grouped_scalar_plan::<B, DB>(query, dialect, database) {
         Ok(plan) => return Ok(plan),
         Err(error) => error,
     };
-    let scalar = match scalar_plan::<B, DB>(query, dialect, database, increment) {
+    let scalar = match scalar_plan::<B, DB>(query, dialect, database) {
         Ok(plan) => return Ok(plan),
         Err(error) => error,
     };
@@ -287,19 +286,13 @@ fn grouped_scalar_plan<B, DB>(
     query: &crate::reexec::BoundQuery<B>,
     dialect: &B::Dialect,
     database: &DB,
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
 ) -> Result<QueryPlan<B>, RegisterError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    let parsed = parser::parse_table_and_where_deps::<B, DB>(
-        query.sql(),
-        dialect,
-        database,
-        query.binds(),
-        increment,
-    )?;
+    let parsed =
+        parser::parse_table_and_where_deps::<B, DB>(query.sql(), dialect, database, query.binds())?;
     let projection =
         extract_grouped_extreme::<B, DB>(&parsed.statement, parsed.table_id, database)?
             .ok_or_else(|| {
@@ -616,19 +609,13 @@ fn scalar_plan<B, DB>(
     query: &crate::reexec::BoundQuery<B>,
     dialect: &B::Dialect,
     database: &DB,
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
 ) -> Result<QueryPlan<B>, RegisterError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    let parsed = parser::parse_table_and_where_deps::<B, DB>(
-        query.sql(),
-        dialect,
-        database,
-        query.binds(),
-        increment,
-    )?;
+    let parsed =
+        parser::parse_table_and_where_deps::<B, DB>(query.sql(), dialect, database, query.binds())?;
     // The shared parse admits `HAVING` because the grouped plan serves it.
     // A scalar read takes one value and cannot honour the clause, so a
     // statement carrying one falls through to the whole re-read, which
@@ -1339,7 +1326,7 @@ mod scoped_read_tests {
 #[cfg(test)]
 mod key_projection_tests {
     use super::key_projection_positions;
-    use crate::backend::{MySql, NamesStoredAsWritten, Postgres};
+    use crate::backend::Postgres;
     use sql_traits::structs::ParserDB;
 
     fn statement(
@@ -1371,28 +1358,6 @@ mod key_projection_tests {
         // `"Id"` names the second column, so the projection carries no key
         // and a keyed read would ask about the wrong row.
         assert_eq!(positions("SELECT \"Id\" FROM t"), None);
-    }
-
-    #[test]
-    fn a_folded_engine_reads_the_key_under_any_spelling() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::MySqlDialect {},
-            "CREATE TABLE t (Owner INT PRIMARY KEY);",
-        )
-        .expect("DDL parses");
-        let table = crate::catalog_helpers::table_id::<MySql<NamesStoredAsWritten>, _>(&db, "t")
-            .expect("t exists");
-        let positions = |sql: &str| {
-            let stmt = statement(&sqlparser::dialect::MySqlDialect {}, sql);
-            key_projection_positions::<MySql<NamesStoredAsWritten>, _>(
-                crate::compiler::sql_shape::select_of(&stmt).expect("a plain select"),
-                table,
-                &[0],
-                &db,
-            )
-        };
-        assert_eq!(positions("SELECT owner FROM t"), Some(vec![0]));
-        assert_eq!(positions(r"SELECT `OWNER` FROM t"), Some(vec![0]));
     }
 
     #[test]
@@ -1436,7 +1401,6 @@ mod quoted_table_tests {
             &BoundQuery::new(sql.into(), alloc::vec::Vec::new()),
             &PostgreSqlDialect {},
             database,
-            None,
         )
         .expect("a read tier serves the statement")
     }

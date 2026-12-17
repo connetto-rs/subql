@@ -2,7 +2,7 @@
 //!
 //! The harness draws column types and a row of values those columns can
 //! hold, writes the row as each source writes it (pgoutput text through
-//! `pg_walstream`'s encoder, wal2json v1 and v2, Maxwell), decodes it through
+//! `pg_walstream`'s encoder and wal2json v1 and v2), decodes it through
 //! subql's `CdcEvent`, and requires `value_at` to hand back each value.
 //!
 //! Each cell says what a decoder may answer. A value subql represents has to
@@ -11,10 +11,6 @@
 //! for two values, as wal2json's `null` for `NULL` and for a float `NaN`,
 //! the decoder may refuse as well. Answering anything else is the bug.
 //!
-//! The spellings are the sources' own, and `tests/it/decoder_spelling.rs`
-//! holds them to what a live PostgreSQL with wal2json and a live Maxwell
-//! write for the same values.
-
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -27,7 +23,7 @@ use sql_traits::structs::ParserDB;
 use sql_values::postgres::{PgDate, PgJsonb, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
 use uuid::Uuid;
 
-use crate::backend::{CdcEvent, MySql, Postgres, RowKind, Value};
+use crate::backend::{CdcEvent, Postgres, RowKind, Value};
 use crate::{ColumnId, PgCommitPosition, PgLsn, PgXid};
 
 /// What a decoder may answer for one cell.
@@ -752,391 +748,12 @@ pub fn jsonb_text(document: &serde_json::Value) -> String {
     }
 }
 
-/// A MySQL column type the harness draws.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Arbitrary)]
-pub enum MyColumn {
-    Boolean,
-    TinyInt,
-    Int,
-    IntUnsigned,
-    BigInt,
-    BigIntUnsigned,
-    Float,
-    Double,
-    Decimal20x6,
-    Varchar40,
-    Text,
-    Char8,
-    Binary16,
-    Varbinary40,
-    Blob,
-    Datetime,
-    Datetime6,
-    Timestamp6,
-    Date,
-    Time6,
-    Json,
-}
-
-impl MyColumn {
-    /// The type as the column's DDL spells it.
-    #[must_use]
-    pub const fn ddl(self) -> &'static str {
-        match self {
-            Self::Boolean => "BOOLEAN",
-            Self::TinyInt => "TINYINT",
-            Self::Int => "INT",
-            Self::IntUnsigned => "INT UNSIGNED",
-            Self::BigInt => "BIGINT",
-            Self::BigIntUnsigned => "BIGINT UNSIGNED",
-            Self::Float => "FLOAT",
-            Self::Double => "DOUBLE",
-            Self::Decimal20x6 => "DECIMAL(20,6)",
-            Self::Varchar40 => "VARCHAR(40)",
-            Self::Text => "TEXT",
-            Self::Char8 => "CHAR(8)",
-            Self::Binary16 => "BINARY(16)",
-            Self::Varbinary40 => "VARBINARY(40)",
-            Self::Blob => "BLOB",
-            Self::Datetime => "DATETIME",
-            Self::Datetime6 => "DATETIME(6)",
-            Self::Timestamp6 => "TIMESTAMP(6)",
-            Self::Date => "DATE",
-            Self::Time6 => "TIME(6)",
-            Self::Json => "JSON",
-        }
-    }
-}
-
-/// One MySQL cell, with what Maxwell writes for it, how an `INSERT` spells it,
-/// and what a decoder may answer.
-#[derive(Clone, Debug)]
-pub struct MyCell {
-    pub column: MyColumn,
-    pub maxwell: serde_json::Value,
-    pub literal: String,
-    pub expect: Expect<MySql>,
-}
-
-impl MyCell {
-    /// A value `column` can hold, as Maxwell writes it.
-    ///
-    /// # Errors
-    ///
-    /// When `u` runs out of bytes.
-    pub fn arbitrary(column: MyColumn, u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
-        if u.ratio(1u8, 10)? {
-            // Maxwell writes a `JSON` column's `NULL` as it writes its `null`
-            // document, so a decoder may refuse either.
-            let expect = if column == MyColumn::Json {
-                Expect::Refusable(Value::Null)
-            } else {
-                Expect::Exact(Value::Null)
-            };
-            return Ok(Self {
-                column,
-                maxwell: serde_json::Value::Null,
-                literal: String::from("NULL"),
-                expect,
-            });
-        }
-        match column {
-            MyColumn::Boolean
-            | MyColumn::TinyInt
-            | MyColumn::Int
-            | MyColumn::IntUnsigned
-            | MyColumn::BigInt
-            | MyColumn::BigIntUnsigned
-            | MyColumn::Float
-            | MyColumn::Double
-            | MyColumn::Decimal20x6 => my_number(column, u),
-            _ => my_other(column, u),
-        }
-    }
-}
-
-/// A numeric or boolean MySQL cell.
-fn my_number(column: MyColumn, u: &mut Unstructured<'_>) -> arbitrary::Result<MyCell> {
-    Ok(match column {
-        MyColumn::Boolean => {
-            // `BOOLEAN` is `TINYINT(1)`, which holds any byte.
-            let value = if u.ratio(1u8, 4)? {
-                i8::arbitrary(u)?
-            } else {
-                i8::from(bool::arbitrary(u)?)
-            };
-            let expect = match value {
-                0 => Expect::Exact(Value::Bool(false)),
-                1 => Expect::Exact(Value::Bool(true)),
-                _ => Expect::Refused,
-            };
-            number_cell(column, i128::from(value), expect)
-        }
-        MyColumn::TinyInt => my_int(column, i64::from(i8::arbitrary(u)?)),
-        MyColumn::Int => my_int(column, i64::from(i32::arbitrary(u)?)),
-        MyColumn::IntUnsigned => my_int(column, i64::from(u32::arbitrary(u)?)),
-        MyColumn::BigInt => my_int(column, i64::arbitrary(u)?),
-        MyColumn::BigIntUnsigned => {
-            let value = u64::arbitrary(u)?;
-            let expect = i64::try_from(value)
-                .map_or(Expect::Refused, |fits| Expect::Exact(Value::Int(fits)));
-            number_cell(column, i128::from(value), expect)
-        }
-        MyColumn::Float => {
-            let single = f32::arbitrary(u)?;
-            let single = if single.is_finite() { single } else { 1.5 };
-            MyCell {
-                column,
-                maxwell: java_number(&java_float(f64::from(single), true)),
-                literal: pg_float(f64::from(single), true),
-                expect: Expect::Exact(Value::Float(f64::from(single))),
-            }
-        }
-        MyColumn::Double => {
-            let double = f64::arbitrary(u)?;
-            let double = if double.is_finite() { double } else { -2.25 };
-            MyCell {
-                column,
-                maxwell: java_number(&java_float(double, false)),
-                literal: pg_float(double, false),
-                expect: Expect::Exact(Value::Float(double)),
-            }
-        }
-        MyColumn::Decimal20x6 => {
-            let int_digits = u.int_in_range(1..=14)?;
-            let (text, value) = decimal_text(u, int_digits, 6)?;
-            MyCell {
-                column,
-                maxwell: java_number(&text),
-                literal: text,
-                expect: Expect::Exact(Value::Decimal(value)),
-            }
-        }
-        _ => unreachable!("the caller routes every other column elsewhere"),
-    })
-}
-
-/// A string, byte string, temporal or JSON MySQL cell.
-fn my_other(column: MyColumn, u: &mut Unstructured<'_>) -> arbitrary::Result<MyCell> {
-    Ok(match column {
-        MyColumn::Varchar40 | MyColumn::Text => {
-            let text = text_without_nul(u, if column == MyColumn::Text { 64 } else { 40 })?;
-            string_cell(column, text)
-        }
-        MyColumn::Char8 => {
-            // `CHAR` drops trailing spaces on the way out.
-            let text = text_without_nul(u, 8)?.trim_end_matches(' ').to_string();
-            string_cell(column, text)
-        }
-        MyColumn::Binary16 | MyColumn::Varbinary40 | MyColumn::Blob => my_binary(column, u)?,
-        MyColumn::Datetime | MyColumn::Datetime6 | MyColumn::Timestamp6 => {
-            let (low, high) = if column == MyColumn::Timestamp6 {
-                (1971, 2037)
-            } else {
-                (1000, 9999)
-            };
-            let date =
-                NaiveDate::from_yo_opt(u.int_in_range(low..=high)?, u.int_in_range(1..=365)?)
-                    .ok_or(arbitrary::Error::IncorrectFormat)?;
-            let mut at = date.and_time(time(u)?);
-            if column == MyColumn::Datetime {
-                at = at
-                    .with_nanosecond(0)
-                    .ok_or(arbitrary::Error::IncorrectFormat)?;
-            }
-            let text = my_datetime_text(at, column != MyColumn::Datetime);
-            MyCell {
-                column,
-                maxwell: serde_json::Value::String(text.clone()),
-                literal: format!("'{text}'"),
-                expect: Expect::Exact(Value::Timestamp(at)),
-            }
-        }
-        MyColumn::Date => {
-            let date =
-                NaiveDate::from_yo_opt(u.int_in_range(1000..=9999)?, u.int_in_range(1..=365)?)
-                    .ok_or(arbitrary::Error::IncorrectFormat)?;
-            let text = format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
-            MyCell {
-                column,
-                maxwell: serde_json::Value::String(text.clone()),
-                literal: format!("'{text}'"),
-                expect: Expect::Exact(Value::Date(date)),
-            }
-        }
-        MyColumn::Time6 => {
-            let time = time(u)?;
-            let text = format!(
-                "{:02}:{:02}:{:02}.{:06}",
-                time.hour(),
-                time.minute(),
-                time.second(),
-                time.nanosecond() / 1000
-            );
-            MyCell {
-                column,
-                maxwell: serde_json::Value::String(text.clone()),
-                literal: format!("'{text}'"),
-                expect: Expect::Exact(Value::Time(time)),
-            }
-        }
-        MyColumn::Json => {
-            let document = json_document(u, 3, false)?;
-            let text =
-                serde_json::to_string(&document).map_err(|_| arbitrary::Error::IncorrectFormat)?;
-            let expect = if document.is_null() {
-                Expect::Refusable(Value::Json(document.clone()))
-            } else {
-                Expect::Exact(Value::Json(document.clone()))
-            };
-            MyCell {
-                column,
-                maxwell: document,
-                literal: my_string_literal(&text),
-                expect,
-            }
-        }
-        _ => unreachable!("the caller routes every other column elsewhere"),
-    })
-}
-
-/// A binary MySQL cell, which Maxwell writes in base64.
-fn my_binary(column: MyColumn, u: &mut Unstructured<'_>) -> arbitrary::Result<MyCell> {
-    let mut bytes = Vec::<u8>::arbitrary(u)?;
-    match column {
-        MyColumn::Binary16 => bytes.resize(16, 0),
-        MyColumn::Varbinary40 => bytes.truncate(40),
-        _ => {}
-    }
-    let mut hex = String::new();
-    for byte in &bytes {
-        write!(hex, "{byte:02X}").expect("writing to a String cannot fail");
-    }
-    // The binlog keeps a `BINARY(n)` value without its trailing zero
-    // bytes, and Maxwell writes it so, in base64.
-    let written = if column == MyColumn::Binary16 {
-        let kept = bytes
-            .iter()
-            .rposition(|&byte| byte != 0)
-            .map_or(0, |at| at + 1);
-        &bytes[..kept]
-    } else {
-        &bytes[..]
-    };
-    Ok(MyCell {
-        column,
-        maxwell: serde_json::Value::String(base64(written)),
-        literal: format!("X'{hex}'"),
-        expect: Expect::Exact(Value::Bytes(bytes)),
-    })
-}
-
-fn my_int(column: MyColumn, value: i64) -> MyCell {
-    number_cell(column, i128::from(value), Expect::Exact(Value::Int(value)))
-}
-
-fn number_cell(column: MyColumn, value: i128, expect: Expect<MySql>) -> MyCell {
-    MyCell {
-        column,
-        maxwell: java_number(&value.to_string()),
-        literal: value.to_string(),
-        expect,
-    }
-}
-
-fn string_cell(column: MyColumn, text: String) -> MyCell {
-    MyCell {
-        column,
-        maxwell: serde_json::Value::String(text.clone()),
-        literal: my_string_literal(&text),
-        expect: Expect::Exact(Value::String(text)),
-    }
-}
-
-fn java_number(text: &str) -> serde_json::Value {
-    serde_json::from_str::<serde_json::Number>(text)
-        .map_or(serde_json::Value::Null, serde_json::Value::Number)
-}
-
-/// A MySQL string literal, backslash and quote escaped.
-fn my_string_literal(text: &str) -> String {
-    let mut literal = String::from("'");
-    for c in text.chars() {
-        match c {
-            '\'' => literal.push_str("''"),
-            '\\' => literal.push_str("\\\\"),
-            c => literal.push(c),
-        }
-    }
-    literal.push('\'');
-    literal
-}
-
-/// `x` as Java's `Double.toString` or `Float.toString` writes it, which is
-/// what Jackson prints, positional from `1e-3` up to `1e7` with at least
-/// one digit after the point, and `d.dddE-n` outside.
-#[must_use]
-pub fn java_float(x: f64, single: bool) -> String {
-    if x == 0.0 {
-        return String::from(if x.is_sign_negative() { "-0.0" } else { "0.0" });
-    }
-    let (sign, digits, exponent) = shortest_digits(x, single);
-    let body = if (-3..7).contains(&exponent) {
-        let text = positional(&digits, exponent);
-        if text.contains('.') {
-            text
-        } else {
-            format!("{text}.0")
-        }
-    } else {
-        let (first, rest) = digits.split_at(1);
-        let rest = if rest.is_empty() { "0" } else { rest };
-        format!("{first}.{rest}E{exponent}")
-    };
-    format!("{sign}{body}")
-}
-
-fn my_datetime_text(at: NaiveDateTime, micros: bool) -> String {
-    let mut text = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        at.year(),
-        at.month(),
-        at.day(),
-        at.hour(),
-        at.minute(),
-        at.second()
-    );
-    if micros {
-        write!(text, ".{:06}", at.nanosecond() / 1000).expect("writing to a String cannot fail");
-    }
-    text
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::new();
-    for chunk in bytes.chunks(3) {
-        let word = chunk.iter().enumerate().fold(0u32, |word, (i, &byte)| {
-            word | u32::from(byte) << (16 - 8 * i)
-        });
-        for i in 0..4 {
-            if i <= chunk.len() {
-                text.push(char::from(ALPHABET[(word >> (18 - 6 * i) & 63) as usize]));
-            } else {
-                text.push('=');
-            }
-        }
-    }
-    text
-}
-
 /// The source a row is written as.
 #[derive(Clone, Copy, Debug, Arbitrary)]
 enum Source {
     PgOutput,
     Wal2JsonV1,
     Wal2JsonV2,
-    Maxwell,
 }
 
 /// The cells one row checked, by source, so a run that checks nothing, or
@@ -1149,8 +766,6 @@ pub struct DecoderCoverage {
     pub wal2json_v1: usize,
     /// Cells decoded from wal2json v2.
     pub wal2json_v2: usize,
-    /// Cells decoded from Maxwell.
-    pub maxwell: usize,
     /// Of those, cells that had to come back as a value other than `NULL`.
     pub values: usize,
 }
@@ -1160,7 +775,6 @@ impl core::ops::AddAssign for DecoderCoverage {
         self.pgoutput += other.pgoutput;
         self.wal2json_v1 += other.wal2json_v1;
         self.wal2json_v2 += other.wal2json_v2;
-        self.maxwell += other.maxwell;
         self.values += other.values;
     }
 }
@@ -1196,56 +810,34 @@ pub fn decoder_roundtrip(data: &[u8]) -> DecoderCoverage {
     let Ok(width) = u.int_in_range(1usize..=8) else {
         return coverage;
     };
-    match source {
-        Source::Maxwell => {
-            let mut cells = Vec::with_capacity(width);
-            for _ in 0..width {
-                let Ok(column) = MyColumn::arbitrary(&mut u) else {
-                    return coverage;
-                };
-                let Ok(cell) = MyCell::arbitrary(column, &mut u) else {
-                    return coverage;
-                };
-                cells.push(cell);
-            }
-            check_maxwell(&cells);
-            coverage.maxwell = cells.len();
-            coverage.values = cells
-                .iter()
-                .filter(|cell| demands_value(&cell.expect))
-                .count();
-        }
-        source => {
-            let mut cells = Vec::with_capacity(width);
-            for _ in 0..width {
-                let Ok(column) = PgColumn::arbitrary(&mut u) else {
-                    return coverage;
-                };
-                let Ok(cell) = PgCell::arbitrary(column, &mut u) else {
-                    return coverage;
-                };
-                cells.push(cell);
-            }
-            check_postgres(source, &cells);
-            let count = cells.len();
-            match source {
-                Source::PgOutput => coverage.pgoutput = count,
-                Source::Wal2JsonV1 => coverage.wal2json_v1 = count,
-                _ => coverage.wal2json_v2 = count,
-            }
-            coverage.values = if matches!(source, Source::PgOutput) {
-                cells
-                    .iter()
-                    .filter(|cell| demands_value(&cell.expect))
-                    .count()
-            } else {
-                cells
-                    .iter()
-                    .filter(|cell| demands_value(&cell.wal2json_expect()))
-                    .count()
-            };
-        }
+    let mut cells = Vec::with_capacity(width);
+    for _ in 0..width {
+        let Ok(column) = PgColumn::arbitrary(&mut u) else {
+            return coverage;
+        };
+        let Ok(cell) = PgCell::arbitrary(column, &mut u) else {
+            return coverage;
+        };
+        cells.push(cell);
     }
+    check_postgres(source, &cells);
+    let count = cells.len();
+    match source {
+        Source::PgOutput => coverage.pgoutput = count,
+        Source::Wal2JsonV1 => coverage.wal2json_v1 = count,
+        Source::Wal2JsonV2 => coverage.wal2json_v2 = count,
+    }
+    coverage.values = if matches!(source, Source::PgOutput) {
+        cells
+            .iter()
+            .filter(|cell| demands_value(&cell.expect))
+            .count()
+    } else {
+        cells
+            .iter()
+            .filter(|cell| demands_value(&cell.wal2json_expect()))
+            .count()
+    };
     coverage
 }
 
@@ -1333,7 +925,7 @@ fn check_postgres(source: Source, cells: &[PgCell]) {
             };
             require("wal2json v1", event, &db, &expectations);
         }
-        _ => {
+        Source::Wal2JsonV2 => {
             let mut columns =
                 vec![serde_json::json!({"name": "id", "type": "integer", "value": 1})];
             columns.extend(cells.iter().zip(names()).map(|(cell, name)| {
@@ -1403,40 +995,6 @@ fn pgoutput_insert(cells: &[PgCell]) -> crate::PgChangeEvent {
     })
     .expect("an insert is a change");
     crate::PgChangeEvent::new(change, PgCommitPosition::new(PgLsn(1), PgXid(1), 1))
-}
-
-fn check_maxwell(cells: &[MyCell]) {
-    let db = ParserDB::parse(
-        &sqlparser::dialect::MySqlDialect {},
-        &ddl(cells.iter().map(|cell| cell.column.ddl())),
-    )
-    .expect("the generated table parses");
-    let mut data = serde_json::Map::new();
-    data.insert(String::from("id"), serde_json::Value::from(1));
-    for (i, cell) in cells.iter().enumerate() {
-        data.insert(format!("c{i}"), cell.maxwell.clone());
-    }
-    let message = serde_json::json!({
-        "database": "db",
-        "table": "t",
-        "type": "insert",
-        "ts": 1,
-        "xid": 1,
-        "commit": true,
-        "data": data,
-        "primary_key_columns": ["id"],
-    });
-    let bytes = serde_json::to_vec(&message).expect("the message serializes");
-    let messages = crate::parse_maxwell(&bytes).expect("the Maxwell message parses");
-    let [message] = <[_; 1]>::try_from(messages).expect("one Maxwell insert decodes to one row");
-    let event = crate::MaxwellEvent::<crate::backend::NamesStoredAsWritten>::new(message);
-    let spelled: Vec<String> = cells.iter().map(|cell| cell.maxwell.to_string()).collect();
-    let expectations: Vec<(&str, &str, &Expect<MySql>)> = cells
-        .iter()
-        .zip(&spelled)
-        .map(|(cell, spelled)| (cell.column.ddl(), spelled.as_str(), &cell.expect))
-        .collect();
-    require("Maxwell", &event, &db, &expectations);
 }
 
 #[cfg(test)]

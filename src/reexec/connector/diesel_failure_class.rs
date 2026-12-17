@@ -1,5 +1,4 @@
-//! [`DieselFailureClass`] and its impls for diesel's PostgreSQL, MySQL and
-//! SQLite backends.
+//! Failure classification for PostgreSQL and SQLite storage drivers.
 
 use super::FailureClass;
 use diesel::result::{DatabaseErrorInformation, DatabaseErrorKind, Error};
@@ -78,40 +77,6 @@ fn postgres_sqlstate_failure_class(sqlstate: Option<&str>) -> FailureClass {
     }
 }
 
-#[cfg(any(
-    feature = "diesel-typed-mysql",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql"
-))]
-impl DieselFailureClass for diesel::mysql::Mysql {
-    fn database_failure_class(information: &dyn DatabaseErrorInformation) -> FailureClass {
-        mysql_error_number_failure_class(information.native_code())
-    }
-}
-
-/// Transient for an error number on MySqlConnector's
-/// `MySqlException.IsTransient` list, for a client-side connection loss and
-/// for an error without a number, permanent for any other number.
-#[cfg(any(
-    feature = "diesel-typed-mysql",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql"
-))]
-const fn mysql_error_number_failure_class(number: Option<i32>) -> FailureClass {
-    match number {
-        None
-        | Some(
-            // Too many connections, bad handshake, lock wait timeout,
-            // deadlock and a deadlock in an XA transaction.
-            1040 | 1042 | 1205 | 1213 | 1614
-            // Cannot connect by socket or TCP, server gone away, lost
-            // connection during a query and lost connection after it.
-            | 2002 | 2003 | 2006 | 2013 | 2055,
-        ) => FailureClass::Transient,
-        Some(_) => FailureClass::Permanent,
-    }
-}
-
 #[cfg(any(feature = "diesel-typed-sqlite", feature = "pg-sqlite-emu"))]
 impl DieselFailureClass for diesel::sqlite::Sqlite {
     fn database_failure_class(information: &dyn DatabaseErrorInformation) -> FailureClass {
@@ -141,9 +106,6 @@ fn sqlite_result_code_failure_class(code: Option<i32>) -> FailureClass {
         feature = "executor-diesel-postgres",
         feature = "executor-diesel-async-postgres",
         feature = "pgoutput-binary",
-        feature = "diesel-typed-mysql",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql",
         feature = "diesel-typed-sqlite",
         feature = "pg-sqlite-emu"
     )
@@ -240,38 +202,6 @@ mod tests {
                     "{sqlstate}"
                 );
             }
-        }
-    }
-
-    #[cfg(any(
-        feature = "diesel-typed-mysql",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql"
-    ))]
-    #[test]
-    fn mysql_classifies_by_the_error_number() {
-        use super::mysql_error_number_failure_class;
-
-        assert_shared_classes::<diesel::mysql::Mysql>();
-        assert_classes::<diesel::mysql::Mysql>(
-            [uncoded(DatabaseErrorKind::Unknown)],
-            FailureClass::Transient,
-        );
-        for number in [1040, 1042, 1205, 1213, 1614, 2002, 2003, 2006, 2013, 2055] {
-            assert_eq!(
-                mysql_error_number_failure_class(Some(number)),
-                FailureClass::Transient,
-                "{number}"
-            );
-        }
-        // Unknown table, unknown column, denied command, syntax error and
-        // duplicate key.
-        for number in [1146, 1054, 1142, 1064, 1062] {
-            assert_eq!(
-                mysql_error_number_failure_class(Some(number)),
-                FailureClass::Permanent,
-                "{number}"
-            );
         }
     }
 

@@ -21,7 +21,7 @@
 //!
 //! ```sh
 //! cargo test --test it round_trip_pg_composite_default_ri_e2e:: \
-//!     --features "apply-patchset-postgres apply-patchset-sqlite sqlite-cdc" \
+//!     --features "apply-patchset-postgres apply-patchset-sqlite" \
 //!     -- --ignored --nocapture
 //! ```
 
@@ -33,8 +33,8 @@ use diesel::{sql_query, Connection, PgConnection, QueryableByName, RunQueryDsl, 
 use diesel_sqlite_session::SqliteSessionExt;
 use sql_traits::structs::ParserDB;
 use sqlite_diff_rs::PatchSet;
-use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
-use subql::backend::SQLite as SqliteBackend;
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::Postgres;
 use subql::drift::NoRefusals;
 use subql::emit::{wal2json_patchset_builder, WireTable};
 use subql::patchset::{PgAdapter, SqliteAdapter};
@@ -197,9 +197,9 @@ fn finish_loop(
     // Outgoing: seed then mutate the SQLite replica
     let mut sqlite = SqliteConnection::establish(":memory:").unwrap();
     sql_query(SQLITE_DDL).execute(&mut sqlite).unwrap();
-    let sqlite_catalog = ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).unwrap();
-    let sqlite_engine: SubscriptionEngine<TestEvent<SqliteBackend>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(sqlite_catalog, SQLiteDialect {});
+    let sqlite_catalog = subql_catalog();
+    let sqlite_engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(sqlite_catalog, PostgreSqlDialect {});
     let sqlite_adapter = SqliteAdapter::new(sqlite_engine.database()).expect("the catalog indexes");
 
     sqlite_engine

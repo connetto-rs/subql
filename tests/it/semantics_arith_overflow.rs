@@ -1,34 +1,8 @@
-//! Integer overflow in a predicate's arithmetic, measured.
-//!
-//! `qty + 9223372036854775807` with `qty` 1 overflows `i64`. Today that
-//! panics in a debug build, at the `x + y` in the VM's add instruction, and
-//! wraps silently in a release build, which answers the predicate from a
-//! number no engine ever produced.
-//!
-//! The engines do not agree on the answer, so neither can the fix.
-//! Measured 2026-09-04 on PostgreSQL 16.11, MySQL 8.4.11 and SQLite 3.51.1:
-//!
-//! ```text
-//! operation                         pg                  mysql               sqlite
-//! bigint max + 1                    ERROR out of range  ERROR out of range  9.22e18, real
-//! bigint min * -1                   ERROR out of range  ERROR out of range  9.22e18, real
-//! negate bigint min                 ERROR out of range  9223372036854775808 9.22e18, real
-//! ```
-//!
-//! So PostgreSQL and MySQL raise, which is a per-subscription evaluation
-//! failure reported alongside the notifications, and SQLite promotes the
-//! result to a real, which is an answer. One row that fails one
-//! subscription leaves every other subscription on the same event alone.
-//!
-//! The one measured disagreement inside the raising pair is MySQL's unary
-//! minus on the smallest integer, which promotes past `i64` instead of
-//! raising. subql reports a failure there, which is visible rather than
-//! silent, and is recorded in the plan rather than papered over.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{MySql, Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, Value};
 use subql::compiler::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 use subql::testing::TestEvent;
 use subql::{
@@ -36,7 +10,6 @@ use subql::{
 };
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, qty BIGINT)";
-const SQLITE_DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, qty INTEGER)";
 const OVERFLOWS: &str = "SELECT * FROM t WHERE qty + 9223372036854775807 > 0";
 
 /// Dispatch one row of `qty` against `predicate` and hand back the whole
@@ -95,85 +68,6 @@ fn pg_overflow_fails_the_subscription() {
         notifications.inserted().is_empty(),
         "and the subscription is not notified"
     );
-}
-
-/// MySQL raises on the same operation, measured, so it answers the same way.
-#[test]
-fn mysql_overflow_fails_the_subscription() {
-    let notifications = dispatch!(MySql, MySqlDialect, DDL, OVERFLOWS, 1);
-    assert_eq!(
-        notifications.evaluation_failures(),
-        &[EvaluationFailure {
-            subscription_id: notifications.evaluation_failures()[0].subscription_id,
-            consumer_id: 1u64,
-            refusal: EvaluationRefusal::IntegerOverflow {
-                operation: ArithmeticOp::Add,
-            },
-        }]
-    );
-}
-
-/// SQLite promotes the result to a real instead of raising, so the
-/// predicate has an answer and the subscription is notified.
-#[test]
-fn sqlite_overflow_promotes_to_float() {
-    let notifications = dispatch!(SQLite, SQLiteDialect, SQLITE_DDL, OVERFLOWS, 1);
-    assert!(
-        notifications.evaluation_failures().is_empty(),
-        "promotion is an answer, not a failure"
-    );
-    assert_eq!(
-        notifications.inserted(),
-        &[1],
-        "9.22e18 is above zero, so the row matches"
-    );
-}
-
-/// The promoted real keeps computing as SQLite computes it. A real beside
-/// an integer is a real, so `qty * qty + qty` over the largest integer is
-/// about `8.5e37`, and above `qty`.
-#[test]
-fn sqlite_arithmetic_continues_on_the_promoted_real() {
-    let notifications = dispatch!(
-        SQLite,
-        SQLiteDialect,
-        SQLITE_DDL,
-        "SELECT * FROM t WHERE ((qty * qty) + qty) >= qty",
-        i64::MAX
-    );
-    assert_eq!(notifications.evaluation_failures(), []);
-    assert_eq!(notifications.inserted(), &[1], "8.5e37 is above qty");
-}
-
-/// `%` over the promoted real is SQLite's too. It reads both operands back
-/// as integers, a real past the integer range as the nearest end of it, and
-/// answers a real, or `NULL` for a divisor of zero. Measured on SQLite 3.51.1
-/// with `qty` an `INTEGER` holding the smallest integer:
-///
-/// ```text
-/// (- qty) % 10           7.0    the largest integer, 9223372036854775807
-/// (qty * 2) % 10         -8.0   the smallest, -9223372036854775808
-/// ((- qty) % 10) = 7     1
-/// (- qty) % 0            NULL
-/// (- qty) % (-1)         0.0
-/// ```
-#[test]
-fn sqlite_remainder_continues_on_the_promoted_real() {
-    for (predicate, selected) in [
-        ("SELECT * FROM t WHERE ((- qty) % 10) = 7", true),
-        ("SELECT * FROM t WHERE ((qty * 2) % 10) = (-8)", true),
-        ("SELECT * FROM t WHERE ((- qty) % 10) = 6", false),
-        ("SELECT * FROM t WHERE (((- qty) % 0) IS NULL)", true),
-        ("SELECT * FROM t WHERE ((- qty) % (-1)) = 0", true),
-    ] {
-        let notifications = dispatch!(SQLite, SQLiteDialect, SQLITE_DDL, predicate, i64::MIN);
-        assert_eq!(
-            notifications.evaluation_failures(),
-            [],
-            "SQLite answers {predicate}"
-        );
-        assert_eq!(notifications.inserted() == [1], selected, "{predicate}");
-    }
 }
 
 /// A failure is per subscription: another subscription reading the same

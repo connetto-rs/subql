@@ -1,54 +1,14 @@
 #![allow(clippy::manual_async_fn)]
 #![allow(clippy::type_complexity)]
-//! Async [`AsyncConnector`] impls backed by `diesel-async` connection pools.
-//!
-//! Async peers of the sync connectors in [`connector`](super::connector).
-//! Hand any of these to an
-//! [`AutoResolvingEngine`](super::AutoResolvingEngine) with [`AsyncMode`](super::AsyncMode) to drive
-//! re-execution end to end on an async runtime (tokio multi-thread, etc.).
-//!
-//! # Why a pool
-//!
-//! The [`AsyncConnector`] trait takes `&self` and returns `Send` futures, so
-//! the connector cannot hand out a `&mut` to a single owned connection the
-//! way the sync [`DieselConnector`](super::connector::DieselConnector) does
-//! through a [`RefCell`](core::cell::RefCell). A `bb8` pool is `Clone + Send
-//! + Sync` and hands each call its own connection, which keeps the returned
-//! futures `Send`. A single-connection variant would instead need to wrap a
-//! lone `AsyncPgConnection` in a `tokio::sync::Mutex`.
-//!
-//! # Scope
-//!
-//! `execute_scalar` resolves the MIN/MAX flavor of re-execution, and
-//! `read_page` re-reads a whole answer one page at a time, as the sync
-//! connectors do. The Postgres connector also opens a cursor for an answer
-//! with no key to resume from, and the MySQL connector refuses one through
-//! the trait's default.
-//!
-//! Backends are Postgres and MySQL only: `diesel-async` 0.7 has no real
-//! async SQLite backend.
+//! PostgreSQL connectors backed by `diesel-async` pools.
 
-// The MySQL connector lives in this module; the Postgres one lives in its own
-// file and imports what it needs there.
-#[cfg(feature = "executor-diesel-async-mysql")]
-use super::async_connector::AsyncConnector;
-#[cfg(feature = "executor-diesel-async-mysql")]
-use super::connector::boxed_mysql_read_query_owned;
 #[cfg(feature = "executor-diesel-async-postgres")]
 use super::connector::boxed_postgres_read_query_owned;
-#[cfg(feature = "executor-diesel-async-mysql")]
-use super::connector::LogStatusRow;
 use super::connector::ReadQuery;
-#[cfg(feature = "executor-diesel-async-mysql")]
-use super::connector::{ScalarRowError, SessionSetup, Snapshot};
 use crate::backend::{Backend, ScalarFamily, Value};
 use alloc::vec::Vec;
-#[cfg(feature = "executor-diesel-async-mysql")]
-use core::future::Future;
 use diesel::query_builder::SqlQuery;
 use diesel::sql_query;
-#[cfg(feature = "executor-diesel-async-mysql")]
-use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use thiserror::Error;
 
@@ -98,8 +58,7 @@ pub enum DieselAsyncError {
 /// Async counterpart of `load_scalar` (module-private there): read the
 /// one-column scalar as a seed row of `kind`, decoded from the type the
 /// database reports for the column. An interval answers [`Value::Missing`]
-/// without a read, so the re-execution escalates. MySQL plans no interval,
-/// so its peer has no such branch.
+/// without a read, so the re-execution escalates.
 #[cfg(feature = "executor-diesel-async-postgres")]
 pub(super) async fn load_scalar_postgres_async(
     conn: &mut diesel_async::AsyncPgConnection,
@@ -110,18 +69,6 @@ pub(super) async fn load_scalar_postgres_async(
         return Ok(Value::Missing);
     }
     Ok(load_scalar_row_postgres_async(conn, query, &[kind])
-        .await?
-        .pop()
-        .unwrap_or(Value::Missing))
-}
-
-#[cfg(feature = "executor-diesel-async-mysql")]
-pub(super) async fn load_scalar_mysql_async<C: crate::backend::MySqlTableNameCase>(
-    conn: &mut diesel_async::AsyncMysqlConnection,
-    query: &ReadQuery<'_, crate::backend::MySql<C>>,
-    kind: ScalarFamily,
-) -> diesel::QueryResult<Value<crate::backend::MySql<C>>> {
-    Ok(load_scalar_row_mysql_async(conn, query, &[kind])
         .await?
         .pop()
         .unwrap_or(Value::Missing))
@@ -159,232 +106,6 @@ async fn resolve_unresolved_postgres_async(
     crate::diesel_decode::resolve_rows(rows, &enumerated)
 }
 
-#[cfg(feature = "executor-diesel-async-mysql")]
-pub(super) async fn load_scalar_row_mysql_async<C: crate::backend::MySqlTableNameCase>(
-    conn: &mut diesel_async::AsyncMysqlConnection,
-    query: &ReadQuery<'_, crate::backend::MySql<C>>,
-    kinds: &[ScalarFamily],
-) -> diesel::QueryResult<Vec<Value<crate::backend::MySql<C>>>> {
-    let row = boxed_mysql_read_query_owned(query)?
-        .get_result::<crate::diesel_decode::DynamicRow<crate::backend::MySql<C>>>(conn)
-        .await?;
-    seed_row_values(row, kinds)
-}
-
-/// Async [`AsyncConnector`] for MySQL, the async peer of
-/// [`MysqlDieselConnector`](super::connector::MysqlDieselConnector), reporting
-/// the fence of each read, the binlog position the read ran under.
-///
-/// Wraps a `bb8` pool over
-/// [`AsyncMysqlConnection`](diesel_async::AsyncMysqlConnection). Each
-/// `execute_scalar` reads `performance_schema.log_status` before the read's
-/// transaction and runs the user's SQL, returning the
-/// [`Value<MySql>`](crate::backend::MySql) with the parsed
-/// [`MysqlBinlogPos`](crate::MysqlBinlogPos). `log_status` is used rather
-/// than `SHOW MASTER STATUS` because diesel's prepared-statement protocol
-/// cannot read `SHOW` result metadata. The coordinate is the server's
-/// current binlog position (best-effort "at or before the read"), so it
-/// degrades to `None` when binary logging is off or unreadable.
-///
-/// # Errors
-///
-/// Returns [`DieselAsyncError`] for pool or database failures.
-#[cfg(feature = "executor-diesel-async-mysql")]
-pub struct MysqlAsyncDieselConnector<S = (), C = crate::backend::NamesStoredAsWritten> {
-    pool: Pool<diesel_async::AsyncMysqlConnection>,
-    _setup: core::marker::PhantomData<fn() -> S>,
-    _table_name_case: core::marker::PhantomData<fn() -> C>,
-}
-
-#[cfg(feature = "executor-diesel-async-mysql")]
-impl MysqlAsyncDieselConnector {
-    /// Wrap a `bb8` pool over `AsyncMysqlConnection` with no session setup.
-    #[must_use]
-    pub const fn new(pool: Pool<diesel_async::AsyncMysqlConnection>) -> Self {
-        Self {
-            pool,
-            _setup: core::marker::PhantomData,
-            _table_name_case: core::marker::PhantomData,
-        }
-    }
-}
-
-#[cfg(feature = "executor-diesel-async-mysql")]
-impl<S: SessionSetup + Send + Sync, C: crate::backend::MySqlTableNameCase>
-    MysqlAsyncDieselConnector<S, C>
-{
-    /// Wrap a `bb8` pool over `AsyncMysqlConnection` whose reads run the setup
-    /// statements carried by the per-read [`SessionSetup`] value `S`.
-    #[must_use]
-    pub const fn with_session_setup(pool: Pool<diesel_async::AsyncMysqlConnection>) -> Self {
-        Self {
-            pool,
-            _setup: core::marker::PhantomData,
-            _table_name_case: core::marker::PhantomData,
-        }
-    }
-}
-
-/// Read the current binlog fence from `performance_schema.log_status`.
-/// Best-effort: any read failure (missing privilege, binary logging off,
-/// unsupported server) degrades to `None` rather than failing the
-/// re-execution. Mirrors the sync `read_binlog_pos`.
-#[cfg(feature = "executor-diesel-async-mysql")]
-async fn read_binlog_pos_async(
-    conn: &mut diesel_async::AsyncMysqlConnection,
-) -> Option<crate::MysqlBinlogPos> {
-    use diesel::result::OptionalExtension;
-    // `performance_schema.log_status` is a regular table that returns JSON
-    // columns; `SHOW MASTER STATUS` lacks result-set metadata in the prepared
-    // protocol, so we cannot use the typed DSL here.
-    const SQL: &str = "SELECT \
-        JSON_UNQUOTE(JSON_EXTRACT(LOCAL, '$.binary_log_file')) AS file, \
-        CAST(JSON_EXTRACT(LOCAL, '$.binary_log_position') AS UNSIGNED) AS position \
-        FROM performance_schema.log_status";
-    let LogStatusRow {
-        file: Some(file),
-        position: Some(position),
-    } = sql_query(SQL)
-        .get_result::<LogStatusRow>(conn)
-        .await
-        .optional()
-        .unwrap_or(None)?
-    else {
-        return None;
-    };
-    super::connector::binlog_pos_from(&file, position)
-}
-
-#[cfg(feature = "executor-diesel-async-mysql")]
-impl<S: SessionSetup + Send + Sync, C: crate::backend::MySqlTableNameCase> AsyncConnector
-    for MysqlAsyncDieselConnector<S, C>
-{
-    type AuthContext = S;
-    type Error = DieselAsyncError;
-    type Checkpoint = crate::MysqlBinlogPos;
-    type Backend = crate::backend::MySql<C>;
-
-    fn failure_class(&self, error: &Self::Error) -> super::connector::FailureClass {
-        use super::connector::{DieselFailureClass, FailureClass};
-
-        match error {
-            DieselAsyncError::Pool(_) => FailureClass::Transient,
-            DieselAsyncError::Diesel(error) => diesel::mysql::Mysql::failure_class(error),
-        }
-    }
-
-    fn execute_scalar(
-        &self,
-        query: &ReadQuery<'_, Self::Backend>,
-        kind: ScalarFamily,
-        auth: &S,
-    ) -> impl Future<Output = Result<(Value<Self::Backend>, Option<Self::Checkpoint>), Self::Error>> + Send
-    {
-        let query = query.clone().into_owned();
-        async move {
-            let mut pooled = self.pool.get().await.map_err(DieselAsyncError::Pool)?;
-            let conn: &mut diesel_async::AsyncMysqlConnection = &mut pooled;
-            // The fence is read before the snapshot: it is the server's current
-            // coordinate, so taken after the read it can sit ahead of the
-            // snapshot and a replay from there loses a commit.
-            let pos = read_binlog_pos_async(conn).await;
-            conn.transaction::<(Value<Self::Backend>, Option<crate::MysqlBinlogPos>), diesel::result::Error, _>(
-                async move |c| {
-                    run_setup_statements_async(c, auth.setup_statements()).await?;
-                    let value = load_scalar_mysql_async(c, &query, kind).await?;
-                    Ok((value, pos))
-                },
-            )
-            .await
-            .map_err(DieselAsyncError::Diesel)
-        }
-    }
-
-    fn read_page(
-        &self,
-        query: &ReadQuery<'_, Self::Backend>,
-        max_bytes: usize,
-        auth: &S,
-    ) -> impl Future<
-        Output = Result<
-            Snapshot<crate::reexec::RowPage<Self::Backend>, Self::Checkpoint>,
-            Self::Error,
-        >,
-    > + Send {
-        let query = query.clone().into_owned();
-        async move {
-            let mut pooled = self.pool.get().await.map_err(DieselAsyncError::Pool)?;
-            let conn: &mut diesel_async::AsyncMysqlConnection = &mut pooled;
-            let setup = auth.setup_statements();
-            // Decision 5: this path opens no transaction today, so an empty
-            // setup keeps that byte for byte, and a non-empty setup gets a real
-            // transaction so the statements take hold for this read.
-            let value = if setup.is_empty() {
-                load_page_mysql_async(conn, &query, max_bytes)
-                    .await
-                    .map_err(DieselAsyncError::Diesel)?
-            } else {
-                conn.transaction::<crate::reexec::RowPage<Self::Backend>, diesel::result::Error, _>(
-                    async move |c| {
-                        run_setup_statements_async(c, setup).await?;
-                        load_page_mysql_async(c, &query, max_bytes).await
-                    },
-                )
-                .await
-                .map_err(DieselAsyncError::Diesel)?
-            };
-            Ok(Snapshot { value, fence: None })
-        }
-    }
-
-    fn execute_scalar_row(
-        &self,
-        query: &ReadQuery<'_, Self::Backend>,
-        kinds: &[ScalarFamily],
-        auth: &S,
-    ) -> impl Future<
-        Output = Result<
-            (Vec<Value<Self::Backend>>, Option<Self::Checkpoint>),
-            ScalarRowError<Self::Error>,
-        >,
-    > + Send {
-        let query = query.clone().into_owned();
-        let kinds = kinds.to_vec();
-        async move {
-            let mut pooled = self
-                .pool
-                .get()
-                .await
-                .map_err(|e| ScalarRowError::Connector(DieselAsyncError::Pool(e)))?;
-            let conn: &mut diesel_async::AsyncMysqlConnection = &mut pooled;
-            // The fence is read before the snapshot, for the reason on `execute_scalar`.
-            let pos = read_binlog_pos_async(conn).await;
-            conn.transaction::<(Vec<Value<Self::Backend>>, Option<crate::MysqlBinlogPos>), diesel::result::Error, _>(
-                async move |c| {
-                    run_setup_statements_async(c, auth.setup_statements()).await?;
-                    let values = load_scalar_row_mysql_async(c, &query, &kinds).await?;
-                    Ok((values, pos))
-                },
-            )
-            .await
-            .map_err(|e| ScalarRowError::Connector(DieselAsyncError::Diesel(e)))
-        }
-    }
-
-    fn read_fence(
-        &self,
-        _auth: &S,
-    ) -> impl Future<Output = Result<Option<Self::Checkpoint>, Self::Error>> + Send {
-        async move {
-            let mut pooled = self.pool.get().await.map_err(DieselAsyncError::Pool)?;
-            let conn: &mut diesel_async::AsyncMysqlConnection = &mut pooled;
-            // The current coordinate is the answer itself, with nothing read
-            // behind it.
-            Ok(read_binlog_pos_async(conn).await)
-        }
-    }
-}
-
 /// Check an aggregate seed row's arity and lift it through
 /// [`Backend::decode_group_value`], the same decoding the sync connector
 /// applies.
@@ -392,10 +113,7 @@ impl<S: SessionSetup + Send + Sync, C: crate::backend::MySqlTableNameCase> Async
 /// # Errors
 /// [`diesel::result::Error::DeserializationError`] when the row width does
 /// not match `kinds`.
-#[cfg(any(
-    feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-async-mysql"
-))]
+#[cfg(feature = "executor-diesel-async-postgres")]
 fn seed_row_values<B: Backend>(
     row: crate::diesel_decode::DynamicRow<B>,
     kinds: &[ScalarFamily],
@@ -432,19 +150,6 @@ pub(super) async fn load_page_postgres_async(
     let mut decoded: Vec<crate::diesel_decode::DynamicRow<crate::backend::Postgres>> =
         boxed_postgres_read_query_owned(query)?.load(conn).await?;
     resolve_unresolved_postgres_async(conn, &mut decoded).await?;
-    Ok(finish_page(decoded, max_bytes))
-}
-
-#[cfg(feature = "executor-diesel-async-mysql")]
-async fn load_page_mysql_async<C: crate::backend::MySqlTableNameCase>(
-    conn: &mut diesel_async::AsyncMysqlConnection,
-    query: &ReadQuery<'_, crate::backend::MySql<C>>,
-    max_bytes: usize,
-) -> diesel::QueryResult<crate::reexec::RowPage<crate::backend::MySql<C>>> {
-    use diesel_async::RunQueryDsl;
-
-    let decoded: Vec<crate::diesel_decode::DynamicRow<crate::backend::MySql<C>>> =
-        boxed_mysql_read_query_owned(query)?.load(conn).await?;
     Ok(finish_page(decoded, max_bytes))
 }
 

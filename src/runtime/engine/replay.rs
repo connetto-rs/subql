@@ -19,8 +19,8 @@ use sql_traits::prelude::DatabaseLike;
 
 use super::SubscriptionEngine;
 use crate::backend::{
-    Backend, CdcEvent, ColumnComparisonOf, ComparisonContext, DivisionPrecisionIncrement,
-    GroupKeyEncoder, RowKind, ScalarFamily, TextOperation, TextRule, Value,
+    Backend, CdcEvent, ColumnComparisonOf, ComparisonContext, GroupKeyEncoder, RowKind,
+    ScalarFamily, TextOperation, TextRule, Value,
 };
 use crate::compiler::{
     literals::SqlLiteralParse,
@@ -653,7 +653,6 @@ struct PlanSig<'a, B: Backend> {
     terms: TermPlans<'a>,
     tier: TierSig<'a, B>,
     extreme_comparison: Option<&'a ExtremeComparison<B>>,
-    increment: Option<DivisionPrecisionIncrement>,
 }
 
 struct TermPlans<'a>(&'a [TermPlan]);
@@ -819,7 +818,6 @@ struct ReplayPlan<B: Backend> {
     term_plans: Vec<TermPlan>,
     term_subjects: Vec<HashSet<TermKey<B>>>,
     tier: Tier<B>,
-    increment: Option<DivisionPrecisionIncrement>,
     extreme_comparison: Option<ExtremeComparison<B>>,
 }
 
@@ -997,7 +995,7 @@ where
         budget: usize,
     ) -> Result<ReplayDetector<E::Backend>, ReplayError> {
         let plan = self.resolve(spec)?;
-        let plan_signature = plan_signature_bytes(&plan, spec, self.division_increment, budget)?;
+        let plan_signature = plan_signature_bytes(&plan, spec, budget)?;
         let (bags, arity) = validate_inputs(&self.database, &plan.deps, &plan.pks, tables, budget)?;
         self.seeded_detector(spec, plan, plan_signature, bags, arity)
     }
@@ -1013,7 +1011,7 @@ where
         budget: usize,
     ) -> Result<Option<ReplayDetector<E::Backend>>, ReplayError> {
         let plan = self.resolve(spec)?;
-        let plan_signature = plan_signature_bytes(&plan, spec, self.division_increment, budget)?;
+        let plan_signature = plan_signature_bytes(&plan, spec, budget)?;
         if plan_signature == detector.plan.plan_signature {
             return Ok(None);
         }
@@ -1047,7 +1045,7 @@ where
     ) -> Result<ReplayDetector<E::Backend>, ReplayError> {
         let fingerprints = fingerprints_of(&self.database, &plan.deps)?;
         let mut detector =
-            self.unfolded_detector(spec, plan, fingerprints, plan_signature, bags, arity)?;
+            Self::unfolded_detector(spec, plan, fingerprints, plan_signature, bags, arity)?;
         detector.seed_folds(&self.database)?;
         detector.recompute_answer()?;
         Ok(detector)
@@ -1071,9 +1069,8 @@ where
                 "the operator state is not for this backend".into(),
             ));
         }
-        let plan_signature =
-            plan_signature_bytes(&plan, spec, self.division_increment, operator.len())
-                .map_err(|error| ReplayError::Restore(error.to_string()))?;
+        let plan_signature = plan_signature_bytes(&plan, spec, operator.len())
+            .map_err(|error| ReplayError::Restore(error.to_string()))?;
         if plan_signature.as_slice() != wire.plan_signature.as_ref() {
             return Err(ReplayError::Restore(
                 "the plan no longer matches the operator state".into(),
@@ -1117,7 +1114,7 @@ where
             )?);
         }
         let mut detector =
-            self.unfolded_detector(spec, plan, fingerprints, plan_signature, bags, arity)?;
+            Self::unfolded_detector(spec, plan, fingerprints, plan_signature, bags, arity)?;
         detector.restore_state(&self.database, wire)?;
         Ok(detector)
     }
@@ -1125,7 +1122,6 @@ where
     /// A detector over `bags` holding no fold, group or extreme yet, which
     /// the caller then seeds from the rows or restores from saved state.
     fn unfolded_detector(
-        &self,
         spec: &SubscriptionRequest<I, E::Backend>,
         plan: ResolvedPlan<E::Backend>,
         fingerprints: Vec<WireFp>,
@@ -1149,7 +1145,6 @@ where
                 term_subjects,
                 tier: plan.tier,
                 extreme_comparison: plan.extreme_comparison,
-                increment: self.division_increment,
             }),
             bags,
             grants: Arc::new(grants),
@@ -1244,7 +1239,6 @@ where
                     having.as_ref(),
                     &self.database,
                     table,
-                    self.division_increment,
                 );
                 let check = compile_having::<E::Backend>(having.as_ref(), rule)?;
                 Tier::GroupedFold {
@@ -1281,16 +1275,11 @@ where
         spec: &SubscriptionRequest<I, E::Backend>,
     ) -> Result<ResolvedPlan<E::Backend>, ReplayError> {
         let query = BoundQuery::new(spec.sql.clone(), spec.binds.clone());
-        let plan = build_plan(
-            &query,
-            self.dialect(),
-            &self.database,
-            self.division_increment,
-        )
-        .map_err(|error| match error {
-            RegisterError::UnsupportedSql(prose) => ReplayError::Unsupported(prose),
-            other => ReplayError::InvalidState(other.to_string()),
-        })?;
+        let plan =
+            build_plan(&query, self.dialect(), &self.database).map_err(|error| match error {
+                RegisterError::UnsupportedSql(prose) => ReplayError::Unsupported(prose),
+                other => ReplayError::InvalidState(other.to_string()),
+            })?;
         match plan {
             QueryPlan::Partial(plan) if plan.where_program.term_columns.is_empty() => {
                 let table = plan.table_id;
@@ -1388,7 +1377,6 @@ where
                         self.dialect(),
                         &self.database,
                         &spec.binds,
-                        self.division_increment,
                         Some(&rule),
                     )
                 {
@@ -1458,7 +1446,6 @@ fn primary_keys<DB2: DatabaseLike>(
 fn plan_signature_bytes<I: IdTypes, B: Backend>(
     plan: &ResolvedPlan<B>,
     spec: &SubscriptionRequest<I, B>,
-    increment: Option<DivisionPrecisionIncrement>,
     budget: usize,
 ) -> Result<Vec<u8>, ReplayError> {
     let signature = PlanSig {
@@ -1468,7 +1455,6 @@ fn plan_signature_bytes<I: IdTypes, B: Backend>(
         terms: TermPlans(&plan.term_plans),
         tier: tier_sig(&plan.tier),
         extreme_comparison: plan.extreme_comparison.as_ref(),
-        increment,
     };
     super::state_codec::encode_limited(&(signature, spec), budget).map_err(|error| match error {
         super::state_codec::StateCodecError::OverBudget(_) => ReplayError::Capacity(budget),
@@ -2507,12 +2493,7 @@ impl<B: Backend> ReplayDetector<B> {
 
     fn seed_folds<DB2: DatabaseLike>(&mut self, db: &DB2) -> Result<(), ReplayError> {
         if let Tier::ScalarFold { spec, .. } = &self.plan.tier {
-            let rule = catalog_helpers::fold_rule::<B, DB2>(
-                spec,
-                db,
-                self.plan.table,
-                self.plan.increment,
-            );
+            let rule = catalog_helpers::fold_rule::<B, DB2>(spec, db, self.plan.table);
             self.fold = Some(AggAccumulator::from_spec(spec, rule));
         }
         let rows = self.bags[0].rows.clone();
@@ -2904,7 +2885,7 @@ impl<B: Backend> ReplayDetector<B> {
                 .fold
                 .as_ref()
                 .ok_or_else(|| ReplayError::Restore("the fold snapshot is missing".into()))?;
-            let rule = catalog_helpers::fold_rule::<B, DB2>(spec, db, plan.table, plan.increment);
+            let rule = catalog_helpers::fold_rule::<B, DB2>(spec, db, plan.table);
             self.fold = Some(
                 AggAccumulator::from_snapshot(snapshot, spec, rule)
                     .map_err(|error| ReplayError::Restore(error.into()))?,

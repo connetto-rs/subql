@@ -5,7 +5,7 @@
 //! dispatch on its table with a VM type error, taking every other
 //! subscription on that table down with it.
 
-use subql::backend::{Backend, MySql, Postgres, SQLite, Value};
+use subql::backend::{Backend, Postgres, Value};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT)";
 
@@ -40,26 +40,6 @@ fn a_null_test_of_a_condition_asks_whether_it_is_unknown() {
             delivers::<Postgres>(predicate, Value::Null),
             on_null,
             "PostgreSQL {predicate} over NULL"
-        );
-        assert_eq!(
-            delivers::<MySql>(predicate, Value::Int(5)),
-            on_five,
-            "MySQL {predicate} over 5"
-        );
-        assert_eq!(
-            delivers::<MySql>(predicate, Value::Null),
-            on_null,
-            "MySQL {predicate} over NULL"
-        );
-        assert_eq!(
-            delivers::<SQLite>(predicate, Value::Int(5)),
-            on_five,
-            "SQLite {predicate} over 5"
-        );
-        assert_eq!(
-            delivers::<SQLite>(predicate, Value::Null),
-            on_null,
-            "SQLite {predicate} over NULL"
         );
     }
 }

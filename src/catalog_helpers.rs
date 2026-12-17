@@ -61,23 +61,10 @@ pub(crate) fn written_target<T: TableLike>(table: &T) -> TargetName<'_> {
     }
 }
 
-/// Resolve the table a SQLite session diffset names, comparing the name as
-/// SQLite compares names, without ASCII case.
-///
-/// subql emits a table under the name its engine stores, and a pg2sqlite
-/// replica uploads the name its DDL wrote, so both `orders` and `Orders`
-/// reach a table declared unquoted as `Orders`.
-///
-/// # Errors
-///
-/// [`LookupError::AmbiguousTableLookup`](sql_traits::errors::LookupError::AmbiguousTableLookup)
-/// when the name reaches more than one table.
 #[cfg(any(
     feature = "apply-patchset-postgres",
-    feature = "apply-patchset-mysql",
     feature = "apply-patchset-sqlite",
     feature = "apply-patchset-postgres-async",
-    feature = "apply-patchset-mysql-async"
 ))]
 pub(crate) fn table_id_by_diffset_name<DB: DatabaseLike>(
     database: &DB,
@@ -85,7 +72,7 @@ pub(crate) fn table_id_by_diffset_name<DB: DatabaseLike>(
 ) -> Result<Option<TableId>, sql_traits::errors::LookupError> {
     let table = database.table_by_target(
         parts_target(None, table_name),
-        <crate::backend::SQLite as crate::backend::Backend>::WIRE_TABLE_NAME_CASE,
+        sql_traits::structs::IdentifierCase::Folded,
     )?;
     Ok(table
         .and_then(|table| database.table_id(table))
@@ -488,21 +475,6 @@ pub fn resolve_table<B: crate::backend::Backend, DB: DatabaseLike, S: AsRef<str>
     }))
 }
 
-/// The width a fixed-length binary column pads its values to with zero
-/// bytes, as MySQL's `BINARY(n)` does, or `None` for any other column.
-#[must_use]
-pub fn fixed_binary_length<DB: DatabaseLike>(
-    database: &DB,
-    table_id: TableId,
-    column_id: ColumnId,
-) -> Option<usize> {
-    let table = database.table_by_id(usize::try_from(table_id).ok()?)?;
-    let column = table
-        .column_by_id(usize::from(column_id), database)
-        .ok()??;
-    usize::try_from(column.data_type(database).fixed_binary_length(database)?).ok()
-}
-
 /// How a fold over `spec`'s column answers on this backend.
 ///
 /// Resolved once at registration, because it follows the column's declared
@@ -521,9 +493,8 @@ pub fn fold_rule<B: crate::backend::Backend, DB: DatabaseLike>(
     spec: &crate::compiler::AggSpec,
     database: &DB,
     table_id: crate::TableId,
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
 ) -> crate::runtime::aggregate::FoldRule {
-    fold_rule_with_total::<B>(total_rule::<B, DB>(spec, database, table_id), increment)
+    fold_rule_with_total::<B>(total_rule::<B, DB>(spec, database, table_id))
 }
 
 pub(crate) fn grouped_fold_rule<B: crate::backend::Backend, DB: DatabaseLike>(
@@ -531,28 +502,21 @@ pub(crate) fn grouped_fold_rule<B: crate::backend::Backend, DB: DatabaseLike>(
     having: Option<&crate::AggHaving>,
     database: &DB,
     table_id: crate::TableId,
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
 ) -> crate::runtime::aggregate::FoldRule {
-    fold_rule_with_total::<B>(
-        grouped_total_rule::<B, DB>(spec, having, database, table_id),
-        increment,
-    )
+    fold_rule_with_total::<B>(grouped_total_rule::<B, DB>(
+        spec, having, database, table_id,
+    ))
 }
 
 fn fold_rule_with_total<B: crate::backend::Backend>(
     total: crate::backend::SumRule,
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
 ) -> crate::runtime::aggregate::FoldRule {
     crate::runtime::aggregate::FoldRule {
         total,
         mean: B::MEAN,
         variance_seed: B::VARIANCE_SEED,
         float_overflow: B::FLOAT_SUM_OVERFLOW,
-        // A fold that computes no mean never reads this, and one that
-        // does is refused at registration when the setting is missing,
-        // which `mysql_avg_without_the_declared_increment_is_refused`
-        // holds in place.
-        quotient: crate::compiler::bytecode::Quotient::resolve::<B>(increment)
+        quotient: crate::compiler::bytecode::Quotient::resolve::<B>(None)
             .unwrap_or(crate::compiler::bytecode::Quotient::FromTheOperands),
     }
 }
@@ -607,13 +571,6 @@ pub fn total_rule<B: crate::backend::Backend, DB: DatabaseLike>(
     }
 }
 
-/// The scale at which a value of `data_type` travels the SQLite wire as an
-/// integer count of minor units, or `None` for a type that travels as itself.
-///
-/// A pg2sqlite replica stores a `NUMERIC(p,s)` column as an `INTEGER` of
-/// `value × 10^s`, so `12.50` at scale 2 is `1250`. A decimal declared
-/// without a scale has no such column, and neither has a negative scale, so
-/// both answer `None` and keep the decimal text.
 #[must_use]
 pub fn minor_unit_scale<DB: DatabaseLike>(database: &DB, data_type: &DB::DataType) -> Option<u32> {
     u32::try_from(data_type.numeric_scale(database)?).ok()
@@ -707,102 +664,22 @@ mod tests {
         ));
     }
 
-    /// What a quoted table name matches is the engine's rule, not one rule.
-    ///
-    /// Measured against the engines' own documentation. PostgreSQL keeps a
-    /// delimited relation name exactly as written, so `"Docs"` is not the
-    /// table declared `Docs`, which it folded to `docs` on creation. SQLite
-    /// folds a table name for ASCII whatever the quoting, with no setting
-    /// that changes it. MySQL answers whichever way its server was
-    /// initialized, which `lower_case_table_names` records and the marker
-    /// type carries: `0` on Unix compares case-sensitively, `1` and `2`
-    /// compare case-insensitively.
     #[test]
     fn a_quoted_table_name_follows_the_engine() {
-        use crate::backend::{MySql, NamesFoldedAtLookup, NamesStoredAsWritten, SQLite};
-
-        let ddl = "CREATE TABLE Docs (id INT PRIMARY KEY);";
-        let pg = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
-        let lite = ParserDB::parse(&sqlparser::dialect::SQLiteDialect {}, ddl).unwrap();
-        let my = ParserDB::parse(&sqlparser::dialect::MySqlDialect {}, ddl).unwrap();
-
-        // Every engine reaches the table by the spelling it was declared
-        // with, and by the folded one.
-        assert_eq!(table_id::<Postgres, _>(&pg, "Docs"), Some(0));
-        assert_eq!(table_id::<Postgres, _>(&pg, "docs"), Some(0));
-        assert_eq!(table_id::<SQLite, _>(&lite, "Docs"), Some(0));
-        assert_eq!(table_id::<MySql, _>(&my, "Docs"), Some(0));
-
-        // The quoted spelling is where they part.
-        assert_eq!(
-            table_id::<Postgres, _>(&pg, r#""Docs""#),
-            None,
-            "PostgreSQL folded the declaration, so the quoted name is another table"
-        );
-        assert_eq!(
-            table_id::<SQLite, _>(&lite, r#""Docs""#),
-            Some(0),
-            "SQLite folds a table name quoted or not"
-        );
-        // Exact comparison, so the written spelling reaches the stored one
-        // and a differing case does not. This asserted `None` while subql
-        // could only fold, which was the missing primitive rather than
-        // MySQL: a server at `lower_case_table_names = 0` stores `Docs` and
-        // answers `` `Docs` `` while refusing `docs`.
-        assert_eq!(
-            table_id::<MySql<NamesStoredAsWritten>, _>(&my, r#""Docs""#),
-            Some(0),
-            "lower_case_table_names = 0 compares exactly, so the spelling matches"
-        );
-        assert_eq!(
-            table_id::<MySql<NamesStoredAsWritten>, _>(&my, "docs"),
-            None,
-            "and a differing case is another table"
-        );
-        assert_eq!(
-            table_id::<MySql<NamesFoldedAtLookup>, _>(&my, r#""Docs""#),
-            Some(0),
-            "lower_case_table_names = 2 folds at lookup"
-        );
-
-        // The qualifier folds with the name, since the same setting governs
-        // database names: "How table and database names are stored on disk
-        // and used in MySQL is affected by the lower_case_table_names
-        // system variable."
-        let qualified = ParserDB::parse(
-            &sqlparser::dialect::MySqlDialect {},
-            "CREATE SCHEMA App; CREATE TABLE App.Docs (id INT PRIMARY KEY);",
+        let database = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            "CREATE TABLE Docs (id INT PRIMARY KEY);",
         )
         .unwrap();
-        assert_eq!(
-            table_id::<MySql<NamesFoldedAtLookup>, _>(&qualified, r#""App"."Docs""#),
-            Some(0),
-            "a quoted qualifier folds where the engine folds names"
-        );
-        // Exact, so the written spelling matches the stored one and only a
-        // differing case misses. This asserted `None` while subql could
-        // only fold, which was the workaround rather than the engine.
-        assert_eq!(
-            table_id::<MySql<NamesStoredAsWritten>, _>(&qualified, r#""App"."Docs""#),
-            Some(0),
-            "mode 0 compares exactly, and the spelling is the stored one"
-        );
-        assert_eq!(
-            table_id::<MySql<NamesStoredAsWritten>, _>(&qualified, r#""app"."docs""#),
-            None,
-            "while a differing case names nothing this catalog holds"
-        );
+        assert_eq!(table_id::<Postgres, _>(&database, "Docs"), Some(0));
+        assert_eq!(table_id::<Postgres, _>(&database, "docs"), Some(0));
+        assert_eq!(table_id::<Postgres, _>(&database, r#""Docs""#), None);
     }
 
-    /// A diffset names a table as SQLite does, so a name two PostgreSQL
-    /// tables answer once case is ignored is refused, whichever spelling
-    /// the diffset carried.
     #[cfg(any(
         feature = "apply-patchset-postgres",
-        feature = "apply-patchset-mysql",
         feature = "apply-patchset-sqlite",
         feature = "apply-patchset-postgres-async",
-        feature = "apply-patchset-mysql-async"
     ))]
     #[test]
     fn a_diffset_name_two_tables_answer_is_refused() {
@@ -828,10 +705,8 @@ mod tests {
     /// reach the table.
     #[cfg(any(
         feature = "apply-patchset-postgres",
-        feature = "apply-patchset-mysql",
         feature = "apply-patchset-sqlite",
         feature = "apply-patchset-postgres-async",
-        feature = "apply-patchset-mysql-async"
     ))]
     #[test]
     fn an_emitted_and_an_uploaded_name_reach_the_table() {
@@ -850,129 +725,6 @@ mod tests {
         assert_eq!(resolve(emitted.name()), Some(ledger));
         assert_eq!(resolve("Ledger"), Some(ledger));
         assert_eq!(resolve("journal"), None);
-    }
-
-    /// The two spellings no lookup could reach before the comparison was
-    /// the caller's.
-    ///
-    /// `table_id_for_name` used to document both as unreachable: a stored
-    /// quoted name where the engine folds, and an unquoted stored name
-    /// where the engine compares exactly. Upstream now takes the rule, so
-    /// each engine answers what it answers.
-    #[test]
-    fn the_engine_rule_reaches_both_stored_spellings() {
-        use crate::backend::{MySql, NamesStoredAsWritten, SQLite};
-
-        let lite = ParserDB::parse(
-            &sqlparser::dialect::SQLiteDialect {},
-            r#"CREATE TABLE "Docs" (id INT PRIMARY KEY);"#,
-        )
-        .unwrap();
-        for written in [r#""Docs""#, "Docs", "docs", r#""docs""#] {
-            assert_eq!(
-                table_id::<SQLite, _>(&lite, written),
-                Some(0),
-                "SQLite folds a table name, so `{written}` reaches the stored `Docs`"
-            );
-        }
-
-        let my = ParserDB::parse(
-            &sqlparser::dialect::MySqlDialect {},
-            "CREATE TABLE Docs (id INT PRIMARY KEY);",
-        )
-        .unwrap();
-        assert_eq!(
-            table_id::<MySql<NamesStoredAsWritten>, _>(&my, "Docs"),
-            Some(0)
-        );
-        for written in ["docs", r#""docs""#] {
-            assert_eq!(
-                table_id::<MySql<NamesStoredAsWritten>, _>(&my, written),
-                None,
-                "lower_case_table_names = 0 compares exactly, so `{written}` is another table"
-            );
-        }
-    }
-
-    /// The shipped MySQL adapters carry the marker too, not only the
-    /// backend trait.
-    ///
-    /// Each of these is an associated type that used to name the default,
-    /// so a Windows or macOS embedder could pick a marker and still get the
-    /// Unix rule underneath. Written as a compile-time assertion because
-    /// what broke was type resolution, not behaviour: naming the types is
-    /// the whole test.
-    #[test]
-    fn the_mysql_adapters_carry_the_case_marker() {
-        use crate::backend::{Backend, NamesStoredLowercased};
-        use sql_traits::structs::IdentifierCase;
-
-        fn assert_folds<B: Backend>() {
-            assert_eq!(B::WRITTEN_TABLE_NAME_CASE, IdentifierCase::Folded);
-            assert_eq!(B::WIRE_TABLE_NAME_CASE, IdentifierCase::Folded);
-        }
-
-        fn assert_keeps_case<B: Backend>() {
-            assert_eq!(B::WRITTEN_TABLE_NAME_CASE, IdentifierCase::Exact);
-            assert_eq!(B::WIRE_TABLE_NAME_CASE, IdentifierCase::Exact);
-        }
-
-        // The bind path, whose `BindDecode` is implemented on diesel's own
-        // `Mysql` and therefore takes the subql backend as a parameter.
-        #[cfg(feature = "diesel-typed-mysql")]
-        fn bind_path_holds<C: crate::backend::MySqlTableNameCase>()
-        where
-            diesel::mysql::Mysql: crate::diesel_api::BindDecode<crate::backend::MySql<C>>,
-        {
-        }
-        #[cfg(feature = "diesel-typed-mysql")]
-        bind_path_holds::<NamesStoredLowercased>();
-
-        // The executors, whose connectors carry the marker on the type.
-        #[cfg(feature = "executor-diesel-mysql")]
-        assert_folds::<<crate::reexec::MysqlDieselConnector<(), NamesStoredLowercased> as crate::reexec::Connector>::Backend>();
-        #[cfg(feature = "executor-diesel-async-mysql")]
-        assert_folds::<<crate::reexec::MysqlAsyncDieselConnector<(), crate::backend::NamesFoldedAtLookup> as crate::reexec::AsyncConnector>::Backend>();
-
-        // The Maxwell event, wrapped because its message type is another
-        // crate's and has no slot for the marker.
-        assert_folds::<
-            <crate::wal::MaxwellEvent<NamesStoredLowercased> as crate::backend::CdcEvent>::Backend,
-        >();
-        assert_keeps_case::<<crate::wal::MaxwellEvent as crate::backend::CdcEvent>::Backend>();
-    }
-
-    /// A non-default marker is usable where the default is, which is the
-    /// point of carrying the setting on the type.
-    ///
-    /// The reviewer's own example: an engine driven by a test event whose
-    /// backend is `MySql<NamesStoredLowercased>` registers a filter, which
-    /// needs `SqlLiteralParse`, `Backend` and the rest to hold for every
-    /// marker rather than only the default.
-    #[test]
-    fn a_non_default_mysql_marker_registers_a_filter() {
-        use crate::backend::{MySql, NamesStoredLowercased};
-        use crate::testing::TestEvent;
-        use crate::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
-
-        let db = ParserDB::parse(
-            &sqlparser::dialect::MySqlDialect {},
-            "CREATE TABLE Docs (id INT PRIMARY KEY, title TEXT);",
-        )
-        .unwrap();
-        let mut engine: SubscriptionEngine<
-            TestEvent<MySql<NamesStoredLowercased>>,
-            DefaultIds,
-            ParserDB,
-        > = SubscriptionEngine::new(db, sqlparser::dialect::MySqlDialect {});
-
-        let registered = engine
-            .register(SubscriptionRequest::new(
-                1u64,
-                r#"SELECT * FROM "Docs" WHERE id = 1"#,
-            ))
-            .expect("the quoted name resolves where the server folds it");
-        assert!(registered.served().is_some());
     }
 
     #[test]
@@ -1218,13 +970,8 @@ mod tests {
         assert_eq!(column_name::<Postgres, _>(&db, table, 3), None);
     }
 
-    /// PostgreSQL stores an unquoted name folded and a quoted one as written,
-    /// and MySQL and SQLite store both as written, so each answers the name
-    /// its own wire messages carry and its own quoted identifier reaches.
     #[test]
     fn names_are_answered_as_each_engine_stores_them() {
-        use crate::backend::{MySql, SQLite};
-
         let db = ParserDB::parse(
             &GenericDialect {},
             r#"CREATE TABLE Reports (Status TEXT, "Kind" TEXT); CREATE TABLE "Notes" (id INT);"#,
@@ -1241,10 +988,6 @@ mod tests {
 
         assert_eq!(columns(column_name::<Postgres, _>), ["status", "Kind"]);
         assert_eq!(tables(table_name::<Postgres, _>), ["reports", "Notes"]);
-        assert_eq!(columns(column_name::<MySql, _>), ["Status", "Kind"]);
-        assert_eq!(tables(table_name::<MySql, _>), ["Reports", "Notes"]);
-        assert_eq!(columns(column_name::<SQLite, _>), ["Status", "Kind"]);
-        assert_eq!(tables(table_name::<SQLite, _>), ["Reports", "Notes"]);
     }
 
     #[test]
@@ -1259,51 +1002,6 @@ mod tests {
         let db = make_db();
         let tid = table_id::<crate::backend::Postgres, _>(&db, "orders").unwrap();
         assert!(column_id::<Postgres, _>(&db, tid, "nope").is_none());
-    }
-
-    #[test]
-    fn a_folded_engine_reaches_a_column_under_every_written_spelling() {
-        use crate::backend::{MySql, NamesStoredAsWritten, SQLite};
-        let my = ParserDB::parse(
-            &sqlparser::dialect::MySqlDialect {},
-            "CREATE TABLE docs (Owner INT PRIMARY KEY);",
-        )
-        .expect("DDL parses");
-        let tid = table_id::<MySql<NamesStoredAsWritten>, _>(&my, "docs").unwrap();
-        assert_eq!(
-            column_id::<MySql<NamesStoredAsWritten>, _>(&my, tid, "\"Owner\""),
-            Some(0)
-        );
-        assert_eq!(
-            column_id::<MySql<NamesStoredAsWritten>, _>(&my, tid, "\"owner\""),
-            Some(0)
-        );
-        assert_eq!(
-            column_id::<MySql<NamesStoredAsWritten>, _>(&my, tid, "OWNER"),
-            Some(0)
-        );
-
-        let lite = ParserDB::parse(
-            &sqlparser::dialect::SQLiteDialect {},
-            "CREATE TABLE docs (Owner INT PRIMARY KEY);",
-        )
-        .expect("DDL parses");
-        let tid = table_id::<SQLite, _>(&lite, "docs").unwrap();
-        assert_eq!(column_id::<SQLite, _>(&lite, tid, "\"OWNER\""), Some(0));
-    }
-
-    #[test]
-    fn a_folded_catalog_holds_no_two_names_a_folded_lookup_cannot_tell_apart() {
-        // The folded text lookup above relies on the catalog refusing the
-        // duplicate the engine itself refuses.
-        assert!(
-            ParserDB::parse(
-                &sqlparser::dialect::MySqlDialect {},
-                "CREATE TABLE t (\"Col\" INT, \"COL\" INT);",
-            )
-            .is_err(),
-            "MySQL compares column names case-insensitively and refuses the pair"
-        );
     }
 
     #[test]
@@ -1459,35 +1157,6 @@ mod tests {
             column_scalar_kind::<Postgres, _>(&pg, tid, 4),
             Some(ScalarFamily::Time.into())
         );
-
-        // MySQL spellings, including `DATETIME` and `BIGINT UNSIGNED`.
-        // `DATETIME` classifies as a wall-clock `Timestamp`, and `BIGINT
-        // UNSIGNED` folds into the integer family.
-        let my = ParserDB::parse(&sqlparser::dialect::MySqlDialect {},
-            "CREATE TABLE e (id INT PRIMARY KEY, dt DATETIME, ts TIMESTAMP, d DATE, t TIME, big BIGINT UNSIGNED);",
-        )
-        .unwrap();
-        let tid = table_id::<crate::backend::Postgres, _>(&my, "e").unwrap();
-        assert_eq!(
-            column_scalar_kind::<Postgres, _>(&my, tid, 1),
-            Some(ScalarFamily::Timestamp.into())
-        );
-        assert_eq!(
-            column_scalar_kind::<Postgres, _>(&my, tid, 2),
-            Some(ScalarFamily::Timestamp.into())
-        );
-        assert_eq!(
-            column_scalar_kind::<Postgres, _>(&my, tid, 3),
-            Some(ScalarFamily::Date.into())
-        );
-        assert_eq!(
-            column_scalar_kind::<Postgres, _>(&my, tid, 4),
-            Some(ScalarFamily::Time.into())
-        );
-        assert_eq!(
-            column_scalar_kind::<Postgres, _>(&my, tid, 5),
-            Some(ScalarFamily::Int.into())
-        );
     }
 
     #[test]
@@ -1519,13 +1188,6 @@ mod tests {
             comparison.labels.as_deref(),
             Some(&["member".to_string(), "admin".to_string()][..])
         );
-
-        // MySQL compares an `ENUM` with a string under the column's
-        // collation, which a label comparison does not reproduce.
-        assert_eq!(
-            column_scalar_kind::<crate::backend::MySql, _>(&db, table, role),
-            None
-        );
     }
 
     #[test]
@@ -1548,30 +1210,5 @@ mod tests {
         };
         assert_eq!(collation.name().name(), "ci");
         assert_eq!(collation.postgres_deterministic(), Some(false));
-    }
-
-    #[test]
-    fn column_comparison_distinguishes_default_and_unknown_collations() {
-        use crate::backend::{ColumnCollation, ColumnComparisonOf};
-
-        let default_db = ParserDB::parse(
-            &sqlparser::dialect::SQLiteDialect {},
-            "CREATE TABLE labels (name TEXT);",
-        )
-        .unwrap();
-        let table = table_id::<crate::backend::Postgres, _>(&default_db, "labels").unwrap();
-        let column: ColumnComparisonOf<crate::backend::SQLite> =
-            column_comparison::<crate::backend::SQLite, _>(&default_db, table, 0).unwrap();
-        assert_eq!(column.collation, ColumnCollation::DatabaseDefault);
-
-        let unknown_db = ParserDB::parse(
-            &sqlparser::dialect::MySqlDialect {},
-            "CREATE TABLE labels (name TEXT CHARACTER SET utf8mb4);",
-        )
-        .unwrap();
-        let table = table_id::<crate::backend::Postgres, _>(&unknown_db, "labels").unwrap();
-        let column: ColumnComparisonOf<crate::backend::MySql> =
-            column_comparison::<crate::backend::MySql, _>(&unknown_db, table, 0).unwrap();
-        assert_eq!(column.collation, ColumnCollation::Unknown);
     }
 }

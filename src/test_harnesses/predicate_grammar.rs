@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use arbitrary::{Arbitrary as _, Unstructured};
 use sql_traits::structs::ParserDB;
 use sql_traits::traits::ParserDialect;
-use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::backend::{Backend, Value};
 use crate::compiler::SqlLiteralParse;
@@ -31,10 +31,6 @@ use crate::{catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, Subs
 pub enum Engine {
     /// PostgreSQL.
     Postgres,
-    /// MySQL.
-    MySql,
-    /// SQLite.
-    Sqlite,
 }
 
 /// The table every case reads, `t (id, a, b, r, s, f)`.
@@ -43,12 +39,6 @@ pub const fn ddl(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgres => {
             "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b BIGINT, r DOUBLE PRECISION, s TEXT, f BOOLEAN)"
-        }
-        Engine::MySql => {
-            "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b BIGINT, r DOUBLE, s VARCHAR(64), f BOOLEAN)"
-        }
-        Engine::Sqlite => {
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, r REAL, s TEXT, f BOOLEAN)"
         }
     }
 }
@@ -589,15 +579,7 @@ impl Expr {
                 format!("({} IS {}{value})", inner.render(engine), not(*negated))
             }
             Self::NullSafe(left, right, distinct) => match engine {
-                Engine::MySql => {
-                    let equal = format!("({} <=> {})", left.render(engine), right.render(engine));
-                    if *distinct {
-                        format!("(NOT {equal})")
-                    } else {
-                        equal
-                    }
-                }
-                Engine::Postgres | Engine::Sqlite => format!(
+                Engine::Postgres => format!(
                     "({} IS {}DISTINCT FROM {})",
                     left.render(engine),
                     if *distinct { "" } else { "NOT " },
@@ -712,21 +694,15 @@ fn string_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// MySQL reads a backslash inside a string literal as an escape, so its
-/// one-backslash literal is written doubled.
-fn escape_literal(c: char, engine: Engine) -> String {
-    match (c, engine) {
-        ('\\', Engine::MySql) => "'\\\\'".into(),
-        _ => format!("'{c}'"),
-    }
+fn escape_literal(character: char, _engine: Engine) -> String {
+    format!("'{character}'")
 }
 
-const fn bool_literal(flag: bool, engine: Engine) -> &'static str {
-    match (flag, engine) {
-        (true, Engine::Sqlite) => "1",
-        (false, Engine::Sqlite) => "0",
-        (true, _) => "TRUE",
-        (false, _) => "FALSE",
+const fn bool_literal(flag: bool, _engine: Engine) -> &'static str {
+    if flag {
+        "TRUE"
+    } else {
+        "FALSE"
     }
 }
 
@@ -739,10 +715,65 @@ const fn bool_literal(flag: bool, engine: Engine) -> &'static str {
 pub fn catalog(engine: Engine) -> ParserDB {
     let dialect: &'static dyn ParserDialect<ParserDB> = match engine {
         Engine::Postgres => &PostgreSqlDialect {},
-        Engine::MySql => &MySqlDialect {},
-        Engine::Sqlite => &SQLiteDialect {},
     };
     ParserDB::parse(dialect, ddl(engine)).expect("the case table parses")
+}
+
+#[cfg(any(feature = "executor-diesel", feature = "pg-sqlite-emu"))]
+diesel::table! {
+    /// The generated predicate table.
+    t (id) {
+        id -> Integer,
+        a -> Nullable<BigInt>,
+        b -> Nullable<BigInt>,
+        r -> Nullable<Double>,
+        s -> Nullable<Text>,
+        f -> Nullable<Bool>,
+    }
+}
+
+#[cfg(any(feature = "executor-diesel", feature = "pg-sqlite-emu"))]
+impl Row {
+    /// The row's typed insert values under key `1`.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn values(
+        &self,
+    ) -> (
+        diesel::dsl::Eq<t::id, i32>,
+        diesel::dsl::Eq<t::a, Option<i64>>,
+        diesel::dsl::Eq<t::b, Option<i64>>,
+        diesel::dsl::Eq<t::r, Option<f64>>,
+        diesel::dsl::Eq<t::s, Option<&'static str>>,
+        diesel::dsl::Eq<t::f, Option<bool>>,
+    ) {
+        self.values_at(1)
+    }
+
+    /// The row's typed insert values under `id`.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn values_at(
+        &self,
+        id: i32,
+    ) -> (
+        diesel::dsl::Eq<t::id, i32>,
+        diesel::dsl::Eq<t::a, Option<i64>>,
+        diesel::dsl::Eq<t::b, Option<i64>>,
+        diesel::dsl::Eq<t::r, Option<f64>>,
+        diesel::dsl::Eq<t::s, Option<&'static str>>,
+        diesel::dsl::Eq<t::f, Option<bool>>,
+    ) {
+        use diesel::ExpressionMethods as _;
+        (
+            t::id.eq(id),
+            t::a.eq(self.a),
+            t::b.eq(self.b),
+            t::r.eq(self.r),
+            t::s.eq(self.s),
+            t::f.eq(self.f),
+        )
+    }
 }
 
 /// Whether subql, serving the filter in process, delivers the row.
@@ -818,132 +849,4 @@ where
         return None;
     }
     Some(!notifications.inserted().is_empty())
-}
-
-#[cfg(feature = "pg-sqlite-emu")]
-diesel::table! {
-    /// The table every generated case reads, as [`ddl`] creates it.
-    t (id) {
-        /// The key, always `1`.
-        id -> Integer,
-        /// An integer column.
-        a -> Nullable<BigInt>,
-        /// A second integer column.
-        b -> Nullable<BigInt>,
-        /// A float column.
-        r -> Nullable<Double>,
-        /// A text column.
-        s -> Nullable<Text>,
-        /// A boolean column.
-        f -> Nullable<Bool>,
-    }
-}
-
-#[cfg(feature = "pg-sqlite-emu")]
-impl Row {
-    /// The row's columns as a typed insert into [`t`], with `id = 1`.
-    #[must_use]
-    #[allow(clippy::type_complexity)]
-    pub fn values(
-        &self,
-    ) -> (
-        diesel::dsl::Eq<t::id, i32>,
-        diesel::dsl::Eq<t::a, Option<i64>>,
-        diesel::dsl::Eq<t::b, Option<i64>>,
-        diesel::dsl::Eq<t::r, Option<f64>>,
-        diesel::dsl::Eq<t::s, Option<&'static str>>,
-        diesel::dsl::Eq<t::f, Option<bool>>,
-    ) {
-        self.values_at(1)
-    }
-
-    /// The row's columns as a typed insert into [`t`] under key `id`.
-    #[must_use]
-    #[allow(clippy::type_complexity)]
-    pub fn values_at(
-        &self,
-        id: i32,
-    ) -> (
-        diesel::dsl::Eq<t::id, i32>,
-        diesel::dsl::Eq<t::a, Option<i64>>,
-        diesel::dsl::Eq<t::b, Option<i64>>,
-        diesel::dsl::Eq<t::r, Option<f64>>,
-        diesel::dsl::Eq<t::s, Option<&'static str>>,
-        diesel::dsl::Eq<t::f, Option<bool>>,
-    ) {
-        use diesel::ExpressionMethods as _;
-        (
-            t::id.eq(id),
-            t::a.eq(self.a),
-            t::b.eq(self.b),
-            t::r.eq(self.r),
-            t::s.eq(self.s),
-            t::f.eq(self.f),
-        )
-    }
-}
-
-/// Whether SQLite, filtering the stored row with the case, keeps it.
-///
-/// `None` when SQLite refuses the statement.
-#[cfg(feature = "pg-sqlite-emu")]
-fn sqlite_selects(connection: &mut diesel::SqliteConnection, case: &Case) -> Option<bool> {
-    use diesel::{QueryDsl as _, RunQueryDsl as _};
-
-    diesel::delete(t::table).execute(connection).ok()?;
-    diesel::insert_into(t::table)
-        .values(case.row.values())
-        .execute(connection)
-        .ok()?;
-    let kept: i64 = t::table
-        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
-            &case.filter.render(Engine::Sqlite),
-        ))
-        .count()
-        .get_result(connection)
-        .ok()?;
-    Some(kept == 1)
-}
-
-/// Draw a case, filter the row with it in SQLite and in subql serving the
-/// SQLite backend, and require the two to agree wherever subql serves it.
-///
-/// Contract: a panic is a filter subql serves with the wrong answer.
-#[cfg(feature = "pg-sqlite-emu")]
-pub fn harness_predicate_verdict_sqlite(data: &[u8]) {
-    use core::cell::RefCell;
-    use diesel::{Connection as _, RunQueryDsl as _};
-
-    std::thread_local! {
-        static CATALOG: ParserDB = catalog(Engine::Sqlite);
-        static SQLITE: RefCell<diesel::SqliteConnection> = RefCell::new({
-            let mut connection = diesel::SqliteConnection::establish(":memory:")
-                .expect("an in-memory SQLite database opens");
-            // DDL, which the typed DSL does not build.
-            diesel::sql_query(ddl(Engine::Sqlite))
-                .execute(&mut connection)
-                .expect("the case table is created");
-            connection
-        });
-    }
-
-    let mut u = Unstructured::new(data);
-    let Ok(case) = Case::arbitrary(&mut u) else {
-        return;
-    };
-    let database = CATALOG.with(Clone::clone);
-    let Some(served) = subql_selects::<crate::backend::SQLite>(&case, Engine::Sqlite, database)
-    else {
-        return;
-    };
-    let Some(kept) = SQLITE.with(|connection| sqlite_selects(&mut connection.borrow_mut(), &case))
-    else {
-        return;
-    };
-    assert_eq!(
-        served,
-        kept,
-        "subql serves this filter in process with a different answer from SQLite:\n{}",
-        case.reproduction(Engine::Sqlite)
-    );
 }

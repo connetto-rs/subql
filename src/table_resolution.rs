@@ -255,40 +255,6 @@ mod tests {
     }
 
     #[test]
-    fn mysql_wire_names_follow_lower_case_table_names() {
-        use crate::backend::{MySql, NamesFoldedAtLookup, NamesStoredLowercased};
-
-        let db = ParserDB::parse(
-            &sqlparser::dialect::MySqlDialect {},
-            "CREATE TABLE Docs (id INT);",
-        )
-        .expect("DDL parses");
-
-        assert_eq!(
-            resolve_table_parts::<MySql<NamesStoredLowercased>, _>(None, "docs", &db),
-            Ok(0)
-        );
-        assert_eq!(
-            resolve_table_parts::<MySql<NamesFoldedAtLookup>, _>(None, "docs", &db),
-            Ok(0)
-        );
-    }
-
-    #[test]
-    fn sqlite_wire_names_fold_like_the_engine() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::SQLiteDialect {},
-            "CREATE TABLE Docs (id INT);",
-        )
-        .expect("DDL parses");
-
-        assert_eq!(
-            resolve_table_parts::<crate::backend::SQLite, _>(None, "docs", &db),
-            Ok(0)
-        );
-    }
-
-    #[test]
     fn unknown_contains_best_available_reference() {
         let db = parse("CREATE TABLE elsewhere (id INT);");
 

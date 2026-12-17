@@ -8,7 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::common::semantics::{notifies, register, served};
-use subql::backend::{Interval, MySql, Postgres, SQLite, Value};
+use subql::backend::{Interval, Postgres, Value};
 
 const DDL: &str = "CREATE TABLE shifts (id INT PRIMARY KEY, span INTERVAL);";
 
@@ -160,8 +160,6 @@ fn interval_grouping_is_reread() {
 fn engines_without_the_type_reread_interval_predicates() {
     let predicate = "SELECT * FROM shifts WHERE span = '01:00:00'";
     assert!(served::<Postgres>(DDL, predicate));
-    assert!(!served::<SQLite>(DDL, predicate));
-    assert!(!served::<MySql>(DDL, predicate));
 }
 
 /// Interval arithmetic plans only where the engine has the type, so an
@@ -173,7 +171,5 @@ fn engines_without_the_type_reread_interval_arithmetic() {
         "SELECT * FROM shifts WHERE span - interval '1 day' > '2 hours'",
     ] {
         assert!(served::<Postgres>(DDL, predicate));
-        assert!(!served::<SQLite>(DDL, predicate), "{predicate} is served");
-        assert!(!served::<MySql>(DDL, predicate), "{predicate} is served");
     }
 }

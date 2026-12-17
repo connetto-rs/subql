@@ -47,40 +47,16 @@ pub(crate) fn quoted_ident(
 pub(crate) enum BindPlaceholder {
     /// `$1`, `$2`, numbered from one. Postgres.
     Numbered,
-    /// One `?` per bind, consumed left to right. MySQL and SQLite.
+    /// One `?` per bind, consumed left to right.
     Positional,
 }
 
-/// The bind form `dialect`'s server takes.
-///
-/// **Interim.** The right home for this is sqlparser, beside
-/// `identifier_quote_style`, which is the same kind of consumer-facing rendering
-/// hint and has no call site inside the parser either. The finding is written up
-/// at `upstream/sqlparser-placeholder-dialect.md`. This mapping goes away when
-/// that method lands.
-///
-/// **Do not reach for `Dialect::supports_dollar_placeholder`.** It reads like
-/// this predicate and is not: it means "this dialect allows `$var` named
-/// placeholders", it is true only for `SQLiteDialect`, and substituting it hands
-/// `$1` to SQLite and `?` to Postgres, which is the exact inversion this
-/// function exists to avoid.
-///
-/// The three supported backends answer explicitly, so adding a fourth has to
-/// say which form it wants. A dialect subql does not ship a backend for falls
-/// back to asking whether the dialect treats `$` as an identifier character,
-/// which is what this call site did for every dialect before.
 pub(crate) fn bind_placeholder(dialect: &dyn sqlparser::dialect::Dialect) -> BindPlaceholder {
-    use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+    use sqlparser::dialect::PostgreSqlDialect;
 
-    // The three backends subql ships answer explicitly.
     if dialect.is::<PostgreSqlDialect>() {
         return BindPlaceholder::Numbered;
     }
-    if dialect.is::<MySqlDialect>() || dialect.is::<SQLiteDialect>() {
-        return BindPlaceholder::Positional;
-    }
-    // A dialect subql ships no backend for keeps what this call site did for
-    // every dialect before: ask whether `$` starts an identifier there.
     if dialect.is_identifier_start('$') {
         BindPlaceholder::Positional
     } else {
@@ -92,18 +68,11 @@ pub(crate) fn bind_placeholder(dialect: &dyn sqlparser::dialect::Dialect) -> Bin
 mod tests {
     use super::{bind_placeholder, quoted_ident};
     use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement};
-    use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+    use sqlparser::dialect::{Dialect, PostgreSqlDialect};
 
-    /// A name carrying the dialect's own delimiter survives a render and a
-    /// re-parse unchanged, on every dialect subql supports.
-    ///
-    /// Exhaustive over the three deliberately, in the style of the gate test in
-    /// `crate::term`, so adding a fourth backend has to say what its delimiter
-    /// is rather than inherit an answer.
     #[test]
     fn quoting_round_trips_every_dialect_delimiter() {
-        let dialects: [&dyn Dialect; 3] =
-            [&PostgreSqlDialect {}, &MySqlDialect {}, &SQLiteDialect {}];
+        let dialects: [&dyn Dialect; 1] = [&PostgreSqlDialect {}];
         for dialect in dialects {
             let delimiter = dialect
                 .identifier_quote_style("x")
@@ -131,11 +100,6 @@ mod tests {
         }
     }
 
-    /// Each supported dialect's server is asked for the bind form it actually
-    /// takes, not for something correlated with it.
-    ///
-    /// Exhaustive over the three on purpose: a fourth backend has to say which
-    /// form it wants rather than inherit one.
     #[test]
     fn bind_placeholder_syntax_per_dialect() {
         use super::BindPlaceholder;
@@ -143,14 +107,6 @@ mod tests {
         assert_eq!(
             bind_placeholder(&PostgreSqlDialect {}),
             BindPlaceholder::Numbered
-        );
-        assert_eq!(
-            bind_placeholder(&MySqlDialect {}),
-            BindPlaceholder::Positional
-        );
-        assert_eq!(
-            bind_placeholder(&SQLiteDialect {}),
-            BindPlaceholder::Positional
         );
     }
 }

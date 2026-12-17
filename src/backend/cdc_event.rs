@@ -140,17 +140,6 @@ pub trait CdcEvent {
         read(&columns)
     }
 
-    /// Column ids whose cells changed on an Update event.
-    ///
-    /// For non-Update events the result is empty. An Update event either
-    /// lists none, saying nothing about which columns moved, or lists every
-    /// column whose value differs: sources that only carry the changed
-    /// columns (wal2json v2 with `add-tables`, Maxwell) list those, and
-    /// sources that carry the full row image list the ones that differ.
-    /// Listing a column that did not change is harmless. Leaving out one
-    /// that did is a wrong answer, because an old cell the event does not
-    /// carry, for a column not listed, is read as its new value. `db`
-    /// resolves wire names to subql column ordinals.
     fn changed_columns<DB: DatabaseLike>(&self, db: &DB) -> Vec<ColumnId>;
 
     #[doc(hidden)]
@@ -173,18 +162,6 @@ pub trait CdcEvent {
         read(&columns)
     }
 
-    /// Decode one cell to an owned [`Value<Self::Backend>`].
-    ///
-    /// `db` is the catalog for the observed database. Formats whose wire
-    /// carries no column type metadata (Maxwell, and positional pgoutput
-    /// tuples) resolve the column's type from `db` at decode time. Formats
-    /// that already carry their own type state may ignore it.
-    ///
-    /// Returns `Ok(Value::Missing)` for cells the source did not carry,
-    /// `Ok(Value::Null)` for SQL NULL, `Ok(_)` with the matching typed
-    /// variant for a present value, and `Err` when the source carried a
-    /// cell of a known type that cannot be decoded (for example an
-    /// integer above `i64::MAX`).
     fn value_at<DB: DatabaseLike>(
         &self,
         db: &DB,
@@ -450,10 +427,6 @@ impl<E: CdcEvent> CdcEvent for ResolvedEvent<'_, E> {
         self.cell_at(db, row, col).map(Cow::into_owned)
     }
 
-    /// An update's old cell the event does not carry, for a column the event
-    /// lists as unchanged, is its new cell: the value did not move. Maxwell
-    /// sends the old values of the changed columns alone, so reading the rest
-    /// this way answers an update to other columns without a read.
     fn cell_at<DB: DatabaseLike>(
         &self,
         db: &DB,
@@ -766,11 +739,11 @@ mod value_key_tests {
 #[allow(clippy::unwrap_used)]
 mod canonical_group_key_tests {
     use crate::backend::{
-        Backend, ColumnCollation, ColumnComparison, MySql, NamedColumnCollation, NoCustom, Pg18,
-        Postgres, SQLite, ScalarFamily, SqliteJson, Value,
+        Backend, ColumnCollation, ColumnComparison, NamedColumnCollation, NoCustom, Pg18, Postgres,
+        ScalarFamily, Value,
     };
     use alloc::{string::String, vec};
-    use sql_traits::{structs::TargetName, traits::MySqlCollationPadding};
+    use sql_traits::structs::TargetName;
     use sql_values::postgres::PgJsonb;
 
     fn column(kind: ScalarFamily) -> ColumnComparison<NoCustom> {
@@ -792,12 +765,10 @@ mod canonical_group_key_tests {
     fn named_collation(
         name: &str,
         postgres_deterministic: Option<bool>,
-        padding: Option<MySqlCollationPadding>,
     ) -> ColumnCollation<'static> {
         ColumnCollation::Named(
             NamedColumnCollation::new(TargetName::new(name, false))
-                .with_postgres_deterministic(postgres_deterministic)
-                .with_mysql_padding(padding),
+                .with_postgres_deterministic(postgres_deterministic),
         )
         .into_owned()
     }
@@ -859,14 +830,14 @@ mod canonical_group_key_tests {
         assert!(
             Postgres::<Pg18>::group_key_encoder(vec![column_with_collation(
                 ScalarFamily::String,
-                named_collation("unicode", Some(true), None),
+                named_collation("unicode", Some(true)),
             )])
             .is_some()
         );
         assert!(
             Postgres::<Pg18>::group_key_encoder(vec![column_with_collation(
                 ScalarFamily::String,
-                named_collation("ci", Some(false), None),
+                named_collation("ci", Some(false)),
             )])
             .is_none()
         );
@@ -890,8 +861,6 @@ mod canonical_group_key_tests {
             )]
         };
         assert!(Postgres::<Pg18>::group_key_encoder(absent()).is_none());
-        assert!(<MySql as Backend>::group_key_encoder(absent()).is_none());
-        assert!(SQLite::group_key_encoder(absent()).is_none());
     }
 
     #[test]
@@ -902,113 +871,6 @@ mod canonical_group_key_tests {
         );
     }
 
-    #[test]
-    fn sqlite_builtin_collations_have_exact_canonical_forms() {
-        let nocase = SQLite::group_key_encoder(vec![column_with_collation(
-            ScalarFamily::String,
-            named_collation("NOCASE", None, None),
-        )])
-        .unwrap();
-        assert_eq!(
-            nocase.encode(&[Value::String(String::from("A\0IGNORED"))]),
-            nocase.encode(&[Value::String(String::from("a\0ignored"))])
-        );
-        assert_ne!(
-            nocase.encode(&[Value::String(String::from("A\0ignored"))]),
-            nocase.encode(&[Value::String(String::from("a\0different"))])
-        );
-        assert_ne!(
-            nocase.encode(&[Value::String(String::from("Æ"))]),
-            nocase.encode(&[Value::String(String::from("æ"))])
-        );
-
-        let rtrim = SQLite::group_key_encoder(vec![column_with_collation(
-            ScalarFamily::String,
-            named_collation("RTRIM", None, None),
-        )])
-        .unwrap();
-        assert_eq!(
-            rtrim.encode(&[Value::String(String::from("value"))]),
-            rtrim.encode(&[Value::String(String::from("value  "))])
-        );
-    }
-
-    #[test]
-    fn mysql_binary_collations_apply_their_padding_rule() {
-        assert!(
-            <MySql as Backend>::group_key_encoder(vec![column(ScalarFamily::String)]).is_none()
-        );
-
-        let pad = <MySql as Backend>::group_key_encoder(vec![column_with_collation(
-            ScalarFamily::String,
-            named_collation("utf8mb4_bin", None, Some(MySqlCollationPadding::PadSpace)),
-        )])
-        .unwrap();
-        assert_eq!(
-            pad.encode(&[Value::String(String::from("value"))]),
-            pad.encode(&[Value::String(String::from("value  "))])
-        );
-
-        let no_pad = <MySql as Backend>::group_key_encoder(vec![column_with_collation(
-            ScalarFamily::String,
-            named_collation("utf8mb4_0900_bin", None, Some(MySqlCollationPadding::NoPad)),
-        )])
-        .unwrap();
-        assert_ne!(
-            no_pad.encode(&[Value::String(String::from("value"))]),
-            no_pad.encode(&[Value::String(String::from("value  "))])
-        );
-    }
-
-    /// A known padding rule does not make a collation binary.
-    ///
-    /// Only the binary family compares byte for byte, and MySQL reports
-    /// `PAD_ATTRIBUTE` for every collation it has, so a padding fact beside
-    /// a folding collation says how it pads and nothing about whether subql
-    /// can reproduce it.
-    #[test]
-    fn mysql_reads_only_the_binary_family_as_exact() {
-        for collation in [
-            named_collation(
-                "utf8mb4_general_ci",
-                None,
-                Some(MySqlCollationPadding::PadSpace),
-            ),
-            named_collation(
-                "utf8mb4_0900_ai_ci",
-                None,
-                Some(MySqlCollationPadding::NoPad),
-            ),
-            named_collation(
-                "utf8mb4_0900_as_cs",
-                None,
-                Some(MySqlCollationPadding::NoPad),
-            ),
-            // A name ending in the family's suffix only as part of a longer
-            // word is not the family either.
-            named_collation("utf8mb4_robin", None, Some(MySqlCollationPadding::NoPad)),
-        ] {
-            assert!(
-                <MySql as Backend>::group_key_encoder(vec![column_with_collation(
-                    ScalarFamily::String,
-                    collation.clone(),
-                )])
-                .is_none(),
-                "{collation:?} is not the binary family"
-            );
-        }
-    }
-
-    #[test]
-    fn mysql_decimal_keys_ignore_scale_spelling() {
-        let encoder =
-            <MySql as Backend>::group_key_encoder(vec![column(ScalarFamily::Decimal)]).unwrap();
-        assert_eq!(
-            encoder.encode(&[Value::Decimal("1.0".parse().unwrap())]),
-            encoder.encode(&[Value::Decimal("1.00".parse().unwrap())])
-        );
-    }
-
     /// No engine groups an interval column in process, since subql holds no
     /// interval value to key it by.
     #[test]
@@ -1016,10 +878,6 @@ mod canonical_group_key_tests {
         assert!(
             Postgres::<Pg18>::group_key_encoder(vec![column(ScalarFamily::Interval)]).is_none()
         );
-        assert!(
-            <MySql as Backend>::group_key_encoder(vec![column(ScalarFamily::Interval)]).is_none()
-        );
-        assert!(SQLite::group_key_encoder(vec![column(ScalarFamily::Interval)]).is_none());
     }
 
     #[test]
@@ -1035,37 +893,7 @@ mod canonical_group_key_tests {
         assert_eq!(Value::<Postgres>::Jsonb(left), Value::Jsonb(right));
     }
 
-    #[test]
-    fn sqlite_json_keys_preserve_storage_equality() {
-        let encoder = SQLite::group_key_encoder(vec![column(ScalarFamily::Json)]).unwrap();
-        assert_eq!(
-            encoder.encode(&[Value::Json(SqliteJson::integer(1))]),
-            encoder.encode(&[Value::Json(SqliteJson::real(1.0))])
-        );
-        assert_ne!(
-            encoder.encode(&[Value::Json(SqliteJson::text(String::from("{\"a\":1}")))]),
-            encoder.encode(&[Value::Json(SqliteJson::text(String::from("{ \"a\": 1 }")))])
-        );
-        assert_ne!(
-            encoder.encode(&[Value::Json(SqliteJson::blob(vec![1]))]),
-            encoder.encode(&[Value::Json(SqliteJson::text(String::from("1")))])
-        );
-    }
-
     proptest::proptest! {
-        #[test]
-        fn sqlite_nocase_folds_every_ascii_case_pair(value in "[A-Za-z0-9]{0,64}") {
-            let encoder = SQLite::group_key_encoder(vec![column_with_collation(
-                ScalarFamily::String,
-                named_collation("NOCASE", None, None),
-            )])
-            .unwrap();
-            proptest::prop_assert_eq!(
-                encoder.encode(&[Value::String(value.to_ascii_lowercase())]),
-                encoder.encode(&[Value::String(value.to_ascii_uppercase())])
-            );
-        }
-
         #[test]
         fn postgres_float_collapses_every_nan_payload(bits in proptest::prelude::any::<u64>()) {
             let value = f64::from_bits(bits);

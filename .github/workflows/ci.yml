@@ -28,7 +28,7 @@ jobs:
       RUSTFLAGS: "-Dwarnings"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev default-libmysqlclient-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -68,37 +68,27 @@ jobs:
           # diesel connector it builds on must compile without `std` too.
           - name: apply-patchset-postgres-no-std
             args: "--lib --no-default-features --features apply-patchset-postgres"
-          # `sqlite-cdc` activated in isolation. Catches unconditional
-          # uses of items that should be feature-gated under
-          # `executor-diesel`, `pg-streaming`, or other neighbours; the
-          # `all-features` row would mask such regressions because every
-          # neighbour is also on.
-          - name: sqlite-cdc
-            args: "--all-targets --features sqlite-cdc"
+          - name: pg-sqlite-emu
+            args: "--all-targets --features pg-sqlite-emu"
+          - name: apply-patchset-sqlite
+            args: "--all-targets --features apply-patchset-sqlite"
+          - name: diesel-typed-sqlite
+            args: "--all-targets --features diesel-typed-sqlite"
           # The sync PostgreSQL connector alone, whose tests share helpers
           # with the async and r2d2 connectors' tests.
           - name: executor-diesel-postgres
             args: "--all-targets --features executor-diesel-postgres"
-          # Async execution features exercised in isolation, same rationale
-          # as the sqlite-cdc row: catch items that should be gated behind
-          # the async features but leak out unconditionally, which the
-          # all-features row would mask. std-only (diesel-async needs a
-          # runtime), so lib + all-targets is fine here.
           - name: executor-diesel-async-postgres
             args: "--all-targets --features executor-diesel-async-postgres"
-          - name: executor-diesel-async-mysql
-            args: "--all-targets --features executor-diesel-async-mysql"
           - name: apply-patchset-postgres-async
             args: "--all-targets --features apply-patchset-postgres-async"
-          - name: apply-patchset-mysql-async
-            args: "--all-targets --features apply-patchset-mysql-async"
           # The feature the documented `pg_streaming_e2e` and `polling_smoke`
           # run commands enable alone.
           - name: pg-streaming
             args: "--all-targets --features pg-streaming"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev default-libmysqlclient-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo check --workspace --locked ${{ matrix.profile.args }}
@@ -140,7 +130,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev default-libmysqlclient-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -162,7 +152,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev default-libmysqlclient-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --workspace --lib --tests --release --locked
@@ -180,7 +170,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev default-libmysqlclient-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
@@ -192,10 +182,8 @@ jobs:
       # jobs run, so leaving them skipped here is the same division as before.
       - run: cargo nextest run --archive-file nextest.tar.zst --workspace-remap . --no-fail-fast --test-threads 8
 
-  # The Docker suite is split so its wall clock is the slowest group rather than
-  # the sum, which had grown past an hour.
   integration:
-    name: integration (${{ matrix.group.name }})
+    name: integration
     if: github.event_name != 'pull_request'
     needs: test-build
     runs-on: ubuntu-26.04
@@ -206,21 +194,12 @@ jobs:
       # cases to show up in.
       SUBQL_SWEEP_ROWS: ${{ github.event_name == 'schedule' && '600' || '48' }}
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        # The second filter is the complement of the first, so a new Docker-backed test always lands in a group.
-        group:
-          - name: mysql
-            filter: test(~mysql)
-          - name: postgres and the rest
-            filter: not test(~mysql)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The tests read the fixture Dockerfile from the working tree and link
       # against these at run time, so the checkout and the libraries are needed
       # even though nothing is compiled here.
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev default-libmysqlclient-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
@@ -228,8 +207,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
-      # One shared server per engine per run, so every group runs eight threads.
-      - run: cargo nextest run --archive-file nextest.tar.zst --workspace-remap . --run-ignored ignored-only --no-fail-fast --test-threads 8 -E '${{ matrix.group.filter }}'
+      - run: cargo nextest run --archive-file nextest.tar.zst --workspace-remap . --run-ignored ignored-only --no-fail-fast --test-threads 8
 
   docs:
     name: docs + doctests
@@ -240,7 +218,7 @@ jobs:
       RUSTDOCFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev default-libmysqlclient-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo doc --workspace --no-deps --all-features --locked
@@ -259,7 +237,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev default-libmysqlclient-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.95.0"
@@ -273,7 +251,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev default-libmysqlclient-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo bench --no-run --locked
@@ -300,7 +278,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev default-libmysqlclient-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:

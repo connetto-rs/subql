@@ -1,11 +1,3 @@
-//! Generated filters against the engines themselves.
-//!
-//! The grammar in `subql::test_harnesses::predicate_grammar` draws the filter
-//! as well as the row, so a shape nobody listed in [`super::generators`] is
-//! compared too. The libFuzzer target `fuzz_predicate_verdict_sqlite` drives
-//! the same grammar against SQLite at full speed, and a failing byte string
-//! here replays there unchanged.
-
 use core::cell::{Cell, RefCell};
 
 use diesel::{QueryDsl as _, RunQueryDsl as _};
@@ -19,13 +11,6 @@ use subql::test_harnesses::temporal_grammar;
 /// file so neither replays the other's seeds.
 const REGRESSIONS: &str = "tests/it/differential/generated.proptest-regressions";
 
-/// `SUBQL_SWEEP_ROWS` times fifty cases per run, so the pull-request depth
-/// is 2400 and the weekly one 30000.
-///
-/// Most draws are typed, so at least one case in five is served and compared
-/// on every engine, which is the floor each test holds. MySQL compares the
-/// fewest, since its default text collation folds case and routes text
-/// comparisons.
 fn cases() -> u32 {
     std::env::var("SUBQL_SWEEP_ROWS")
         .ok()
@@ -105,22 +90,6 @@ macro_rules! generated_filters_agree {
     }};
 }
 
-/// SQLite, in memory, so every run of the suite compares generated filters.
-#[test]
-fn generated_filters_agree_with_sqlite() {
-    use diesel::Connection as _;
-
-    let mut connection = diesel::SqliteConnection::establish(":memory:")
-        .expect("an in-memory SQLite database opens");
-    let compared = generated_filters_agree!(connection, Engine::Sqlite, subql::backend::SQLite,);
-    assert!(
-        compared.saturating_mul(5) >= cases(),
-        "{compared} of {} generated filters were served and compared",
-        cases()
-    );
-}
-
-/// PostgreSQL, which refuses most coercions MySQL and SQLite perform.
 #[test]
 #[ignore = "requires Docker; run with --ignored"]
 fn generated_filters_agree_with_postgres() {
@@ -246,30 +215,6 @@ fn generated_temporal_filters_agree_with_postgres() {
         compared.get().saturating_mul(5) >= cases(),
         "{} of {} generated filters were served and compared",
         compared.get(),
-        cases()
-    );
-}
-
-/// MySQL, whose coercions and default collation no other engine shares.
-#[cfg(any(
-    feature = "executor-diesel-postgres",
-    feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql",
-    feature = "diesel-typed-mysql",
-    feature = "apply-patchset-mysql",
-    feature = "apply-patchset-mysql-async",
-))]
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn generated_filters_agree_with_mysql() {
-    let db = crate::common::mysql_database();
-    let mut connection = db.connect();
-    let compared = generated_filters_agree!(connection, Engine::MySql, subql::backend::MySql,);
-    assert!(
-        compared.saturating_mul(5) >= cases(),
-        "{compared} of {} generated filters were served and compared",
         cases()
     );
 }

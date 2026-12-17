@@ -19,7 +19,7 @@
 //!
 //! ```sh
 //! cargo test --test it round_trip_pg_pk_change_changeset_e2e:: \
-//!     --features "apply-patchset-postgres apply-patchset-sqlite sqlite-cdc" \
+//!     --features "apply-patchset-postgres apply-patchset-sqlite" \
 //!     -- --ignored --nocapture
 //! ```
 

@@ -527,7 +527,6 @@ where
                             spec,
                             &self.database,
                             table_id,
-                            self.division_increment,
                         ),
                     ),
                 );
@@ -564,7 +563,6 @@ where
                             having.as_ref(),
                             &self.database,
                             table_id,
-                            self.division_increment,
                         ),
                     ),
                 );
