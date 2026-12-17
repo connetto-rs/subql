@@ -65,10 +65,7 @@ impl TableRules {
         {
             facts.push(format!("table grant {}", grant_fact(grant, database)));
         }
-        for grant in database
-            .column_grants()
-            .filter(|grant| grant.table(database) == Some(table))
-        {
+        for grant in database.column_grants_on(table) {
             let mut columns: Vec<&str> = answer(grant.columns(table, database), &mut facts)
                 .into_iter()
                 .flatten()
@@ -300,9 +297,29 @@ mod tests {
     }
 
     #[test]
-    fn a_column_grant_changes_the_rules() {
+    fn a_column_grant_changes_only_its_tables_rules() {
         let changed = format!("{BASE} GRANT UPDATE (title) ON docs TO app_user;");
         assert_ne!(rules(BASE, "docs"), rules(&changed, "docs"));
+        assert_eq!(rules(BASE, "notes"), rules(&changed, "notes"));
+    }
+
+    #[test]
+    fn a_column_grant_on_a_foreign_table_changes_its_rules() {
+        let foreign = "
+            CREATE ROLE app_user;
+            CREATE SERVER remote FOREIGN DATA WRAPPER postgres_fdw;
+            CREATE FOREIGN TABLE feed (id INT, title TEXT) SERVER remote;
+        ";
+        let rules = |ddl: &str| {
+            let database = ParserDB::parse::<PostgreSqlDialect>(ddl).unwrap();
+            let found = database
+                .foreign_table_by_target(TargetName::new("feed", false), IdentifierCase::AsWritten)
+                .unwrap()
+                .unwrap();
+            TableRules::of(found, &database)
+        };
+        let granted = format!("{foreign} GRANT SELECT (title) ON feed TO app_user;");
+        assert_ne!(rules(foreign), rules(&granted));
     }
 
     #[test]
