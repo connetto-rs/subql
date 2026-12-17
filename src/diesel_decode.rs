@@ -1020,6 +1020,8 @@ pub trait SpellCanonical: crate::backend::Backend + Sized {
 }
 
 mod postgres_spelling {
+    use alloc::string::ToString;
+
     use sql_values::postgres::{PgJsonb, PgUuid};
 
     use super::{Canonical, SpellCanonical};
