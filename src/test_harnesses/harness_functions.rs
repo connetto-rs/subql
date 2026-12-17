@@ -14,9 +14,7 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-use crate::backend::{
-    DivisionPrecisionIncrement, FloatWidth, IntWidth, NumericWidth, Postgres, Value,
-};
+use crate::backend::{FloatWidth, IntWidth, NumericWidth, Postgres, Value};
 use crate::compiler::bytecode::{
     BytecodeProgram, ComparisonRef, Instruction, Quotient, ResultWidth,
 };
@@ -25,7 +23,7 @@ use crate::compiler::parser::{compile_filter, parse_and_compile};
 use crate::compiler::vm::Vm;
 use crate::persistence::codec;
 use crate::persistence::shard::{deserialize_shard, ShardPayload};
-use crate::wal::{parse_maxwell, parse_wal2json_v1, Wal2JsonV2Reader};
+use crate::wal::{parse_wal2json_v1, Wal2JsonV2Reader};
 use crate::DefaultIds;
 
 /// The permissive fuzz schema as a [`ParserDB`], parsed once per process.
@@ -103,18 +101,6 @@ fn arb_result_width(u: &mut Unstructured<'_>) -> arbitrary::Result<ResultWidth> 
     })
 }
 
-/// Generate a quotient rule from fuzzer-controlled bytes, so a generated
-/// program exercises both an integer quotient and a decimal one.
-fn arb_quotient(u: &mut Unstructured<'_>) -> arbitrary::Result<Quotient> {
-    Ok(match u.int_in_range(0u8..=1)? {
-        0 => Quotient::FromTheOperands,
-        _ => Quotient::InWordsAt(
-            DivisionPrecisionIncrement::new(u.int_in_range(0u8..=30)?)
-                .unwrap_or_else(|| DivisionPrecisionIncrement::new(4).expect("4 is in range")),
-        ),
-    })
-}
-
 /// Generate an [`Instruction<Postgres>`] from fuzzer-controlled bytes.
 pub fn arb_instruction(u: &mut Unstructured<'_>) -> arbitrary::Result<Instruction<Postgres>> {
     match u.int_in_range(0u8..=28)? {
@@ -134,7 +120,10 @@ pub fn arb_instruction(u: &mut Unstructured<'_>) -> arbitrary::Result<Instructio
         13 => Ok(Instruction::Add(arb_result_width(u)?)),
         14 => Ok(Instruction::Subtract(arb_result_width(u)?)),
         15 => Ok(Instruction::Multiply(arb_result_width(u)?)),
-        16 => Ok(Instruction::Divide(arb_result_width(u)?, arb_quotient(u)?)),
+        16 => Ok(Instruction::Divide(
+            arb_result_width(u)?,
+            Quotient::FromTheOperands,
+        )),
         17 => Ok(Instruction::Modulo(arb_result_width(u)?)),
         18 => Ok(Instruction::Negate(arb_result_width(u)?)),
         19 => {
@@ -185,7 +174,7 @@ fn arb_tri(u: &mut Unstructured<'_>) -> arbitrary::Result<crate::compiler::Tri> 
 /// targets.
 ///
 /// We deliberately do NOT also fuzz with `GenericDialect`: it accepts
-/// many more parse paths (PG/MySQL/MSSQL tokens all valid), making it
+/// many more parse paths (foreign dialect tokens all valid), making it
 /// prone to deep backtracking on adversarial input. That is an upstream
 /// sqlparser perf characteristic, not subql code, and previous fuzz
 /// timeouts traced back to it.
@@ -446,20 +435,9 @@ struct V2Envelope {
 }
 
 #[derive(Debug, Arbitrary)]
-struct MaxwellEnvelope {
-    database: String,
-    table: String,
-    event_type: String,
-    data: Option<Vec<(String, JsonScalar)>>,
-    old: Option<Vec<(String, JsonScalar)>>,
-    primary_key_columns: Option<Vec<String>>,
-}
-
-#[derive(Debug, Arbitrary)]
 enum WalJsonInput {
     V1(V1Envelope),
     V2(V2Envelope),
-    Maxwell(MaxwellEnvelope),
 }
 
 /// Build a JSON object from key/value pairs, using a sorted `BTreeMap`-like
@@ -576,44 +554,6 @@ impl V2Envelope {
     }
 }
 
-impl MaxwellEnvelope {
-    fn into_json(self) -> serde_json::Value {
-        fn map_obj(entries: Vec<(String, JsonScalar)>) -> serde_json::Value {
-            let mut m = serde_json::Map::new();
-            for (k, v) in entries {
-                m.insert(k, v.into_value());
-            }
-            serde_json::Value::Object(m)
-        }
-        let mut pairs = vec![
-            ("database", serde_json::Value::String(self.database)),
-            ("table", serde_json::Value::String(self.table)),
-            ("type", serde_json::Value::String(self.event_type)),
-        ];
-        if let Some(d) = self.data {
-            pairs.push(("data", map_obj(d)));
-        }
-        if let Some(o) = self.old {
-            pairs.push(("old", map_obj(o)));
-        }
-        if let Some(pk) = self.primary_key_columns {
-            pairs.push((
-                "primary_key_columns",
-                arr(pk.into_iter().map(serde_json::Value::String)),
-            ));
-        }
-        obj(pairs)
-    }
-}
-
-/// Drive arbitrary-shaped JSON envelopes through the wal2json v1, wal2json
-/// v2, and Maxwell parsers, skipping raw-bytes JSON tokenisation (which
-/// is serde_json's job, already heavily fuzzed upstream) and exercising
-/// subql's post-parse semantic-validation layer: column-count vs
-/// relation-cache mismatches, JSON-value-to-typed coercion, sparse-old-row
-/// handling, PK extraction, action-tag dispatch.
-///
-/// Contract: panics are bugs. Any `Err(WalParseError)` is fine.
 pub fn harness_wal_json_postparse(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let Ok(input) = WalJsonInput::arbitrary(&mut u) else {
@@ -623,25 +563,18 @@ pub fn harness_wal_json_postparse(data: &[u8]) {
     let (json_value, parser_kind) = match input {
         WalJsonInput::V1(v) => (v.into_json(), 0u8),
         WalJsonInput::V2(v) => (v.into_json(), 1u8),
-        WalJsonInput::Maxwell(v) => (v.into_json(), 2u8),
     };
 
     let Ok(bytes) = serde_json::to_vec(&json_value) else {
         return;
     };
 
-    match parser_kind {
-        0 => {
-            let _ = parse_wal2json_v1(&bytes);
-        }
-        1 => {
-            // Opened first, so a row message reaches the row path rather than the order check.
-            let mut reader = Wal2JsonV2Reader::new();
-            let _ = reader.parse(br#"{"action":"B"}"#);
-            let _ = reader.parse(&bytes);
-        }
-        _ => {
-            let _ = parse_maxwell(&bytes);
-        }
+    if parser_kind == 0 {
+        let _ = parse_wal2json_v1(&bytes);
+    } else {
+        // Begin a transaction so row messages reach decoding.
+        let mut reader = Wal2JsonV2Reader::new();
+        let _ = reader.parse(br#"{"action":"B"}"#);
+        let _ = reader.parse(&bytes);
     }
 }

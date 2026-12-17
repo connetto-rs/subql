@@ -475,7 +475,6 @@ mod tests {
         const INTERVAL: Option<StorageType> = Some(StorageType::new(WireType::Interval));
         const REAL: Option<StorageType> = Some(StorageType::new(WireType::Real));
         let postgres = PostgreSqlDialect {};
-        let sqlite = sqlparser::dialect::SQLiteDialect {};
         for (layout, expected) in [
             (
                 layout_in::<Postgres>(&postgres, "SELECT avg(took) FROM spans"),
@@ -484,14 +483,6 @@ mod tests {
             (
                 layout_in::<Postgres>(&postgres, "SELECT sum(ratio) FROM spans"),
                 REAL,
-            ),
-            (
-                layout_in::<crate::backend::SQLite>(&sqlite, "SELECT avg(id) FROM spans"),
-                REAL,
-            ),
-            (
-                layout_in::<crate::backend::SQLite>(&sqlite, "SELECT sum(id) FROM spans"),
-                None,
             ),
         ] {
             let layout = layout.unwrap();

@@ -1,22 +1,16 @@
-//! In-memory SQLite integration test for the diesel-typed follow-insert path.
-//!
-//! Unlike MySQL, diesel's SQLite backend supports `RETURNING`, so the typed
-//! `register_follow_insert` path works here too, and SQLite runs in-process, so
-//! this is a plain `#[test]` (no Docker). Proves `FollowRowDecode for Sqlite`:
-//! executing `INSERT ... RETURNING id`, decoding the minted `INTEGER PRIMARY KEY`
-//! from the returned `SqliteValue`, and registering the follow.
+//! Follows rows inserted into SQLite storage using a PostgreSQL catalog.
 #![allow(clippy::unwrap_used)]
 
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::SQLiteDialect;
-use subql::backend::{SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, Value};
 use subql::diesel_api::FollowInsertError;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RegisterError, SubscriptionEngine};
 
-type Engine = SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
 diesel::table! {
     users (id) {
@@ -35,8 +29,8 @@ fn database(ddl: &str) -> SqliteConnection {
 /// An engine over a catalog declaring `ddl`.
 fn engine(ddl: &str) -> Engine {
     Engine::new(
-        ParserDB::parse(&SQLiteDialect {}, ddl).expect("catalog"),
-        SQLiteDialect {},
+        ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("catalog"),
+        PostgreSqlDialect {},
     )
 }
 
@@ -88,7 +82,7 @@ diesel::table! {
 #[test]
 fn register_follow_insert_sqlite_decodes_a_blob_key() {
     let mut conn = database("CREATE TABLE docs (id BLOB PRIMARY KEY, name TEXT)");
-    let mut engine = engine("CREATE TABLE docs (id BLOB PRIMARY KEY, name TEXT);");
+    let mut engine = engine("CREATE TABLE docs (id BYTEA PRIMARY KEY, name TEXT);");
 
     let key = vec![0_u8, 1, 2, 255];
     let followed = engine
@@ -112,7 +106,7 @@ fn register_follow_insert_sqlite_decodes_a_blob_key() {
 #[test]
 fn register_follow_insert_refuses_a_table_outside_the_catalog_before_inserting() {
     let mut conn = database("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)");
-    let mut engine = engine("CREATE TABLE docs (id BLOB PRIMARY KEY, name TEXT);");
+    let mut engine = engine("CREATE TABLE docs (id BYTEA PRIMARY KEY, name TEXT);");
 
     let refused = engine.register_follow_insert(
         1,

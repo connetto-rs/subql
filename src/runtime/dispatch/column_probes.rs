@@ -52,12 +52,6 @@ pub(super) fn probe_column_for_agg<E: CdcEvent, DB: DatabaseLike>(
         Value::Int(i) => (i as &dyn Any)
             .downcast_ref::<i64>()
             .map_or(AggCellRead::NonNumeric, |int| AggCellRead::Integer(*int)),
-        // `Infinity` and `NaN` fold like any other float, because the
-        // engines answer with them: measured, PostgreSQL sums `1.0` and
-        // `Infinity` to `Infinity` and answers `NaN` once a `NaN`
-        // participates, and SQLite answers `Inf`. Both are representable
-        // in the carrier the float family already holds, so dropping one
-        // only hid a row that moved the answer.
         Value::Float(f) => (f as &dyn Any)
             .downcast_ref::<f64>()
             .map_or(AggCellRead::NonNumeric, |float| AggCellRead::Real(*float)),

@@ -534,8 +534,8 @@ mod tests {
     use crate::{catalog_helpers, ColumnId};
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::{
-        ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
-        PostgreSqlDialect, SnowflakeDialect,
+        ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, PostgreSqlDialect,
+        SnowflakeDialect,
     };
 
     const DDL: &str = "CREATE TABLE docs (id INT PRIMARY KEY, title TEXT, body TEXT, owner TEXT);
@@ -621,7 +621,6 @@ mod tests {
             (&GenericDialect {}, "ANTI JOIN"),
             (&GenericDialect {}, "LEFT ANTI JOIN"),
             (&GenericDialect {}, "RIGHT ANTI JOIN"),
-            (&MySqlDialect {}, "STRAIGHT_JOIN"),
         ] {
             let sql = alloc::format!("SELECT d.title FROM docs d {join} members m {on}");
             assert_eq!(
@@ -796,10 +795,6 @@ mod tests {
             (
                 &DuckDbDialect {},
                 "SELECT list_transform([1], x -> x + 1) FROM docs",
-            ),
-            (
-                &MySqlDialect {},
-                "SELECT id FROM docs WHERE MATCH (title) AGAINST ('x')",
             ),
         ] {
             assert_eq!(read(dialect, sql), (None, None), "{sql}");

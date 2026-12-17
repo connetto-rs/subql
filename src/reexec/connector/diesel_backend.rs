@@ -1,6 +1,5 @@
 #![allow(clippy::type_complexity)]
-//! [`DieselBackend`] trait and its impls for the three shipped backends,
-//! plus the boxed query helpers shared by the diesel connector impls.
+//! Typed binds and boxed queries for diesel connectors.
 
 use super::ReadQuery;
 use crate::backend::Value;
@@ -20,29 +19,14 @@ use diesel::QueryResult;
 #[error("this diesel connector does not support typed read binds")]
 struct UnsupportedReadBinds;
 
-/// Bridge trait: names the subql [`crate::backend::Backend`] a diesel-backed connector
-/// produces [`Value`]s for, and spells its binds.
-///
-/// Implemented for the three shipped backends ([`crate::backend::Postgres`],
-/// [`crate::backend::MySql`], [`crate::backend::SQLite`]). The standard
-/// carriers are part of the contract rather than a coincidence, which keeps
-/// the generic [`DieselConnector<C, B>`](super::DieselConnector)
-/// backend-agnostic at the type level while producing correctly typed
-/// [`Value<B>`]s.
-///
-/// Stated as supertrait equality, not a `where` clause: a `where` clause on a
-/// trait is not an implied bound, so every `B: DieselBackend` site would have
-/// to repeat it.
+/// Spells backend values as diesel binds.
 #[cfg(feature = "executor-diesel")]
 pub trait DieselBackend:
     crate::backend::Backend<Int = i64, Float = f64, String = String> + Sized
 {
     /// Converts a subql value to the shared diesel bind vocabulary.
     fn read_bind(value: &Value<Self>) -> Option<DieselReadBind<'_>>;
-    /// SQL type name to cast a `SUM` component to double precision in this
-    /// backend's dialect, so `SUM`'s promoted integer type decodes as `f64`
-    /// for the accumulator. Defaults to `DOUBLE PRECISION` (PostgreSQL, and
-    /// SQLite via `REAL` affinity); MySQL overrides to `DOUBLE`.
+    /// The floating-point type used for aggregate casts.
     #[must_use]
     fn double_cast_type() -> &'static str {
         "DOUBLE PRECISION"
@@ -91,59 +75,6 @@ impl DieselBackend for crate::backend::Postgres {
             | Value::Uuid(_)
             | Value::TimestampTz(_)
             | Value::Jsonb(_)
-            | Value::Custom(_)
-            | Value::Interval(_) => return None,
-        })
-    }
-}
-
-#[cfg(feature = "executor-diesel")]
-impl<C: crate::backend::MySqlTableNameCase> DieselBackend for crate::backend::MySql<C> {
-    fn read_bind(value: &Value<Self>) -> Option<DieselReadBind<'_>> {
-        Some(match value {
-            Value::Bool(value) => DieselReadBind::Bool(value),
-            Value::Int(value) => DieselReadBind::Int(value),
-            Value::Float(value) => DieselReadBind::Float(value),
-            Value::String(value) | Value::Uuid(value) => DieselReadBind::Text(value),
-            Value::Bytes(value) => DieselReadBind::Bytes(value),
-            Value::Timestamp(value) => DieselReadBind::Timestamp(*value),
-            Value::Date(value) => DieselReadBind::Date(*value),
-            Value::Time(value) => DieselReadBind::Time(*value),
-            Value::Decimal(value) => DieselReadBind::Decimal(alloc::borrow::Cow::Borrowed(value)),
-            Value::Json(value) | Value::Jsonb(value) => DieselReadBind::Json(value),
-            Value::Missing
-            | Value::Null
-            | Value::TimestampTz(_)
-            | Value::Custom(_)
-            | Value::Interval(_) => return None,
-        })
-    }
-    fn double_cast_type() -> &'static str {
-        "DOUBLE"
-    }
-}
-
-#[cfg(feature = "executor-diesel")]
-impl DieselBackend for crate::backend::SQLite {
-    fn read_bind(value: &Value<Self>) -> Option<DieselReadBind<'_>> {
-        Some(match value {
-            Value::Bool(value) | Value::Int(value) => DieselReadBind::Int(value),
-            Value::Float(value) => DieselReadBind::Float(value),
-            Value::String(value) | Value::Uuid(value) => DieselReadBind::Text(value),
-            Value::Bytes(value) => DieselReadBind::Bytes(value),
-            Value::Timestamp(value) => DieselReadBind::Timestamp(*value),
-            Value::Date(value) => DieselReadBind::Date(*value),
-            Value::Time(value) => DieselReadBind::Time(*value),
-            Value::Decimal(value) => DieselReadBind::Decimal(alloc::borrow::Cow::Borrowed(value)),
-            Value::Json(value) | Value::Jsonb(value) => match value.storage() {
-                crate::backend::SqliteJsonStorage::Text(value) => DieselReadBind::Text(value),
-                crate::backend::SqliteJsonStorage::Integer(value) => DieselReadBind::Int(value),
-                crate::backend::SqliteJsonStorage::Real(value) => DieselReadBind::Float(value),
-                crate::backend::SqliteJsonStorage::Blob(value) => DieselReadBind::Bytes(value),
-            },
-            Value::Missing
-            | Value::Null
-            | Value::TimestampTz(_)
             | Value::Custom(_)
             | Value::Interval(_) => return None,
         })
@@ -398,46 +329,12 @@ pub fn boxed_postgres_read_query_owned(
     Ok(boxed)
 }
 
-/// Build a MySQL-specific boxed query with owned binds for async use.
-///
-/// Uses `sql_query` because the re-execution query is user-supplied SQL.
-#[cfg(feature = "executor-diesel-async-mysql")]
-pub fn boxed_mysql_read_query_owned<C: crate::backend::MySqlTableNameCase>(
-    query: &ReadQuery<'_, crate::backend::MySql<C>>,
-) -> QueryResult<BoxedSqlQuery<'static, diesel::mysql::Mysql, SqlQuery>> {
-    let mut boxed = sql_query(query.sql()).into_boxed::<diesel::mysql::Mysql>();
-    for value in query.binds() {
-        boxed = match value {
-            Value::Bool(value) => boxed.bind::<Bool, _>(*value),
-            Value::Int(value) => boxed.bind::<BigInt, _>(*value),
-            Value::Float(value) => boxed.bind::<Double, _>(*value),
-            Value::String(value) | Value::Uuid(value) => boxed.bind::<Text, _>(value.clone()),
-            Value::Bytes(value) => boxed.bind::<Binary, _>(value.clone()),
-            Value::Timestamp(value) => boxed.bind::<Timestamp, _>(*value),
-            Value::Date(value) => boxed.bind::<Date, _>(*value),
-            Value::Time(value) => boxed.bind::<Time, _>(*value),
-            Value::Decimal(value) => boxed.bind::<Numeric, _>(value.clone()),
-            Value::Json(value) | Value::Jsonb(value) => boxed.bind::<Json, _>(value.clone()),
-            Value::Missing
-            | Value::Null
-            | Value::TimestampTz(_)
-            | Value::Custom(_)
-            | Value::Interval(_) => {
-                return Err(diesel::result::Error::QueryBuilderError(Box::new(
-                    UnsupportedReadBinds,
-                )));
-            }
-        };
-    }
-    Ok(boxed)
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::string::String;
 
     use super::{boxed_read_query, ReadQuery, Value};
-    use crate::backend::{Interval, MySql, Postgres, SQLite};
+    use crate::backend::{Interval, Postgres};
     use diesel::result::Error;
 
     /// A one-bind PostgreSQL read of the `numeric` `text` spells.
@@ -476,30 +373,6 @@ mod tests {
                 "{text}"
             );
         }
-    }
-
-    /// MySQL and SQLite carry their decimal as a `BigDecimal` and bind it as
-    /// it is.
-    #[test]
-    fn the_generic_read_binds_a_mysql_and_a_sqlite_decimal() {
-        let decimal = || {
-            "12.50"
-                .parse::<bigdecimal::BigDecimal>()
-                .expect("a fixed decimal")
-        };
-        let expected = format!("{:?}", decimal());
-        let mysql =
-            ReadQuery::<MySql>::owned(String::from("SELECT 1"), vec![Value::Decimal(decimal())]);
-        let boxed =
-            boxed_read_query::<diesel::mysql::Mysql, MySql>(&mysql).expect("a MySQL decimal binds");
-        let rendered = diesel::debug_query::<diesel::mysql::Mysql, _>(&boxed).to_string();
-        assert!(rendered.contains(&expected), "{rendered}");
-        let sqlite =
-            ReadQuery::<SQLite>::owned(String::from("SELECT 1"), vec![Value::Decimal(decimal())]);
-        let boxed = boxed_read_query::<diesel::sqlite::Sqlite, SQLite>(&sqlite)
-            .expect("a SQLite decimal binds");
-        let rendered = diesel::debug_query::<diesel::sqlite::Sqlite, _>(&boxed).to_string();
-        assert!(rendered.contains(&expected), "{rendered}");
     }
 
     /// The PostgreSQL page reads bind `NaN` as diesel's `numeric` `NaN`, and
@@ -562,24 +435,6 @@ mod tests {
             ),
             "the generic read refuses an interval bind"
         );
-        let mysql =
-            ReadQuery::<MySql>::owned(String::from("SELECT 1"), vec![Value::Interval(span)]);
-        assert!(
-            matches!(
-                boxed_read_query::<diesel::mysql::Mysql, MySql>(&mysql),
-                Err(Error::QueryBuilderError(_))
-            ),
-            "the generic read refuses an interval bind"
-        );
-        let sqlite =
-            ReadQuery::<SQLite>::owned(String::from("SELECT 1"), vec![Value::Interval(span)]);
-        assert!(
-            matches!(
-                boxed_read_query::<diesel::sqlite::Sqlite, SQLite>(&sqlite),
-                Err(Error::QueryBuilderError(_))
-            ),
-            "the generic read refuses an interval bind"
-        );
     }
 
     /// The shared bind vocabulary has no interval, so a re-execution read
@@ -593,14 +448,6 @@ mod tests {
         assert!(
             <Postgres as DieselBackend>::read_bind(&Value::Interval(span)).is_none(),
             "PostgreSQL answers an interval only through its own page read"
-        );
-        assert!(
-            <MySql as DieselBackend>::read_bind(&Value::Interval(span)).is_none(),
-            "MySQL has no native interval bind"
-        );
-        assert!(
-            <SQLite as DieselBackend>::read_bind(&Value::Interval(span)).is_none(),
-            "SQLite has no native interval bind"
         );
     }
 
@@ -618,20 +465,6 @@ mod tests {
         assert!(
             rendered.contains("PgInterval { microseconds: 3723000000, days: 0, months: 1 }"),
             "the bind carries the span's fields, {rendered}"
-        );
-    }
-
-    /// The MySQL page read has no native interval, so an interval bind
-    /// refuses at construction rather than at the connection.
-    #[cfg(feature = "executor-diesel-async-mysql")]
-    #[test]
-    fn the_mysql_page_read_refuses_an_interval_bind() {
-        let span = Interval::parse("1 day").expect("PostgreSQL reads this interval");
-        let query =
-            ReadQuery::<MySql>::owned(String::from("SELECT 1"), vec![Value::Interval(span)]);
-        assert!(
-            super::boxed_mysql_read_query_owned(&query).is_err(),
-            "MySQL refuses the interval at construction"
         );
     }
 }

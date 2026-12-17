@@ -18,10 +18,7 @@ use sqlite_diff_rs::{
 use super::{check_refusals, ApplyError};
 use crate::drift::RefusalView;
 
-#[cfg(any(
-    feature = "apply-patchset-postgres-async",
-    feature = "apply-patchset-mysql-async"
-))]
+#[cfg(feature = "apply-patchset-postgres-async")]
 use sqlite_diff_rs::ApplyOpsAsync;
 
 /// An uploaded diffset rebuilt against the catalog, owned so the async apply's
@@ -133,10 +130,7 @@ where
 /// # Errors
 ///
 /// As [`apply_diffset_bytes_with_catalog`].
-#[cfg(any(
-    feature = "apply-patchset-postgres-async",
-    feature = "apply-patchset-mysql-async"
-))]
+#[cfg(feature = "apply-patchset-postgres-async")]
 pub fn apply_diffset_bytes_async_with_catalog<'a, B, DB, DBend, Conn, A, R>(
     catalog: &DB,
     bytes: &[u8],

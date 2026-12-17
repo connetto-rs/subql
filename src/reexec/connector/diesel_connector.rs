@@ -24,31 +24,6 @@ pub enum ReadShapeError {
     ColumnCount { expected: usize, got: usize },
 }
 
-/// Sync [`Connector`] backed by a single diesel [`Connection`].
-///
-/// Holds the connection in a [`RefCell`] for the interior-mutability the
-/// trait's `&self` requires. Not `Send`/`Sync` (diesel connections are
-/// not `Send`). For multi-threaded use, either keep the connector
-/// thread-local or implement [`Connector`] yourself over a connection
-/// pool (`r2d2::Pool<ConnectionManager<C>>`, `deadpool`, `bb8`).
-///
-/// Type parameters:
-/// * `C: Connection` - any diesel connection.
-/// * `B: DieselBackend` - the subql [`crate::backend::Backend`] whose [`Value`] shape the
-///   connector produces. Pick to match the diesel connection's backend
-///   ([`crate::backend::Postgres`] for `PgConnection`,
-///   [`crate::backend::SQLite`] for `SqliteConnection`,
-///   [`crate::backend::MySql`] for `MysqlConnection`).
-///
-/// Bounds on the [`Connector`] impl: every read, a scalar one included,
-/// decodes into a [`DynamicRow`](crate::diesel_decode::DynamicRow) from the
-/// types the database reports for its columns. PostgreSQL, MySQL, and SQLite
-/// all satisfy these.
-///
-/// # Errors
-///
-/// Returns [`diesel::result::Error`] for any underlying database failure
-/// (network drop, statement error, decoding mismatch).
 #[cfg(feature = "executor-diesel")]
 pub struct DieselConnector<C: Connection, B: DieselBackend, S = ()> {
     conn: RefCell<C>,
@@ -164,12 +139,6 @@ where
 }
 
 #[cfg(feature = "executor-diesel")]
-/// Reading a row needs a decoder for the connection's backend, and
-/// classifying a failed read needs that backend's error codes, so this impl
-/// asks for both. Every backend subql speaks has them behind that backend's
-/// own feature (`diesel-typed` for Postgres, `diesel-typed-sqlite`,
-/// `diesel-typed-mysql`, `executor-diesel-postgres`, `executor-diesel-mysql`),
-/// and a connector that cannot decode a row cannot honestly claim to read one.
 impl<C, B, S> Connector for DieselConnector<C, B, S>
 where
     C: Connection + diesel::connection::LoadConnection<diesel::connection::DefaultLoadingMode>,

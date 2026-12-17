@@ -165,7 +165,7 @@ where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    parse_compile_normalize_and_prefilter_with_binds(sql, dialect, database, &[], None)
+    parse_compile_normalize_and_prefilter_with_binds(sql, dialect, database, &[])
 }
 
 /// Like [`parse_compile_normalize_and_prefilter`], but first resolves `$N`/`?`
@@ -179,13 +179,12 @@ pub fn parse_compile_normalize_and_prefilter_with_binds<B, DB>(
     dialect: &B::Dialect,
     database: &DB,
     binds: &[Value<B>],
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
 ) -> Result<CompiledQuery<B>, RegisterError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    compile_bound(sql, dialect, database, binds, increment, None)
+    compile_bound(sql, dialect, database, binds, None)
 }
 
 /// Compile bind-resolved query interest intersected with the table's read rule.
@@ -195,14 +194,13 @@ pub(crate) fn parse_compile_normalize_and_prefilter_with_read_rule<B, DB>(
     dialect: &B::Dialect,
     database: &DB,
     binds: &[Value<B>],
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
     read_rule: &Expr,
 ) -> Result<CompiledQuery<B>, RegisterError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    compile_bound(sql, dialect, database, binds, increment, Some(read_rule))
+    compile_bound(sql, dialect, database, binds, Some(read_rule))
 }
 
 /// Compile bind-resolved query interest, intersected with `read_rule` when
@@ -212,7 +210,6 @@ fn compile_bound<B, DB>(
     dialect: &B::Dialect,
     database: &DB,
     binds: &[Value<B>],
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
     read_rule: Option<&Expr>,
 ) -> Result<CompiledQuery<B>, RegisterError>
 where
@@ -220,13 +217,8 @@ where
     DB: DatabaseLike,
 {
     let pq = parse_query_front_half::<B, DB>(sql, dialect, database, binds, read_rule)?;
-    let (program, terms) = compile_where_clause(
-        pq.where_clause.as_ref(),
-        pq.table_id,
-        database,
-        dialect,
-        increment,
-    )?;
+    let (program, terms) =
+        compile_where_clause(pq.where_clause.as_ref(), pq.table_id, database, dialect)?;
     let prefilter_plan =
         build_prefilter_plan::<B, DB>(pq.where_clause.as_ref(), pq.table_id, database);
 
@@ -265,15 +257,13 @@ fn compile_where_clause<B, DB>(
     table_id: TableId,
     database: &DB,
     dialect: &B::Dialect,
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
 ) -> Result<(BytecodeProgram<B>, Vec<CompiledTerm>), RegisterError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
     if let Some(expr) = where_clause {
-        let compiled =
-            sql_predicate_vm::compile::<B, DB>(expr, table_id, database, dialect, increment)?;
+        let compiled = sql_predicate_vm::compile::<B, DB>(expr, table_id, database, dialect, None)?;
         Ok((compiled.program, compiled.terms))
     } else {
         // No WHERE clause matches every row.
@@ -326,14 +316,13 @@ pub(crate) fn parse_table_and_where_deps<B, DB>(
     dialect: &B::Dialect,
     database: &DB,
     binds: &[Value<B>],
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
 ) -> Result<TableAndWhereDeps<B>, RegisterError>
 where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
     let (parsed, terms) =
-        parse_table_and_where_terms::<B, DB>(sql, dialect, database, binds, increment, None)?;
+        parse_table_and_where_terms::<B, DB>(sql, dialect, database, binds, None)?;
     // The scalar aggregates this serves share one accumulator, which a term would split per consumer.
     if !terms.is_empty() {
         return Err(RegisterError::MembershipTermRefused(
@@ -352,7 +341,6 @@ pub(crate) fn parse_table_and_where_terms<B, DB>(
     dialect: &B::Dialect,
     database: &DB,
     binds: &[Value<B>],
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
     read_rule: Option<&Expr>,
 ) -> Result<(TableAndWhereDeps<B>, Vec<CompiledTerm>), RegisterError>
 where
@@ -366,13 +354,8 @@ where
         read_rule,
     );
     let table_id = resolve_table_id::<B, DB>(&table_name, database)?;
-    let (where_program, terms) = compile_where_clause::<B, DB>(
-        where_clause.as_ref(),
-        table_id,
-        database,
-        dialect,
-        increment,
-    )?;
+    let (where_program, terms) =
+        compile_where_clause::<B, DB>(where_clause.as_ref(), table_id, database, dialect)?;
     let where_dependency_columns = where_program.dependency_columns.clone();
     Ok((
         TableAndWhereDeps {
@@ -700,7 +683,7 @@ mod tests {
     //! pin each bind's spelling against the `SqlLiteralParse::parse_literal`
     //! decode leg.
     use super::{value_to_sql_value, SqlLiteralParse};
-    use crate::backend::{Backend, MySql, Postgres, SQLite, ScalarFamily, Value};
+    use crate::backend::{Backend, Postgres, ScalarFamily, Value};
     use crate::RegisterError;
     use alloc::vec::Vec;
     use sqlparser::ast::Value as SqlValue;
@@ -733,18 +716,6 @@ mod tests {
         assert_bytes_round_trip::<Postgres>((0u8..=255).collect());
     }
 
-    #[test]
-    fn bytes_round_trip_sqlite() {
-        assert_bytes_round_trip::<SQLite>(vec![0xde, 0xad, 0xbe, 0xef]);
-        assert_bytes_round_trip::<SQLite>(vec![]);
-    }
-
-    #[test]
-    fn bytes_round_trip_mysql() {
-        assert_bytes_round_trip::<MySql>(vec![0xde, 0xad, 0xbe, 0xef]);
-        assert_bytes_round_trip::<MySql>(vec![]);
-    }
-
     /// A uuid bind spells as the quoted text each backend's `parse_literal`
     /// reads back as the same uuid, whether the backend carries a uuid or its
     /// text.
@@ -758,18 +729,6 @@ mod tests {
             Postgres::parse_literal(&sql, ScalarFamily::Uuid.into()).unwrap(),
             Value::<Postgres>::Uuid(uuid)
         );
-        for text in [TEXT, "550E8400-E29B-41D4-A716-446655440000"] {
-            let sql = value_to_sql_value(&Value::<SQLite>::Uuid(text.into())).unwrap();
-            assert_eq!(
-                SQLite::parse_literal(&sql, ScalarFamily::Uuid.into()).unwrap(),
-                Value::<SQLite>::Uuid(text.into())
-            );
-            let sql = value_to_sql_value(&Value::<MySql>::Uuid(text.into())).unwrap();
-            assert_eq!(
-                MySql::parse_literal(&sql, ScalarFamily::Uuid.into()).unwrap(),
-                Value::<MySql>::Uuid(text.into())
-            );
-        }
     }
 
     /// A decimal bind spells as a numeral that reads back digit for digit,
@@ -798,8 +757,6 @@ mod tests {
             "1E+30",
         ] {
             assert_round_trip::<Postgres>(text);
-            assert_round_trip::<SQLite>(text);
-            assert_round_trip::<MySql>(text);
         }
     }
 

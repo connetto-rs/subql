@@ -9,8 +9,8 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{Interval, Postgres, SQLite, ScalarFamily, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Interval, Postgres, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, AggregateInstallError, AggregateResultValue, AggregateSeedInstall,
@@ -585,8 +585,7 @@ fn a_count_over_an_interval_column_counts_only() {
     );
 }
 
-/// What stays a read: the variance family, `HAVING` over an interval
-/// aggregate, and every interval aggregate on an engine without the type.
+/// Interval variance and `HAVING` over interval values require re-execution.
 #[test]
 fn what_is_not_maintained_is_read() {
     for statement in [
@@ -603,17 +602,6 @@ fn what_is_not_maintained_is_read() {
     )
     .not_served_because
     .is_none());
-    let sqlite = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
-    let mut sqlite: SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(sqlite, SQLiteDialect {});
-    assert!(sqlite
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT SUM(span) FROM shifts"
-        ))
-        .unwrap()
-        .not_served_because
-        .is_some());
 }
 
 /// The replay detector folds an interval `SUM` from its retained rows,

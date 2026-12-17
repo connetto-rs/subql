@@ -1,17 +1,4 @@
 //! DML coverage for [`PgSqliteEmuSource`].
-//!
-//! Replaces the pre-Phase-8.1 `tests/sqlite_cdc_dml.rs`. Exercises
-//! INSERT / UPDATE / DELETE round trips on two table shapes:
-//!
-//! * a single-column INT PRIMARY KEY,
-//! * a composite PRIMARY KEY spanning two columns.
-//!
-//! Both shapes prove the changeset drain, the row-lookup fallback for
-//! unchanged non-PK columns on UPDATE, the `changed_columns` diff, and
-//! the multi-column PK view surfaced through `RowKind::Pk`. The
-//! composite-PK case is not covered anywhere else in the tree.
-//!
-//! Gated behind the `pg-sqlite-emu` feature.
 
 #![allow(clippy::unwrap_used)]
 

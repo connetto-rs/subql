@@ -1,13 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-//! The bool round-trip the four `apply_patchset` e2e suites share.
-//!
-//! The patchset construction and every assertion are backend independent,
-//! so they are spelled once and the suites keep only their own database,
-//! DDL, dialect and adapter. The reads go through the typed DSL rather
-//! than the `sql_query` strings the copies used, so a change to the
-//! `things` shape is a compile error in one place instead of four
-//! unchecked column lists.
+//! Shared PostgreSQL `apply_patchset` assertions.
 
 use diesel::prelude::*;
 use sqlite_diff_rs::{
@@ -23,7 +16,7 @@ diesel::table! {
 
 #[derive(Queryable, Selectable, Debug, PartialEq, Eq)]
 #[diesel(table_name = things)]
-#[diesel(check_for_backend(diesel::pg::Pg, diesel::mysql::Mysql))]
+#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct ThingRow {
     pub id: i32,
     pub active: bool,

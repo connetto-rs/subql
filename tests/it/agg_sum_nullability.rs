@@ -1,24 +1,4 @@
-//! `SUM` over no rows is NULL, on every engine.
-//!
-//! Measured 2026-09-05 on PostgreSQL 16.15, MySQL 8.4.11 and SQLite 3.51.1,
-//! which agree completely:
-//!
-//! ```text
-//! rows                       sum(a)   count(a)
-//! none                       NULL     0
-//! one row, a IS NULL         NULL     0
-//! one row, a = 0             0        1
-//! that row deleted again     NULL     0
-//! ```
-//!
-//! So an empty sum is not zero, and the difference is not cosmetic: a
-//! consumer reading `0` cannot tell "nothing to add up" from "the values
-//! cancelled". `COUNT(a)` is exactly the guard, since it counts the rows
-//! that contribute a value.
-//!
-//! subql reported `Sum(0.0)` for all four rows of that table, because
-//! `AggValue::Sum` had no null to report and the running value kept no
-//! count of what contributed to it.
+//! `SUM` returns `NULL` when no rows contribute a value.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;

@@ -1,17 +1,13 @@
-//! A test backend whose temporal carriers and decimal are all the `i64`, so
-//! reading one as the `chrono` type or `BigDecimal` a temporal operator
-//! needs is refused rather than answered. It takes PostgreSQL's rules
-//! otherwise, and its `/` answers a decimal whose scale needs the declared
-//! `div_precision_increment`, which a hand-built catalog never declares.
+//! PostgreSQL arithmetic with `i64` temporal and decimal carriers.
 
+use sql_predicate_vm::backend::DivisionPrecisionIncrement;
 use sqlparser::ast::Value as SqlValue;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{
     at_float4, declared_int_width, declared_type_of, Backend, ComparisonContext, DeclaredType,
-    DivisionPrecisionIncrement, DivisionRule, FloatOrder, FloatSumOverflow, FloatWidth, IntWidth,
-    Interval, MeanRule, NoCustomScalars, NullSafeEquality, NumericWidth, Pg18, ScalarFamily,
-    SumRule, TextOperation, TextResolution, TextRule, TextWidth, Value, ValueKind, ValueKindOf,
-    VarianceSeed,
+    DivisionRule, FloatOrder, FloatSumOverflow, FloatWidth, IntWidth, Interval, MeanRule,
+    NoCustomScalars, NullSafeEquality, NumericWidth, Pg18, ScalarFamily, SumRule, TextOperation,
+    TextResolution, TextRule, TextWidth, Value, ValueKind, ValueKindOf, VarianceSeed,
 };
 use subql::compiler::vm::refusal::{
     ArithmeticOp, DanglingEscape, DivisionByZero, EvaluationRefusal, IntegerOverflow,
@@ -19,8 +15,7 @@ use subql::compiler::vm::refusal::{
 use subql::compiler::CompileError;
 use subql::compiler::SqlLiteralParse;
 
-/// PostgreSQL's rules with temporal and decimal carriers the `i64`, and a
-/// `/` whose quotient needs the declared `div_precision_increment`.
+/// PostgreSQL arithmetic with `i64` temporal and decimal carriers.
 #[derive(Debug)]
 pub struct ForeignCarriers;
 
@@ -54,7 +49,7 @@ impl Backend for ForeignCarriers {
     const CHECK_TEXTS: subql::backend::CheckTexts = subql::backend::CheckTexts::Postgres;
     const DIVISION_BY_ZERO: DivisionByZero = DivisionByZero::Fails;
     const INTEGER_OVERFLOW: IntegerOverflow = IntegerOverflow::Fails;
-    const DIVISION: DivisionRule = DivisionRule::QuotientsAreDecimalInWords;
+    const DIVISION: DivisionRule = DivisionRule::IntegersTruncate;
     const NULL_SAFE_EQUALITY: NullSafeEquality = NullSafeEquality::DistinctFrom;
     const READS_IS_UNKNOWN: bool = true;
     const HAS_INTERVAL: bool = true;

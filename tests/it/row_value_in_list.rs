@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use subql::backend::{Backend, Postgres, SQLite, Value};
+use subql::backend::{Backend, Postgres, Value};
 use subql::compiler::SqlLiteralParse;
 use subql::testing::TestEvent;
 use subql::{
@@ -62,17 +62,6 @@ fn a_numbered_bind_list_matches_only_its_rows() {
             "SELECT * FROM orders WHERE (quantity, status) IN (($1, $2), ($3, $4))",
         ),
         [(3, "seed"), (7, "live")]
-    );
-}
-
-#[test]
-fn a_positional_bind_list_matches_only_its_rows() {
-    assert_eq!(
-        matched_rows::<SQLite>(
-            "CREATE TABLE orders (id INTEGER PRIMARY KEY, quantity INTEGER, status TEXT);",
-            "SELECT * FROM orders WHERE (quantity, status) NOT IN ((?, ?), (?, ?))",
-        ),
-        [(3, "live"), (7, "seed")]
     );
 }
 
@@ -152,8 +141,4 @@ fn a_list_without_literal_rows_of_its_width_is_routed() {
             "{predicate}"
         );
     }
-    assert!(
-        routed::<SQLite>(ddl, "SELECT * FROM orders WHERE (quantity, status) IN ()"),
-        "an empty list"
-    );
 }

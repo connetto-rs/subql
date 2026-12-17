@@ -880,17 +880,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "maxwell-cdc"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae3f4a5b983efc9aa97039d4db23c211c0c55638a3b851dc9ccd9d73902685ee"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "maybe-dangling"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1424,7 +1413,6 @@ source = "git+https://github.com/connetto-rs/sqlite-diff-rs?branch=main#82bd5e4e
 dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
- "maxwell-cdc",
  "pg_walstream",
  "serde_json",
  "thiserror",
@@ -1575,7 +1563,6 @@ dependencies = [
  "futures-util",
  "hashbrown 0.16.1",
  "lz4",
- "maxwell-cdc",
  "pg2sqlite",
  "pg_walstream",
  "postcard",

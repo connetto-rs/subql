@@ -13,7 +13,7 @@
 //!
 //! ```sh
 //! cargo test --test it round_trip_pg_pgoutput_e2e:: \
-//!     --features "pgoutput-emit apply-patchset-postgres apply-patchset-sqlite sqlite-cdc" \
+//!     --features "pgoutput-emit apply-patchset-postgres apply-patchset-sqlite" \
 //!     -- --ignored --nocapture
 //! ```
 

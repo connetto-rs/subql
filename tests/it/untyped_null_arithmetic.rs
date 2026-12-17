@@ -1,19 +1,8 @@
-//! Arithmetic over `NULL` alone, with no operand to type it by.
-//!
-//! Measured on PostgreSQL 16 and 18, MySQL 8.0.46 and SQLite 3.45:
-//!
-//! ```text
-//! pg      - NULL, NULL + NULL, - * / % alike   ERROR operator is not unique
-//! pg      + NULL, NULL + n, n * NULL           NULL
-//! mysql   (- NULL) IS NULL, (NULL + NULL) ...  1
-//! sqlite  (- NULL) IS NULL, (NULL + NULL) ...  1
-//! ```
-
 #![allow(clippy::unwrap_used)]
 
-use crate::common::semantics::{notifies, register, served};
+use crate::common::semantics::served;
 use sql_traits::structs::ParserDB;
-use subql::backend::{MySql, Postgres, SQLite, Value};
+use subql::backend::Postgres;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
 
@@ -63,21 +52,6 @@ fn postgres_serves_null_beside_a_typed_operand() {
         assert!(
             served::<Postgres>(DDL, &format!("SELECT * FROM t WHERE {predicate}")),
             "{predicate}"
-        );
-    }
-}
-
-/// MySQL and SQLite answer `NULL` for the same arithmetic, so neither
-/// refuses it. MySQL reads a quotient whose precision is undeclared from
-/// the database, so its division is a read rather than an answer.
-#[test]
-fn mysql_and_sqlite_answer_null() {
-    for predicate in AMBIGUOUS {
-        let statement = format!("SELECT * FROM t WHERE {predicate}");
-        register::<MySql>(DDL, &statement);
-        assert!(
-            notifies::<SQLite>(DDL, "t", &statement, vec![Value::Int(1), Value::Null]),
-            "SQLite: {predicate}"
         );
     }
 }

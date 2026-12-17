@@ -1,13 +1,5 @@
 //! Generated filters over PostgreSQL's date, time and interval arithmetic.
 //!
-//! One fixed table holds a value of every kind the arithmetic reads, and the
-//! filters move, scale and subtract them before comparing. Only PostgreSQL
-//! is a reference, since MySQL and SQLite hold none of these kinds as it
-//! does. A quoted literal is drawn untyped half the time, so the sweep also
-//! compares the type subql gives one beside each operator. One operation in
-//! six reads two operands of any kinds, which PostgreSQL mostly has no
-//! operator for, so subql serving one of them shows as well.
-
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;

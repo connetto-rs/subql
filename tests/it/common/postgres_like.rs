@@ -171,7 +171,7 @@ macro_rules! postgres_like_backend {
             fn integer_quotient(
                 dividend: i64,
                 divisor: i64,
-                increment: subql::backend::DivisionPrecisionIncrement,
+                increment: sql_predicate_vm::backend::DivisionPrecisionIncrement,
             ) -> Option<bigdecimal::BigDecimal> {
                 Some(subql::compiler::vm::arithmetic::integer_quotient_in_words(
                     dividend, divisor, increment,

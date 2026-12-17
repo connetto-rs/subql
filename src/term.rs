@@ -575,9 +575,6 @@ impl<B: Backend> Eq for TermKey<B> {}
 
 impl<B: Backend> Hash for TermKey<B> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // The discriminant is part of the hash because two variants can share a
-        // payload type: on MySQL and SQLite, `Uuid` and `String` are both
-        // `String`, and the same text under each must not collide.
         discriminant(self).hash(state);
         match self {
             Self::Custom(v) => v.hash(state),
@@ -671,7 +668,7 @@ pub fn kind_can_key<B: Backend>(kind: ScalarKindOf<B>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{kind_can_key, TermKey, TermLookup};
-    use crate::backend::{Backend, MySql, Postgres, ScalarFamily, Value};
+    use crate::backend::{Backend, Postgres, ScalarFamily, Value};
     use hashbrown::HashMap;
     use sql_values::postgres::{parse_timestamp, parse_timestamp_tz, PgJsonb, PgTime, PgUuid};
 
@@ -737,25 +734,10 @@ mod tests {
     /// inequality asserted below mean something.
     #[test]
     fn the_hash_comparison_is_not_vacuous() {
-        let key: TermKey<MySql> = TermKey::String("same".to_string());
+        let key: TermKey<Postgres> = TermKey::String("same".to_string());
         assert!(
             hashes_alike(&key, &key.clone()),
             "equal keys must hash alike, or the comparison proves nothing"
-        );
-    }
-
-    /// On MySQL a UUID is carried as text, so two variants share one payload
-    /// type. The same text under each must be two different keys, or a project
-    /// id and a UUID spelled alike would share a subscriber set.
-    #[test]
-    fn two_variants_sharing_a_payload_type_are_different_keys() {
-        let text = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".to_string();
-        let as_uuid: TermKey<MySql> = TermKey::Uuid(text.clone());
-        let as_string: TermKey<MySql> = TermKey::String(text);
-        assert_ne!(as_uuid, as_string, "the variant is part of the identity");
-        assert!(
-            !hashes_alike(&as_uuid, &as_string),
-            "the discriminant has to reach the hash, or the map collides them"
         );
     }
 
@@ -865,6 +847,5 @@ mod tests {
         every_scalar_key::<<Postgres as Backend>::String>();
         every_scalar_key::<<Postgres as Backend>::Uuid>();
         every_scalar_key::<<Postgres as Backend>::Decimal>();
-        every_scalar_key::<<MySql as Backend>::Uuid>();
     }
 }

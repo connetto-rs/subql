@@ -7,37 +7,7 @@
 //! queries from their diesel `table!` schema while the engine keeps consuming
 //! SQL + binds (see [`crate::SubscriptionRequest::binds`]).
 //!
-//! # Backends
-//!
-//! Diesel fixes the bind collector per backend, so binds come out in a
-//! backend-specific form that each [`BindDecode`] impl turns into
-//! [`Value<B>`](crate::backend::Value)s:
-//!
-//! - Postgres (`diesel-typed`): serialized binary wire bytes plus a type OID,
-//!   decoded big-endian by OID. Pure Rust (`postgres_backend`, no libpq).
-//! - SQLite (`diesel-typed-sqlite`): already-typed bind values, read directly.
-//! - MySQL (`diesel-typed-mysql`): native-endian client buffers tagged with a
-//!   `MysqlType`, read by their byte length. Pure Rust (`mysql_backend`, no
-//!   libmysqlclient).
-//!
-//! Typed SELECT and UPDATE-follow work on all three. Follow-insert
-//! ([`SubscriptionEngine::register_follow_insert`](crate::SubscriptionEngine::register_follow_insert))
-//! covers Postgres and SQLite through `RETURNING`. MySQL has no `RETURNING`,
-//! so it takes the DB-minted key from diesel's `execute_returning_id` and
-//! follows it with
-//! [`SubscriptionEngine::follow_row`](crate::SubscriptionEngine::follow_row).
-//!
-//! # Caveats
-//!
-//! - The rendered SQL is the backend's own flavor: `$N` vs `?` placeholders,
-//!   and double-quoted vs backtick-quoted identifiers. So the engine's
-//!   sqlparser `Dialect` must match the backend the query was rendered for.
-//! - SQLite and MySQL have no boolean storage class, so a `bool` bind decodes
-//!   to [`Value::Int`] `(0)` or [`Value::Int`] `(1)`, not
-//!   [`Value::Bool`] (Postgres yields [`Value::Bool`]).
-//!
-//! [`Value::Int`]: crate::backend::Value::Int
-//! [`Value::Bool`]: crate::backend::Value::Bool
+//! PostgreSQL binds decode from binary wire bytes, and SQLite storage binds retain their storage classes.
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -61,8 +31,6 @@ use sql_traits::prelude::DatabaseLike;
 
 use crate::backend::{CdcEvent, Postgres, Value};
 use crate::compiler::literals::SqlLiteralParse;
-#[cfg(feature = "diesel-typed-mysql")]
-use crate::diesel_decode::mysql_canonical;
 #[cfg(feature = "diesel-typed-sqlite")]
 use crate::diesel_decode::owned_sqlite_canonical;
 use crate::diesel_decode::pg_canonical;
@@ -121,19 +89,7 @@ where
     Ok(qb.finish())
 }
 
-/// Render a typed diesel query to placeholder SQL plus its bind
-/// [`Value<B>`](crate::backend::Value)s.
-///
-/// One diesel backend `D`, parameterised by the subql
-/// [`crate::backend::Backend`] whose [`Value`] shape its binds decode to.
-/// A parameter rather than an associated type, because one diesel backend
-/// serves several subql markers: `diesel::mysql::Mysql` decodes binds for
-/// every [`MySql<C>`](crate::backend::MySql), whose `C` names the server's
-/// `lower_case_table_names`. The bind
-/// side is backend-specific: Postgres decodes the binary wire format
-/// by OID, SQLite reads its typed bind values. This is the input-side
-/// counterpart to [`RowFieldDecode`], which reads the values an
-/// executed query hands back.
+/// Render a typed diesel query to placeholder SQL plus its bind [`Value`]s.
 pub trait BindDecode<B: crate::backend::Backend>: Backend {
     /// Render `query` to `(placeholder SQL, ordered bind values)`.
     ///
@@ -175,10 +131,8 @@ impl BindDecode<Postgres> for Pg {
 }
 
 #[cfg(feature = "diesel-typed-sqlite")]
-impl BindDecode<crate::backend::SQLite> for diesel::sqlite::Sqlite {
-    fn render_sql_and_binds<Q>(
-        query: &Q,
-    ) -> Result<(String, Vec<Value<crate::backend::SQLite>>), RegisterError>
+impl BindDecode<Postgres> for diesel::sqlite::Sqlite {
+    fn render_sql_and_binds<Q>(query: &Q) -> Result<(String, Vec<Value<Postgres>>), RegisterError>
     where
         Q: QueryFragment<Self>,
     {
@@ -196,62 +150,44 @@ impl BindDecode<crate::backend::SQLite> for diesel::sqlite::Sqlite {
         let data = collector.moveable();
         let mut values = Vec::with_capacity(data.binds().len());
         for (value, _ty) in data.binds() {
-            values.push(crate::backend::SQLite::value_from_canonical(
-                owned_sqlite_canonical(value),
-            ));
+            values.push(Postgres::value_from_canonical(owned_sqlite_canonical(
+                value,
+            )));
         }
         Ok((sql, values))
     }
 }
 
-#[cfg(feature = "diesel-typed-mysql")]
-impl<C: crate::backend::MySqlTableNameCase> BindDecode<crate::backend::MySql<C>>
-    for diesel::mysql::Mysql
-{
-    fn render_sql_and_binds<Q>(
-        query: &Q,
-    ) -> Result<(String, Vec<Value<crate::backend::MySql<C>>>), RegisterError>
-    where
-        Q: QueryFragment<Self>,
-    {
-        let sql = render_sql::<Self, _>(query, "query")?;
+/// The SQL dialect emitted by a Diesel query backend.
+pub trait QueryDialect: Backend {
+    /// The parser dialect for this backend's rendered SQL.
+    fn query_dialect() -> &'static dyn sqlparser::dialect::Dialect;
+}
 
-        let mut collector = RawBytesBindCollector::<Self>::new();
-        query
-            .collect_binds(&mut collector, &mut (), &Self)
-            .map_err(|e| {
-                RegisterError::UnsupportedSql(format!("diesel bind collection failed: {e}"))
-            })?;
-        let mut values = Vec::with_capacity(collector.binds.len());
-        for (bytes, meta) in collector.binds.iter().zip(collector.metadata.iter()) {
-            values.push(crate::backend::MySql::value_from_canonical(
-                mysql_canonical(bytes.as_deref(), *meta)?,
-            ));
-        }
-        Ok((sql, values))
+impl QueryDialect for Pg {
+    fn query_dialect() -> &'static dyn sqlparser::dialect::Dialect {
+        &sqlparser::dialect::PostgreSqlDialect {}
     }
 }
 
-/// The catalog table an insert targets, read straight off its diesel table
-/// type, so a follow never restates (and so cannot mistype) the table it writes.
-///
-/// diesel renders a table by the schema and name the database stores, each
-/// quoted with the backend's own quoting (`"public"."Users"` on Postgres,
-/// `` `Users` `` on MySQL), so the rendered name is read back under the
-/// engine's dialect with its quoting and its qualifier.
-fn insert_target_table<T, C, B, DB>(
-    dialect: &B::Dialect,
-    database: &DB,
-) -> Result<crate::TableId, RegisterError>
+#[cfg(feature = "diesel-typed-sqlite")]
+impl QueryDialect for diesel::sqlite::Sqlite {
+    fn query_dialect() -> &'static dyn sqlparser::dialect::Dialect {
+        &sqlparser::dialect::SQLiteDialect {}
+    }
+}
+
+/// Resolve the catalog table targeted by the typed insert.
+fn insert_target_table<T, C, B, DB>(database: &DB) -> Result<crate::TableId, RegisterError>
 where
     T: Table + QueryFragment<C> + Default,
-    C: Backend + Default,
+    C: QueryDialect + Default,
     <C as Backend>::QueryBuilder: Default,
     B: crate::backend::Backend,
     DB: DatabaseLike,
 {
     let rendered = render_sql::<C, T>(&T::default(), "table")?;
-    let name = sqlparser::parser::Parser::new(dialect)
+    let name = sqlparser::parser::Parser::new(C::query_dialect())
         .try_with_sql(&rendered)
         .and_then(|mut parser| parser.parse_object_name(false))
         .map_err(|error| crate::compiler::sql_shape::parse_error(&error))?;
@@ -329,15 +265,15 @@ where
         C: LoadConnection<DefaultLoadingMode>,
         E::Backend: SpellCanonical,
         C::Backend: RowFieldDecode
+            + QueryDialect
             + Default
             + QueryMetadata<<PkReturningInsert<T, U, Op> as Query>::SqlType>,
         <C::Backend as Backend>::QueryBuilder: Default,
         T: Table + QueryFragment<C::Backend> + Default,
         PkReturningInsert<T, U, Op>: Query + QueryFragment<C::Backend> + QueryId,
     {
-        let table =
-            insert_target_table::<T, C::Backend, E::Backend, DB>(self.dialect(), self.database())
-                .map_err(FollowInsertError::Register)?;
+        let table = insert_target_table::<T, C::Backend, E::Backend, DB>(self.database())
+            .map_err(FollowInsertError::Register)?;
 
         let insert = insert.returning(T::default().primary_key());
 
@@ -489,8 +425,6 @@ mod render_tests {
         }
     }
 
-    // Table with a `Binary` column, used by the SQLite blob-bind tests.
-    #[cfg(feature = "diesel-typed-sqlite")]
     diesel::table! {
         blobs (id) {
             id -> Integer,
@@ -511,16 +445,6 @@ mod render_tests {
             doc -> Json,
             docb -> Jsonb,
             raw -> Binary,
-        }
-    }
-
-    // `Datetime` is MySQL's own tag, distinct from `Timestamp`, so it needs its
-    // own column or the arm that reads it is never exercised.
-    #[cfg(feature = "diesel-typed-mysql")]
-    diesel::table! {
-        stamps (id) {
-            id -> Integer,
-            at_dt -> Datetime,
         }
     }
 
@@ -683,189 +607,17 @@ mod render_tests {
             .filter(users::id.eq(5))
             .filter(users::name.eq("ann"))
             .filter(users::active.eq(true));
-        let (sql, binds) =
-            render_typed::<crate::backend::SQLite, Sqlite, _>(&query).expect("render sqlite");
-        // SQLite renders positional `?` placeholders, not `$N`.
+        let (sql, binds) = render_typed::<Postgres, Sqlite, _>(&query).expect("render sqlite");
         assert!(sql.contains('?'), "sql: {sql}");
-        // SQLite has no boolean storage class: `true` binds as an integer, so it
-        // decodes to `Value::Int(1)` rather than `Value::Bool(true)` (contrast Pg).
+        // SQLite stores boolean binds as integers.
         assert_eq!(
             binds,
             alloc::vec![
-                Value::<crate::backend::SQLite>::Int(5),
+                Value::<Postgres>::Int(5),
                 Value::String("ann".into()),
                 Value::Int(1)
             ]
         );
-    }
-
-    #[cfg(feature = "diesel-typed-sqlite")]
-    #[test]
-    fn register_typed_select_sqlite_via_engine() {
-        use crate::backend::SQLite;
-        use crate::SubscriptionEngine;
-        use diesel::sqlite::Sqlite;
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::SQLiteDialect;
-
-        let catalog = ParserDB::parse(
-            &SQLiteDialect {},
-            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
-        )
-        .expect("catalog");
-        // The rendered SQL is SQLite-flavored (`?` placeholders, `"..."` idents),
-        // so the engine parses it with the matching dialect.
-        let mut engine = SubscriptionEngine::<TestEvent<SQLite>, crate::DefaultIds, _>::new(
-            catalog,
-            SQLiteDialect {},
-        );
-
-        let query = users::table.filter(users::id.eq(5));
-        let a = engine
-            .register_select_typed::<Sqlite, _>(1, &query)
-            .expect("typed register sqlite");
-        let b = engine
-            .register_select_typed::<Sqlite, _>(1, &query)
-            .expect("typed register sqlite again");
-        assert_eq!(a.subscription_id, b.subscription_id);
-    }
-
-    #[cfg(feature = "diesel-typed-mysql")]
-    #[test]
-    fn render_select_with_binds_mysql() {
-        use diesel::mysql::Mysql;
-
-        let query = users::table
-            .filter(users::id.eq(5))
-            .filter(users::name.eq("ann"))
-            .filter(users::active.eq(true));
-        let (sql, binds) =
-            render_typed::<crate::backend::MySql, Mysql, _>(&query).expect("render mysql");
-        // MySQL renders positional `?` placeholders.
-        assert!(sql.contains('?'), "sql: {sql}");
-        // Like SQLite, MySQL has no boolean type: `true` binds as an integer.
-        assert_eq!(
-            binds,
-            alloc::vec![
-                Value::<crate::backend::MySql>::Int(5),
-                Value::String("ann".into()),
-                Value::Int(1)
-            ]
-        );
-    }
-
-    /// The MySQL peer of the Postgres round trip. The temporal tags carry
-    /// diesel's own `MysqlTime` struct rather than text or an integer, so
-    /// letting diesel write and read them is what keeps the two ends agreeing.
-    #[cfg(feature = "diesel-typed-mysql")]
-    #[test]
-    fn every_payload_kind_round_trips_through_a_mysql_bind() {
-        use bigdecimal::BigDecimal;
-        use chrono::{NaiveDate, NaiveTime};
-        use core::str::FromStr;
-        use diesel::mysql::Mysql;
-
-        let at = NaiveDate::from_ymd_opt(2026, 8, 22)
-            .unwrap()
-            .and_hms_opt(13, 45, 6)
-            .unwrap();
-        let on_day = NaiveDate::from_ymd_opt(2026, 8, 22).unwrap();
-        let at_time = NaiveTime::from_hms_opt(13, 45, 6).unwrap();
-        let amount = BigDecimal::from_str("1234.5678").unwrap();
-        let raw = alloc::vec![0_u8, 1, 2, 255];
-
-        let query = readings::table
-            .filter(readings::at.eq(at))
-            .filter(readings::on_day.eq(on_day))
-            .filter(readings::at_time.eq(at_time))
-            .filter(readings::amount.eq(amount.clone()))
-            .filter(readings::raw.eq(raw.clone()));
-
-        let (_sql, binds) =
-            render_typed::<crate::backend::MySql, Mysql, _>(&query).expect("render mysql");
-        assert_eq!(
-            binds,
-            alloc::vec![
-                Value::<crate::backend::MySql>::Timestamp(at),
-                Value::Date(on_day),
-                Value::Time(at_time),
-                Value::Decimal(amount),
-                Value::Bytes(raw),
-            ]
-        );
-
-        // MySQL's own `Datetime` tag, which no `Timestamp` column reaches.
-        let (_sql, binds) = render_typed::<crate::backend::MySql, Mysql, _>(
-            &stamps::table.filter(stamps::at_dt.eq(at)),
-        )
-        .expect("render mysql datetime");
-        assert_eq!(
-            binds,
-            alloc::vec![Value::<crate::backend::MySql>::Timestamp(at)]
-        );
-    }
-
-    #[cfg(feature = "diesel-typed-mysql")]
-    #[test]
-    fn register_typed_select_mysql_via_engine() {
-        use crate::backend::MySql;
-        use crate::SubscriptionEngine;
-        use diesel::mysql::Mysql;
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::MySqlDialect;
-
-        let catalog = ParserDB::parse(
-            &MySqlDialect {},
-            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
-        )
-        .expect("catalog");
-        // MySQL renders `?` placeholders and backtick idents, so parse with the
-        // matching dialect.
-        let mut engine = SubscriptionEngine::<TestEvent<MySql>, crate::DefaultIds, _>::new(
-            catalog,
-            MySqlDialect {},
-        );
-
-        let query = users::table.filter(users::id.eq(5));
-        let a = engine
-            .register_select_typed::<Mysql, _>(1, &query)
-            .expect("typed register mysql");
-        let b = engine
-            .register_select_typed::<Mysql, _>(1, &query)
-            .expect("typed register mysql again");
-        assert_eq!(a.subscription_id, b.subscription_id);
-    }
-
-    #[cfg(feature = "diesel-typed-mysql")]
-    #[test]
-    fn register_typed_update_follow_mysql_via_engine() {
-        use crate::backend::MySql;
-        use crate::SubscriptionEngine;
-        use diesel::mysql::Mysql;
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::MySqlDialect;
-
-        let catalog = ParserDB::parse(
-            &MySqlDialect {},
-            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
-        )
-        .expect("catalog");
-        let mut engine = SubscriptionEngine::<TestEvent<MySql>, crate::DefaultIds, _>::new(
-            catalog,
-            MySqlDialect {},
-        );
-
-        // A typed diesel UPDATE follows its target rows: the rendered MySQL UPDATE
-        // (backtick idents, `?` binds) must parse under MySqlDialect and derive the
-        // follow SELECT.
-        let update = diesel::update(users::table.filter(users::id.eq(5))).set(users::name.eq("x"));
-        let a = engine
-            .register_follow_update_typed::<Mysql, _>(1, &update)
-            .expect("mysql update follow");
-        let b = engine
-            .register_follow_update_typed::<Mysql, _>(1, &update)
-            .expect("mysql update follow again");
-        assert_eq!(a.subscription_id, b.subscription_id);
     }
 
     /// A blob bind renders to a `?` placeholder plus a `Value::Bytes`, not
@@ -876,23 +628,18 @@ mod render_tests {
         use diesel::sqlite::Sqlite;
 
         let query = blobs::table.filter(blobs::payload.eq(alloc::vec![1u8, 2, 3]));
-        let (sql, binds) =
-            render_typed::<crate::backend::SQLite, Sqlite, _>(&query).expect("render blob");
+        let (sql, binds) = render_typed::<Postgres, Sqlite, _>(&query).expect("render blob");
         assert!(sql.contains('?'), "sql: {sql}");
         // The value rides as a bind, never inlined as a hex literal.
         assert!(!sql.contains("X'"), "blob must not be inlined: {sql}");
         assert_eq!(
             binds,
-            alloc::vec![Value::<crate::backend::SQLite>::Bytes(alloc::vec![1, 2, 3])]
+            alloc::vec![Value::<Postgres>::Bytes(alloc::vec![1, 2, 3])]
         );
 
         let empty = blobs::table.filter(blobs::payload.eq(alloc::vec::Vec::<u8>::new()));
-        let (_, binds) =
-            render_typed::<crate::backend::SQLite, Sqlite, _>(&empty).expect("render empty blob");
-        assert_eq!(
-            binds,
-            alloc::vec![Value::<crate::backend::SQLite>::Bytes(alloc::vec![])]
-        );
+        let (_, binds) = render_typed::<Postgres, Sqlite, _>(&empty).expect("render empty blob");
+        assert_eq!(binds, alloc::vec![Value::<Postgres>::Bytes(alloc::vec![])]);
     }
 
     /// Bind order follows placeholder order: text, then blob, then integer
@@ -907,29 +654,24 @@ mod render_tests {
             .filter(blobs::name.eq("ann"))
             .filter(blobs::payload.eq(alloc::vec![0xaau8, 0xbb]))
             .filter(blobs::id.eq(7));
-        let (_, binds) =
-            render_typed::<crate::backend::SQLite, Sqlite, _>(&query).expect("render ordered");
+        let (_, binds) = render_typed::<Postgres, Sqlite, _>(&query).expect("render ordered");
         assert_eq!(
             binds,
             alloc::vec![
-                Value::<crate::backend::SQLite>::String("ann".into()),
+                Value::<Postgres>::String("ann".into()),
                 Value::Bytes(alloc::vec![0xaa, 0xbb]),
                 Value::Int(7),
             ]
         );
     }
 
-    /// Regression guard on the full `OwnedSqliteBindValue` mapping: every
-    /// variant decodes as before, and `Binary` now maps to `Value::Bytes`
-    /// (empty included) rather than being rejected.
+    /// Every owned SQLite storage-class bind decodes.
     #[cfg(feature = "diesel-typed-sqlite")]
     #[test]
     fn owned_sqlite_binds_read_every_variant() {
         use crate::diesel_decode::{owned_sqlite_canonical, Canonical};
         use diesel::sqlite::OwnedSqliteBindValue as V;
 
-        // Asserts what was read, not how a backend spells it: the spelling is
-        // `SpellCanonical`'s job and is tested with the backend that does it.
         let dec = owned_sqlite_canonical;
         assert_eq!(dec(&V::Null), Canonical::Null);
         assert_eq!(dec(&V::I32(5)), Canonical::Int(5));
@@ -946,46 +688,40 @@ mod render_tests {
         );
     }
 
-    /// End to end: a typed diesel query filtering a blob column registers
-    /// through `render_typed` plus placeholder resolution and matches a CDC
-    /// row carrying the same bytes, while a row with different bytes does
-    /// not. Depends on the `Value::Bytes` placeholder-resolution path.
-    #[cfg(feature = "diesel-typed-sqlite")]
+    /// A typed blob predicate matches only rows carrying the bound bytes.
     #[test]
-    fn register_typed_blob_matches_sqlite() {
-        use crate::backend::SQLite;
+    fn register_typed_blob_matches_postgres() {
         use crate::SubscriptionEngine;
-        use diesel::sqlite::Sqlite;
         use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::SQLiteDialect;
+        use sqlparser::dialect::PostgreSqlDialect;
 
         let catalog = ParserDB::parse(
-            &SQLiteDialect {},
-            "CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT, payload BLOB);",
+            &PostgreSqlDialect {},
+            "CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT, payload BYTEA);",
         )
         .expect("catalog");
         let table_id =
             crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&catalog, "blobs")
                 .expect("blobs table");
-        let mut engine = SubscriptionEngine::<TestEvent<SQLite>, crate::DefaultIds, _>::new(
+        let mut engine = SubscriptionEngine::<TestEvent<Postgres>, crate::DefaultIds, _>::new(
             catalog,
-            SQLiteDialect {},
+            PostgreSqlDialect {},
         );
 
         let bytes = alloc::vec![0xde, 0xad, 0xbe, 0xef];
         let query = blobs::table.filter(blobs::payload.eq(bytes.clone()));
         engine
-            .register_select_typed::<Sqlite, _>(1, &query)
+            .register_select_typed::<Pg, _>(1, &query)
             .expect("register typed blob");
 
-        let hit = TestEvent::<SQLite>::insert(
+        let hit = TestEvent::<Postgres>::insert(
             table_id,
             alloc::vec![Value::Int(1), Value::Null, Value::Bytes(bytes)],
         )
         .with_pk_columns([0u16]);
         let notif = engine.consumers(&hit).expect("dispatch hit");
         assert_eq!(notif.inserted(), &[1u64]);
-        let miss = TestEvent::<SQLite>::insert(
+        let miss = TestEvent::<Postgres>::insert(
             table_id,
             alloc::vec![Value::Int(2), Value::Null, Value::Bytes(alloc::vec![0x00])],
         )
@@ -997,45 +733,34 @@ mod render_tests {
         );
     }
 
-    /// A typed SQLite UPDATE with a blob predicate follows its target rows.
-    /// The SET bind (`name = 'x'`) is trimmed from the front while the blob
-    /// WHERE bind survives `skip(set_bind_count)` and placeholder
-    /// resolution, so the derived follow SELECT matches a row carrying those
-    /// bytes and rejects one that does not. Also the only SQLite
-    /// update-follow coverage.
-    #[cfg(feature = "diesel-typed-sqlite")]
+    /// An update follow retains the blob predicate after removing its assignment binds.
     #[test]
-    fn register_typed_update_follow_blob_sqlite() {
-        use crate::backend::SQLite;
+    fn register_typed_update_follow_blob_postgres() {
         use crate::SubscriptionEngine;
-        use diesel::sqlite::Sqlite;
         use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::SQLiteDialect;
+        use sqlparser::dialect::PostgreSqlDialect;
 
         let catalog = ParserDB::parse(
-            &SQLiteDialect {},
-            "CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT, payload BLOB);",
+            &PostgreSqlDialect {},
+            "CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT, payload BYTEA);",
         )
         .expect("catalog");
         let table_id =
             crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&catalog, "blobs")
                 .expect("blobs table");
-        let mut engine = SubscriptionEngine::<TestEvent<SQLite>, crate::DefaultIds, _>::new(
+        let mut engine = SubscriptionEngine::<TestEvent<Postgres>, crate::DefaultIds, _>::new(
             catalog,
-            SQLiteDialect {},
+            PostgreSqlDialect {},
         );
 
         let bytes = alloc::vec![0xcau8, 0xfe];
-        // UPDATE blobs SET name = 'x' WHERE payload = ? derives
-        // SELECT * FROM blobs WHERE payload = ?, keeping the blob bind after
-        // the SET text bind is trimmed.
         let update = diesel::update(blobs::table.filter(blobs::payload.eq(bytes.clone())))
             .set(blobs::name.eq("x"));
         engine
-            .register_follow_update_typed::<Sqlite, _>(1, &update)
+            .register_follow_update_typed::<Pg, _>(1, &update)
             .expect("register update follow");
 
-        let hit = TestEvent::<SQLite>::insert(
+        let hit = TestEvent::<Postgres>::insert(
             table_id,
             alloc::vec![
                 Value::Int(1),
@@ -1046,7 +771,7 @@ mod render_tests {
         .with_pk_columns([0u16]);
         let notif = engine.consumers(&hit).expect("dispatch hit");
         assert_eq!(notif.inserted(), &[1u64]);
-        let miss = TestEvent::<SQLite>::insert(
+        let miss = TestEvent::<Postgres>::insert(
             table_id,
             alloc::vec![
                 Value::Int(2),

@@ -19,7 +19,7 @@ use subql::{
     catalog_helpers, ConsumerNotifications, DefaultIds, SubscriptionEngine, SubscriptionRequest,
 };
 
-/// PostgreSQL's rules, with SQLite's promotion of an overflowed integer.
+/// A backend that promotes overflowing integers to floats.
 #[derive(Debug)]
 struct Promoting;
 

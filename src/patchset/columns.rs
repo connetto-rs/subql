@@ -14,6 +14,7 @@ use core::hash::{BuildHasher as _, Hasher as _};
 use diesel::result::Error as DieselError;
 use sql_traits::prelude::{DatabaseLike, TableLike};
 use sql_traits::structs::IdentifierCase;
+#[cfg(any(test, feature = "apply-patchset-postgres"))]
 use sqlite_diff_rs::Value as WireValue;
 
 /// The columns of every catalog table, keyed by the table's bare name as
@@ -136,6 +137,7 @@ pub fn unknown_column_error(table_name: &str, column_index: usize) -> DieselErro
 ///
 /// Shared by every adapter, so one column carries one message wherever it is
 /// refused.
+#[cfg(any(test, feature = "apply-patchset-postgres"))]
 pub fn bind_error(column: &str, expected: &str, got: &str) -> DieselError {
     refusal(alloc::format!(
         "column `{column}` expects {expected}, got {got}"
@@ -143,6 +145,7 @@ pub fn bind_error(column: &str, expected: &str, got: &str) -> DieselError {
 }
 
 /// Name the SQLite wire shape of a value for use in a refusal.
+#[cfg(any(test, feature = "apply-patchset-postgres"))]
 pub const fn shape_of<S, B>(value: &WireValue<S, B>) -> &'static str {
     match value {
         WireValue::Null => "NULL",
@@ -158,7 +161,7 @@ pub const fn shape_of<S, B>(value: &WireValue<S, B>) -> &'static str {
 ///
 /// A pg2sqlite replica stores a `NUMERIC(p,s)` column as `value × 10^s`, so
 /// `1250` at scale 2 is `12.50`.
-#[cfg(any(feature = "apply-patchset-postgres", feature = "apply-patchset-mysql"))]
+#[cfg(feature = "apply-patchset-postgres")]
 pub fn minor_units<S, B>(
     column: &str,
     value: &WireValue<S, B>,
@@ -291,18 +294,20 @@ mod tests {
         );
     }
 
-    /// SQLite keeps the written name and compares names without ASCII case.
     #[test]
-    fn a_sqlite_index_answers_any_ascii_case_and_keeps_the_written_name() {
-        let db =
-            ParserDB::parse(&PostgreSqlDialect {}, MIXED_CASE).expect("the fixture DDL parses");
-        let index = ColumnIndex::new::<crate::backend::SQLite>(&db).expect("the catalog indexes");
-        assert_eq!(index.column_name_at("ORDERS", 1), Some("Status"));
-        assert_eq!(index.column_name_at("orders", 1), Some("Status"));
+    fn a_postgres_index_preserves_quoted_names() {
+        let catalog = ParserDB::parse(
+            &PostgreSqlDialect {},
+            "CREATE TABLE \"Orders\" (\"Id\" INT PRIMARY KEY, \"Status\" TEXT);",
+        )
+        .expect("the fixture DDL parses");
+        let index =
+            ColumnIndex::new::<crate::backend::Postgres>(&catalog).expect("the catalog indexes");
+        assert_eq!(index.column_name_at("Orders", 1), Some("Status"));
+        assert!(index.column_at("orders", 1).is_none());
     }
 
-    /// Tables indexed before the index grows stay reachable under any ASCII
-    /// case afterwards.
+    /// Tables stay reachable after the index grows.
     #[test]
     fn every_table_is_found_after_the_index_grows() {
         let db = ParserDB::parse(
@@ -312,13 +317,13 @@ mod tests {
              CREATE TABLE Epsilon (E INT);",
         )
         .expect("the fixture DDL parses");
-        let index = ColumnIndex::new::<crate::backend::SQLite>(&db).expect("the catalog indexes");
+        let index = ColumnIndex::new::<crate::backend::Postgres>(&db).expect("the catalog indexes");
         for (table, column) in [
-            ("ALPHA", "A"),
-            ("beta", "B"),
-            ("GAMMA", "C"),
-            ("delta", "D"),
-            ("EPSILON", "E"),
+            ("alpha", "a"),
+            ("beta", "b"),
+            ("gamma", "c"),
+            ("delta", "d"),
+            ("epsilon", "e"),
         ] {
             assert_eq!(index.column_name_at(table, 0), Some(column), "`{table}`");
         }

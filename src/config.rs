@@ -64,7 +64,7 @@ pub struct CatalogConfig {
     /// Database URL for schema introspection
     pub database_url: String,
 
-    /// SQL dialect (postgres, mysql, sqlite)
+    /// PostgreSQL dialect.
     #[serde(default = "default_dialect")]
     pub dialect: String,
 }

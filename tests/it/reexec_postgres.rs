@@ -1,26 +1,4 @@
-//! Docker-backed integration test for [`AutoResolvingEngine`] +
-//! [`DieselConnector`] against a real Postgres with logical replication.
-//!
-//! Verifies the production path end to end:
-//! * an engine-supported subscription and a captured (MIN) subscription
-//!   coexist on one engine. Each gets the right kind of notification when
-//!   the corresponding WAL event arrives.
-//! * The [`DieselConnector`] re-executes the captured query's SQL against
-//!   real Postgres and decodes a scalar [`Value<Postgres>`] correctly.
-//!
-//! Requires Docker. Tests are `#[ignore]`d so default `cargo test` does
-//! not spin up containers. Run with:
-//!
-//! ```sh
-//! cargo test --test it reexec_postgres:: --features executor-diesel-postgres \
-//!     -- --ignored --nocapture
-//! ```
-//!
-//! Gated via `#[cfg(feature = "executor-diesel-postgres")]` in
-//! `tests/it/main.rs`. The companion test against in-memory SQLite is
-//! `tests/it/reexec_diesel.rs`. That one is a plumbing smoke check, this one
-//! is the production-path proof and reads `pg_current_wal_lsn()` just before
-//! each snapshot transaction.
+//! PostgreSQL re-execution and snapshot fences.
 #![allow(clippy::unwrap_used)]
 
 use crate::common;
@@ -354,10 +332,7 @@ fn snapshot_reads_value_and_lsn_from_pg() {
     );
 }
 
-/// The multi-column aggregate seed decodes correctly through the real PG
-/// connector. Uses an INTEGER column so `SUM` promotes to `bigint` (the
-/// cross-backend case in-memory SQLite cannot exercise): the connector's
-/// double cast must still decode the sum and sum-of-squares as `f64`.
+/// An integer aggregate seed decodes its sum, squared deviations and count.
 #[test]
 #[ignore = "requires Docker; run with --ignored"]
 fn execute_scalar_row_decodes_integer_aggregate_seed() {
@@ -395,16 +370,6 @@ fn execute_scalar_row_decodes_integer_aggregate_seed() {
         .clone()
         .expect("aggregate carries a bootstrap");
 
-    // sum=12, squared deviations=8, count=3, decoded into
-    // (Float, Float, Int).
-    //
-    // Eight, not fifty-six. The seed's middle component is the sum of
-    // squared deviations, read as `VAR_POP(amount) * COUNT(amount)`,
-    // because PostgreSQL and MySQL both have `VAR_POP` and answering
-    // from their own variance is what keeps the seed agreeing with them
-    // to the last digit. A sum of squares would be 56 and is what
-    // SQLite's seed carries instead, since it has no variance function
-    // at all.
     let connector = PgDieselConnector::new(pg_db.connect());
     let (row, checkpoint) = connector
         .execute_scalar_row(&bundle.query.as_read_query(), &bundle.kinds, &())
@@ -415,12 +380,6 @@ fn execute_scalar_row_decodes_integer_aggregate_seed() {
 }
 
 /// A key column whose name needs quoting must still be readable.
-///
-/// Postgres folds an unquoted identifier to lower case, so a column created as
-/// `"OrderId"` is not found by `OrderId`. Building the scoped read's identifiers
-/// from catalog names without quoting them registered the subscription cleanly
-/// and then failed on every single change with `column "orderid" does not
-/// exist`. SQLite cannot show this: its identifiers are case-insensitive.
 #[test]
 #[ignore = "requires Docker; run with --ignored"]
 fn a_key_column_needing_quotes_is_still_readable() {

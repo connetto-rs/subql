@@ -3,13 +3,12 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
 type PgEngine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
-type SqliteEngine = SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB>;
 
 const KEY: &str = "550e8400-e29b-41d4-a716-446655440000";
 const OTHER_KEY: &str = "550e8400-e29b-41d4-a716-44665544ffff";
@@ -97,45 +96,6 @@ fn an_ordered_decimal_bind_compares_without_rounding() {
     );
     assert_eq!(
         matched(&mut engine, &pg_row(table_id, 2, KEY, NEIGHBOUR_PRICE)),
-        Vec::<u64>::new()
-    );
-}
-
-/// SQLite carries a uuid as its text and binds it through a positional `?`.
-#[test]
-fn a_positional_uuid_bind_matches_on_sqlite() {
-    let db = ParserDB::parse(
-        &SQLiteDialect {},
-        "CREATE TABLE u (id UUID PRIMARY KEY, name TEXT);",
-    )
-    .expect("parse DDL");
-    let table_id = catalog_helpers::table_id::<Postgres, _>(&db, "u").expect("table u exists");
-    let mut engine: SqliteEngine = SubscriptionEngine::new(db, SQLiteDialect {});
-    engine
-        .register(
-            SubscriptionRequest::new(1u64, "SELECT * FROM u WHERE id = ?")
-                .binds(vec![Value::Uuid(KEY.into())]),
-        )
-        .expect("registers");
-
-    let row = |key: &str| {
-        TestEvent::<SQLite>::insert(table_id, vec![Value::Uuid(key.into()), Value::Null])
-            .with_pk_columns([0u16])
-    };
-    assert_eq!(
-        engine
-            .consumers(&row(KEY))
-            .expect("dispatch")
-            .inserted()
-            .to_vec(),
-        vec![1u64]
-    );
-    assert_eq!(
-        engine
-            .consumers(&row(OTHER_KEY))
-            .expect("dispatch")
-            .inserted()
-            .to_vec(),
         Vec::<u64>::new()
     );
 }

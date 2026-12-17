@@ -5,21 +5,15 @@
 //! its shards again, by a threshold or on demand.
 #![allow(clippy::unwrap_used)]
 
-use diesel::{Connection as _, SqliteConnection};
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::SQLiteDialect;
-use subql::backend::SQLite;
-use subql::reexec::{AutoResolvingEngine, DieselConnector, SyncMode};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::reexec::{AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot, SyncMode};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionId, SubscriptionRequest};
 
-type Engine = SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB>;
-type Auto = AutoResolvingEngine<
-    TestEvent<SQLite>,
-    DefaultIds,
-    ParserDB,
-    SyncMode<DieselConnector<SqliteConnection, SQLite>>,
->;
+type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Auto = AutoResolvingEngine<TestEvent<Postgres>, DefaultIds, ParserDB, SyncMode<NoReads>>;
 
 const DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
 
@@ -31,10 +25,10 @@ impl Store {
         Self(tempfile::tempdir().expect("temp dir"))
     }
 
-    fn open(&self) -> subql::Restored<TestEvent<SQLite>, DefaultIds, ParserDB> {
+    fn open(&self) -> subql::Restored<TestEvent<Postgres>, DefaultIds, ParserDB> {
         Engine::with_storage(
-            ParserDB::parse(&SQLiteDialect {}, DDL).unwrap(),
-            SQLiteDialect {},
+            ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
+            PostgreSqlDialect {},
             self.0.path().to_path_buf(),
         )
         .unwrap()
@@ -54,10 +48,39 @@ impl Store {
     }
 }
 
-fn connector() -> SyncMode<DieselConnector<SqliteConnection, SQLite>> {
-    SyncMode(DieselConnector::new(
-        SqliteConnection::establish(":memory:").unwrap(),
-    ))
+struct NoReads;
+
+impl Connector for NoReads {
+    type AuthContext = ();
+    type Error = std::convert::Infallible;
+    type Checkpoint = subql::NoCheckpoint;
+    type Backend = Postgres;
+
+    fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
+        subql::reexec::FailureClass::Transient
+    }
+
+    fn execute_scalar(
+        &self,
+        _query: &ReadQuery<'_, Postgres>,
+        _kind: ScalarFamily,
+        _auth: &(),
+    ) -> Result<(Value<Postgres>, Option<std::convert::Infallible>), Self::Error> {
+        unreachable!("in-process subscriptions do not read")
+    }
+
+    fn read_page(
+        &self,
+        _query: &ReadQuery<'_, Postgres>,
+        _max_bytes: usize,
+        _auth: &(),
+    ) -> Result<Snapshot<RowPage<Postgres>, subql::NoCheckpoint>, Self::Error> {
+        unreachable!("in-process subscriptions do not read")
+    }
+}
+
+const fn connector() -> SyncMode<NoReads> {
+    SyncMode(NoReads)
 }
 
 fn register(engine: &mut Auto, sql: &str) -> SubscriptionId {
@@ -90,8 +113,8 @@ fn a_table_snapshot_writes_registrations_below_the_threshold() {
     let store = Store::new();
     let (mut engine, _) = store.restart();
     let registered = register(&mut engine, "SELECT * FROM t WHERE a > 1");
-    let database = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
-    let table = catalog_helpers::table_id::<SQLite, _>(&database, "t").unwrap();
+    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+    let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
     engine.snapshot_table(table).unwrap();
     drop(engine);
 

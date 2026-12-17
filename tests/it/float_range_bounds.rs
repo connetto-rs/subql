@@ -3,7 +3,7 @@
 //! `r > 0` over `r = 0.0025` is a row on every engine. The candidate index
 //! reads a range as integers, where `> 0` starts at `1`, so a float between
 //! two integers must not be filed under it.
-use subql::backend::{Backend, Postgres, SQLite, Value};
+use subql::backend::{Backend, Postgres, Value};
 
 /// Whether a row with `r = 0.0025` is delivered.
 fn delivers<B>(ddl: &str, predicate: &str) -> bool
@@ -37,11 +37,6 @@ fn an_integer_bound_on_a_float_column_keeps_the_fraction() {
             ),
             selected,
             "PostgreSQL {predicate}"
-        );
-        assert_eq!(
-            delivers::<SQLite>("CREATE TABLE t (id INTEGER PRIMARY KEY, r REAL)", predicate),
-            selected,
-            "SQLite {predicate}"
         );
     }
 }

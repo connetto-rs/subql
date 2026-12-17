@@ -1,30 +1,4 @@
-//! Structural proptest for [`PgSqliteEmuSource`].
-//!
-//! Replaces the pre-Phase-8.1 `tests/proptest_sqlite_cdc.rs`.
-//! Complements `proptest_pg_sqlite_emu_dispatch.rs` (which only
-//! asserts that engine notifications match an oracle) by asserting
-//! that every drained [`PgOutputEvent`]'s per-column shape matches
-//! a reference-model expectation cell-for-cell.
-//!
-//! Two SQLite session-extension semantics differ from the old
-//! trigger-based source and must be mirrored in the model to keep the
-//! test sound:
-//!
-//! * A no-op UPDATE (row values unchanged) leaves the session empty
-//!   and produces no event. The model skips those.
-//! * A UPDATE that leaves the primary key unchanged records the PK
-//!   column as `(None, Some(pk))` in the changeset, not
-//!   `(Some(pk), Some(pk))`. The emulator's row-lookup fallback
-//!   surfaces the pk on the old side anyway, so the emitted event's
-//!   old and new images stay complete.
-//!
-//! Float generator constraint: `price` is restricted to
-//! integer-valued `f64`s so `f64` equality checks are lossless
-//! through SQLite's `strtod`, Rust's `f64::from_str`, and JSON's
-//! IEEE-754 round trip. A generic `f64` proptest would surface
-//! parser-fidelity mismatches unrelated to the emulator.
-//!
-//! Gated behind the `pg-sqlite-emu` feature.
+//! Compares [`PgSqliteEmuSource`] events with a row model.
 
 #![allow(clippy::unwrap_used, clippy::float_cmp)]
 

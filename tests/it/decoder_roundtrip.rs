@@ -1,10 +1,4 @@
-//! Generated rows through every CDC decoder, checked against their values.
-//!
-//! `subql::test_harnesses::harness_decoder_roundtrip` writes a row of typed
-//! cells as pgoutput, wal2json v1 and v2 or Maxwell writes it, decodes it
-//! through subql, and requires every cell back. The libFuzzer target
-//! `fuzz_decoder_roundtrip` drives the same harness at full speed, and a
-//! failing byte string here replays there unchanged.
+//! Generated rows round-trip through PostgreSQL CDC decoders.
 
 use core::cell::Cell;
 use proptest::collection::vec;
@@ -55,12 +49,11 @@ fn generated_rows_decode_to_their_values() {
     // Every source has to decode cells, and most cells have to carry a
     // value, or the run passed by decoding nothing or only `NULL`s.
     let reached = coverage.get();
-    let decoded = reached.pgoutput + reached.wal2json_v1 + reached.wal2json_v2 + reached.maxwell;
+    let decoded = reached.pgoutput + reached.wal2json_v1 + reached.wal2json_v2;
     assert!(
         reached.pgoutput > 0
             && reached.wal2json_v1 > 0
             && reached.wal2json_v2 > 0
-            && reached.maxwell > 0
             && reached.values * 2 > decoded,
         "the rows left a source undecoded or carried mostly `NULL`: {reached:?}"
     );

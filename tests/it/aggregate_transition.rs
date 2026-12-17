@@ -272,12 +272,7 @@ fn an_unanswerable_filter_cell_stops_maintenance_instead_of_half_folding() {
     // an unchanged TOASTed column looks like off the wire.
     let mut new_row = row(1, "north", "paid");
     new_row[3] = Value::Missing;
-    // No `changed_columns`: the trait documents them as a hint sources
-    // vary on, and Maxwell reports none at all, so the aggregate has to
-    // consider every candidate and actually evaluate the filter. An
-    // event that *did* name only `region` as changed would rightly skip
-    // this aggregate, because the source would be asserting that
-    // `status` did not move.
+    // Without `changed_columns`, every candidate's filter needs evaluation.
     let event = TestEvent::update(orders, row(1, "north", "paid"), new_row)
         .with_pk_columns([0u16])
         .with_checkpoint(PgLsn(41));

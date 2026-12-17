@@ -1,41 +1,14 @@
-//! `COALESCE`, the first of its arguments that is not `NULL`.
-//!
-//! Measured 2026-09-24 on PostgreSQL 16, MySQL 8.0.46 and SQLite 3.51:
-//!
-//! ```text
-//! expression                  pg      mysql   sqlite
-//! COALESCE(NULL, NULL, 4) = 4 t       1       1
-//! COALESCE(1, 2.5) / 2        0.5     0.5     0
-//! COALESCE(NULL, 1) = '1'     t       1       0
-//! COALESCE(1, 'a')            error   1       1
-//! COALESCE(5)                 5       5       error
-//! ```
-//!
-//! The engines agree once every argument has one type: the column arguments
-//! share a declared type and collation, and each literal is written in that
-//! family's own form. SQLite gives an expression no affinity, so a quoted
-//! literal compared with one stays text, which is why a literal beside a
-//! `COALESCE` must be written in its family's form too. Served, a `COALESCE`
-//! compares and computes as its column would. Agreement with the engines
-//! over every `NULL` pairing is the differential sweep's job.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{Backend, MySql, Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Backend, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT, big BIGINT, \
                       price DOUBLE PRECISION, label TEXT COLLATE \"C\", strict TEXT COLLATE \"POSIX\", \
                       loose TEXT, flag BOOLEAN, at DATE, until DATE)";
-const MYSQL_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT, big BIGINT, \
-                         price DOUBLE, label VARCHAR(16) COLLATE utf8mb4_bin, \
-                         strict VARCHAR(16) COLLATE utf8mb4_0900_bin, loose VARCHAR(16), \
-                         flag BOOLEAN, at DATE, until DATE)";
-const SQLITE_DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, m INTEGER, \
-                          big BIGINT, price REAL, label TEXT, strict TEXT COLLATE NOCASE, \
-                          loose TEXT, flag BOOLEAN, at DATE, until DATE)";
 
 /// Why `predicate` is not served in process, `None` when it is.
 fn not_served<B, D>(ddl: &str, dialect: D, predicate: &str) -> Option<NotServed<B>>
@@ -61,30 +34,12 @@ fn served_everywhere(predicate: &str) {
         None,
         "PostgreSQL serves {predicate}"
     );
-    assert_eq!(
-        not_served::<MySql, _>(MYSQL_DDL, MySqlDialect {}, predicate),
-        None,
-        "MySQL serves {predicate}"
-    );
-    assert_eq!(
-        not_served::<SQLite, _>(SQLITE_DDL, SQLiteDialect {}, predicate),
-        None,
-        "SQLite serves {predicate}"
-    );
 }
 
 fn routed_everywhere(predicate: &str) {
     assert!(
         not_served::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, predicate).is_some(),
         "PostgreSQL routes {predicate}"
-    );
-    assert!(
-        not_served::<MySql, _>(MYSQL_DDL, MySqlDialect {}, predicate).is_some(),
-        "MySQL routes {predicate}"
-    );
-    assert!(
-        not_served::<SQLite, _>(SQLITE_DDL, SQLiteDialect {}, predicate).is_some(),
-        "SQLite routes {predicate}"
     );
 }
 
@@ -144,20 +99,8 @@ fn a_coalesce_without_a_column_is_served_where_constants_fold() {
         None,
         "PostgreSQL serves {predicate}"
     );
-    assert!(
-        not_served::<MySql, _>(MYSQL_DDL, MySqlDialect {}, predicate).is_some(),
-        "MySQL routes {predicate}"
-    );
-    assert!(
-        not_served::<SQLite, _>(SQLITE_DDL, SQLiteDialect {}, predicate).is_some(),
-        "SQLite routes {predicate}"
-    );
 }
 
-/// A mixed `COALESCE` under `LIKE` is left to the engine too. Its first
-/// column alone reads as text, and a `NULL` there makes the value a number or
-/// a boolean, which MySQL and SQLite match by its text rendering and
-/// PostgreSQL refuses.
 #[test]
 fn a_coalesce_the_engines_type_differently_is_routed_under_like() {
     for predicate in [

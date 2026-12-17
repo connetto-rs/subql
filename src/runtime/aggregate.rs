@@ -236,20 +236,6 @@ impl TotalDelta {
     }
 }
 
-/// A set of rows summarised as its count, its sum, and its sum of
-/// squared deviations from its own mean.
-///
-/// The last one is what makes a variance stable. `sum_sq / n - (sum / n)^2`
-/// subtracts two large numbers, so at a large mean it keeps almost no
-/// significant digits: measured over `100000000.0`, `100000001.0` and
-/// `100000002.0`, `sum(x*x)` is `3.0000000600000004e+16` and that identity
-/// answers `2.0` where PostgreSQL and MySQL both answer
-/// `0.6666666666666666`. Accumulating the deviations instead reproduces
-/// them digit for digit.
-///
-/// Summarised rather than kept row by row so that several rows at one
-/// stream position merge into one delta without allocating, which is what
-/// [`Spread::combine`] is for.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Spread {
     /// Rows in this set whose value is finite.
@@ -518,20 +504,6 @@ pub struct FoldRule {
 /// with the number rather than being checked somewhere central.
 #[derive(Clone, Debug)]
 enum Total {
-    /// Exact in 64 bits. `promotes` is SQLite's rule: a non-integer value
-    /// joining turns the total into a double, where PostgreSQL's
-    /// `sum(int)` can never see one.
-    ///
-    /// `reals` holds what those non-integer values contribute, kept apart
-    /// from `value` rather than folded into it. The promotion is a
-    /// property of the rows present, not of the rows that have ever been
-    /// present: measured on SQLite 3.51.1, an `INTEGER` column holding
-    /// `i64::MAX` and `0.5` sums to `9.223372036854776e+18` typed real,
-    /// and once the `0.5` is deleted it sums to `9223372036854775807`
-    /// typed integer, and two rows of `i64::MAX` then answer `integer
-    /// overflow` again. Replacing the accumulator threw the integer away,
-    /// so nothing could restore it, and a later overflow rounded in
-    /// silence where the engine raises.
     Integer {
         value: i64,
         promotes: bool,
@@ -577,9 +549,6 @@ impl FloatBoundary {
             return Ok(total);
         }
         match self.0 {
-            // Both stop, for different reasons that reach the caller
-            // the same way: PostgreSQL has no answer to give, and
-            // MySQL's answer is not one a running total can hold.
             crate::backend::FloatSumOverflow::Raises
             | crate::backend::FloatSumOverflow::Unmaintainable => Err(SumOutOfRange),
             crate::backend::FloatSumOverflow::Saturates => Ok(total),
@@ -587,12 +556,6 @@ impl FloatBoundary {
     }
 }
 
-/// The total cannot be represented as this engine would represent it, so
-/// there is no answer to report.
-///
-/// Measured: SQLite answers `integer overflow` past 64 bits and
-/// PostgreSQL answers `value overflows numeric format` past 131072
-/// integer digits, both reachable from two rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SumOutOfRange;
 
@@ -643,10 +606,6 @@ impl Total {
                     *value = i64::try_from(total).map_err(|_| SumOutOfRange)?;
                     Ok(())
                 }
-                // A non-integer value joined. SQLite turns the total real
-                // while one is live; an engine whose integer sum cannot
-                // see one has a catalog and a stream that disagree, and no
-                // answer to give.
                 _ if *promotes => {
                     reals.add(delta.float_parts());
                     Ok(())
@@ -738,10 +697,6 @@ impl Total {
                             *value = *int;
                         }
                     }
-                    // A seed read back as a real is an engine reporting a
-                    // sum that has already promoted, so it seeds the real
-                    // half. Measured, SQLite answers `typeof real` for
-                    // exactly that set.
                     Value::Float(_) => {
                         *value = 0;
                         *reals = FloatParts::of(AggAccumulator::seed_f64(cell).unwrap_or(0.0), 1);
@@ -775,13 +730,6 @@ impl Total {
         }
     }
 
-    /// Empty this total, keeping the rule it was built with.
-    ///
-    /// In place rather than rebuilt. Reconstructing it from a rule read
-    /// back off the current state is how a `TRUNCATE` used to cost
-    /// SQLite its integer boundary: the state after a promotion reported
-    /// the promoted rule, not the declared one. Nothing infers a rule
-    /// from a value any more.
     fn clear(&mut self) {
         match self {
             Self::Integer { value, reals, .. } => {
@@ -797,9 +745,6 @@ impl Total {
     /// The total as a caller reads it.
     fn value(&self) -> crate::NumericValue {
         match self {
-            // Real while a non-integer contribution is live, exact
-            // again once none is, which is what SQLite answers for the
-            // rows present.
             #[allow(clippy::cast_precision_loss)]
             Self::Integer { value, reals, .. } if !reals.is_zero() => {
                 crate::NumericValue::Double(*value as f64 + reals.value())
@@ -1143,14 +1088,6 @@ impl AggAccumulator {
         (self.contributions > 0).then(|| self.total.value())
     }
 
-    /// The mean, or `None` when no row contributes one.
-    ///
-    /// A mean is a quotient, so it is the engine's own division of the
-    /// exact total by the count: measured, PostgreSQL answers
-    /// `1.5000000000000000` for 1 and 2 over an `int` column and MySQL
-    /// compares `1.666666666` for 1, 2 and 2, each being that engine's
-    /// `/` applied to the pair. SQLite answers a real, and a floating
-    /// total is a double everywhere.
     #[allow(clippy::cast_precision_loss)]
     fn mean(&self) -> Option<crate::NumericValue> {
         if self.contributions <= 0 {
@@ -1175,8 +1112,6 @@ impl AggAccumulator {
             (Total::Double(total, _), _) => Some(crate::NumericValue::Double(
                 total.value() / self.contributions as f64,
             )),
-            // SQLite divides its exact integer sum once while no real value
-            // is among the rows, where a running double loses what cancels.
             (
                 Total::Integer {
                     value,
@@ -2471,12 +2406,6 @@ mod reported_kind_tests {
         float_overflow: crate::backend::FloatSumOverflow::Raises,
     };
 
-    /// An accumulator of `spec` holding the two rows 5 and 7.
-    ///
-    /// Chosen because it is the row set where the defect is visible:
-    /// measured on PostgreSQL 16, MySQL 8.4 and SQLite 3.51.1, its
-    /// population variance is 1 and its population standard deviation is
-    /// also 1, since the square root of one is one.
     fn over_five_and_seven(spec: &AggSpec) -> AggAccumulator {
         let mut accumulator = AggAccumulator::from_spec(spec, RULE);
         for (exact, real) in [(5_i128, 5.0), (7, 7.0)] {

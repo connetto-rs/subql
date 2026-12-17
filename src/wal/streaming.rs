@@ -146,7 +146,7 @@ pub trait CdcSource: Send {
     /// Mark every item with checkpoint `<= upto` as durably applied.
     ///
     /// Implementations forward this to the upstream server (Postgres
-    /// `StandbyStatusUpdate`, MySQL slave heartbeat, and so on) on a
+    /// `StandbyStatusUpdate`) on a
     /// best-effort cadence so the server can recycle WAL. Calling
     /// `ack` more often than the source's internal status interval is
     /// safe. Calling it less often is also safe but extends the WAL

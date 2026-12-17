@@ -23,8 +23,6 @@
 
 pub(crate) mod aggregate_consistency;
 pub mod decoder_roundtrip;
-#[cfg(all(feature = "pg-sqlite-emu", feature = "executor-diesel"))]
-pub(crate) mod engine_model;
 pub(crate) mod harness_functions;
 pub mod predicate_grammar;
 pub(crate) mod snapshot_restore;
@@ -32,14 +30,10 @@ pub mod temporal_grammar;
 
 pub use aggregate_consistency::harness_aggregate_consistency;
 pub use decoder_roundtrip::{decoder_roundtrip, harness_decoder_roundtrip, DecoderCoverage};
-#[cfg(all(feature = "pg-sqlite-emu", feature = "executor-diesel"))]
-pub use engine_model::{engine_model_sqlite, harness_engine_model_sqlite, EngineModelCoverage};
 pub use harness_functions::{
     fuzz_catalog, harness_canonicalize, harness_codec_decode, harness_deserialize_shard,
     harness_parse_sql, harness_vm_eval, harness_wal_json_postparse,
 };
-#[cfg(feature = "pg-sqlite-emu")]
-pub use predicate_grammar::harness_predicate_verdict_sqlite;
 #[cfg(feature = "pg-sqlite-emu")]
 pub use snapshot_restore::harness_sqlite_pgoutput_e2e;
 pub use snapshot_restore::{harness_pgoutput, harness_snapshot_restore_roundtrip};
@@ -331,15 +325,6 @@ mod regression_tests {
 
     #[cfg(feature = "pg-sqlite-emu")]
     #[test]
-    fn regression_fuzz_predicate_verdict_sqlite() {
-        replay_crashes(
-            "fuzz_predicate_verdict_sqlite",
-            super::harness_predicate_verdict_sqlite,
-        );
-    }
-
-    #[cfg(feature = "pg-sqlite-emu")]
-    #[test]
     fn regression_fuzz_sqlite_pgoutput_e2e() {
         replay_crashes(
             "fuzz_sqlite_pgoutput_e2e",
@@ -350,15 +335,6 @@ mod regression_tests {
     #[test]
     fn regression_fuzz_decoder_roundtrip() {
         replay_crashes("fuzz_decoder_roundtrip", super::harness_decoder_roundtrip);
-    }
-
-    #[cfg(all(feature = "pg-sqlite-emu", feature = "executor-diesel"))]
-    #[test]
-    fn regression_fuzz_engine_model_sqlite() {
-        replay_crashes(
-            "fuzz_engine_model_sqlite",
-            super::harness_engine_model_sqlite,
-        );
     }
 
     #[test]

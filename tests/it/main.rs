@@ -38,7 +38,7 @@ mod agg_sum_nullability;
 
 mod aggregate_bootstrap;
 
-#[cfg(all(feature = "diesel-typed-sqlite", feature = "executor-diesel"))]
+#[cfg(feature = "std")]
 mod aggregate_restart_maintenance;
 
 mod aggregate_totals;
@@ -52,16 +52,6 @@ mod aggregate_transition;
 // --features apply-patchset-postgres-async --run-ignored ignored-only --no-capture
 #[cfg(feature = "apply-patchset-postgres-async")]
 mod apply_diffset_async_pg_e2e;
-
-// Docker-backed E2E for apply_patchset_async against MySQL over a
-// diesel-async connection. Run with:
-// cargo nextest run -E 'test(apply_patchset_mysql_async_e2e::)' \
-// --features apply-patchset-mysql-async --run-ignored ignored-only --no-capture
-#[cfg(feature = "apply-patchset-mysql-async")]
-mod apply_patchset_mysql_async_e2e;
-
-#[cfg(feature = "apply-patchset-mysql")]
-mod apply_patchset_mysql_e2e;
 
 // Docker-backed E2E for apply_patchset_async against Postgres over a
 // diesel-async connection. Run with:
@@ -97,10 +87,7 @@ mod read_rule_request_gate;
 #[cfg(feature = "membership-term")]
 mod columns_read;
 
-#[cfg(any(
-    feature = "executor-diesel-postgres",
-    feature = "executor-diesel-mysql"
-))]
+#[cfg(feature = "executor-diesel-postgres")]
 mod canonical_group_key_equivalence;
 
 mod cdc_cross_db;
@@ -112,8 +99,6 @@ mod cdc_cross_db;
 // cargo nextest run -E 'test(cdc_equivalence::)' --features pg-streaming --run-ignored ignored-only --no-capture
 #[cfg(feature = "pg-streaming")]
 mod cdc_equivalence;
-
-mod cdc_mysql_e2e;
 
 #[cfg(feature = "membership-term")]
 mod composite_membership_term;
@@ -134,29 +119,14 @@ mod decoder_roundtrip;
 #[cfg(feature = "testing")]
 mod decoder_spelling;
 
-// Integration test for the DieselConnector. Uses in-memory SQLite. Gated
-// behind the `executor-diesel` feature so default `cargo test` does not try
-// to compile it.
-// Docker-free proof that a result of unknown shape decodes and that the byte
-// budget bounds a page. Needs the SQLite backend for a real connection plus the
-// connector seam under test.
-#[cfg(all(feature = "diesel-typed-sqlite", feature = "executor-diesel"))]
+#[cfg(any(feature = "diesel-typed-sqlite", feature = "pg-sqlite-emu"))]
 mod dynamic_row_decode;
 
 mod equality_filter_kinds;
 
 mod eviction_e2e;
 
-// Docker-free connector round-trip for the multi-column aggregate seed
-// (`execute_scalar_row`) over in-memory SQLite. Gated behind
-// `executor-diesel` like `reexec_diesel`.
-#[cfg(all(feature = "executor-diesel", feature = "diesel-typed-sqlite"))]
-mod execute_scalar_row_sqlite;
-
 mod follow_access_rules;
-
-#[cfg(feature = "diesel-typed-mysql")]
-mod follow_insert_mysql;
 
 #[cfg(feature = "diesel-typed")]
 mod follow_insert_postgres;
@@ -193,7 +163,6 @@ mod grouped_having;
 
 mod install_trait;
 
-#[cfg(all(feature = "diesel-typed-sqlite", feature = "executor-diesel"))]
 mod keyed_capture;
 
 #[cfg(feature = "membership-term")]
@@ -291,17 +260,6 @@ mod register_batch_cap;
 #[cfg(feature = "std")]
 mod dispatch_contract;
 
-// DriftGuard over the live SQLite source: one table's drift names itself
-// and is dropped while the rest of the same drain keeps being served.
-#[cfg(feature = "sqlite-cdc")]
-mod drift_guard_sqlite;
-
-// The apply path asks the guard's shared handle: a table a DriftGuard over
-// the live SQLite source refuses is refused by the apply entry point with
-// the guard's own reasons, before any op touches the target database.
-#[cfg(all(feature = "sqlite-cdc", feature = "apply-patchset-sqlite"))]
-mod drift_guard_apply_sqlite;
-
 // The PostgreSQL live catalog reads tables from a PostgreSQL 18 server, and
 // each judgment against a parsed catalog names what drifted.
 #[cfg(feature = "postgres-18")]
@@ -322,23 +280,6 @@ mod restored_predicate_canonical_form;
 mod read_fence_postgres;
 
 mod reads_persist;
-
-#[cfg(all(feature = "executor-diesel", feature = "diesel-typed-sqlite"))]
-mod reexec_diesel;
-
-// Docker-backed integration test for MysqlDieselConnector against a real MySQL
-// with binary logging. Tests are #[ignore]d; run via:
-// cargo nextest run -E 'test(reexec_mysql::)' --features executor-diesel-mysql --run-ignored ignored-only --no-capture
-#[cfg(feature = "executor-diesel-mysql")]
-mod reexec_mysql;
-
-// Docker-backed integration test for AsyncAutoResolvingEngine +
-// MysqlAsyncDieselConnector against a real MySQL 8.0 with binary logging.
-// Run with:
-// cargo nextest run -E 'test(reexec_mysql_async::)' \
-// --features executor-diesel-async-mysql --run-ignored ignored-only --no-capture
-#[cfg(feature = "executor-diesel-async-mysql")]
-mod reexec_mysql_async;
 
 // Docker-backed integration test for AutoResolvingEngine + DieselConnector
 // against a real Postgres with logical replication. Tests are #[ignore]d;
@@ -389,25 +330,10 @@ mod replica_identity_audit;
 
 mod rls_reread;
 
-#[cfg(all(
-    feature = "apply-patchset-mysql",
-    feature = "apply-patchset-sqlite",
-    feature = "sqlite-cdc"
-))]
-mod round_trip_mysql_maxwell_e2e;
-
-#[cfg(all(
-    feature = "apply-patchset-postgres",
-    feature = "apply-patchset-sqlite",
-    feature = "sqlite-cdc"
-))]
+#[cfg(all(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite",))]
 mod round_trip_pg_changeset_emit_e2e;
 
-#[cfg(all(
-    feature = "apply-patchset-postgres",
-    feature = "apply-patchset-sqlite",
-    feature = "sqlite-cdc"
-))]
+#[cfg(all(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite",))]
 mod round_trip_pg_composite_default_ri_e2e;
 
 // Docker-backed full CDC round-trip test on the pgoutput vehicle: the
@@ -415,20 +341,14 @@ mod round_trip_pg_composite_default_ri_e2e;
 // binary changes decoded to `ChangeEvent` and emitted via
 // `pgoutput_patchset_builder`. Run with:
 // cargo nextest run -E 'test(round_trip_pg_pgoutput_e2e::)' \
-// --features "pgoutput-emit apply-patchset-postgres apply-patchset-sqlite sqlite-cdc" --run-ignored ignored-only --no-capture
 #[cfg(all(
     feature = "pgoutput-emit",
     feature = "apply-patchset-postgres",
     feature = "apply-patchset-sqlite",
-    feature = "sqlite-cdc"
 ))]
 mod round_trip_pg_pgoutput_e2e;
 
-#[cfg(all(
-    feature = "apply-patchset-postgres",
-    feature = "apply-patchset-sqlite",
-    feature = "sqlite-cdc"
-))]
+#[cfg(all(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite",))]
 mod round_trip_pg_pk_change_changeset_e2e;
 
 // Docker-backed full CDC round-trip test on the wal2json vehicle:
@@ -437,12 +357,7 @@ mod round_trip_pg_pk_change_changeset_e2e;
 // to Postgres via `PgAdapter`, asserting row parity across the cycle.
 // Run with:
 // cargo nextest run -E 'test(round_trip_pg_wal2json_e2e::)' \
-// --features "apply-patchset-postgres apply-patchset-sqlite sqlite-cdc" --run-ignored ignored-only --no-capture
-#[cfg(all(
-    feature = "apply-patchset-postgres",
-    feature = "apply-patchset-sqlite",
-    feature = "sqlite-cdc"
-))]
+#[cfg(all(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite",))]
 mod round_trip_pg_wal2json_e2e;
 
 mod row_value_in_list;
@@ -515,30 +430,14 @@ mod float_range_bounds;
 
 mod null_test_of_condition;
 
-#[cfg(all(feature = "diesel-typed-sqlite", feature = "executor-diesel"))]
-mod sync_cursors;
-
-#[cfg(all(feature = "diesel-typed-sqlite", feature = "executor-diesel"))]
-mod keyed_reads_key_change;
-
-#[cfg(all(feature = "diesel-typed-sqlite", feature = "executor-diesel"))]
+#[cfg(feature = "std")]
 mod auto_engine_durability;
-
-#[cfg(all(feature = "pg-sqlite-emu", feature = "executor-diesel"))]
-mod engine_model;
 
 mod column_subset;
 
 mod tracked_columns;
 
 mod semantics_float_width;
-
-// Docker-free coverage for the connector session-setup seam (U8) over in-memory
-// SQLite, plus Docker-gated cursor and async-MySQL coverage in the connector
-// test files. The SQLite target needs the same features as the other sqlite
-// connector tests.
-#[cfg(all(feature = "executor-diesel", feature = "diesel-typed-sqlite"))]
-mod session_setup;
 
 mod sqlparser_cursed_inputs;
 

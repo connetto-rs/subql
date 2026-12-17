@@ -1,46 +1,21 @@
-//! NaN comparison, measured against each engine rather than against IEEE.
-//!
-//! PostgreSQL defines its own order for `float4`/`float8`: NaN equals itself
-//! and sorts above every non-NaN value, so `value = value` and `value > 100`
-//! are both true for a NaN row. IEEE says the opposite, and IEEE is what
-//! Rust's `PartialOrd` implements, so the in-process comparator answered
-//! no-match where the database answers a row.
-//!
-//! The MySQL and SQLite cases here are guards on the split, not stream
-//! reproductions: MySQL rejects NaN on the way into a `DOUBLE` column and
-//! SQLite binds it as `NULL`, so neither can emit a NaN cell. They exist so
-//! that applying PostgreSQL's rule to every backend fails.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{MySql, Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
 type PgEngine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
-type MySqlEngine = SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB>;
-type SqliteEngine = SubscriptionEngine<TestEvent<SQLite>, DefaultIds, ParserDB>;
 
 const PG_DDL: &str = "CREATE TABLE readings (id INT PRIMARY KEY, value DOUBLE PRECISION, \
                       whole INT, exact NUMERIC)";
-const MYSQL_DDL: &str = "CREATE TABLE readings (id INT PRIMARY KEY, value DOUBLE)";
-const SQLITE_DDL: &str = "CREATE TABLE readings (id INTEGER PRIMARY KEY, value REAL)";
 
 fn pg_engine() -> (PgEngine, TableId) {
     let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
         .expect("readings is in the catalog");
     (SubscriptionEngine::new(db, PostgreSqlDialect {}), table)
-}
-
-/// One NaN row: the cell PostgreSQL orders above every number.
-///
-/// The PostgreSQL schema carries an `int` and a `numeric` beside the
-/// float so a comparison can cross kinds; the other two engines cannot
-/// hold a NaN at all, so their rows stay two columns wide.
-fn nan_row<B: subql::backend::Backend<Int = i64, Float = f64>>() -> Vec<Value<B>> {
-    vec![Value::Int(1), Value::Float(f64::NAN)]
 }
 
 /// The same row over the wider PostgreSQL schema.
@@ -111,79 +86,6 @@ fn pg_nan_range_probe_agrees_with_the_comparator() {
     assert!(
         !pg_notifies("SELECT * FROM readings WHERE value <= 100"),
         "the probe may over-include, but the comparator still answers no"
-    );
-}
-
-/// MySQL keeps the IEEE rule, because its engine has no NaN to order: the
-/// server rejects one on the way into a `DOUBLE` column. This guards the
-/// split, so a PostgreSQL rule applied to every backend fails here.
-#[test]
-fn mysql_keeps_the_ieee_rule() {
-    let db = ParserDB::parse(&MySqlDialect {}, MYSQL_DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
-        .expect("readings is in the catalog");
-    let mut engine: MySqlEngine = SubscriptionEngine::new(db, MySqlDialect {});
-    engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM readings WHERE value = value",
-        ))
-        .expect("the predicate registers");
-    let notifications = engine
-        .consumers(&TestEvent::insert(table, nan_row()))
-        .expect("dispatch succeeds");
-    assert!(
-        notifications.inserted().is_empty(),
-        "MySQL has no NaN in a DOUBLE column, so the IEEE rule stands"
-    );
-}
-
-/// SQLite's real counterpart: a bound NaN is stored as `NULL`, so the cell
-/// that actually arrives off a SQLite stream is `Null`, and `value = value`
-/// on it is unknown rather than a row. This is the case the engine can
-/// really be handed.
-#[test]
-fn sqlite_stores_a_nan_as_null_and_null_is_not_self_equal() {
-    let db = ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
-        .expect("readings is in the catalog");
-    let mut engine: SqliteEngine = SubscriptionEngine::new(db, SQLiteDialect {});
-    engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM readings WHERE value = value",
-        ))
-        .expect("the predicate registers");
-    let notifications = engine
-        .consumers(&TestEvent::insert(table, vec![Value::Int(1), Value::Null]))
-        .expect("dispatch succeeds");
-    assert!(
-        notifications.inserted().is_empty(),
-        "a NULL cell compares unknown, so the row is not in the answer"
-    );
-}
-
-/// And the synthetic case, kept as a guard on the split: were PostgreSQL's
-/// rule applied to every backend, a NaN cell would become self-equal here
-/// too. No SQLite stream can produce this row.
-#[test]
-fn sqlite_keeps_the_ieee_rule() {
-    let db = ParserDB::parse(&SQLiteDialect {}, SQLITE_DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
-        .expect("readings is in the catalog");
-    let mut engine: SqliteEngine = SubscriptionEngine::new(db, SQLiteDialect {});
-    engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM readings WHERE value = value",
-        ))
-        .expect("the predicate registers");
-    let notifications = engine
-        .consumers(&TestEvent::insert(table, nan_row()))
-        .expect("dispatch succeeds");
-    assert!(
-        notifications.inserted().is_empty(),
-        "SQLite has no NaN of its own, so the IEEE rule stands"
     );
 }
 

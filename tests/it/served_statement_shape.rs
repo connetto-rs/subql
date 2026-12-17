@@ -13,8 +13,8 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect};
-use subql::backend::{MySql, Postgres, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest, Tier};
 
@@ -625,76 +625,8 @@ fn a_clause_inside_a_membership_subquery_is_refused() {
     );
 }
 
-/// Three clauses only MySQL spells, reached through the MySQL backend's own
-/// dialect. A query hint and a `SQL_NO_CACHE` change nothing about the answer,
-/// which is exactly why accepting them would be a promise subql never keeps:
-/// they ask the database to plan or cache the read a certain way, and there is
-/// no read.
 #[test]
-fn a_mysql_only_clause_is_refused() {
-    type MySqlEngine = SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB>;
-
-    for (sql, clause) in [
-        ("SELECT * FROM t LIMIT 2, 5", "LIMIT"),
-        ("SELECT SQL_NO_CACHE * FROM t", "a SELECT modifier"),
-        ("SELECT HIGH_PRIORITY * FROM t", "a SELECT modifier"),
-        (
-            "SELECT /*+ MAX_EXECUTION_TIME(1) */ * FROM t",
-            "an optimizer hint",
-        ),
-    ] {
-        let db = ParserDB::parse(&MySqlDialect {}, DDL).unwrap();
-        let mut engine: MySqlEngine = SubscriptionEngine::new(db, MySqlDialect {});
-        match engine.register(SubscriptionRequest::new(1u64, sql)) {
-            Ok(Registered {
-                tier: Tier::InProcess(served),
-                ..
-            }) => panic!("{sql} should not be served in process, got {served:?}"),
-            Ok(registered) => {
-                let reason = registered
-                    .not_served_because
-                    .map(|reason| reason.to_string())
-                    .expect("a tier that needs a read says why");
-                assert!(
-                    reason.contains(clause),
-                    "the reason for {sql} should name {clause}, got {reason:?}"
-                );
-            }
-            Err(other) => panic!("{sql} should land on a read tier, got {other:?}"),
-        }
-    }
-}
-
-/// The MySQL served shape still registers, so the test above is not refusing
-/// the dialect itself.
-#[test]
-fn the_served_shape_still_registers_on_mysql() {
-    let db = ParserDB::parse(&MySqlDialect {}, DDL).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, MySqlDialect {});
-    let outcome = engine.register(SubscriptionRequest::new(
-        1u64,
-        "SELECT * FROM t WHERE amount > 3",
-    ));
-    assert!(
-        outcome.is_ok(),
-        "the served shape should register, got {outcome:?}"
-    );
-}
-
-/// Grouping by text is served on Postgres and refused on MySQL, because the
-/// two databases disagree about when two text values are one group.
-///
-/// Measured on `mysql:8.0` as this repo's own container starts it: the server
-/// collation is `utf8mb4_0900_ai_ci`, so `'a'` and `'A'` are one group, while
-/// Postgres and SQLite give two. A fold decides a group by encoding the value,
-/// so on MySQL it would seed one group and then open a second from zero and
-/// both totals would be wrong. Worse than a per-column setting could fix,
-/// since that collation comes from server and table defaults and is absent
-/// from the schema text subql parses. Grouping by an integer stays served on
-/// both, so this pins the text difference rather than a broken dialect.
-#[test]
-fn text_grouping_is_served_on_postgres_and_refused_on_mysql() {
+fn text_grouping_is_served_on_postgres() {
     let outcome = engine().register(SubscriptionRequest::new(
         1u64,
         "SELECT status, COUNT(*) FROM g GROUP BY status",
@@ -702,42 +634,6 @@ fn text_grouping_is_served_on_postgres_and_refused_on_mysql() {
     assert!(
         outcome.is_ok(),
         "Postgres groups text by bytes, so this is served, got {outcome:?}"
-    );
-
-    let db = ParserDB::parse(&MySqlDialect {}, DDL).unwrap();
-    let mut mysql: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, MySqlDialect {});
-    match mysql.register(SubscriptionRequest::new(
-        1u64,
-        "SELECT status, COUNT(*) FROM g GROUP BY status",
-    )) {
-        Ok(Registered {
-            tier: Tier::InProcess(served),
-            ..
-        }) => panic!("MySQL must not fold a text group in process, got {served:?}"),
-        Ok(registered) => {
-            let reason = registered
-                .not_served_because
-                .map(|reason| reason.to_string())
-                .expect("a tier that needs a read says why");
-            assert!(
-                reason.contains("group") || reason.contains("GROUP BY"),
-                "the reason should name the group column, got {reason:?}"
-            );
-        }
-        Err(other) => panic!("MySQL should re-read it instead, got {other:?}"),
-    }
-
-    let db = ParserDB::parse(&MySqlDialect {}, DDL).unwrap();
-    let mut mysql: SubscriptionEngine<TestEvent<MySql>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, MySqlDialect {});
-    let outcome = mysql.register(SubscriptionRequest::new(
-        1u64,
-        "SELECT amount, COUNT(*) FROM g GROUP BY amount",
-    ));
-    assert!(
-        outcome.is_ok(),
-        "an integer group column is served on MySQL too, got {outcome:?}"
     );
 }
 

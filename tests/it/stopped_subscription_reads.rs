@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::SQLiteDialect;
-use subql::backend::{RowKind, SQLite, ScalarFamily, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Postgres, RowKind, ScalarFamily, Value};
 use subql::reexec::{AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot, SyncMode};
 use subql::testing::TestEvent;
 use subql::{
@@ -16,9 +16,9 @@ use subql::{
 use crate::common::altered_cell::AlteredCell;
 
 const DDL: &str =
-    "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT COLLATE BINARY, amount INTEGER, status TEXT);";
+    "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT COLLATE \"C\", amount INTEGER, status TEXT);";
 
-type Event = TestEvent<SQLite>;
+type Event = TestEvent<Postgres>;
 type AlteredEvent = AlteredCell<Event>;
 type Engine = AutoResolvingEngine<AlteredEvent, DefaultIds, ParserDB, SyncMode<RefusingReads>>;
 
@@ -40,7 +40,7 @@ impl Connector for RefusingReads {
     type AuthContext = ();
     type Error = RefusedRead;
     type Checkpoint = NoCheckpoint;
-    type Backend = SQLite;
+    type Backend = Postgres;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -48,12 +48,12 @@ impl Connector for RefusingReads {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, SQLite>,
+        _query: &ReadQuery<'_, Postgres>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> Result<
         (
-            Value<SQLite>,
+            Value<Postgres>,
             Option<<NoCheckpoint as subql::Checkpoint>::Fence>,
         ),
         RefusedRead,
@@ -63,10 +63,10 @@ impl Connector for RefusingReads {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, SQLite>,
+        _query: &ReadQuery<'_, Postgres>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> Result<Snapshot<RowPage<SQLite>, NoCheckpoint>, RefusedRead> {
+    ) -> Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, RefusedRead> {
         Err(RefusedRead::StoppedSubscription)
     }
 }
@@ -81,7 +81,7 @@ impl Connector for AnsweringSouth {
     type AuthContext = ();
     type Error = RefusedRead;
     type Checkpoint = PgLsn;
-    type Backend = SQLite;
+    type Backend = Postgres;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -89,19 +89,19 @@ impl Connector for AnsweringSouth {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, SQLite>,
+        _query: &ReadQuery<'_, Postgres>,
         _kind: ScalarFamily,
         _auth: &(),
-    ) -> Result<(Value<SQLite>, Option<PgLsn>), RefusedRead> {
+    ) -> Result<(Value<Postgres>, Option<PgLsn>), RefusedRead> {
         Err(RefusedRead::Unanswered)
     }
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, SQLite>,
+        _query: &ReadQuery<'_, Postgres>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> Result<Snapshot<RowPage<SQLite>, PgLsn>, RefusedRead> {
+    ) -> Result<Snapshot<RowPage<Postgres>, PgLsn>, RefusedRead> {
         Ok(Snapshot {
             value: RowPage {
                 // The group key travels with the read trigger, so the answer
@@ -115,7 +115,7 @@ impl Connector for AnsweringSouth {
     }
 }
 
-type FencedEvent = TestEvent<SQLite, PgLsn>;
+type FencedEvent = TestEvent<Postgres, PgLsn>;
 type AlteredFenced = AlteredCell<FencedEvent>;
 type FencedEngine =
     AutoResolvingEngine<AlteredFenced, DefaultIds, ParserDB, SyncMode<AnsweringSouth>>;
@@ -123,10 +123,10 @@ type FencedEngine =
 /// An `orders` row, with id, region, amount and status.
 fn row(
     id: i64,
-    region: Value<SQLite>,
-    amount: Value<SQLite>,
-    status: Value<SQLite>,
-) -> Vec<Value<SQLite>> {
+    region: Value<Postgres>,
+    amount: Value<Postgres>,
+    status: Value<Postgres>,
+) -> Vec<Value<Postgres>> {
     vec![Value::Int(id), region, amount, status]
 }
 
@@ -175,18 +175,20 @@ fn altered_change(orders: subql::TableId, at: PgLsn) -> AlteredFenced {
 
 #[test]
 fn a_stopped_subscription_takes_its_queued_reads_with_it() {
-    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("DDL parses");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let orders =
-        catalog_helpers::table_id::<SQLite, _>(&catalog, "orders").expect("orders resolves");
+        catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
     // The wrapper records a read context for every registration it makes, so
     // the seed lands on the engine before it is wrapped. This test never
     // resolves one of the grouped subscription's reads, which is the point.
-    let mut inner =
-        SubscriptionEngine::<AlteredEvent, DefaultIds, ParserDB>::new(catalog, SQLiteDialect {});
+    let mut inner = SubscriptionEngine::<AlteredEvent, DefaultIds, ParserDB>::new(
+        catalog,
+        PostgreSqlDialect {},
+    );
     // A grouped extreme seeded over its regions, so a later change to an
     // unseen group asks for a scoped read.
     let registered = inner
-        .register(SubscriptionRequest::<DefaultIds, SQLite>::new(
+        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
             7u64,
             "SELECT region, MIN(amount) FROM orders WHERE status = 'paid' GROUP BY region",
         ))
@@ -277,18 +279,21 @@ fn a_stopped_subscription_takes_its_queued_reads_with_it() {
 
 #[test]
 fn a_stopped_subscription_takes_its_held_re_read_with_it() {
-    let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).expect("DDL parses");
+    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let orders =
-        catalog_helpers::table_id::<SQLite, _>(&catalog, "orders").expect("orders resolves");
+        catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
     let mut engine: FencedEngine = AutoResolvingEngine::new(
-        SubscriptionEngine::<AlteredFenced, DefaultIds, ParserDB>::new(catalog, SQLiteDialect {}),
+        SubscriptionEngine::<AlteredFenced, DefaultIds, ParserDB>::new(
+            catalog,
+            PostgreSqlDialect {},
+        ),
         SyncMode(AnsweringSouth),
     );
     // Registration goes through the wrapper, which is what records the read
     // context the resolve below runs under.
     let registered = engine
         .register(
-            SubscriptionRequest::<DefaultIds, SQLite>::new(
+            SubscriptionRequest::<DefaultIds, Postgres>::new(
                 7u64,
                 "SELECT region, MIN(amount) FROM orders WHERE status = 'paid' GROUP BY region",
             ),

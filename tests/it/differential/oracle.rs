@@ -1,34 +1,3 @@
-//! One oracle per engine: what the server itself answers for a predicate
-//! over a row.
-//!
-//! # Why these statements are raw SQL
-//!
-//! The typed diesel DSL is the rule everywhere else in this tree, and it
-//! cannot express this harness at all: the schema, the row and the
-//! predicate are the case, generated per run, so there is no `table!` to
-//! write and no column list known at compile time. A generated predicate
-//! such as `amount / quantity > 3` or `label ILIKE 'a\%b'` is text by
-//! construction, and asking the server what it answers for that text is
-//! the entire purpose. Every statement here is therefore
-//! [`diesel::sql_query`], and nothing else in the harness is.
-//!
-//! # What counts as an answer
-//!
-//! A successful row is a nullable boolean, which is exactly subql's
-//! tri-state: `TRUE`, `FALSE` and `NULL` are [`Tri::True`], [`Tri::False`]
-//! and [`Tri::Unknown`]. A raise is not a fourth answer, it is the absence
-//! of one, and it is kept apart from `NULL` because the engines disagree
-//! about which cases raise: measured in Phase C9, PostgreSQL raises for a
-//! zero divisor where MySQL and SQLite answer `NULL`.
-//!
-//! # Why the pairing is part of the oracle
-//!
-//! An oracle is only an oracle for the backend that targets its engine.
-//! Comparing MySQL's answer against the PostgreSQL backend would call
-//! `7 / 2 > 3` a divergence when both are right about their own engine, so
-//! [`Oracle::Backend`] names the pairing and
-//! [`OracleCase::registered_and_served`] proves the predicate is served in
-//! process under that backend before any comparison is worth making.
 #![allow(clippy::unwrap_used)]
 
 use diesel::{sql_query, RunQueryDsl};
@@ -78,8 +47,6 @@ impl OracleVerdict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
     Postgres,
-    MySql,
-    Sqlite,
 }
 
 /// One engine, asked directly.
@@ -118,10 +85,6 @@ fn engine_of<B: Backend + 'static>() -> Engine {
     let id = TypeId::of::<B>();
     if id == TypeId::of::<subql::backend::Postgres>() {
         Engine::Postgres
-    } else if id == TypeId::of::<subql::backend::MySql>() {
-        Engine::MySql
-    } else if id == TypeId::of::<subql::backend::SQLite>() {
-        Engine::Sqlite
     } else {
         panic!("a differential case needs a backend with an engine to compare against")
     }
@@ -203,15 +166,6 @@ struct BoolVerdict {
     verdict: Option<bool>,
 }
 
-/// A nullable integer, which is what MySQL and SQLite return for a
-/// boolean expression: measured, both answer `1` and `0` rather than a
-/// boolean type.
-#[derive(diesel::QueryableByName)]
-struct IntVerdict {
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
-    verdict: Option<i64>,
-}
-
 /// Map a nullable boolean to the tri-state, which is the whole mapping:
 /// `NULL` is unknown, and nothing else is.
 const fn tri_of(verdict: Option<bool>) -> Tri {
@@ -248,91 +202,12 @@ impl Oracle for PgOracle {
     }
 }
 
-/// MySQL, asked over a live connection.
-pub struct MySqlOracle {
-    pub connection: diesel::MysqlConnection,
-}
-
-impl Oracle for MySqlOracle {
-    type Backend = subql::backend::MySql;
-    const ENGINE: Engine = Engine::MySql;
-
-    fn dialect() -> sqlparser::dialect::MySqlDialect {
-        sqlparser::dialect::MySqlDialect {}
-    }
-
-    fn answer(&mut self, case: &OracleCase<'_>) -> OracleVerdict {
-        for statement in case.setup() {
-            if let Err(error) = sql_query(statement).execute(&mut self.connection) {
-                return OracleVerdict::SetupFailed(error.to_string());
-            }
-        }
-        match sql_query(case.verdict_sql()).get_result::<IntVerdict>(&mut self.connection) {
-            Ok(row) => OracleVerdict::Answered(tri_of(row.verdict.map(|flag| flag != 0))),
-            Err(error) => OracleVerdict::Refused(error.to_string()),
-        }
-    }
-}
-
-/// SQLite, asked in memory, which needs no container.
-pub struct SqliteOracle {
-    pub connection: diesel::SqliteConnection,
-}
-
-impl SqliteOracle {
-    /// A fresh in-memory database.
-    #[must_use]
-    pub fn open() -> Self {
-        use diesel::Connection as _;
-
-        Self {
-            connection: diesel::SqliteConnection::establish(":memory:")
-                .expect("an in-memory SQLite database opens"),
-        }
-    }
-}
-
-impl Oracle for SqliteOracle {
-    type Backend = subql::backend::SQLite;
-    const ENGINE: Engine = Engine::Sqlite;
-
-    fn dialect() -> sqlparser::dialect::SQLiteDialect {
-        sqlparser::dialect::SQLiteDialect {}
-    }
-
-    fn answer(&mut self, case: &OracleCase<'_>) -> OracleVerdict {
-        for statement in case.setup() {
-            if let Err(error) = sql_query(statement).execute(&mut self.connection) {
-                return OracleVerdict::SetupFailed(error.to_string());
-            }
-        }
-        match sql_query(case.verdict_sql()).get_result::<IntVerdict>(&mut self.connection) {
-            Ok(row) => OracleVerdict::Answered(tri_of(row.verdict.map(|flag| flag != 0))),
-            Err(error) => OracleVerdict::Refused(error.to_string()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Engine, MySqlOracle, Oracle, OracleCase, OracleVerdict, PgOracle, SqliteOracle};
+    use super::{Engine, Oracle, OracleCase, OracleVerdict, PgOracle};
     use subql::compiler::Tri;
 
     const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, amount INT, label TEXT)";
-    // Only the MySQL case reads it, and that case needs a MySQL client.
-    #[cfg(any(
-        feature = "executor-diesel-postgres",
-        feature = "executor-diesel-async-postgres",
-        feature = "executor-diesel-postgres-r2d2",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql",
-        feature = "diesel-typed-mysql",
-        feature = "apply-patchset-mysql",
-        feature = "apply-patchset-mysql-async",
-    ))]
-    const MYSQL_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, amount INT, \
-                             label VARCHAR(64) COLLATE utf8mb4_bin)";
-    const SQLITE_DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, amount INTEGER, label TEXT)";
     const INSERT: &str = "INSERT INTO t (id, amount, label) VALUES (1, 7, 'abc')";
     /// A row whose `amount` is NULL, so a comparison over it is unknown.
     const NULL_INSERT: &str = "INSERT INTO t (id, amount, label) VALUES (1, NULL, 'abc')";
@@ -358,12 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_oracle_answers_the_tri_state() {
-        let mut oracle = SqliteOracle::open();
-        assert_tri_state(&mut oracle, SQLITE_DDL);
-    }
-
-    #[test]
     #[ignore = "requires Docker; run with --ignored"]
     fn pg_oracle_answers_the_tri_state() {
         let db = crate::common::pg_database();
@@ -373,47 +242,8 @@ mod tests {
         assert_tri_state(&mut oracle, PG_DDL);
     }
 
-    #[cfg(any(
-        feature = "executor-diesel-postgres",
-        feature = "executor-diesel-async-postgres",
-        feature = "executor-diesel-postgres-r2d2",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql",
-        feature = "diesel-typed-mysql",
-        feature = "apply-patchset-mysql",
-        feature = "apply-patchset-mysql-async",
-    ))]
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn mysql_oracle_answers_the_tri_state() {
-        let db = crate::common::mysql_database();
-        let mut oracle = MySqlOracle {
-            connection: db.connect(),
-        };
-        assert_tri_state(&mut oracle, MYSQL_DDL);
-    }
-
-    /// An engine that raises has not answered `NULL`, and the harness must
-    /// not read it as unknown.
-    ///
-    /// Measured in Phase C9: PostgreSQL raises `division by zero` where
-    /// MySQL and SQLite answer `NULL`. Both are recorded here, because the
-    /// point is that the verdict tells them apart: SQLite's `NULL` is a
-    /// real answer and PostgreSQL's raise is not.
     #[test]
     fn an_oracle_error_is_not_unknown() {
-        let mut sqlite = SqliteOracle::open();
-        let divide_by_zero = sqlite.answer_case(
-            &[SQLITE_DDL],
-            "INSERT INTO t VALUES (1, 0, 'abc')",
-            "1 / amount > 0",
-        );
-        assert_eq!(
-            divide_by_zero,
-            OracleVerdict::Answered(Tri::Unknown),
-            "measured: SQLite answers NULL for a zero divisor, which is an answer"
-        );
-
         let refused = OracleVerdict::Refused("division by zero".to_string());
         assert_eq!(
             refused.answered(),
@@ -452,55 +282,18 @@ mod tests {
         );
     }
 
-    /// An oracle whose engine and backend disagree, which is the mistake
-    /// the pairing check exists to catch: comparing MySQL's answers
-    /// against the PostgreSQL backend would report `7 / 2 > 3` as a
-    /// divergence when each engine is right about itself.
-    ///
-    /// Spelled here rather than reached by mutating a real oracle,
-    /// because swapping a real one's backend does not compile: its
-    /// `dialect` would return the wrong dialect type. Only a wrong
-    /// `ENGINE` is expressible, and this is it.
-    struct MispairedOracle;
-
-    impl Oracle for MispairedOracle {
-        type Backend = subql::backend::Postgres;
-        const ENGINE: Engine = Engine::MySql;
-
-        fn dialect() -> sqlparser::dialect::PostgreSqlDialect {
-            sqlparser::dialect::PostgreSqlDialect {}
-        }
-
-        fn answer(&mut self, _case: &OracleCase<'_>) -> OracleVerdict {
-            unreachable!("the pairing is refused before anything is asked")
-        }
-    }
-
+    /// An oracle judges only the backend that targets its engine, which
+    /// the pairing check enforces before any comparison.
     #[test]
-    #[should_panic(expected = "an oracle judges only the backend that targets its engine")]
-    fn a_mispaired_oracle_is_refused_before_it_answers() {
+    fn an_oracle_is_paired_with_one_backend() {
+        assert_eq!(PgOracle::ENGINE, Engine::Postgres);
         let case = OracleCase {
             ddl: &[PG_DDL],
             insert: INSERT,
             predicate: "amount = 7",
         };
-        let _served = case.registered_and_served::<MispairedOracle>();
-    }
-
-    /// An oracle judges only the backend that targets its engine, which
-    /// the pairing check enforces before any comparison.
-    #[test]
-    fn an_oracle_is_paired_with_one_backend() {
-        assert_eq!(SqliteOracle::ENGINE, Engine::Sqlite);
-        assert_eq!(PgOracle::ENGINE, Engine::Postgres);
-        assert_eq!(MySqlOracle::ENGINE, Engine::MySql);
-        let case = OracleCase {
-            ddl: &[SQLITE_DDL],
-            insert: INSERT,
-            predicate: "amount = 7",
-        };
         assert!(
-            case.registered_and_served::<SqliteOracle>(),
+            case.registered_and_served::<PgOracle>(),
             "this predicate is served in process, so its answers are comparable"
         );
     }

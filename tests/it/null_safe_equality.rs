@@ -1,23 +1,8 @@
-//! Null-safe equality, `IS [NOT] DISTINCT FROM` and MySQL's `<=>`.
-//!
-//! Each engine accepts one spelling and rejects the other, measured
-//! 2026-09-24:
-//!
-//! ```text
-//! spelling                    PostgreSQL 16   MySQL 8.0.46   SQLite 3.51
-//! a IS NOT DISTINCT FROM b    accepted        ERROR 1064     accepted
-//! a <=> b                     no operator     accepted       syntax error
-//! ```
-//!
-//! So each backend serves its own spelling in process and routes the other
-//! to a database read, where the engine's own error surfaces. Agreement
-//! with the engines themselves is the differential sweep's job, which runs
-//! every NULL pairing past each server.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{Backend, MySql, Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Backend, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
@@ -55,54 +40,22 @@ fn each_engine_routes_the_spelling_it_rejects() {
             None,
             "PostgreSQL serves {predicate}"
         );
-        assert_eq!(
-            not_served::<SQLite, _>(DDL, SQLiteDialect {}, predicate),
-            None,
-            "SQLite serves {predicate}"
-        );
-    }
-    for predicate in ["n IS NOT DISTINCT FROM m", "n IS DISTINCT FROM 3"] {
-        let mysql = not_served::<MySql, _>(DDL, MySqlDialect {}, predicate);
-        assert!(
-            matches!(&mysql, Some(NotServed::UnsupportedSql(message)) if message.contains("<=>")),
-            "MySQL rejects {predicate} and is told its own spelling, got {mysql:?}"
-        );
     }
     for predicate in ["n <=> m", "NOT (n <=> 3)", "n <=> NULL"] {
         assert!(
             not_served::<Postgres, _>(DDL, PostgreSqlDialect {}, predicate).is_some(),
             "PostgreSQL rejects {predicate}"
         );
-        assert!(
-            not_served::<SQLite, _>(DDL, SQLiteDialect {}, predicate).is_some(),
-            "SQLite rejects {predicate}"
-        );
     }
 }
 
-/// MySQL serves `<=>`, and a routed `<=>` is told the spelling its engine
-/// accepts.
 #[test]
-fn mysql_serves_its_own_spelling_and_each_engine_names_its_own() {
-    for predicate in ["n <=> m", "NOT (n <=> 3)", "n <=> NULL"] {
-        assert_eq!(
-            not_served::<MySql, _>(DDL, MySqlDialect {}, predicate),
-            None,
-            "MySQL serves {predicate}",
-        );
-    }
-    // Each engine names its own spelling, which the canonicalizer's
-    // refusal of `<=>` hides from PostgreSQL and SQLite as well.
+fn postgres_names_its_null_safe_equality_spelling() {
     for predicate in ["n <=> m", "NOT (n <=> 3)"] {
         let postgres = not_served::<Postgres, _>(DDL, PostgreSqlDialect {}, predicate);
         assert!(
             matches!(&postgres, Some(NotServed::UnsupportedSql(message)) if message.contains("IS [NOT] DISTINCT FROM")),
             "PostgreSQL is told its own spelling for {predicate}, got {postgres:?}"
-        );
-        let sqlite = not_served::<SQLite, _>(DDL, SQLiteDialect {}, predicate);
-        assert!(
-            matches!(&sqlite, Some(NotServed::UnsupportedSql(message)) if message.contains("IS [NOT] DISTINCT FROM")),
-            "SQLite is told its own spelling for {predicate}, got {sqlite:?}"
         );
     }
 }
@@ -225,8 +178,4 @@ fn spellings_of_one_null_safe_equality_share_a_predicate() {
             "{spellings:?}"
         );
     }
-    assert_eq!(
-        created::<MySql, _>(MySqlDialect {}, ["n <=> m", "M <=> N"]),
-        vec![true, false]
-    );
 }

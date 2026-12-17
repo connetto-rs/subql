@@ -9,7 +9,7 @@
 
 SQL subscription dispatch engine for Change Data Capture fanout.
 
-`subql` dispatches CDC row events to consumers based on SQL `WHERE` subscriptions. Predicates compile once. Equivalent SQL is deduplicated across subscribers, then hybrid indexes (equality, range, `IS NULL`, and a fallback set) prune candidates before the VM evaluates. The VM honors SQL three-valued logic (`TRUE`, `FALSE`, `UNKNOWN`) and routes session-bound and durable subscriptions through one path. With the `std` feature, predicate state persists to durable shards with background merge. WAL input is pluggable: `PgOutput`, `wal2json` v1 and v2, Debezium, and Maxwell parsers feed the same path, including table-level `TRUNCATE`. Streaming aggregates cover `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, and the variance/standard-deviation family (`VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`). Any SQL `sqlparser` accepts (multiple dialects) works as a predicate.
+`subql` dispatches CDC row events to consumers based on SQL `WHERE` subscriptions. Predicates compile once. Equivalent SQL is deduplicated across subscribers, then hybrid indexes (equality, range, `IS NULL`, and a fallback set) prune candidates before the VM evaluates. The VM honors SQL three-valued logic (`TRUE`, `FALSE`, `UNKNOWN`) and routes session-bound and durable subscriptions through one path. With the `std` feature, predicate state persists to durable shards with background merge. WAL input is pluggable: `PgOutput`, `wal2json` v1 and v2, and Debezium parsers feed the same path, including table-level `TRUNCATE`. Streaming aggregates cover `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, and the variance/standard-deviation family (`VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`). Any SQL `sqlparser` accepts (multiple dialects) works as a predicate.
 
 ## Quick Start
 
@@ -57,7 +57,7 @@ assert_eq!(notifs.inserted(), vec![42]);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Placeholder SQL plus typed binds is the engine's own contract, and `register_select_typed` is a producer for it. It renders the query exactly as diesel would send it and decodes each backend's serialized binds into typed values, so every subscription keeps the SQL the database can re-run when the engine hands the answer back to a re-read. A raw-text subscription (`SubscriptionRequest::new(42, "SELECT * FROM orders WHERE amount > 100")`) enters the same compile, index, and dedup path. SQLite and MySQL join through the `diesel-typed-sqlite` and `diesel-typed-mysql` features.
+Placeholder SQL plus typed binds is the engine's own contract, and `register_select_typed` is a producer for it. It renders the query exactly as diesel would send it and decodes each backend's serialized binds into typed values, so every subscription keeps the SQL the database can re-run when the engine hands the answer back to a re-read. A raw-text subscription (`SubscriptionRequest::new(42, "SELECT * FROM orders WHERE amount > 100")`) enters the same compile, index, and dedup path. `diesel-typed-sqlite` renders a SQLite query and decodes its binds the same way.
 
 For reconnect catchup, `match_rows(&event)` on `SubscriptionEngine` and `AutoResolvingEngine` matches every consumer an event reaches in one pass through the table's index, and `matches_consumer(&event, consumer_id)` evaluates only that consumer's bound row predicates, returning a `ConsumerMatch` with scalar `inserted`, `updated` and `deleted` flags. Both read current membership admissions and report per-subscription `unanswered` cells, evaluation failures and the checkpoint. Neither reads connectors, folds aggregates, moves memberships, stamps activity, or reports narrowings, so replaying an event after later ones leaves the engine as it was.
 
@@ -181,8 +181,8 @@ assert_eq!(
 |-----|--------------------|-------|
 | `SELECT COUNT(*) FROM t WHERE ...` | `CountStar(i64)` | +/-1 per matching row |
 | `SELECT COUNT(col) FROM t WHERE ...` | `CountColumn(i64)` | skips `NULL` cells |
-| `SELECT SUM(col) FROM t WHERE ...` | `Sum(Option<NumericValue>)` | exact, in the type the engine sums into: `bigint`, `numeric`/`DECIMAL`, `integer` or double. `Infinity` and `NaN` fold as the engine folds them. `None` when no row contributes, which is what every engine answers |
-| `SELECT AVG(col) FROM t WHERE ...` | `Avg(Option<NumericValue>)` | the engine's own division of the exact total by the count: `numeric` on PostgreSQL, `DECIMAL` on MySQL, a real on SQLite. `None` when no row contributes |
+| `SELECT SUM(col) FROM t WHERE ...` | `Sum(Option<NumericValue>)` | PostgreSQL result type and arithmetic, including `Infinity` and `NaN`. `None` when no row contributes |
+| `SELECT AVG(col) FROM t WHERE ...` | `Avg(Option<NumericValue>)` | PostgreSQL division of the total by the count. `None` when no row contributes |
 | `SELECT VAR_POP(col) FROM t WHERE ...` | `VarPop(Option<f64>)` | `None` until one row contributes, and zero at exactly one |
 | `SELECT VAR_SAMP(col) FROM t WHERE ...` | `VarSamp(Option<f64>)` | `None` until two rows contribute |
 | `SELECT STDDEV_POP(col) FROM t WHERE ...` | `StddevPop(Option<f64>)` | the square root of `VAR_POP` |

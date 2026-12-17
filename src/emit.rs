@@ -23,13 +23,6 @@
 //!
 //! # Scope
 //!
-//! Three vehicles are wired over one source-agnostic schema side
-//! ([`WireCatalog`], [`WireTable`]): [`wal2json_patchset`] digests
-//! `wal2json_events` messages, [`maxwell_patchset`] digests `maxwell_cdc`
-//! messages, and (behind the `pgoutput-emit` feature) [`pgoutput_patchset`]
-//! digests pg_walstream `ChangeEvent`s. Each differs only in its decoder
-//! registry.
-//!
 //! Each vehicle also has a `*_changeset` variant (for example
 //! [`wal2json_changeset`]) that emits the changeset format, which records
 //! the old and new value of every changed column and so can carry a
@@ -42,11 +35,9 @@ use alloc::vec::Vec;
 #[cfg(feature = "pgoutput-emit")]
 use alloc::sync::Arc;
 use hashbrown::HashMap;
-use maxwell_cdc::Message as MaxwellMessage;
 use sql_traits::prelude::{
     ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, TableLike, VectorKind,
 };
-use sqlite_diff_rs::maxwell::{ConversionError as MaxwellConversionError, Maxwell};
 #[cfg(feature = "pgoutput-emit")]
 use sqlite_diff_rs::pg_walstream::{
     ChangeEvent, ConversionError as PgConversionError, EventType, PgBinaryStream, PgWalstream,
@@ -178,10 +169,7 @@ impl ColumnNames for WireTable {
 ///
 /// Lookup is source-qualified: when several tables share a bare name, the
 /// event's source schema must name the declaring schema exactly, and an
-/// unmatched qualifier refuses rather than guessing. A bare name with one
-/// candidate resolves under any qualifier, because a Maxwell event
-/// qualifies by MySQL database name, which a PG-parsed catalog cannot
-/// know.
+/// unmatched qualifier refuses rather than guessing.
 #[derive(Debug, Clone)]
 pub struct WireCatalog {
     /// Bare table name to declaring schema and table, one entry per table.
@@ -876,82 +864,6 @@ pub fn pgoutput_changeset<DB: DatabaseLike>(
     Ok(pgoutput_changeset_builder(database, events)?.build())
 }
 
-/// The Maxwell decoder registry subql feeds to `digest`.
-///
-/// MySQL has no native UUID type, so a UUID stored as `BINARY(16)`
-/// classifies as [`ScalarFamily::Bytes`] and rides [`WireType::Bytes`],
-/// which the default `MySqlBinaryDecoder` base64-decodes to a compact
-/// 16-byte `Value::Blob`. That matches the SQLite client's blob storage
-/// and the way subql's `MysqlAdapter` rebinds the blob as MySQL binary,
-/// so the defaults need no override.
-#[must_use]
-pub fn maxwell_adapter() -> TypeMap<Maxwell, String, Vec<u8>> {
-    TypeMap::defaults()
-}
-
-/// Fold a batch of Maxwell `Message`s into one [`PatchsetFormat`]
-/// patchset builder over `database`, mirroring [`wal2json_patchset_builder`].
-///
-/// Each row message folds into the builder over the same source-agnostic
-/// [`WireCatalog`]. Control messages carry no row data and should be
-/// dropped before this call (subql's `parse_maxwell` does so).
-///
-/// # Errors
-///
-/// Propagates the Maxwell source `ConversionError` when a message names a
-/// table or column absent from `database`, or a decoder rejects a payload.
-pub fn maxwell_patchset_builder<DB: DatabaseLike>(
-    database: &DB,
-    events: &[MaxwellMessage],
-) -> Result<PatchSet<WireTable, String, Vec<u8>>, MaxwellConversionError> {
-    let catalog = wire_catalog::<crate::backend::MySql, DB>(database)?;
-    fold_events(&catalog, &maxwell_adapter(), events)
-}
-
-/// Serialize [`maxwell_patchset_builder`] to wire bytes.
-///
-/// # Errors
-///
-/// Propagates the Maxwell source `ConversionError`.
-pub fn maxwell_patchset<DB: DatabaseLike>(
-    database: &DB,
-    events: &[MaxwellMessage],
-) -> Result<Vec<u8>, MaxwellConversionError> {
-    Ok(maxwell_patchset_builder(database, events)?.build())
-}
-
-/// Fold a batch of Maxwell `Message`s into one [`ChangesetFormat`]
-/// changeset builder over `database`, the changeset counterpart to
-/// [`maxwell_patchset_builder`].
-///
-/// A changeset records old and new values, so it can carry a
-/// primary-key-changing UPDATE. The old values come from each message's
-/// `old` field, which MySQL populates for the changed columns.
-///
-/// # Errors
-///
-/// Propagates the Maxwell source `ConversionError` when a message names a
-/// table or column absent from `database`, or a decoder rejects a payload.
-pub fn maxwell_changeset_builder<DB: DatabaseLike>(
-    database: &DB,
-    events: &[MaxwellMessage],
-) -> Result<ChangeSet<WireTable, String, Vec<u8>>, MaxwellConversionError> {
-    let catalog = wire_catalog::<crate::backend::MySql, DB>(database)?;
-    fold_events(&catalog, &maxwell_adapter(), events)
-}
-
-/// Serialize [`maxwell_changeset_builder`] to wire bytes.
-///
-/// # Errors
-///
-/// Propagates the Maxwell source `ConversionError`.
-pub fn maxwell_changeset<DB: DatabaseLike>(
-    database: &DB,
-    events: &[MaxwellMessage],
-) -> Result<Vec<u8>, MaxwellConversionError> {
-    Ok(maxwell_changeset_builder(database, events)?.build())
-}
-
 /// The `PgBinary` decoder registry for snapshot reads.
 ///
 /// The snapshot counterpart to [`pgoutput_adapter`]. The `PgBinary`
@@ -1066,8 +978,10 @@ pub fn pgbinary_patchset<B: crate::backend::Backend, DB: DatabaseLike>(
 mod tests {
     use super::*;
     use sql_traits::structs::ParserDB;
+    #[cfg(feature = "pgoutput-emit")]
+    use sqlite_diff_rs::Update;
     use sqlite_diff_rs::{
-        ChangesetOp, DiffSet, ParsedDiffSet, PatchsetFormat, PatchsetOp, TableSchema, Update,
+        ChangesetOp, DiffSet, ParsedDiffSet, PatchsetFormat, PatchsetOp, TableSchema,
     };
     use sqlparser::dialect::PostgreSqlDialect;
     use wal2json_events::parse_v2;
@@ -2089,21 +2003,6 @@ mod tests {
         );
     }
 
-    /// A Maxwell event qualifies by MySQL database name, which the PG-parsed
-    /// catalog does not know. A bare name that is unique across the catalog
-    /// must still resolve.
-    #[test]
-    fn maxwell_database_qualifier_resolves_unqualified_catalog_table() {
-        let db = orders_db();
-        let msg = maxwell_cdc::parse(
-            r#"{"database":"testdb","table":"orders","type":"insert","data":{"id":1,"amount":100,"status":"new"}}"#,
-        )
-        .unwrap();
-        let bytes = maxwell_patchset(&db, core::slice::from_ref(&msg)).unwrap();
-        let diff = parse_patchset(&bytes);
-        assert_eq!(diff.iter().count(), 1);
-    }
-
     /// An event naming a column the catalog's table lacks folds into a patch
     /// holding only the catalog's columns. The fold is strict about columns
     /// its schema lacks, so subql projects the event onto its own catalog
@@ -2386,52 +2285,6 @@ mod tests {
         assert_eq!(
             bytes, expected,
             "the old and new images hold only the catalog's columns"
-        );
-    }
-
-    /// The changeset vehicle records the old and new image of every column
-    /// the message carries, and a column absent from the old image keeps the
-    /// new value in both slots, so the WHERE still finds the row.
-    #[test]
-    fn maxwell_changeset_records_old_and_new_images() {
-        let db = orders_db();
-        let insert = maxwell_cdc::parse(
-            r#"{"database":"testdb","table":"orders","type":"insert","data":{"id":1,"amount":100,"status":"new"}}"#,
-        )
-        .unwrap();
-        let update = maxwell_cdc::parse(
-            r#"{"database":"testdb","table":"orders","type":"update","data":{"id":2,"amount":200,"status":"paid"},"old":{"amount":100}}"#,
-        )
-        .unwrap();
-        let bytes = maxwell_changeset(&db, &[insert, update]).unwrap();
-        let table = catalog_helpers::simple_table::<crate::backend::MySql, _>(
-            &db,
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "orders").unwrap(),
-        )
-        .unwrap();
-        let expected = ChangeSet::<SimpleTable, String, Vec<u8>>::new()
-            .insert(
-                Insert::from(table.clone())
-                    .set(0, 1i64)
-                    .unwrap()
-                    .set(1, 100i64)
-                    .unwrap()
-                    .set(2, String::from("new"))
-                    .unwrap(),
-            )
-            .update(
-                Update::<_, ChangesetFormat, String, Vec<u8>>::from(table)
-                    .set(0, 2i64, 2i64)
-                    .unwrap()
-                    .set(1, 100i64, 200i64)
-                    .unwrap()
-                    .set(2, String::from("paid"), String::from("paid"))
-                    .unwrap(),
-            )
-            .build();
-        assert_eq!(
-            bytes, expected,
-            "a column absent from the old image keeps the new value in both slots"
         );
     }
 }

@@ -1,39 +1,12 @@
-//! `LIKE ... ESCAPE`, the escape character written into the statement.
-//!
-//! Measured 2026-09-24 on PostgreSQL 16, MySQL 8.0.46 and SQLite 3.51:
-//!
-//! ```text
-//! expression                              pg        mysql      sqlite
-//! 'a%b' LIKE 'a!%b' ESCAPE '!'            t         1          1
-//! 'axb' LIKE 'a!%b' ESCAPE '!'            f         0          0
-//! 'ab'  LIKE 'a!b'  ESCAPE '!'            t         1          1
-//! 'a%'  LIKE 'a%%'  ESCAPE '%'            t         1          1
-//! 'ab'  LIKE 'a%%'  ESCAPE '%'            f         0          0
-//! 'a'   LIKE 'a!'   ESCAPE '!'            f         0          0
-//! 'ab'  LIKE 'a!'   ESCAPE '!'            raises    0          0
-//! 'axb' LIKE 'a%b'  ESCAPE ''             t         see below  error
-//! 'ab'  LIKE 'ab'   ESCAPE 'xy'           error     error      error
-//! 'a%b' LIKE 'aé%b' ESCAPE 'é'            t         error      1
-//! ```
-//!
-//! The written character replaces the engine's default escape, so a
-//! backslash is ordinary under `ESCAPE '!'`. A pattern ending with the
-//! escape answers as the engine's own dangling rule says, which SQLite has
-//! too once a clause names an escape. `ESCAPE ''` means no escape on
-//! PostgreSQL, and on MySQL it depends on the session's
-//! `NO_BACKSLASH_ESCAPES`, which subql cannot see, so there it is routed.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{Backend, MySql, Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Backend, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, label TEXT COLLATE \"C\")";
-const MYSQL_DDL: &str =
-    "CREATE TABLE t (id INT PRIMARY KEY, label VARCHAR(64) COLLATE utf8mb4_bin)";
-const SQLITE_DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT)";
 
 /// A backend on the standard carriers.
 trait Matching: Backend<Int = i64, String = String> + subql::compiler::SqlLiteralParse {}
@@ -95,14 +68,6 @@ fn pg(predicate: &str, text: &str) -> Outcome {
     outcome::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, predicate, text)
 }
 
-fn mysql(predicate: &str, text: &str) -> Outcome {
-    outcome::<MySql, _>(MYSQL_DDL, MySqlDialect {}, predicate, text)
-}
-
-fn sqlite(predicate: &str, text: &str) -> Outcome {
-    outcome::<SQLite, _>(SQLITE_DDL, SQLiteDialect {}, predicate, text)
-}
-
 /// The rows of the measured table every engine answers alike.
 #[test]
 fn an_escape_clause_answers_as_every_engine_does() {
@@ -121,16 +86,6 @@ fn an_escape_clause_answers_as_every_engine_does() {
             pg(predicate, text),
             expected,
             "PostgreSQL {predicate} over {text}"
-        );
-        assert_eq!(
-            mysql(predicate, text),
-            expected,
-            "MySQL {predicate} over {text}"
-        );
-        assert_eq!(
-            sqlite(predicate, text),
-            expected,
-            "SQLite {predicate} over {text}"
         );
     }
 }
@@ -157,14 +112,6 @@ fn the_written_escape_replaces_the_default_one() {
 #[test]
 fn a_dangling_written_escape_answers_as_the_engine_does() {
     assert_eq!(pg("label LIKE 'a!' ESCAPE '!'", "ab"), Outcome::Refused);
-    assert_eq!(
-        mysql("label LIKE 'a!' ESCAPE '!'", "ab"),
-        Outcome::NotSelected
-    );
-    assert_eq!(
-        sqlite("label LIKE 'a!' ESCAPE '!'", "ab"),
-        Outcome::NotSelected
-    );
 }
 
 /// `ILIKE` takes the clause too, and folds as it does without one.
@@ -190,24 +137,8 @@ fn a_clause_the_engine_rejects_or_reads_by_setting_is_routed() {
             Outcome::Routed,
             "PostgreSQL {predicate}"
         );
-        assert_eq!(mysql(predicate, "ab"), Outcome::Routed, "MySQL {predicate}");
-        assert_eq!(
-            sqlite(predicate, "ab"),
-            Outcome::Routed,
-            "SQLite {predicate}"
-        );
     }
-    assert_eq!(mysql("label LIKE 'a%b' ESCAPE ''", "axb"), Outcome::Routed);
-    assert_eq!(sqlite("label LIKE 'a%b' ESCAPE ''", "axb"), Outcome::Routed);
-    assert_eq!(
-        mysql("label LIKE 'aé%b' ESCAPE 'é'", "a%b"),
-        Outcome::Routed
-    );
     assert_eq!(pg("label LIKE 'aé%b' ESCAPE 'é'", "a%b"), Outcome::Selected);
-    assert_eq!(
-        sqlite("label LIKE 'aé%b' ESCAPE 'é'", "a%b"),
-        Outcome::Selected
-    );
 }
 
 /// The escape is part of what a filter asks, so two escapes over one pattern

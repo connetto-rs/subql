@@ -1,39 +1,9 @@
-//! A non-finite float folds, because the engine's own answer says so.
-//!
-//! `Infinity` and `NaN` were routed to `AggCellRead::NonNumeric` and then
-//! skipped, so the row changed the server's answer and changed nothing in
-//! process. Over the rows `1.0` and `Infinity` subql reported `Sum(1.0)`
-//! and then reported nothing at all, where PostgreSQL answers `Infinity`.
-//!
-//! Measured 2026-09-05 on PostgreSQL 16.15, MySQL 8.4.11 and SQLite
-//! 3.51.1, over a `double precision` column holding `1.0` and one
-//! non-finite value:
-//!
-//! ```text
-//! aggregate    pg with Infinity   pg with NaN   sqlite with Infinity
-//! SUM          Infinity           NaN           Inf
-//! AVG          Infinity           NaN           Inf
-//! COUNT(col)   2                  2             2
-//! VAR_POP      NaN                NaN           -
-//! STDDEV_POP   NaN                NaN           -
-//! ```
-//!
-//! And `1.0`, `NaN`, `-Infinity` together sum to `NaN` on PostgreSQL, so
-//! `NaN` wins over an infinity of either sign, which is IEEE arithmetic
-//! rather than a rule of its own. Nothing here needs a
-//! `MaintenanceStopReason`: every one of those answers is representable in
-//! `f64`, which is what the float family already holds.
-//!
-//! MySQL never delivers one. It refuses the value while parsing the
-//! statement, `ERROR 1367 (22007) Illegal double '1e400' value found
-//! during parsing`, which is the plan's expectation with a different
-//! message than it recorded, so `mysql_refuses_a_non_finite_double`
-//! asserts the refusal itself against a real server.
+//! PostgreSQL aggregates retain non-finite floating values.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
-use subql::backend::{Backend, Postgres, SQLite, Value};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{Backend, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, DefaultIds, NumericValue, PgLsn, SubscriptionEngine,
@@ -41,7 +11,6 @@ use subql::{
 };
 
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, approx DOUBLE PRECISION)";
-const SQLITE_DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, approx REAL)";
 
 /// A backend on the standard carriers.
 trait Folding: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
@@ -187,58 +156,6 @@ fn pg_variance_with_an_infinity_is_nan() {
     assert!(
         value.is_nan(),
         "measured: var_pop over 1 and Infinity is NaN, got {value}"
-    );
-}
-
-/// SQLite folds it too, answering `Inf`.
-#[test]
-fn sqlite_folds_infinity() {
-    assert_eq!(
-        folded::<SQLite, _>(
-            SQLITE_DDL,
-            SQLiteDialect {},
-            "SELECT SUM(approx) FROM t",
-            &[1.0, f64::INFINITY],
-            2,
-        ),
-        Some(AggValue::Sum(Some(NumericValue::Double(f64::INFINITY)))),
-        "measured: SQLite answers Inf"
-    );
-}
-
-/// MySQL never delivers a non-finite double, because it refuses the value
-/// while parsing the statement. Asserted against a real server, since
-/// that is the only place the refusal exists.
-#[cfg(any(
-    feature = "executor-diesel-postgres",
-    feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
-    feature = "executor-diesel-mysql",
-    feature = "executor-diesel-async-mysql",
-    feature = "diesel-typed-mysql",
-    feature = "apply-patchset-mysql",
-    feature = "apply-patchset-mysql-async",
-))]
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn mysql_refuses_a_non_finite_double() {
-    use diesel::connection::SimpleConnection as _;
-
-    let db = crate::common::mysql_database();
-    let mut connection = db.connect();
-    connection
-        .batch_execute("CREATE TABLE non_finite (f DOUBLE)")
-        .expect("the table is created");
-    connection
-        .batch_execute("INSERT INTO non_finite VALUES (1.0)")
-        .expect("a finite double inserts");
-    let refused = connection
-        .batch_execute("INSERT INTO non_finite VALUES (1e400)")
-        .expect_err("MySQL refuses a non-finite double");
-    let message = refused.to_string();
-    assert!(
-        message.contains("Illegal double"),
-        "measured: `Illegal double '1e400' value found during parsing`, got {message}"
     );
 }
 

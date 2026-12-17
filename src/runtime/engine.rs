@@ -391,10 +391,6 @@ where
     /// [`Self::unregister_query`] folds the caller's SQL with again.
     #[cfg(all(feature = "membership-term", not(feature = "std")))]
     folded_rules: HashMap<SubscriptionId, Arc<sqlparser::ast::Expr>>,
-    /// MySQL's `div_precision_increment` as this deployment declared it.
-    /// Only an engine whose `/` answers a decimal needs it, and that
-    /// engine refuses the operator until it is given.
-    division_increment: Option<crate::backend::DivisionPrecisionIncrement>,
     /// Which term slots a change to each table moves, keyed by the table whose
     /// rows carry the membership.
     ///
@@ -674,7 +670,6 @@ where
             &self.dialect,
             &self.database,
             &spec.binds,
-            self.division_increment,
         )?;
         // Ahead of every refusal routing to a read, so a value is refused on every tier alike.
         if !tracked_columns.is_empty() && !compiled.projection.delivers_rows() {
@@ -733,12 +728,7 @@ where
                         E::Backend,
                         DB,
                     >(
-                        &spec.sql,
-                        &self.dialect,
-                        &self.database,
-                        &spec.binds,
-                        self.division_increment,
-                        &rule,
+                        &spec.sql, &self.dialect, &self.database, &spec.binds, &rule
                     )
                 {
                     if let Some(plans) =
@@ -885,7 +875,7 @@ where
         // rather than answered from a guess, which drops the registration
         // to a re-read tier carrying the reason.
         if projection_computes_a_mean(&projection) {
-            crate::compiler::bytecode::Quotient::resolve::<E::Backend>(self.division_increment)
+            crate::compiler::bytecode::Quotient::resolve::<E::Backend>(None)
                 .map_err(|cause| RegisterError::NotServedInProcess(cause.into()))?;
         }
 
@@ -1653,7 +1643,6 @@ where
             deployment: None,
             #[cfg(all(feature = "membership-term", not(feature = "std")))]
             folded_rules: HashMap::new(),
-            division_increment: None,
             term_watch: HashMap::new(),
             term_restatements: alloc::collections::BTreeMap::new(),
             term_marks: HashMap::new(),
@@ -1766,27 +1755,6 @@ where
             crate::access_rules::AccessRules::Served(&self.database),
             crate::access_rules::AccessRules::Followed,
         )
-    }
-
-    /// Supply MySQL's `div_precision_increment`, which its `/` needs.
-    ///
-    /// Without this, a MySQL predicate using `/` is refused with
-    /// [`sql_predicate_vm::NotServed::DivisionPrecisionNotDeclared`]
-    /// and answered by re-executing the query, because the setting decides
-    /// the answer and no default may be assumed: measured on MySQL 8.4.11,
-    /// `1 / 3` compares equal to `0` at increment 0 and to
-    /// `0.333333333333333333` at increment 10. Read the deployment's own
-    /// with `SELECT @@div_precision_increment`.
-    ///
-    /// PostgreSQL and SQLite need nothing here: their `/` truncates two
-    /// integers and their decimal scale follows no session setting.
-    #[must_use]
-    pub const fn with_division_precision_increment(
-        mut self,
-        increment: crate::backend::DivisionPrecisionIncrement,
-    ) -> Self {
-        self.division_increment = Some(increment);
-        self
     }
 
     /// Configure a maximum number of live subscriptions and the built-in
@@ -2205,7 +2173,6 @@ where
             source_query,
             self.dialect(),
             &self.database,
-            self.division_increment,
         );
         let registration = RereadRegistration {
             consumer: consumer_id,
@@ -2284,9 +2251,6 @@ where
                 column,
                 collation,
             }) => crate::NotServed::CollationNotReproducible { column, collation },
-            Refusal::InProcess(sql_predicate_vm::NotServed::DivisionPrecisionNotDeclared) => {
-                crate::NotServed::DivisionPrecisionNotDeclared
-            }
             Refusal::InProcess(sql_predicate_vm::NotServed::CrossKindComparison {
                 left,
                 left_kind,
@@ -3514,7 +3478,6 @@ where
             &entry.source_query,
             &self.dialect,
             &self.database,
-            self.division_increment,
         )
         .map_err(|e| DropReason::Unplannable {
             message: format!("{e:?}"),
@@ -3713,12 +3676,6 @@ where
                 pk.len()
             )));
         }
-        // Placeholder syntax and identifier quoting are dialect facts, and this
-        // SQL is parsed straight back by the engine's own dialect. MySQL reads
-        // `$` as an identifier character, so `$1` becomes a column reference
-        // there, and it delimits identifiers with backticks, so a double-quoted
-        // name becomes a string literal. Either mistake parses and then matches
-        // no row.
         let dollar_binds = matches!(
             crate::compiler::bind_placeholder(&self.dialect),
             crate::compiler::BindPlaceholder::Numbered

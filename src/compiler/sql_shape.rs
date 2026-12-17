@@ -1507,17 +1507,6 @@ fn seed_components<B: crate::backend::Backend>(
     }
 }
 
-/// Per-column decode kinds for an aggregate's seed components, in component
-/// order.
-///
-/// `COUNT` components are exact integers
-/// ([`crate::backend::ScalarFamily::Int`]). A `SUM` component decodes in the
-/// type its engine sums into, so that the seed and the fold hold the same
-/// number: PostgreSQL answers `bigint` for an `int` column and `numeric`
-/// for a `bigint` one, MySQL answers a decimal for both, and SQLite an
-/// integer. `SUM(x*x)` and `AVG`'s total keep their double, which is what
-/// their `f64` components still are until Phase D2. An interval total reads
-/// the finite sum, the finite count and the count of each infinity.
 pub(crate) fn aggregate_bootstrap_kinds(
     spec: &AggSpec,
     rule: crate::backend::SumRule,
@@ -2371,40 +2360,9 @@ mod written_column_tests {
         statement.clone()
     }
 
-    /// MySQL and SQLite fold a delimited identifier, PostgreSQL does not.
-    ///
-    /// Measured on the engines' own rules: MySQL compares a column name
-    /// case-insensitively whether or not backticks were written, SQLite does
-    /// the same for a quoted name, and PostgreSQL keeps the spelling. So the
-    /// same written `"Owner"` must reach a column declared `Owner` on the
-    /// first two and refuse on the third, where `owner` is its own column.
     #[test]
     fn the_engine_decides_what_a_delimited_name_matches() {
-        let folded_ddl = "CREATE TABLE docs (id INT PRIMARY KEY, Owner INT);";
-
-        let lite = ParserDB::parse(&sqlparser::dialect::SQLiteDialect {}, folded_ddl).unwrap();
-        let lite_docs =
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(&lite, "docs").unwrap();
         let expr = expr_of(r#"SELECT * FROM docs WHERE "Owner" = 1"#);
-        assert_eq!(
-            crate::compiler::literals::resolve_column_ref::<crate::backend::SQLite, _>(
-                &expr, lite_docs, &lite
-            ),
-            Some(1),
-            "SQLite folds a quoted name"
-        );
-
-        let my = ParserDB::parse(&sqlparser::dialect::MySqlDialect {}, folded_ddl).unwrap();
-        let my_docs =
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(&my, "docs").unwrap();
-        assert_eq!(
-            crate::compiler::literals::resolve_column_ref::<crate::backend::MySql, _>(
-                &expr, my_docs, &my
-            ),
-            Some(1),
-            "MySQL folds a delimited name"
-        );
-
         // PostgreSQL keeps it, so the quoted spelling names the quoted
         // column and nothing else: here the table declares only `owner`.
         let pg = ParserDB::parse(

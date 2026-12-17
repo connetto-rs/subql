@@ -51,10 +51,7 @@ mod async_connector;
 // Under the union of the backend sub-features rather than the bare
 // `executor-diesel-async`: every item inside is a pool-backed connector or
 // its plumbing, and only the backend features enable `diesel-async/bb8`.
-#[cfg(any(
-    feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-async-mysql"
-))]
+#[cfg(feature = "executor-diesel-async-postgres")]
 mod async_diesel;
 mod auto;
 mod connector;
@@ -64,21 +61,14 @@ mod test_fixtures;
 
 pub use async_auto::AsyncMode;
 pub use async_connector::AsyncConnector;
-#[cfg(any(
-    feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-async-mysql"
-))]
+#[cfg(feature = "executor-diesel-async-postgres")]
 pub use async_diesel::DieselAsyncError;
-#[cfg(feature = "executor-diesel-async-mysql")]
-pub use async_diesel::MysqlAsyncDieselConnector;
 #[cfg(feature = "executor-diesel-async-postgres")]
 pub use async_diesel::PgAsyncDieselConnector;
 pub use auto::{
     AutoResolvingEngine, ResolverMode, SnapshotResult, SyncMode, DEFAULT_MAX_KEYS_PER_READ,
     DEFAULT_PAGE_BYTES,
 };
-#[cfg(feature = "executor-diesel-mysql")]
-pub use connector::MysqlDieselConnector;
 #[cfg(feature = "executor-diesel-postgres")]
 pub use connector::PgDieselConnector;
 pub use connector::{

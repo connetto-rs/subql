@@ -14,7 +14,7 @@
 
 use super::oracle::{Engine, Oracle, OracleCase, OracleVerdict};
 use super::sweep::sweep;
-use subql::backend::SQLite;
+use subql::backend::Postgres;
 use subql::compiler::Tri;
 
 // Kept apart from the shipped sweeps' file, whose replay set a manufactured failure would pollute.
@@ -24,19 +24,15 @@ const SEED_REGRESSIONS: &str = "target/triage-records-its-seed.proptest-regressi
 const STOP_REGRESSIONS: &str = "target/triage-stops-the-sweep.proptest-regressions";
 
 /// An engine that answers `TRUE` to everything.
-///
-/// Paired with the SQLite backend because the pairing is checked, and
-/// SQLite is the engine whose oracle needs no container, so this test
-/// runs everywhere.
 struct ContraryOracle;
 
 impl Oracle for ContraryOracle {
-    type Backend = SQLite;
+    type Backend = Postgres;
 
-    const ENGINE: Engine = Engine::Sqlite;
+    const ENGINE: Engine = Engine::Postgres;
 
-    fn dialect() -> sqlparser::dialect::SQLiteDialect {
-        sqlparser::dialect::SQLiteDialect {}
+    fn dialect() -> sqlparser::dialect::PostgreSqlDialect {
+        sqlparser::dialect::PostgreSqlDialect {}
     }
 
     fn answer(&mut self, _case: &OracleCase<'_>) -> OracleVerdict {
@@ -56,7 +52,7 @@ impl Oracle for ContraryOracle {
 fn a_failing_case_reports_a_reproducible_triple() {
     let _ = std::fs::remove_file(TRIPLE_REGRESSIONS);
     let mut oracle = ContraryOracle;
-    let found = sweep(&mut oracle, Engine::Sqlite, 8, TRIPLE_REGRESSIONS);
+    let found = sweep(&mut oracle, Engine::Postgres, 8, TRIPLE_REGRESSIONS);
 
     let failure = found
         .failure
@@ -92,7 +88,7 @@ fn a_failing_case_reports_a_reproducible_triple() {
 fn a_failure_records_its_seed() {
     let _ = std::fs::remove_file(SEED_REGRESSIONS);
     let mut oracle = ContraryOracle;
-    let found = sweep(&mut oracle, Engine::Sqlite, 8, SEED_REGRESSIONS);
+    let found = sweep(&mut oracle, Engine::Postgres, 8, SEED_REGRESSIONS);
     assert!(
         found.failure.is_some(),
         "the double diverges by construction"
@@ -117,7 +113,7 @@ fn a_failure_records_its_seed() {
 fn a_divergence_stops_the_sweep() {
     let _ = std::fs::remove_file(STOP_REGRESSIONS);
     let mut oracle = ContraryOracle;
-    let found = sweep(&mut oracle, Engine::Sqlite, 8, STOP_REGRESSIONS);
+    let found = sweep(&mut oracle, Engine::Postgres, 8, STOP_REGRESSIONS);
     assert!(found.failure.is_some());
     assert_eq!(
         found.forms, 1,
@@ -139,21 +135,25 @@ fn a_divergence_stops_the_sweep() {
 /// next generator regression is loud or silent, and that is exactly the
 /// failure this distinction was added for.
 #[test]
+#[ignore = "requires Docker; run with --ignored"]
 fn a_refused_setup_is_not_a_refused_predicate() {
-    let mut oracle = super::oracle::SqliteOracle::open();
+    let database = crate::common::pg_database();
+    let mut oracle = super::oracle::PgOracle {
+        connection: database.connect(),
+    };
     let refused_setup = oracle.answer_case(&["CREATE TABLE t (id NOT A TYPE)"], "SELECT 1", "1");
     assert!(
         matches!(refused_setup, OracleVerdict::SetupFailed(_)),
-        "DDL SQLite will not run is a setup failure: {refused_setup:?}"
+        "Invalid DDL is a setup failure: {refused_setup:?}"
     );
 
     let refused_predicate = oracle.answer_case(
         &["CREATE TABLE t (id INTEGER PRIMARY KEY)"],
         "INSERT INTO t (id) VALUES (1)",
-        "abs(-9223372036854775808) > 0",
+        "1 / (id - 1) > 0",
     );
     assert!(
         matches!(refused_predicate, OracleVerdict::Refused(_)),
-        "a predicate SQLite raises on is a refusal, not a setup failure: {refused_predicate:?}"
+        "A predicate error is a refusal: {refused_predicate:?}"
     );
 }

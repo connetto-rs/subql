@@ -273,7 +273,7 @@ impl IntegerThreshold {
 #[cfg(test)]
 mod tests {
     use super::{GroupHaving, NumericThreshold, SumOutOfRange};
-    use crate::backend::{Backend, MySql, Postgres, SQLite};
+    use crate::backend::{Backend, Postgres};
     use crate::compiler::sql_shape::{AggSpec, HavingFunction};
     use crate::runtime::aggregate::{AggAccumulator, AggDelta, FoldRule, TotalDelta};
     use crate::{AggHaving, HavingOp, HavingSubject, NumericValue};
@@ -320,28 +320,11 @@ mod tests {
             compare::<Postgres>(&total, "9.0071992547409925e15"),
             Some(Ordering::Greater)
         );
-        assert_eq!(
-            compare::<MySql>(&total, "9.0071992547409925e15"),
-            Some(Ordering::Equal)
-        );
-        assert_eq!(
-            compare::<MySql>(&total, "9007199254740992.5"),
-            Some(Ordering::Greater)
-        );
     }
 
     #[test]
-    fn sqlite_does_not_round_integer_float_pairs() {
-        let integer = NumericValue::Integer(9_007_199_254_740_993);
+    fn postgres_rounds_integer_float_pairs() {
         let real = NumericValue::Double(9_007_199_254_740_992.0);
-        assert_eq!(
-            compare::<SQLite>(&integer, "9007199254740992.0"),
-            Some(Ordering::Greater)
-        );
-        assert_eq!(
-            compare::<SQLite>(&real, "9007199254740993"),
-            Some(Ordering::Less)
-        );
         assert_eq!(
             compare::<Postgres>(&real, "9007199254740993"),
             Some(Ordering::Equal)
@@ -352,13 +335,6 @@ mod tests {
     fn overflowing_float_coercion_fails_instead_of_comparing_infinities() {
         let threshold = NumericThreshold::new::<Postgres>("1e10000").expect("an exact literal");
         assert_eq!(threshold.float::<Postgres>(1.0), Err(SumOutOfRange));
-        let value = NumericValue::Decimal("1e10000".parse().expect("an exact total"));
-        assert_eq!(
-            NumericThreshold::new::<MySql>("1e0")
-                .expect("a floating literal")
-                .number::<MySql>(&value),
-            Err(SumOutOfRange)
-        );
     }
 
     /// Registration never builds a HAVING over an interval total, but the

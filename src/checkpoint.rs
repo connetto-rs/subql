@@ -2,8 +2,7 @@
 //!
 //! A [`Checkpoint`] is an opaque, ordered token that anchors a point in a
 //! CDC stream. PostgreSQL events use a [`PgCommitPosition`], which orders by
-//! commit and names the transaction. MySQL uses a `(file, position)` pair
-//! ([`MysqlBinlogPos`]). Custom or unknown sources use [`OpaqueCheckpoint`].
+//! commit and names the transaction. Custom sources use [`OpaqueCheckpoint`].
 //! Engines pin one `C: Checkpoint` per construction so events from a parser
 //! pinned to a different checkpoint type are a compile-time error rather than
 //! a runtime mismatch.
@@ -473,56 +472,6 @@ impl PgSnapshotFence {
     }
 }
 
-/// MySQL binary-log position. A `(file_id, position)` pair where `file_id`
-/// is the numeric suffix of the binlog file name (e.g. `mysql-bin.000042`
-/// has file id `42`).
-///
-/// Ordering is lexicographic on `(file, pos)`.
-///
-/// # Examples
-///
-/// ```
-/// use subql::MysqlBinlogPos;
-///
-/// let a = MysqlBinlogPos { file: 42, pos: 100 };
-/// let b = MysqlBinlogPos { file: 42, pos: 200 };
-/// let c = MysqlBinlogPos { file: 43, pos: 50 };
-/// assert!(a < b);
-/// assert!(b < c);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct MysqlBinlogPos {
-    /// Numeric suffix of the binlog file name.
-    pub file: u32,
-    /// Byte offset within the file.
-    pub pos: u32,
-}
-
-/// The fence is the binlog position read just before the read's transaction
-/// opens. MySQL offers no per-transaction visibility test against a
-/// snapshot, so a commit landing between that position and the snapshot is
-/// held by the read yet judged [`Seen::Beyond`], and is applied a second time.
-impl Checkpoint for MysqlBinlogPos {
-    type Fence = Self;
-
-    fn seen_by(&self, fence: &Self) -> Seen {
-        by_position(self, fence)
-    }
-
-    fn to_opaque(&self) -> OpaqueCheckpoint {
-        OpaqueCheckpoint([self.file.to_be_bytes(), self.pos.to_be_bytes()].concat())
-    }
-
-    fn from_opaque(opaque: &OpaqueCheckpoint) -> Option<Self> {
-        let bytes: [u8; 8] = exact(opaque)?;
-        let (file, pos) = bytes.split_at(4);
-        Some(Self {
-            file: u32::from_be_bytes(file.try_into().ok()?),
-            pos: u32::from_be_bytes(pos.try_into().ok()?),
-        })
-    }
-}
-
 /// Opaque escape hatch.
 ///
 /// A backend-defined byte sequence with lexicographic ordering. Use this
@@ -574,7 +523,7 @@ impl Checkpoint for OpaqueCheckpoint {
 /// Use for synthetic unit tests that construct events with no source
 /// position, or for in-memory pipelines that do not need replay /
 /// resume semantics. Production CDC code should choose a real impl
-/// ([`PgCommitPosition`], [`MysqlBinlogPos`], or [`OpaqueCheckpoint`]).
+/// ([`PgCommitPosition`] or [`OpaqueCheckpoint`]).
 ///
 /// All instances compare equal under `Ord` since there is no position to
 /// order by. Treat this as a zero-information marker. No read can report a
@@ -637,16 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn mysql_binlog_pos_orders_by_file_then_pos() {
-        let a = MysqlBinlogPos { file: 1, pos: 10 };
-        let b = MysqlBinlogPos { file: 1, pos: 20 };
-        let c = MysqlBinlogPos { file: 2, pos: 1 };
-        assert!(a < b);
-        assert!(b < c);
-        assert!(a < c);
-    }
-
-    #[test]
     fn opaque_checkpoint_orders_lexicographically() {
         let a = OpaqueCheckpoint(vec![1, 2, 3]);
         let b = OpaqueCheckpoint(vec![1, 2, 4]);
@@ -695,14 +634,6 @@ mod tests {
         positions.sort_unstable();
         assert_bytes_sort_as_values(&positions);
 
-        let narrow = [0u32, 1, 127, 128, 255, 256, u32::MAX];
-        let mut binlog: Vec<MysqlBinlogPos> = narrow
-            .iter()
-            .flat_map(|&file| narrow.iter().map(move |&pos| MysqlBinlogPos { file, pos }))
-            .collect();
-        binlog.sort_unstable();
-        assert_bytes_sort_as_values(&binlog);
-
         assert_bytes_sort_as_values(&[
             OpaqueCheckpoint(vec![]),
             OpaqueCheckpoint(vec![0]),
@@ -719,7 +650,6 @@ mod tests {
         let position = PgCommitPosition::new(PgLsn(7), PgXid(740), 1).to_opaque();
         assert_eq!(PgCommitPosition::from_opaque(&lsn), None);
         assert_eq!(PgLsn::from_opaque(&position), None);
-        assert_eq!(MysqlBinlogPos::from_opaque(&position), None);
         assert_eq!(NoCheckpoint::from_opaque(&lsn), None);
     }
 
@@ -795,15 +725,6 @@ mod tests {
     fn a_position_fence_holds_what_lies_at_or_before_it() {
         assert_eq!(PgLsn(20).seen_by(&PgLsn(20)), Seen::Held);
         assert_eq!(PgLsn(21).seen_by(&PgLsn(20)), Seen::Beyond);
-        let binlog = MysqlBinlogPos { file: 3, pos: 40 };
-        assert_eq!(
-            MysqlBinlogPos { file: 3, pos: 40 }.seen_by(&binlog),
-            Seen::Held
-        );
-        assert_eq!(
-            MysqlBinlogPos { file: 4, pos: 1 }.seen_by(&binlog),
-            Seen::Beyond
-        );
         let opaque = OpaqueCheckpoint(vec![1, 2]);
         assert_eq!(OpaqueCheckpoint(vec![1]).seen_by(&opaque), Seen::Held);
         assert_eq!(OpaqueCheckpoint(vec![1, 3]).seen_by(&opaque), Seen::Beyond);

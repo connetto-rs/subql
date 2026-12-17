@@ -1,39 +1,4 @@
-//! Apply client-uploaded SQLite session patchsets against a target
-//! database via diesel.
-//!
-//! This module is the "digest" side of the CDC round-trip for
-//! `connetto-rs`-shaped topologies: a client uploads a batch of local
-//! mutations as an SQLite session-extension patchset, and the server
-//! executes each op against Postgres or MySQL with native diesel binds.
-//!
-//! SQLite has no boolean type, so a Postgres `BOOLEAN` or MySQL
-//! `TINYINT(1)` column round-trips through the wire as
-//! `Value::Integer(0 | 1)`. Without dispatch, diesel would bind that
-//! integer as `BigInt`, and the target rejects the coerce-free INSERT.
-//! Each per-backend adapter carries the catalog and rewrites integer
-//! binds for `bool`-shaped columns to native `bool` binds so no
-//! `CAST` wrapper is emitted.
-//!
-//! # Extension
-//!
-//! [`PgAdapter`] and [`MysqlAdapter`] are plain structs that implement
-//! [`sqlite_diff_rs::Adapter`]. For Postgres user-defined types (custom
-//! enums, domains, and the like) that [`PgAdapter`] cannot bind on its
-//! own, wrap it in a [`pg::CustomTypePgAdapter`] and register a
-//! [`pg::PgCustomBinder`] per type, building the native bind with
-//! [`pg::bind_as`]. For anything more exotic, wrap either adapter with a
-//! bespoke [`sqlite_diff_rs::Adapter`] impl that intercepts the columns
-//! it owns and delegates the rest, or roll a whole new adapter.
-//!
-//! # Scope
-//!
-//! `INTEGER`, `TEXT`, `REAL`, and `BLOB`/`BYTEA` already work through
-//! [`sqlite_diff_rs::DefaultBinder`] on both backends. [`PgAdapter`]
-//! additionally dispatches `BOOLEAN`, `UUID`, `NUMERIC`/`DECIMAL`, the
-//! temporals (`TIMESTAMP`, `TIMESTAMPTZ`, `DATE`, `TIME`), and
-//! `JSON`/`JSONB` natively, with [`pg::CustomTypePgAdapter`] adding
-//! caller-registered `ENUM` and `DOMAIN` binds. [`MysqlAdapter`]
-//! dispatches `BOOLEAN`.
+//! Apply SQLite session patchsets to PostgreSQL or SQLite storage through Diesel adapters.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -51,10 +16,7 @@ use crate::Incompatibility;
 
 // Async execution driver, present only when an async apply feature (which
 // enables `sqlite-diff-rs/diesel-async`) is on.
-#[cfg(any(
-    feature = "apply-patchset-postgres-async",
-    feature = "apply-patchset-mysql-async"
-))]
+#[cfg(feature = "apply-patchset-postgres-async")]
 use sqlite_diff_rs::ApplyOpsAsync;
 #[cfg(feature = "apply-patchset-postgres")]
 pub mod pg;
@@ -64,28 +26,16 @@ pub use pg::{
     PgCustomBinder, PgVector, VectorType,
 };
 
-#[cfg(feature = "apply-patchset-mysql")]
-pub mod mysql;
-#[cfg(feature = "apply-patchset-mysql")]
-pub use mysql::MysqlAdapter;
-
 #[cfg(feature = "apply-patchset-sqlite")]
 pub mod sqlite;
 #[cfg(feature = "apply-patchset-sqlite")]
 pub use sqlite::SqliteAdapter;
 
-#[cfg(any(
-    feature = "apply-patchset-postgres",
-    feature = "apply-patchset-mysql",
-    feature = "apply-patchset-sqlite"
-))]
+#[cfg(any(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite"))]
 pub(crate) mod columns;
 
 pub(crate) mod catalog_apply;
-#[cfg(any(
-    feature = "apply-patchset-postgres-async",
-    feature = "apply-patchset-mysql-async"
-))]
+#[cfg(feature = "apply-patchset-postgres-async")]
 pub use catalog_apply::apply_diffset_bytes_async_with_catalog;
 pub use catalog_apply::apply_diffset_bytes_with_catalog;
 
@@ -147,10 +97,7 @@ where
 }
 
 /// Check refusals eagerly and return a transaction future that does not borrow the view.
-#[cfg(any(
-    feature = "apply-patchset-postgres-async",
-    feature = "apply-patchset-mysql-async"
-))]
+#[cfg(feature = "apply-patchset-postgres-async")]
 fn apply_ops_async<'a, 'n, Conn, Ops>(
     refusals: &impl RefusalView,
     names: impl Iterator<Item = &'n str>,
@@ -200,7 +147,7 @@ where
     /// do. Returns the summed affected-row count.
     ///
     /// Generic over any diesel [`Backend`]. Concrete adapters shipped
-    /// with subql are [`PgAdapter`] and [`MysqlAdapter`].
+    /// with subql are [`PgAdapter`] and [`SqliteAdapter`].
     ///
     /// `refusals` is consulted before any op applies: a batch naming a
     /// table it refuses is refused as a whole with
@@ -347,15 +294,7 @@ where
         )
     }
 
-    /// Async peer of [`Self::apply_patchset`], driven by
-    /// [`diesel_async`]. Same contract (one transaction, summed
-    /// affected-row count), bounded on an
-    /// [`AsyncConnection`](diesel_async::AsyncConnection). Reuses the
-    /// shipped [`PgAdapter`] and [`MysqlAdapter`] unchanged.
-    ///
-    /// `refusals` is consulted before any op applies: a batch naming a
-    /// table it refuses is refused as a whole with
-    /// [`ApplyError::RefusedTable`].
+    /// Applies a patchset asynchronously in one transaction, consulting `refusals` before any operation.
     ///
     /// # Errors
     ///
@@ -363,10 +302,7 @@ where
     /// refused. [`ApplyError::Diesel`] wrapping the first
     /// [`diesel::result::Error`] any op produces (with the transaction
     /// rolled back).
-    #[cfg(any(
-        feature = "apply-patchset-postgres-async",
-        feature = "apply-patchset-mysql-async"
-    ))]
+    #[cfg(feature = "apply-patchset-postgres-async")]
     pub fn apply_patchset_async<'a, DBend, Conn, T, S, B, A, R>(
         &self,
         patchset: &'a PatchSet<T, S, B>,
@@ -410,10 +346,7 @@ where
     /// refused. [`ApplyError::Diesel`] wrapping the first
     /// [`diesel::result::Error`] any op produces, with the transaction
     /// rolled back.
-    #[cfg(any(
-        feature = "apply-patchset-postgres-async",
-        feature = "apply-patchset-mysql-async"
-    ))]
+    #[cfg(feature = "apply-patchset-postgres-async")]
     pub fn apply_changeset_async<'a, DBend, Conn, T, S, B, A, R>(
         &self,
         changeset: &'a ChangeSet<T, S, B>,
@@ -459,10 +392,7 @@ where
     /// when the bytes fail to parse or name a table absent from the
     /// catalog, or the first bind or execution error any op produces,
     /// with the whole transaction rolled back.
-    #[cfg(any(
-        feature = "apply-patchset-postgres-async",
-        feature = "apply-patchset-mysql-async"
-    ))]
+    #[cfg(feature = "apply-patchset-postgres-async")]
     pub fn apply_diffset_bytes_async<'a, DBend, Conn, A, R>(
         &self,
         bytes: &[u8],
@@ -503,17 +433,17 @@ mod tests {
         ChangeDelete, ChangeSet, ChangesetFormat, DiffOps, Insert, PatchDelete, PatchSet,
         PatchsetFormat, SimpleTable, Update, Value,
     };
-    use sqlparser::dialect::SQLiteDialect;
+    use sqlparser::dialect::PostgreSqlDialect;
 
     use super::{ApplyError, SqliteAdapter};
-    use crate::backend::SQLite as SqliteBackend;
+    use crate::backend::Postgres;
     use crate::drift::{Incompatibility, NoRefusals};
     use crate::testing::TestEvent;
     use crate::{DefaultIds, SubscriptionEngine};
 
     const DDL: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER);";
 
-    type Engine = SubscriptionEngine<TestEvent<SqliteBackend>, DefaultIds, ParserDB>;
+    type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
 
     #[derive(QueryableByName, Debug, PartialEq)]
     struct Item {
@@ -573,8 +503,8 @@ mod tests {
     fn fixture() -> (Engine, SqliteConnection) {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
-        let engine = Engine::new(catalog, SQLiteDialect {});
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let engine = Engine::new(catalog, PostgreSqlDialect {});
         (engine, conn)
     }
 
@@ -703,8 +633,8 @@ mod tests {
     fn composite_fixture() -> (Engine, SqliteConnection) {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(COMPOSITE_DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse(&SQLiteDialect {}, COMPOSITE_DDL).unwrap();
-        let engine = Engine::new(catalog, SQLiteDialect {});
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, COMPOSITE_DDL).unwrap();
+        let engine = Engine::new(catalog, PostgreSqlDialect {});
         (engine, conn)
     }
 
@@ -967,7 +897,7 @@ mod tests {
     fn catalog_fixture() -> (ParserDB, SqliteConnection) {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse(&SQLiteDialect {}, DDL).unwrap();
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         (catalog, conn)
     }
 
@@ -980,7 +910,7 @@ mod tests {
         let adapter = SqliteAdapter::new(&catalog).expect("the catalog indexes");
 
         let inserted =
-            super::apply_diffset_bytes_with_catalog::<crate::backend::SQLite, _, _, _, _, _>(
+            super::apply_diffset_bytes_with_catalog::<crate::backend::Postgres, _, _, _, _, _>(
                 &catalog,
                 &insert_bytes(1, "a", 10),
                 &NoRefusals,
@@ -993,7 +923,7 @@ mod tests {
             "one row inserted through the catalog entry point"
         );
 
-        super::apply_diffset_bytes_with_catalog::<crate::backend::SQLite, _, _, _, _, _>(
+        super::apply_diffset_bytes_with_catalog::<crate::backend::Postgres, _, _, _, _, _>(
             &catalog,
             &update_qty_bytes(1, 42),
             &NoRefusals,
@@ -1021,7 +951,7 @@ mod tests {
     fn apply_diffset_bytes_with_catalog_relocates_a_primary_key() {
         let (catalog, mut conn) = catalog_fixture();
         let adapter = SqliteAdapter::new(&catalog).expect("the catalog indexes");
-        super::apply_diffset_bytes_with_catalog::<crate::backend::SQLite, _, _, _, _, _>(
+        super::apply_diffset_bytes_with_catalog::<crate::backend::Postgres, _, _, _, _, _>(
             &catalog,
             &insert_bytes(1, "a", 10),
             &NoRefusals,
@@ -1031,7 +961,7 @@ mod tests {
         .unwrap();
 
         let touched =
-            super::apply_diffset_bytes_with_catalog::<crate::backend::SQLite, _, _, _, _, _>(
+            super::apply_diffset_bytes_with_catalog::<crate::backend::Postgres, _, _, _, _, _>(
                 &catalog,
                 &changeset_relocate_pk_bytes(1, 2, "a", "b"),
                 &NoRefusals,
@@ -1067,15 +997,16 @@ mod tests {
         .unwrap();
         let adapter = SqliteAdapter::new(&catalog).expect("the catalog indexes");
 
-        let err = super::apply_diffset_bytes_with_catalog::<crate::backend::SQLite, _, _, _, _, _>(
-            &catalog,
-            &insert_bytes(1, "a", 10),
-            &NoRefusals,
-            &mut conn,
-            &adapter,
-        )
-        .unwrap_err()
-        .to_string();
+        let err =
+            super::apply_diffset_bytes_with_catalog::<crate::backend::Postgres, _, _, _, _, _>(
+                &catalog,
+                &insert_bytes(1, "a", 10),
+                &NoRefusals,
+                &mut conn,
+                &adapter,
+            )
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("more than one catalog table answers"),
             "the refusal names the ambiguity, got {err:?}"
@@ -1109,8 +1040,8 @@ mod tests {
         sql_query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
             .execute(&mut conn)
             .unwrap();
-        let catalog = ParserDB::parse(&SQLiteDialect {}, TWO_TABLE_DDL).unwrap();
-        let engine = Engine::new(catalog, SQLiteDialect {});
+        let catalog = ParserDB::parse(&PostgreSqlDialect {}, TWO_TABLE_DDL).unwrap();
+        let engine = Engine::new(catalog, PostgreSqlDialect {});
         (engine, conn)
     }
 

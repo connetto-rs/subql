@@ -1,29 +1,4 @@
-//! A `NUMERIC` column's aggregate folds, rather than being served and then
-//! ignored.
-//!
-//! The worst shape a defect can take here: the number was not imprecise,
-//! it never moved. `SELECT SUM(amount)` over a `NUMERIC` column registered
-//! as served in process, its seed installed, and every subsequent event was
-//! dropped, so the subscription reported the seed forever. The probe
-//! matched only `Value::Int` and `Value::Float` and routed everything else,
-//! `Value::Decimal` included, to `AggCellRead::NonNumeric`, which the delta
-//! then skipped.
-//!
-//! Measured 2026-09-05 on PostgreSQL 16.15 and SQLite 3.51.1, over a
-//! `NUMERIC` column holding `10.25`:
-//!
-//! ```text
-//! aggregate      pg                      sqlite
-//! SUM            10.25, numeric, scale 2 10.25, real
-//! AVG            10.2500000000000000     -
-//! VAR_POP        15.0156250000000000     -
-//! then + 2.5     SUM 12.75, scale 2      -
-//! ```
-//!
-//! So every one of them has an answer, and reporting the seed forever is
-//! not it. The rule this phase pins is that being served and being folded
-//! are the same thing: registration admits `Int`, `Float` and `Decimal`
-//! columns, and a column it admits must move the value.
+//! `NUMERIC` aggregates fold changes after their seed.
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;

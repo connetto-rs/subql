@@ -22,8 +22,7 @@ use crate::backend::Backend;
 ///
 /// A table is named as the catalog names it, by its optional schema and its
 /// name. PostgreSQL selects an explicit schema exactly and resolves a name
-/// without one through the session's search path, while SQLite ignores the
-/// schema.
+/// without one through the session's search path.
 pub trait LiveCatalog {
     /// The backend whose rules name the live shape's columns.
     type Backend: Backend;
@@ -275,7 +274,7 @@ mod tests {
             Ok(ParserDB::parse(&PostgreSqlDialect {}, self.ddl).unwrap())
         }
 
-        /// Compares names as SQLite does, folding both sides.
+        /// Compares names without case.
         fn find_table<'d>(
             database: &'d ParserDB,
             table: TargetName<'_>,

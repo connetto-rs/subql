@@ -173,14 +173,6 @@ impl Case {
     }
 }
 
-/// Every column declaration of this schema's `CREATE TABLE`, in order.
-///
-/// Split at top-level commas only. Splitting on every comma put
-/// `DECIMAL(20,4)` in two and shifted every later column by one, so the
-/// row subql was handed had its cells one slot out. The sweep found it,
-/// and only against MySQL, because that is the one schema here whose
-/// declared types carry a comma: PostgreSQL's `NUMERIC` and both
-/// `VARCHAR(16)` and `CHAR(5)` do not.
 fn declarations(catalog_ddl: &str) -> Vec<&str> {
     let Some(open) = catalog_ddl.find("CREATE TABLE t (") else {
         return Vec::new();
@@ -435,7 +427,7 @@ mod tests {
             .unwrap_or(48)
     }
     use crate::differential::generators::schema_statements;
-    use crate::differential::oracle::{Engine, SqliteOracle};
+    use crate::differential::oracle::Engine;
     use proptest::strategy::{Strategy as _, ValueTree as _};
     use proptest::test_runner::TestRunner;
 
@@ -447,33 +439,6 @@ mod tests {
                 "{engine:?} compared no row of `{form}`, so it was routed on every row: {found:?}"
             );
         }
-    }
-
-    /// The sweep compares, and says how much it compared.
-    ///
-    /// A harness that skipped every case would pass every assertion
-    /// about divergences, so the count of agreements is asserted too.
-    /// SQLite needs no container, which is why the sweep's own test runs
-    /// here rather than behind Docker.
-    #[test]
-    fn the_sqlite_sweep_agrees_and_says_how_often() {
-        let mut oracle = SqliteOracle::open();
-        let found = sweep(&mut oracle, Engine::Sqlite, rows_per_form(), REGRESSIONS);
-        assert!(
-            found.failure.is_none(),
-            "the sweep found a divergence: {}",
-            found.failure.unwrap_or_default()
-        );
-        assert!(
-            found.agreed > 0,
-            "a sweep that compared nothing is not a sweep that found nothing: {found:?}"
-        );
-        assert_eq!(
-            usize::try_from(found.forms).expect("a form count fits a usize"),
-            crate::differential::generators::predicate_forms(Engine::Sqlite).len(),
-            "every predicate form is swept, not sampled: {found:?}"
-        );
-        assert_served_forms_compared(&found, Engine::Sqlite);
     }
 
     /// The depth CI sets is the depth the sweep runs.
@@ -517,52 +482,11 @@ mod tests {
         assert_served_forms_compared(&found, Engine::Postgres);
     }
 
-    /// And against MySQL, whose division scale and padding collations no
-    /// other engine has.
-    #[cfg(any(
-        feature = "executor-diesel-postgres",
-        feature = "executor-diesel-async-postgres",
-        feature = "executor-diesel-postgres-r2d2",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql",
-        feature = "diesel-typed-mysql",
-        feature = "apply-patchset-mysql",
-        feature = "apply-patchset-mysql-async",
-    ))]
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn the_mysql_sweep_agrees_and_says_how_often() {
-        let db = crate::common::mysql_database();
-        let mut oracle = crate::differential::oracle::MySqlOracle {
-            connection: db.connect(),
-        };
-        let found = sweep(&mut oracle, Engine::MySql, rows_per_form(), REGRESSIONS);
-        assert!(
-            found.failure.is_none(),
-            "the sweep found a divergence: {}",
-            found.failure.unwrap_or_default()
-        );
-        assert!(found.agreed > 0, "the sweep compared nothing: {found:?}");
-        assert_eq!(
-            usize::try_from(found.forms).expect("a form count fits a usize"),
-            crate::differential::generators::predicate_forms(Engine::MySql).len()
-        );
-        assert_served_forms_compared(&found, Engine::MySql);
-    }
-
     /// Null-safe equality in the spelling `engine` accepts, both polarities,
     /// against a column, a literal and a literal `NULL`.
     fn null_safe_forms(engine: Engine) -> Vec<&'static str> {
         match engine {
-            Engine::MySql => vec![
-                "narrow <=> wide",
-                "NOT (narrow <=> wide)",
-                "narrow <=> 3",
-                "NOT (narrow <=> 3)",
-                "narrow <=> NULL",
-                "NOT (narrow <=> NULL)",
-            ],
-            Engine::Postgres | Engine::Sqlite => vec![
+            Engine::Postgres => vec![
                 "narrow IS NOT DISTINCT FROM wide",
                 "narrow IS DISTINCT FROM wide",
                 "narrow IS NOT DISTINCT FROM 3",
@@ -574,10 +498,7 @@ mod tests {
         }
     }
 
-    /// Truth tests in the forms `engine` accepts, over a comparison, a
-    /// boolean column and a compound condition. SQLite has no
-    /// `IS [NOT] UNKNOWN`: it reads `UNKNOWN` as a column name.
-    fn truth_test_forms(engine: Engine) -> Vec<&'static str> {
+    fn truth_test_forms(_engine: Engine) -> Vec<&'static str> {
         let mut forms = vec![
             "(narrow = wide) IS TRUE",
             "(narrow = wide) IS NOT TRUE",
@@ -588,20 +509,18 @@ mod tests {
             "(narrow > 3 OR wide > 3) IS NOT TRUE",
             "NOT ((narrow = 3) IS FALSE)",
         ];
-        if engine != Engine::Sqlite {
-            forms.extend([
-                "(narrow = wide) IS UNKNOWN",
-                "(narrow = wide) IS NOT UNKNOWN",
-                "flag IS UNKNOWN",
-                "(narrow = 3 AND flag) IS NOT UNKNOWN",
-            ]);
-        }
+        forms.extend([
+            "(narrow = wide) IS UNKNOWN",
+            "(narrow = wide) IS NOT UNKNOWN",
+            "flag IS UNKNOWN",
+            "(narrow = 3 AND flag) IS NOT UNKNOWN",
+        ]);
         forms
     }
 
     /// A bare boolean column wherever a condition is read: beside `AND` and
     /// `OR` on either side, under `NOT`, and inside a truth test.
-    fn bare_boolean_forms(engine: Engine) -> Vec<&'static str> {
+    fn bare_boolean_forms(_engine: Engine) -> Vec<&'static str> {
         let mut forms = vec![
             "flag",
             "narrow = 3 AND flag",
@@ -612,9 +531,7 @@ mod tests {
             "NOT (flag AND narrow = 3)",
             "(narrow = 3 OR flag) IS NOT TRUE",
         ];
-        if engine != Engine::Sqlite {
-            forms.push("(narrow = 3 AND flag) IS UNKNOWN");
-        }
+        forms.push("(narrow = 3 AND flag) IS UNKNOWN");
         forms
     }
 
@@ -707,24 +624,6 @@ mod tests {
     }
 
     #[test]
-    fn null_safe_equality_agrees_with_sqlite_on_every_null_pairing() {
-        assert_null_pairings_agree(
-            &mut SqliteOracle::open(),
-            Engine::Sqlite,
-            &null_safe_forms(Engine::Sqlite),
-        );
-    }
-
-    #[test]
-    fn bare_booleans_agree_with_sqlite_on_every_null_pairing() {
-        assert_null_pairings_agree(
-            &mut SqliteOracle::open(),
-            Engine::Sqlite,
-            &bare_boolean_forms(Engine::Sqlite),
-        );
-    }
-
-    #[test]
     #[ignore = "requires Docker; run with --ignored"]
     fn bare_booleans_agree_with_postgres_on_every_null_pairing() {
         let db = crate::common::pg_database();
@@ -738,35 +637,6 @@ mod tests {
         );
     }
 
-    #[cfg(any(
-        feature = "executor-diesel-postgres",
-        feature = "executor-diesel-async-postgres",
-        feature = "executor-diesel-postgres-r2d2",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql",
-        feature = "diesel-typed-mysql",
-        feature = "apply-patchset-mysql",
-        feature = "apply-patchset-mysql-async",
-    ))]
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn bare_booleans_agree_with_mysql_on_every_null_pairing() {
-        let db = crate::common::mysql_database();
-        let mut oracle = crate::differential::oracle::MySqlOracle {
-            connection: db.connect(),
-        };
-        assert_null_pairings_agree(
-            &mut oracle,
-            Engine::MySql,
-            &bare_boolean_forms(Engine::MySql),
-        );
-    }
-
-    #[test]
-    fn coalesce_agrees_with_sqlite_on_every_null_pairing() {
-        assert_null_pairings_agree(&mut SqliteOracle::open(), Engine::Sqlite, &coalesce_forms());
-    }
-
     #[test]
     #[ignore = "requires Docker; run with --ignored"]
     fn coalesce_agrees_with_postgres_on_every_null_pairing() {
@@ -777,35 +647,6 @@ mod tests {
         assert_null_pairings_agree(&mut oracle, Engine::Postgres, &coalesce_forms());
     }
 
-    #[cfg(any(
-        feature = "executor-diesel-postgres",
-        feature = "executor-diesel-async-postgres",
-        feature = "executor-diesel-postgres-r2d2",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql",
-        feature = "diesel-typed-mysql",
-        feature = "apply-patchset-mysql",
-        feature = "apply-patchset-mysql-async",
-    ))]
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn coalesce_agrees_with_mysql_on_every_null_pairing() {
-        let db = crate::common::mysql_database();
-        let mut oracle = crate::differential::oracle::MySqlOracle {
-            connection: db.connect(),
-        };
-        assert_null_pairings_agree(&mut oracle, Engine::MySql, &coalesce_forms());
-    }
-
-    #[test]
-    fn row_value_in_agrees_with_sqlite_on_every_null_pairing() {
-        assert_null_pairings_agree(
-            &mut SqliteOracle::open(),
-            Engine::Sqlite,
-            &row_value_in_forms(),
-        );
-    }
-
     #[test]
     #[ignore = "requires Docker; run with --ignored"]
     fn row_value_in_agrees_with_postgres_on_every_null_pairing() {
@@ -814,35 +655,6 @@ mod tests {
             connection: db.connect(),
         };
         assert_null_pairings_agree(&mut oracle, Engine::Postgres, &row_value_in_forms());
-    }
-
-    #[cfg(any(
-        feature = "executor-diesel-postgres",
-        feature = "executor-diesel-async-postgres",
-        feature = "executor-diesel-postgres-r2d2",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql",
-        feature = "diesel-typed-mysql",
-        feature = "apply-patchset-mysql",
-        feature = "apply-patchset-mysql-async",
-    ))]
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn row_value_in_agrees_with_mysql_on_every_null_pairing() {
-        let db = crate::common::mysql_database();
-        let mut oracle = crate::differential::oracle::MySqlOracle {
-            connection: db.connect(),
-        };
-        assert_null_pairings_agree(&mut oracle, Engine::MySql, &row_value_in_forms());
-    }
-
-    #[test]
-    fn truth_tests_agree_with_sqlite_on_every_null_pairing() {
-        assert_null_pairings_agree(
-            &mut SqliteOracle::open(),
-            Engine::Sqlite,
-            &truth_test_forms(Engine::Sqlite),
-        );
     }
 
     #[test]
@@ -859,26 +671,6 @@ mod tests {
         );
     }
 
-    #[cfg(any(
-        feature = "executor-diesel-postgres",
-        feature = "executor-diesel-async-postgres",
-        feature = "executor-diesel-postgres-r2d2",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql",
-        feature = "diesel-typed-mysql",
-        feature = "apply-patchset-mysql",
-        feature = "apply-patchset-mysql-async",
-    ))]
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn truth_tests_agree_with_mysql_on_every_null_pairing() {
-        let db = crate::common::mysql_database();
-        let mut oracle = crate::differential::oracle::MySqlOracle {
-            connection: db.connect(),
-        };
-        assert_null_pairings_agree(&mut oracle, Engine::MySql, &truth_test_forms(Engine::MySql));
-    }
-
     #[test]
     #[ignore = "requires Docker; run with --ignored"]
     fn null_safe_equality_agrees_with_postgres_on_every_null_pairing() {
@@ -893,31 +685,11 @@ mod tests {
         );
     }
 
-    #[cfg(any(
-        feature = "executor-diesel-postgres",
-        feature = "executor-diesel-async-postgres",
-        feature = "executor-diesel-postgres-r2d2",
-        feature = "executor-diesel-mysql",
-        feature = "executor-diesel-async-mysql",
-        feature = "diesel-typed-mysql",
-        feature = "apply-patchset-mysql",
-        feature = "apply-patchset-mysql-async",
-    ))]
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn null_safe_equality_agrees_with_mysql_on_every_null_pairing() {
-        let db = crate::common::mysql_database();
-        let mut oracle = crate::differential::oracle::MySqlOracle {
-            connection: db.connect(),
-        };
-        assert_null_pairings_agree(&mut oracle, Engine::MySql, &null_safe_forms(Engine::MySql));
-    }
-
     /// A case renders as the triple that reproduces it.
     #[test]
     fn a_case_reproduces_itself() {
         let mut runner = TestRunner::deterministic();
-        let case: Case = case_strategy(Engine::Sqlite, "narrow = wide".to_string())
+        let case: Case = case_strategy(Engine::Postgres, "narrow = wide".to_string())
             .new_tree(&mut runner)
             .expect("a case generates")
             .current();
@@ -928,7 +700,7 @@ mod tests {
         );
         assert!(text.contains("INSERT INTO t ("), "and the row: {text}");
         assert!(text.contains("-- predicate: "), "and the predicate: {text}");
-        for statement in schema_statements(Engine::Sqlite) {
+        for statement in schema_statements(Engine::Postgres) {
             assert!(
                 text.contains(&statement),
                 "every schema statement, so the case runs as written: {text}"
