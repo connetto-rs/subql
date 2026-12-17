@@ -79,7 +79,7 @@ impl Connector for NoReads {
     }
 }
 
-fn connector() -> SyncMode<NoReads> {
+const fn connector() -> SyncMode<NoReads> {
     SyncMode(NoReads)
 }
 
