@@ -10,6 +10,7 @@ use super::{
     run_setup_statements, Connector, CursorError, CursorId, ReadQuery, RowPage, ScalarRowError,
     SessionSetup, Snapshot, PG_READ_SNAPSHOT,
 };
+use crate::backend::{Pg18, Postgres};
 use crate::backend::{ScalarFamily, Value};
 use diesel::{QueryResult, RunQueryDsl};
 use thiserror::Error;
@@ -162,7 +163,7 @@ impl<S: SessionSetup> Connector for PgR2D2DieselConnector<S> {
     type AuthContext = S;
     type Error = PgR2D2Error;
     type Checkpoint = crate::PgCommitPosition;
-    type Backend = crate::backend::Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, error: &Self::Error) -> super::FailureClass {
         match error {
@@ -175,24 +176,30 @@ impl<S: SessionSetup> Connector for PgR2D2DieselConnector<S> {
 
     fn execute_scalar(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         kind: ScalarFamily,
         auth: &S,
-    ) -> Result<(Value<Self::Backend>, Option<crate::PgSnapshotFence>), Self::Error> {
+    ) -> Result<
+        (
+            Value<Postgres<Self::Version>>,
+            Option<crate::PgSnapshotFence>,
+        ),
+        Self::Error,
+    > {
         let mut conn = self.pool.get()?;
         Ok(read_in_snapshot(
             &mut conn,
             auth.setup_statements(),
-            |conn| load_scalar::<_, Self::Backend>(conn, query, kind),
+            |conn| load_scalar::<_, Self::Version>(conn, query, kind),
         )?)
     }
 
     fn read_page(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         max_bytes: usize,
         auth: &S,
-    ) -> Result<Snapshot<RowPage<crate::backend::Postgres>, Self::Checkpoint>, Self::Error> {
+    ) -> Result<Snapshot<RowPage<Pg18>, Self::Checkpoint>, Self::Error> {
         let mut conn = self.pool.get().map_err(PgR2D2Error::Pool)?;
         let (value, fence) = read_in_snapshot(&mut conn, auth.setup_statements(), |conn| {
             load_page_postgres(conn, query, max_bytes)
@@ -202,12 +209,12 @@ impl<S: SessionSetup> Connector for PgR2D2DieselConnector<S> {
 
     fn execute_scalar_row(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         kinds: &[ScalarFamily],
         auth: &S,
     ) -> Result<
         (
-            alloc::vec::Vec<Value<Self::Backend>>,
+            alloc::vec::Vec<Value<Postgres<Self::Version>>>,
             Option<crate::PgSnapshotFence>,
         ),
         ScalarRowError<Self::Error>,
@@ -217,14 +224,14 @@ impl<S: SessionSetup> Connector for PgR2D2DieselConnector<S> {
             .get()
             .map_err(|e| ScalarRowError::Connector(e.into()))?;
         read_in_snapshot(&mut conn, auth.setup_statements(), |conn| {
-            load_scalar_row::<_, Self::Backend>(conn, query, kinds)
+            load_scalar_row::<_, Self::Version>(conn, query, kinds)
         })
         .map_err(|e| ScalarRowError::Connector(e.into()))
     }
 
     fn open_cursor(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         auth: &S,
     ) -> Result<CursorId, CursorError<Self::Error>> {
         let mut conn = self
@@ -284,7 +291,7 @@ impl<S: SessionSetup> Connector for PgR2D2DieselConnector<S> {
         &self,
         cursor: CursorId,
         max_bytes: usize,
-    ) -> Result<Snapshot<RowPage<Self::Backend>, Self::Checkpoint>, CursorError<Self::Error>> {
+    ) -> Result<Snapshot<RowPage<Self::Version>, Self::Checkpoint>, CursorError<Self::Error>> {
         let entry = self
             .cursors
             .lock()

@@ -1,11 +1,11 @@
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 
 const DDL: &str =
     "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, r DOUBLE PRECISION, s TEXT, f BOOLEAN)";
 
 fn served_everywhere(predicate: &str) -> bool {
     let sql = format!("SELECT * FROM t WHERE {predicate}");
-    crate::common::semantics::served::<Postgres>(DDL, &sql)
+    crate::common::semantics::served::<Pg18>(DDL, &sql)
 }
 
 /// A number, a boolean or a computed value is not text to subql, on either

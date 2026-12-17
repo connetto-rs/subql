@@ -11,7 +11,7 @@ use sql_traits::prelude::{ColumnLike, DataTypeLike, DatabaseLike, TableLike};
 use super::judging::JudgeError;
 use super::RowView;
 use crate::backend::pg_text::{self, CellText};
-use crate::backend::{ArrayCell, PgVersion, Postgres};
+use crate::backend::{ArrayCell, PgVersion};
 use crate::{CatalogError, ColumnId, TableId};
 
 /// `row` of `table` as an [`Image`], keyed by the names PostgreSQL stores for
@@ -36,7 +36,7 @@ pub fn image_of<DB, R, V>(
 ) -> Result<Image, JudgeError>
 where
     DB: DatabaseLike,
-    R: RowView<Backend = Postgres<V>> + ?Sized,
+    R: RowView<Version = V> + ?Sized,
     V: PgVersion + 'static,
 {
     let columns = table
@@ -65,7 +65,7 @@ where
 
 /// The array literal of one array cell, read as [`pg_text::cell_text`]
 /// reads a scalar.
-fn array_cell<V: PgVersion + 'static>(cell: &ArrayCell<Postgres<V>>) -> Option<CellText> {
+fn array_cell<V: PgVersion + 'static>(cell: &ArrayCell<V>) -> Option<CellText> {
     match cell {
         ArrayCell::Missing => None,
         ArrayCell::Null => Some(CellText::Null),
@@ -81,7 +81,7 @@ mod tests {
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::image_of;
-    use crate::backend::{Postgres, Value};
+    use crate::backend::{Pg18, Postgres, Value};
     use crate::catalog_helpers;
     use crate::testing::TestEvent;
     use crate::visibility::EventRow;
@@ -96,7 +96,7 @@ mod tests {
         let docs = catalog_helpers::table_id::<Postgres, _>(&database, "docs").expect("docs");
         let table = catalog_helpers::lookup_table(&database, docs).expect("docs");
         let event =
-            TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::String("alice".into())]);
+            TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::String("alice".into())]);
         let row = EventRow::current(&event, &database).expect("an insert carries a post-image");
         let carried = [Some(0), Some(1)];
         let image = image_of(&database, docs, table, &carried, &row).expect("the row has an image");
@@ -115,14 +115,14 @@ mod tests {
 
         struct Arrays(TableId);
         impl RowView for Arrays {
-            type Backend = Postgres;
+            type Version = Pg18;
             fn table_id(&self) -> TableId {
                 self.0
             }
             fn value_at(&self, _: ColumnId) -> Result<Value<Postgres>, ValueError> {
                 Ok(Value::Int(4))
             }
-            fn list_at(&self, column: ColumnId) -> Result<ArrayCell<Postgres>, ValueError> {
+            fn list_at(&self, column: ColumnId) -> Result<ArrayCell<Pg18>, ValueError> {
                 Ok(match column {
                     1 => ArrayCell::Elements(vec![Value::String("a\"b".into()), Value::Null]),
                     2 => ArrayCell::Null,

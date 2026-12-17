@@ -15,9 +15,10 @@ use crate::common;
 use diesel::connection::{AnsiTransactionManager, TransactionManager};
 use diesel::{sql_query, ExpressionMethods, PgConnection, QueryableByName, RunQueryDsl};
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+
+use subql::backend::{Pg18, ScalarFamily, Value};
 use subql::reexec::{Connector, PgDieselConnector, ReadQuery};
+
 use subql::{
     AggValue, AggregateSeedInstall, Checkpoint, DefaultIds, Install, PgCommitPosition, PgLsn, Seen,
     SubscriptionEngine, SubscriptionRequest, Wal2JsonV2Event,
@@ -76,11 +77,10 @@ fn a_read_fence_holds_exactly_what_its_snapshot_saw() {
 
     let mut engine = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(
         common::pg::orders_catalog(),
-        PostgreSqlDialect {},
     );
     let sql = "SELECT COUNT(*) FROM orders WHERE status = 'paid'";
     let sub = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(7u64, sql))
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(7u64, sql))
         .unwrap()
         .subscription_id;
 

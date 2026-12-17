@@ -1,4 +1,4 @@
-use crate::backend::{ArrayCell, Backend, Value};
+use crate::backend::{ArrayCell, PgVersion, Postgres, Value};
 use crate::{ColumnId, TableId, ValueError};
 
 use super::WriteOp;
@@ -154,11 +154,11 @@ impl<'a, R: ?Sized> RowWrite<'a, R> {
 /// [`VisibilityPolicy`](crate::visibility::VisibilityPolicy) takes the view as a generic parameter, so the
 /// usual call monomorphises and costs no vtable. The trait is also
 /// dyn-compatible, so a caller that would rather erase the view passes
-/// `&(dyn RowView<Backend = _> + Sync)`. The `Sync` is not optional
+/// `&(dyn RowView<Version = _> + Sync)`. The `Sync` is not optional
 /// there: the policy's futures are `Send`, and they hold the view.
 pub trait RowView {
     /// The database whose [`Value`] shape this row carries.
-    type Backend: Backend;
+    type Version: PgVersion + 'static;
 
     /// Table the row belongs to.
     fn table_id(&self) -> TableId;
@@ -169,7 +169,7 @@ pub trait RowView {
     /// carried a value its catalog type cannot decode. Per the
     /// completeness contract above, a well-formed view does not answer
     /// [`Value::Missing`] for a column of its own table.
-    fn value_at(&self, col: ColumnId) -> Result<Value<Self::Backend>, ValueError>;
+    fn value_at(&self, col: ColumnId) -> Result<Value<Postgres<Self::Version>>, ValueError>;
 
     /// Decode one array cell of this row into its elements, as
     /// [`CdcEvent::list_at`](crate::backend::CdcEvent::list_at) does.
@@ -177,5 +177,5 @@ pub trait RowView {
     /// Returns [`ArrayCell::Null`] for SQL NULL, `Err` for a cell that is not
     /// a well-formed array or holds an element its type cannot decode, and
     /// [`ArrayCell::Missing`] for a column the view carries no array for.
-    fn list_at(&self, col: ColumnId) -> Result<ArrayCell<Self::Backend>, ValueError>;
+    fn list_at(&self, col: ColumnId) -> Result<ArrayCell<Self::Version>, ValueError>;
 }

@@ -5,9 +5,9 @@ use super::replay::{
     ReplayTable,
 };
 use super::state_codec;
-use super::{CdcEvent, DatabaseLike, IdTypes, SqlLiteralParse, SubscriptionEngine};
+use super::{CdcEvent, DatabaseLike, IdTypes, SubscriptionEngine};
 use crate::access_rules::FollowedRules;
-use crate::backend::Backend;
+use crate::backend::{PgVersion, Postgres};
 use crate::{Checkpoint, SubscriptionRequest, SubscriptionScope, TableId};
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -176,7 +176,7 @@ pub struct DurableRefusal<I: IdTypes> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
-struct Instance<I: IdTypes, B: Backend, C: Checkpoint> {
+struct Instance<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> {
     declaration: Arc<Vec<u8>>,
     operator: Arc<Vec<u8>>,
     quota: usize,
@@ -184,12 +184,12 @@ struct Instance<I: IdTypes, B: Backend, C: Checkpoint> {
     last_valid: C,
     failure: Option<DurableFailure<C>>,
     #[serde(skip)]
-    detector: Option<Arc<ReplayDetector<B>>>,
+    detector: Option<Arc<ReplayDetector<V>>>,
     #[serde(skip)]
-    request: Option<Arc<SubscriptionRequest<I, B>>>,
+    request: Option<Arc<SubscriptionRequest<I, V>>>,
 }
 
-impl<I: IdTypes, B: Backend, C: Checkpoint> Clone for Instance<I, B, C> {
+impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> Clone for Instance<I, V, C> {
     fn clone(&self) -> Self {
         Self {
             declaration: Arc::clone(&self.declaration),
@@ -206,17 +206,17 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> Clone for Instance<I, B, C> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
-struct Snapshot<I: IdTypes, B: Backend, C: Checkpoint> {
+struct Snapshot<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> {
     version: u32,
     backend: Arc<str>,
     checkpoint_type: Arc<str>,
     context: Arc<DurableContext>,
     revision: u64,
     at: C,
-    instances: RedBlackTreeMapSync<u64, Arc<Instance<I, B, C>>>,
+    instances: RedBlackTreeMapSync<u64, Arc<Instance<I, V, C>>>,
 }
 
-impl<I: IdTypes, B: Backend, C: Checkpoint> Clone for Snapshot<I, B, C> {
+impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> Clone for Snapshot<I, V, C> {
     fn clone(&self) -> Self {
         Self {
             version: self.version,
@@ -231,22 +231,16 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> Clone for Snapshot<I, B, C> {
 }
 
 /// An exact replay engine whose state publishes only after durable persistence.
-pub struct DurableEngine<E: CdcEvent, I: IdTypes, DB: DatabaseLike>
-where
-    E::Backend: SqlLiteralParse,
-{
+pub struct DurableEngine<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     compiler: SubscriptionEngine<E, I, DB>,
-    state: Snapshot<I, E::Backend, E::Checkpoint>,
+    state: Snapshot<I, E::Version, E::Checkpoint>,
 }
 
 /// An unpublished operation holds exclusive access until persisted or dropped.
 #[must_use]
-pub struct PreparedDurable<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike>
-where
-    E::Backend: SqlLiteralParse,
-{
+pub struct PreparedDurable<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     engine: &'a mut DurableEngine<E, I, DB>,
-    state: Snapshot<I, E::Backend, E::Checkpoint>,
+    state: Snapshot<I, E::Version, E::Checkpoint>,
     commit: DurableCommit<I, E::Checkpoint>,
     /// The access rules the compiler follows once the receipt persists, `None` to keep its own.
     rules: Option<Box<dyn FollowedRules>>,
@@ -255,28 +249,19 @@ where
 /// A durable engine about to follow other access rules, which it judges by once the receipt
 /// [`Self::prepare`] stages persists.
 #[must_use = "the engine follows the rules only once the prepared receipt persists"]
-pub struct DurableFollow<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike>
-where
-    E::Backend: SqlLiteralParse,
-{
+pub struct DurableFollow<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     engine: &'a mut DurableEngine<E, I, DB>,
     rules: Option<Box<dyn FollowedRules>>,
 }
 
 /// A compiler judging reads by the rules it was handed until dropped, when it takes its own
 /// back, on an early return or a panic too.
-struct Judging<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike>
-where
-    E::Backend: SqlLiteralParse,
-{
+struct Judging<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     compiler: &'a mut SubscriptionEngine<E, I, DB>,
     rules: &'a mut Option<Box<dyn FollowedRules>>,
 }
 
-impl<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> Judging<'a, E, I, DB>
-where
-    E::Backend: SqlLiteralParse,
-{
+impl<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> Judging<'a, E, I, DB> {
     fn new(
         compiler: &'a mut SubscriptionEngine<E, I, DB>,
         rules: &'a mut Option<Box<dyn FollowedRules>>,
@@ -286,10 +271,7 @@ where
     }
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> Drop for Judging<'_, E, I, DB>
-where
-    E::Backend: SqlLiteralParse,
-{
+impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> Drop for Judging<'_, E, I, DB> {
     fn drop(&mut self) {
         core::mem::swap(&mut self.compiler.followed_rules, self.rules);
     }
@@ -297,18 +279,12 @@ where
 
 /// A restored engine and the stored instances it left out.
 #[must_use = "refused instances are gone from the engine and need their own retirement"]
-pub struct DurableRestore<E: CdcEvent, I: IdTypes, DB: DatabaseLike>
-where
-    E::Backend: SqlLiteralParse,
-{
+pub struct DurableRestore<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     pub engine: DurableEngine<E, I, DB>,
     pub refused: Vec<DurableRefusal<I>>,
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> core::fmt::Debug for PreparedDurable<'_, E, I, DB>
-where
-    E::Backend: SqlLiteralParse,
-{
+impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> core::fmt::Debug for PreparedDurable<'_, E, I, DB> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PreparedDurable")
             .field("revision", &self.commit.revision)
@@ -317,10 +293,7 @@ where
     }
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> core::fmt::Debug for DurableFollow<'_, E, I, DB>
-where
-    E::Backend: SqlLiteralParse,
-{
+impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> core::fmt::Debug for DurableFollow<'_, E, I, DB> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DurableFollow")
             .field("revision", &self.engine.state.revision)
@@ -333,11 +306,8 @@ where
 /// that its operator does not retain, in id order.
 fn uncaptured<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static>(
     compiler: &SubscriptionEngine<E, I, DB>,
-    instances: &RedBlackTreeMapSync<u64, Arc<Instance<I, E::Backend, E::Checkpoint>>>,
-) -> Result<Vec<TableId>, DurableError>
-where
-    E::Backend: SqlLiteralParse,
-{
+    instances: &RedBlackTreeMapSync<u64, Arc<Instance<I, E::Version, E::Checkpoint>>>,
+) -> Result<Vec<TableId>, DurableError> {
     let mut tables = BTreeSet::new();
     for instance in instances.values() {
         if instance.failure.is_some() {
@@ -367,18 +337,15 @@ where
 /// A failed instance retains its rows at its last valid boundary, so it takes no capture.
 fn refolded<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static>(
     compiler: &SubscriptionEngine<E, I, DB>,
-    instance: &Instance<I, E::Backend, E::Checkpoint>,
-    captured: &[CapturedTable<E::Backend>],
-) -> Result<Option<Instance<I, E::Backend, E::Checkpoint>>, ReplayError>
-where
-    E::Backend: SqlLiteralParse,
-{
+    instance: &Instance<I, E::Version, E::Checkpoint>,
+    captured: &[CapturedTable<E::Version>],
+) -> Result<Option<Instance<I, E::Version, E::Checkpoint>>, ReplayError> {
     let (Some(request), Some(detector)) = (&instance.request, &instance.detector) else {
         return Err(ReplayError::InvalidState(
             "the instance holds no admitted operator".into(),
         ));
     };
-    let captured: &[CapturedTable<E::Backend>] = if instance.failure.is_none() {
+    let captured: &[CapturedTable<E::Version>] = if instance.failure.is_none() {
         captured
     } else {
         &[]
@@ -394,10 +361,7 @@ where
     Ok(Some(record))
 }
 
-impl<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableFollow<'a, E, I, DB>
-where
-    E::Backend: SqlLiteralParse,
-{
+impl<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableFollow<'a, E, I, DB> {
     /// The tables [`Self::prepare`] takes one [`ReplayTable`] each for, captured at the engine's
     /// published boundary or rewound to it by [`DurableEngine::rewind_capture`], in id order.
     ///
@@ -431,10 +395,10 @@ where
     /// authorization service that cannot answer, and an inconsistent instance record.
     pub fn prepare(
         self,
-        tables: Vec<ReplayTable<E::Backend>>,
+        tables: Vec<ReplayTable<E::Version>>,
         mut authorize: impl FnMut(
             u64,
-            &SubscriptionRequest<I, E::Backend>,
+            &SubscriptionRequest<I, E::Version>,
         ) -> Result<(), DurableAuthorizationError>,
     ) -> Result<PreparedDurable<'a, E, I, DB>, DurableError> {
         let Self { engine, mut rules } = self;
@@ -483,8 +447,8 @@ where
     }
 }
 
-fn instance_bytes<I: IdTypes, B: Backend, C: Checkpoint>(
-    instance: &Instance<I, B, C>,
+fn instance_bytes<I: IdTypes, V: PgVersion + 'static, C: Checkpoint>(
+    instance: &Instance<I, V, C>,
 ) -> Result<usize, DurableError> {
     let metadata = postcard::experimental::serialized_size(&(
         instance.quota,
@@ -501,10 +465,7 @@ fn instance_bytes<I: IdTypes, B: Backend, C: Checkpoint>(
     )
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB>
-where
-    E::Backend: SqlLiteralParse,
-{
+impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB> {
     /// Creates an empty durable registry at a consistent source boundary.
     ///
     /// # Errors
@@ -527,7 +488,7 @@ where
             compiler,
             state: Snapshot {
                 version: VERSION,
-                backend: core::any::type_name::<E::Backend>().into(),
+                backend: core::any::type_name::<Postgres<E::Version>>().into(),
                 checkpoint_type: core::any::type_name::<E::Checkpoint>().into(),
                 context: Arc::new(context),
                 revision: 0,
@@ -557,11 +518,11 @@ where
         bytes: &[u8],
         mut authorize: impl FnMut(
             u64,
-            &SubscriptionRequest<I, E::Backend>,
+            &SubscriptionRequest<I, E::Version>,
         ) -> Result<(), DurableAuthorizationError>,
     ) -> Result<DurableRestore<E, I, DB>, DurableError> {
         let mut engine = Self::new(compiler, context, at)?;
-        let (mut state, remaining): (Snapshot<I, E::Backend, E::Checkpoint>, _) =
+        let (mut state, remaining): (Snapshot<I, E::Version, E::Checkpoint>, _) =
             postcard::take_from_bytes(bytes)?;
         if !remaining.is_empty()
             || state.version != VERSION
@@ -578,7 +539,7 @@ where
         for id in ids {
             let instance = state.instances.get_mut(&id).ok_or(DurableError::State)?;
             let record = Arc::get_mut(instance).ok_or(DurableError::State)?;
-            let request: SubscriptionRequest<I, E::Backend> =
+            let request: SubscriptionRequest<I, E::Version> =
                 state_codec::decode(&record.declaration)
                     .map_err(|error| DurableError::Declaration(error.to_string()))?;
             if request.scope != SubscriptionScope::Durable
@@ -660,10 +621,10 @@ where
     /// malformed capture.
     pub fn rewind_capture(
         &self,
-        tables: Vec<ReplayTable<E::Backend>>,
+        tables: Vec<ReplayTable<E::Version>>,
         at: &E::Checkpoint,
         events: &[E],
-    ) -> Result<Vec<ReplayTable<E::Backend>>, DurableError> {
+    ) -> Result<Vec<ReplayTable<E::Version>>, DurableError> {
         if at.transaction_boundary().as_ref() != Some(at) {
             return Err(DurableError::EventBoundary);
         }
@@ -693,7 +654,7 @@ where
     /// a statement or caller it does not replay.
     pub fn dependencies(
         &self,
-        spec: &SubscriptionRequest<I, E::Backend>,
+        spec: &SubscriptionRequest<I, E::Version>,
     ) -> Result<Vec<TableId>, DurableError> {
         if spec.scope != SubscriptionScope::Durable {
             return Err(DurableError::Scope);
@@ -709,12 +670,12 @@ where
     pub fn prepare_register(
         &mut self,
         instance: u64,
-        spec: SubscriptionRequest<I, E::Backend>,
+        spec: SubscriptionRequest<I, E::Version>,
         at: E::Checkpoint,
-        tables: Vec<ReplayTable<E::Backend>>,
+        tables: Vec<ReplayTable<E::Version>>,
         quota: usize,
         authorize: impl FnOnce(
-            &SubscriptionRequest<I, E::Backend>,
+            &SubscriptionRequest<I, E::Version>,
         ) -> Result<(), DurableAuthorizationError>,
     ) -> Result<PreparedDurable<'_, E, I, DB>, DurableError> {
         if self.state.instances.contains_key(&instance) {
@@ -913,7 +874,7 @@ where
         instance: u64,
         through: &E::Checkpoint,
         authorize: impl FnOnce(
-            &SubscriptionRequest<I, E::Backend>,
+            &SubscriptionRequest<I, E::Version>,
         ) -> Result<(), DurableAuthorizationError>,
     ) -> Result<PreparedDurable<'_, E, I, DB>, DurableError> {
         let published = self
@@ -946,7 +907,7 @@ where
         &mut self,
         instance: u64,
         authorize: impl FnOnce(
-            &SubscriptionRequest<I, E::Backend>,
+            &SubscriptionRequest<I, E::Version>,
         ) -> Result<(), DurableAuthorizationError>,
     ) -> Result<PreparedDurable<'_, E, I, DB>, DurableError> {
         let published = self
@@ -969,7 +930,7 @@ where
 
     fn prepare(
         &mut self,
-        mut state: Snapshot<I, E::Backend, E::Checkpoint>,
+        mut state: Snapshot<I, E::Version, E::Checkpoint>,
         changed: Vec<DurableChange<I, E::Checkpoint>>,
         failures: Vec<DurableFailure<E::Checkpoint>>,
         refused: Vec<DurableRefusal<I>>,
@@ -1040,7 +1001,7 @@ where
 
     /// The selected result at the instance's last valid boundary.
     #[must_use]
-    pub fn answer(&self, instance: u64) -> Option<&ReplayAnswer<E::Backend>> {
+    pub fn answer(&self, instance: u64) -> Option<&ReplayAnswer<E::Version>> {
         Some(
             self.state
                 .instances
@@ -1068,10 +1029,7 @@ where
     clippy::result_large_err,
     reason = "returning the preparation preserves retryable ownership without allocation"
 )]
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> PreparedDurable<'_, E, I, DB>
-where
-    E::Backend: SqlLiteralParse,
-{
+impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> PreparedDurable<'_, E, I, DB> {
     /// The immutable receipt to persist before publishing this preparation.
     #[must_use]
     pub const fn commit(&self) -> &DurableCommit<I, E::Checkpoint> {

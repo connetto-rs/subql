@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionId, SubscriptionRequest, TableId,
@@ -12,14 +12,14 @@ use subql::{
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 /// A bare engine holding one uninstalled `MIN(price)` subscription.
 fn engine() -> (Engine, TableId, SubscriptionId) {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
-        .expect("orders resolves");
-    let mut engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+    let table =
+        catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
+    let mut engine = SubscriptionEngine::new(catalog);
     let registered = engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -33,8 +33,8 @@ fn engine() -> (Engine, TableId, SubscriptionId) {
     (engine, table, registered.subscription_id)
 }
 
-fn insert(table: TableId, id: i64, price: f64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(table, vec![Value::Int(id), Value::Float(price)])
+fn insert(table: TableId, id: i64, price: f64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(table, vec![Value::Int(id), Value::Float(price)])
         .with_pk_columns([0u16])
 }
 

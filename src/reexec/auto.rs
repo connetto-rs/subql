@@ -11,9 +11,9 @@
 
 use super::connector::{Connector, ReExecError};
 use super::engine::{ReExecNotifications, ReadSlot, RowDelta, RowsUpdate};
-use crate::backend::{Backend, CdcEvent, ScalarFamily, Value};
+use crate::backend::{CdcEvent, ScalarFamily, Value};
+use crate::backend::{PgVersion, Postgres};
 use crate::clock::{duration_between, ClockHandle};
-use crate::compiler::literals::SqlLiteralParse;
 #[cfg(test)]
 use crate::SubscriptionRequest;
 use crate::{
@@ -71,12 +71,16 @@ pub(super) use state::{InProcessKind, ReadQueue, ResolveContext};
 /// engine method's signature.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum SnapshotResult<B: Backend, C: crate::Checkpoint, I: IdTypes = crate::DefaultIds> {
+pub enum SnapshotResult<
+    V: PgVersion + 'static,
+    C: crate::Checkpoint,
+    I: IdTypes = crate::DefaultIds,
+> {
     /// A scalar captured query: a `MIN`/`MAX` value read at a fence.
-    Scalar(Value<B>, Option<C::Fence>),
+    Scalar(Value<Postgres<V>>, Option<C::Fence>),
     /// Initial grouped aggregate rows installed under one fence.
     GroupedAggregate {
-        updates: Vec<crate::AggregateValueUpdate<I, B>>,
+        updates: Vec<crate::AggregateValueUpdate<I, V>>,
         fence: Option<C::Fence>,
     },
     /// A whole-re-read captured query: its answer, in pages, all read from one
@@ -88,7 +92,7 @@ pub enum SnapshotResult<B: Backend, C: crate::Checkpoint, I: IdTypes = crate::De
         /// Column names as the database reported them, in projection order.
         columns: Vec<String>,
         /// Every row of the answer, in `columns` order, pages concatenated.
-        rows: Vec<Vec<Value<B>>>,
+        rows: Vec<Vec<Value<Postgres<V>>>>,
         /// The fence of the snapshot the pages were read under, when the
         /// connector reports one.
         fence: Option<C::Fence>,
@@ -97,7 +101,7 @@ pub enum SnapshotResult<B: Backend, C: crate::Checkpoint, I: IdTypes = crate::De
 /// Connector execution mode used by [`AutoResolvingEngine`].
 ///
 /// The associated type is the authorization value stored per subscription.
-pub trait ResolverMode<B: Backend> {
+pub trait ResolverMode<V: PgVersion + 'static> {
     /// Per-subscription authorization value stored by the wrapper.
     type AuthContext;
 }
@@ -105,7 +109,7 @@ pub trait ResolverMode<B: Backend> {
 /// Synchronous [`Connector`] mode.
 pub struct SyncMode<X>(pub X);
 
-impl<B: Backend, X: Connector<Backend = B>> ResolverMode<B> for SyncMode<X> {
+impl<V: PgVersion + 'static, X: Connector<Version = V>> ResolverMode<V> for SyncMode<X> {
     type AuthContext = X::AuthContext;
 }
 
@@ -118,14 +122,13 @@ impl<B: Backend, X: Connector<Backend = B>> ResolverMode<B> for SyncMode<X> {
 pub struct AutoResolvingEngine<E, I, DB, M>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike,
-    M: ResolverMode<E::Backend>,
+    M: ResolverMode<E::Version>,
 {
     pub(super) inner: crate::SubscriptionEngine<E, I, DB>,
     pub(super) mode: M,
-    pub(super) contexts: HashMap<SubscriptionId, ResolveContext<I, E::Backend, M::AuthContext>>,
+    pub(super) contexts: HashMap<SubscriptionId, ResolveContext<I, E::Version, M::AuthContext>>,
     /// Byte budget for one page of a re-read captured query.
     pub(super) max_page_bytes: usize,
     /// Keys named in one scoped read of the keyed tier.
@@ -140,12 +143,12 @@ where
     /// `resolve`, deduplicated by subscription and read slot. A failed or
     /// abandoned resolve leaves them here, so retrying costs a read and
     /// never a second application of the event.
-    pub(super) pending_reads: ReadQueue<I, E::Checkpoint, E::Backend>,
+    pub(super) pending_reads: ReadQueue<I, E::Checkpoint, E::Version>,
     /// Reads an install asked for again of the very value it just set, held
     /// until the next `resolve`. The change that read missed may stay
     /// invisible for as long as its commit waits, so reading at once would
     /// spin.
-    pub(super) deferred_reads: Vec<super::ReExecutionTrigger<I, E::Checkpoint, E::Backend>>,
+    pub(super) deferred_reads: Vec<super::ReExecutionTrigger<I, E::Checkpoint, E::Version>>,
     /// In-process notifications of an event whose asynchronous drain was
     /// abandoned before it could hand them back.
     ///
@@ -154,15 +157,14 @@ where
     /// any read began. So the drain parks them here across its awaits and
     /// claims them on completion, which leaves a cancelled drain losing
     /// nothing at all.
-    pub(super) undelivered: Option<super::Dispatched<I, E::Backend, E::Checkpoint>>,
+    pub(super) undelivered: Option<super::Dispatched<I, E::Version, E::Checkpoint>>,
 }
 impl<E, I, DB, M> AutoResolvingEngine<E, I, DB, M>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
-    M: ResolverMode<E::Backend>,
+    M: ResolverMode<E::Version>,
 {
     /// Wrap a registry shell and one explicit connector mode.
     pub fn new(inner: crate::SubscriptionEngine<E, I, DB>, mode: M) -> Self {
@@ -201,8 +203,8 @@ where
         mut auth_in_process: G,
     ) -> Self
     where
-        F: FnMut(&crate::RestoredRead<E::Backend>) -> M::AuthContext,
-        G: FnMut(&crate::RestoredInProcess<E::Backend>) -> M::AuthContext,
+        F: FnMut(&crate::RestoredRead<E::Version>) -> M::AuthContext,
+        G: FnMut(&crate::RestoredInProcess<E::Version>) -> M::AuthContext,
     {
         let (inner, reads) = restored.into_parts();
         let mut engine = Self::new(inner, mode);
@@ -300,7 +302,7 @@ where
     /// tier under the same identity.
     pub(super) fn apply_transitions(
         &mut self,
-        transitions: &[crate::MaintenanceTransition<E::Backend>],
+        transitions: &[crate::MaintenanceTransition<E::Version>],
     ) {
         for transition in transitions {
             let Some(context) = self.contexts.get_mut(&transition.subscription_id) else {
@@ -466,7 +468,7 @@ where
     pub(super) fn debounce_skip(
         &self,
         subscription_id: SubscriptionId,
-        read: &super::ReExecutionRead<E::Backend>,
+        read: &super::ReExecutionRead<E::Version>,
     ) -> bool {
         // A fence read is the cheap trim, and a term seed read is what ends a
         // wait no later change would end, so neither sits out a window.
@@ -489,7 +491,7 @@ where
     pub(super) fn stamp_reexec(
         &mut self,
         subscription_id: SubscriptionId,
-        read: &super::ReExecutionRead<E::Backend>,
+        read: &super::ReExecutionRead<E::Version>,
     ) {
         if let Some(clock) = self.clock.as_ref() {
             self.last_reexec_at
@@ -504,7 +506,7 @@ where
     /// `false` when the debounce window discarded the trigger.
     pub(super) fn enqueue_read(
         &mut self,
-        trigger: super::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
+        trigger: super::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
     ) -> bool {
         if self.debounce_skip(trigger.subscription_id, &trigger.read) {
             return false;
@@ -517,8 +519,8 @@ where
     /// same value until the next `resolve`.
     pub(super) fn enqueue_followup(
         &mut self,
-        resolved: &super::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
-        followup: super::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
+        resolved: &super::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
+        followup: super::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
     ) {
         if followup.subscription_id == resolved.subscription_id
             && followup.read.same_slot(&resolved.read)
@@ -539,7 +541,7 @@ where
     /// Drop one queued read after its answer was installed and delivered.
     pub(super) fn dequeue_read(
         &mut self,
-        trigger: &super::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
+        trigger: &super::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
     ) {
         self.pending_reads
             .remove(trigger.subscription_id, trigger.read.slot());
@@ -555,7 +557,7 @@ where
     /// [`take_undelivered`](super::AutoResolvingEngine::take_undelivered).
     pub(super) fn park_undelivered(
         &mut self,
-        notifications: super::Dispatched<I, E::Backend, E::Checkpoint>,
+        notifications: super::Dispatched<I, E::Version, E::Checkpoint>,
     ) {
         self.undelivered = Some(notifications);
     }
@@ -564,7 +566,7 @@ where
     /// drain that ran to completion.
     pub(super) const fn claim_undelivered(
         &mut self,
-    ) -> super::Dispatched<I, E::Backend, E::Checkpoint> {
+    ) -> super::Dispatched<I, E::Version, E::Checkpoint> {
         self.undelivered.take().expect(
             "a drain parks its notifications before its first await and nothing \
              between that and this claim touches the park",
@@ -628,7 +630,7 @@ where
     pub fn apply_leaving_reads_queued(
         &mut self,
         event: &E,
-    ) -> Result<super::Dispatched<I, E::Backend, E::Checkpoint>, crate::DispatchError> {
+    ) -> Result<super::Dispatched<I, E::Version, E::Checkpoint>, crate::DispatchError> {
         if self.undelivered.is_some() {
             return Err(crate::DispatchError::UndeliveredNotifications);
         }
@@ -682,7 +684,7 @@ where
     /// Answers how many the debounce window discarded.
     fn enqueue_unanswered(
         &mut self,
-        notifications: &crate::ConsumerNotifications<I, E::Checkpoint, E::Backend>,
+        notifications: &crate::ConsumerNotifications<I, E::Checkpoint, E::Version>,
         event: &E,
     ) -> usize {
         let mut dropped = 0usize;
@@ -708,9 +710,9 @@ where
         &mut self,
         spec: R,
         auth: M::AuthContext,
-    ) -> Result<Registered<E::Backend>, RegisterError>
+    ) -> Result<Registered<E::Version>, RegisterError>
     where
-        R: crate::RegistrationRequest<I, E::Backend>,
+        R: crate::RegistrationRequest<I, E::Version>,
     {
         let database_reads_per_consumer = R::DATABASE_READS_PER_CONSUMER;
         let spec = spec.into_request();
@@ -842,7 +844,7 @@ where
     /// [`RegisterError`] for a filter outside SubQL's shape.
     pub fn describe_terms(
         &self,
-        spec: &crate::SubscriptionRequest<I, E::Backend>,
+        spec: &crate::SubscriptionRequest<I, E::Version>,
     ) -> Result<Vec<crate::term::TermDescription>, RegisterError> {
         self.inner.describe_terms(spec)
     }
@@ -996,7 +998,7 @@ where
     pub fn match_rows(
         &mut self,
         event: &E,
-    ) -> Result<crate::ConsumerNotifications<I, E::Checkpoint, E::Backend>, crate::DispatchError>
+    ) -> Result<crate::ConsumerNotifications<I, E::Checkpoint, E::Version>, crate::DispatchError>
     {
         self.inner.match_rows(event)
     }

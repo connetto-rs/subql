@@ -5,7 +5,12 @@ use alloc::string::ToString;
 
 use sql_values::postgres::{PgJsonb, PgUuid};
 
-use crate::backend::{at_float4, DeclaredType, FloatWidth, Postgres, ScalarFamily, Value};
+#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+use crate::backend::Pg18;
+
+use crate::backend::{
+    at_float4, DeclaredType, FloatWidth, PgVersion, Postgres, ScalarFamily, Value,
+};
 
 /// Parse float text at the width the column declares.
 ///
@@ -50,7 +55,7 @@ pub fn text_to_pg_value_by_kind(text: &str, kind: DeclaredType) -> Value<Postgre
         ScalarFamily::Timestamp
         | ScalarFamily::TimestampTz
         | ScalarFamily::Date
-        | ScalarFamily::Time => Postgres::temporal_cell(text, kind.family()),
+        | ScalarFamily::Time => temporal_cell(text, kind.family()),
         ScalarFamily::Json => serde_json::from_str(text).map_or(Value::Missing, Value::Json),
         ScalarFamily::Jsonb => PgJsonb::parse(text).map_or(Value::Missing, Value::Jsonb),
         // Answered above, where the width decides.
@@ -70,7 +75,7 @@ pub(super) fn binary_to_pg_value_by_kind(
     reader_oid: u32,
     kind: DeclaredType,
 ) -> Value<Postgres> {
-    use crate::diesel_decode::{pg_canonical, SpellCanonical};
+    use crate::diesel_decode::{pg_canonical, value_from_canonical};
 
     // `enum_send` writes the label's text, under the type's own OID.
     if kind == DeclaredType::Enum {
@@ -80,7 +85,7 @@ pub(super) fn binary_to_pg_value_by_kind(
     let Ok(canonical) = pg_canonical(Some(bytes), reader_oid) else {
         return Value::Missing;
     };
-    let value = match (Postgres::value_from_canonical(canonical), kind) {
+    let value = match (value_from_canonical::<Pg18>(canonical), kind) {
         (Value::Float(double), DeclaredType::Float(FloatWidth::Single)) => {
             Value::Float(at_float4(double))
         }
@@ -105,83 +110,49 @@ fn decode_hex_bytes(hex: &str) -> Option<alloc::vec::Vec<u8>> {
         .collect()
 }
 
-/// The JSON wire families the two engines read differently.
-///
-/// Every other family decodes identically from a JSON cell, so
-/// [`json_value_by_kind`] takes only these from the backend and the carrier
-/// list is stated once here.
-trait JsonWireScalars:
-    Sized
-    + crate::backend::Backend<
-        Bool = bool,
-        Int = i64,
-        Float = f64,
-        String = alloc::string::String,
-        Bytes = alloc::vec::Vec<u8>,
-        Json = serde_json::Value,
-    >
-{
-    fn uuid_cell(value: &serde_json::Value) -> Value<Self>;
-
-    fn bytes_cell(value: &serde_json::Value) -> Value<Self>;
-
-    fn document(value: &serde_json::Value) -> Option<serde_json::Value>;
-
-    /// A `jsonb` cell, the document [`Self::document`] reads.
-    fn jsonb_cell(value: &serde_json::Value) -> Value<Self>;
-
-    /// A cell of the temporal `family`, written in PostgreSQL's input text on
-    /// both wires.
-    fn temporal_cell(text: &str, family: ScalarFamily) -> Value<Self>;
+fn uuid_cell<V: PgVersion + 'static>(value: &serde_json::Value) -> Value<Postgres<V>> {
+    value
+        .as_str()
+        .and_then(|text| PgUuid::parse(text).ok())
+        .map_or(Value::Missing, Value::Uuid)
 }
 
-impl JsonWireScalars for Postgres {
-    fn uuid_cell(value: &serde_json::Value) -> Value<Self> {
-        value
-            .as_str()
-            .and_then(|text| PgUuid::parse(text).ok())
-            .map_or(Value::Missing, Value::Uuid)
-    }
+fn bytes_cell<V: PgVersion + 'static>(value: &serde_json::Value) -> Value<Postgres<V>> {
+    json_pg_bytea(value).map_or(Value::Missing, Value::Bytes)
+}
 
-    fn bytes_cell(value: &serde_json::Value) -> Value<Self> {
-        json_pg_bytea(value).map_or(Value::Missing, Value::Bytes)
-    }
-
-    fn document(value: &serde_json::Value) -> Option<serde_json::Value> {
-        match value {
-            serde_json::Value::String(s) => serde_json::from_str(s).ok(),
-            other => Some(other.clone()),
-        }
-    }
-
-    fn jsonb_cell(value: &serde_json::Value) -> Value<Self> {
-        let parsed = match value {
-            serde_json::Value::String(text) => PgJsonb::parse(text),
-            other => PgJsonb::parse(&other.to_string()),
-        };
-        parsed.map_or(Value::Missing, Value::Jsonb)
-    }
-
-    fn temporal_cell(text: &str, family: ScalarFamily) -> Value<Self> {
-        use sql_values::postgres::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
-        match family {
-            ScalarFamily::Timestamp => {
-                parse_timestamp(text).map_or(Value::Missing, Value::Timestamp)
-            }
-            ScalarFamily::TimestampTz => {
-                parse_timestamp_tz(text).map_or(Value::Missing, Value::TimestampTz)
-            }
-            ScalarFamily::Date => parse_date(text).map_or(Value::Missing, Value::Date),
-            ScalarFamily::Time => parse_time(text).map_or(Value::Missing, Value::Time),
-            _ => Value::Missing,
-        }
+fn document(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::String(s) => serde_json::from_str(s).ok(),
+        other => Some(other.clone()),
     }
 }
 
-fn json_value_by_kind<B: JsonWireScalars>(
+fn jsonb_cell<V: PgVersion + 'static>(value: &serde_json::Value) -> Value<Postgres<V>> {
+    let parsed = match value {
+        serde_json::Value::String(text) => PgJsonb::parse(text),
+        other => PgJsonb::parse(&other.to_string()),
+    };
+    parsed.map_or(Value::Missing, Value::Jsonb)
+}
+
+fn temporal_cell<V: PgVersion + 'static>(text: &str, family: ScalarFamily) -> Value<Postgres<V>> {
+    use sql_values::postgres::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
+    match family {
+        ScalarFamily::Timestamp => parse_timestamp(text).map_or(Value::Missing, Value::Timestamp),
+        ScalarFamily::TimestampTz => {
+            parse_timestamp_tz(text).map_or(Value::Missing, Value::TimestampTz)
+        }
+        ScalarFamily::Date => parse_date(text).map_or(Value::Missing, Value::Date),
+        ScalarFamily::Time => parse_time(text).map_or(Value::Missing, Value::Time),
+        _ => Value::Missing,
+    }
+}
+
+fn json_value_by_kind<V: PgVersion + 'static>(
     value: &serde_json::Value,
     kind: DeclaredType,
-) -> Value<B> {
+) -> Value<Postgres<V>> {
     if value.is_null() {
         return Value::Null;
     }
@@ -198,16 +169,16 @@ fn json_value_by_kind<B: JsonWireScalars>(
         ScalarFamily::Int => json_i64(value).map_or(Value::Missing, Value::Int),
         ScalarFamily::Decimal => json_decimal(value).map_or(Value::Missing, Value::Decimal),
         ScalarFamily::String => Value::String(json_string(value)),
-        ScalarFamily::Bytes => B::bytes_cell(value),
-        ScalarFamily::Uuid => B::uuid_cell(value),
+        ScalarFamily::Bytes => bytes_cell(value),
+        ScalarFamily::Uuid => uuid_cell(value),
         family @ (ScalarFamily::Timestamp
         | ScalarFamily::TimestampTz
         | ScalarFamily::Date
         | ScalarFamily::Time) => value
             .as_str()
-            .map_or(Value::Missing, |text| B::temporal_cell(text, family)),
-        ScalarFamily::Json => B::document(value).map_or(Value::Missing, Value::Json),
-        ScalarFamily::Jsonb => B::jsonb_cell(value),
+            .map_or(Value::Missing, |text| temporal_cell(text, family)),
+        ScalarFamily::Json => document(value).map_or(Value::Missing, Value::Json),
+        ScalarFamily::Jsonb => jsonb_cell(value),
         // Answered above, where the width decides.
         ScalarFamily::Float => Value::Missing,
         ScalarFamily::Interval => value
@@ -224,10 +195,6 @@ pub(super) fn json_value_to_pg_value_by_kind(
 ) -> Value<Postgres> {
     json_value_by_kind(value, kind)
 }
-
-// Backend-agnostic pure JSON scalar parsers shared by the two by-kind
-// decoders above. The `Value<B>` wrapping, the Uuid arm and the Bytes arm are
-// what differ between backends, so the parsing itself lives here once.
 
 #[allow(
     clippy::cast_precision_loss,

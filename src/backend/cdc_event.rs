@@ -2,8 +2,8 @@
 //! rather than a banner comment.
 
 use crate::backend::{
-    Backend, Checkpoint, ColumnId, CustomScalars, DatabaseLike, EventKind, RowKind, ScalarKindOf,
-    TableId, Value,
+    Backend, Checkpoint, ColumnId, CustomScalars, DatabaseLike, EventKind, PgVersion, Postgres,
+    RowKind, ScalarKindOf, TableId, Value,
 };
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use core::cell::OnceCell;
@@ -32,17 +32,17 @@ pub enum CellPresence {
 ///
 /// A multidimensional value is flattened in row-major order, the order in
 /// which `UNNEST` and `= ANY` visit its elements.
-pub enum ArrayCell<B: Backend> {
+pub enum ArrayCell<V: PgVersion + 'static> {
     /// The source's row image did not carry this cell, or the catalog does
     /// not declare the column an array of a type subql can decode.
     Missing,
     /// The cell carries SQL `NULL`.
     Null,
     /// The elements, each [`Value::Null`] for a `NULL` element.
-    Elements(Vec<Value<B>>),
+    Elements(Vec<Value<Postgres<V>>>),
 }
 
-impl<B: Backend> core::fmt::Debug for ArrayCell<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for ArrayCell<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Missing => f.write_str("Missing"),
@@ -52,7 +52,7 @@ impl<B: Backend> core::fmt::Debug for ArrayCell<B> {
     }
 }
 
-impl<B: Backend> PartialEq for ArrayCell<B> {
+impl<V: PgVersion + 'static> PartialEq for ArrayCell<V> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Missing, Self::Missing) | (Self::Null, Self::Null) => true,
@@ -89,7 +89,7 @@ impl<B: Backend> PartialEq for ArrayCell<B> {
 /// and calling `value_at` per column.
 pub trait CdcEvent {
     /// The database this event observes.
-    type Backend: Backend;
+    type Version: PgVersion + 'static;
     /// The checkpoint type this event carries (LSN, binlog position, ...).
     type Checkpoint: Checkpoint;
 
@@ -167,7 +167,7 @@ pub trait CdcEvent {
         db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<Value<Self::Backend>, crate::ValueError>;
+    ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError>;
 
     /// Whether [`cell_at`](Self::cell_at) lends every present cell from values
     /// the event already holds decoded, so caching them would only add work.
@@ -184,7 +184,7 @@ pub trait CdcEvent {
         db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<Cow<'_, Value<Self::Backend>>, crate::ValueError> {
+    ) -> Result<Cow<'_, Value<Postgres<Self::Version>>>, crate::ValueError> {
         self.value_at(db, row, col).map(Cow::Owned)
     }
 
@@ -212,7 +212,7 @@ pub trait CdcEvent {
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<Value<Self::Backend>, crate::ValueError> {
+    ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
         let _ = table_id;
         self.value_at(db, row, col)
     }
@@ -222,7 +222,7 @@ pub trait CdcEvent {
         &self,
         db: &DB,
         col: ColumnId,
-    ) -> Result<Value<Self::Backend>, crate::ValueError> {
+    ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
         self.value_at(db, RowKind::Pk, col)
     }
 
@@ -232,7 +232,7 @@ pub trait CdcEvent {
         db: &DB,
         table_id: TableId,
         col: ColumnId,
-    ) -> Result<Value<Self::Backend>, crate::ValueError> {
+    ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
         self.value_at_resolved(db, table_id, RowKind::Pk, col)
     }
 
@@ -255,7 +255,7 @@ pub trait CdcEvent {
         db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<ArrayCell<Self::Backend>, crate::ValueError>;
+    ) -> Result<ArrayCell<Self::Version>, crate::ValueError>;
 }
 
 /// One row image of an event, read through the catalog its table is in.
@@ -276,18 +276,20 @@ impl<'a, E, DB> EventRow<'a, E, DB> {
     }
 }
 
-impl<E: CdcEvent, DB: DatabaseLike> sql_predicate_vm::Row<E::Backend> for EventRow<'_, E, DB> {
+impl<E: CdcEvent, DB: DatabaseLike> sql_predicate_vm::Row<Postgres<E::Version>>
+    for EventRow<'_, E, DB>
+{
     type Error = crate::ValueError;
 
-    fn cell(&self, column: ColumnId) -> Result<Cow<'_, Value<E::Backend>>, Self::Error> {
+    fn cell(&self, column: ColumnId) -> Result<Cow<'_, Value<Postgres<E::Version>>>, Self::Error> {
         self.event.cell_at(self.database, self.image, column)
     }
 }
 
-type DecodedCell<B> = OnceCell<Result<Value<B>, crate::ValueError>>;
+type DecodedCell<V> = OnceCell<Result<Value<Postgres<V>>, crate::ValueError>>;
 
 /// One row image's cells, allocated at the first read of any of them.
-type DecodedImage<B> = OnceCell<Box<[DecodedCell<B>]>>;
+type DecodedImage<V> = OnceCell<Box<[DecodedCell<V>]>>;
 
 /// One event paired with its resolved catalog table.
 ///
@@ -299,7 +301,7 @@ pub struct ResolvedEvent<'a, E: CdcEvent> {
     pk_columns: OnceCell<Vec<ColumnId>>,
     changed_columns: OnceCell<Vec<ColumnId>>,
     /// Indexed by [`RowKind`] as `Old`, `New`, `Pk`, then by column.
-    cells: [DecodedImage<E::Backend>; 3],
+    cells: [DecodedImage<E::Version>; 3],
 }
 
 impl<'a, E: CdcEvent> ResolvedEvent<'a, E> {
@@ -319,7 +321,7 @@ impl<'a, E: CdcEvent> ResolvedEvent<'a, E> {
         database: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Option<&DecodedCell<E::Backend>> {
+    ) -> Option<&DecodedCell<E::Version>> {
         let image = match row {
             RowKind::Old => 0,
             RowKind::New => 1,
@@ -363,7 +365,7 @@ impl<'a, E: CdcEvent> ResolvedEvent<'a, E> {
         db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<Cow<'_, Value<E::Backend>>, crate::ValueError> {
+    ) -> Result<Cow<'_, Value<Postgres<E::Version>>>, crate::ValueError> {
         if E::LENDS_CELLS {
             return self.event.cell_at(db, row, col);
         }
@@ -379,7 +381,7 @@ impl<'a, E: CdcEvent> ResolvedEvent<'a, E> {
 }
 
 impl<E: CdcEvent> CdcEvent for ResolvedEvent<'_, E> {
-    type Backend = E::Backend;
+    type Version = E::Version;
     type Checkpoint = E::Checkpoint;
 
     fn kind(&self) -> EventKind {
@@ -423,7 +425,7 @@ impl<E: CdcEvent> CdcEvent for ResolvedEvent<'_, E> {
         db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<Value<Self::Backend>, crate::ValueError> {
+    ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
         self.cell_at(db, row, col).map(Cow::into_owned)
     }
 
@@ -432,7 +434,7 @@ impl<E: CdcEvent> CdcEvent for ResolvedEvent<'_, E> {
         db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<Cow<'_, Value<Self::Backend>>, crate::ValueError> {
+    ) -> Result<Cow<'_, Value<Postgres<Self::Version>>>, crate::ValueError> {
         let cell = self.carried_cell(db, row, col)?;
         if row == RowKind::Old
             && cell.is_missing()
@@ -448,7 +450,7 @@ impl<E: CdcEvent> CdcEvent for ResolvedEvent<'_, E> {
         &self,
         db: &DB,
         col: ColumnId,
-    ) -> Result<Value<Self::Backend>, crate::ValueError> {
+    ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
         self.event
             .value_at_known_pk_resolved(db, self.table_id, col)
     }
@@ -458,7 +460,7 @@ impl<E: CdcEvent> CdcEvent for ResolvedEvent<'_, E> {
         db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<ArrayCell<Self::Backend>, crate::ValueError> {
+    ) -> Result<ArrayCell<Self::Version>, crate::ValueError> {
         self.event.list_at(db, row, col)
     }
 }
@@ -477,14 +479,14 @@ impl<E: CdcEvent> CdcEvent for ResolvedEvent<'_, E> {
 /// the carrier read fine and the type's own conversion declined it. Keeping
 /// those apart is why this returns a `Result` rather than
 /// [`Value::Missing`].
-pub fn decode_cell<B, F>(
+pub fn decode_cell<V, F>(
     column: crate::ColumnId,
-    kind: ScalarKindOf<B>,
+    kind: ScalarKindOf<Postgres<V>>,
     decode: F,
-) -> Result<Value<B>, crate::ValueError>
+) -> Result<Value<Postgres<V>>, crate::ValueError>
 where
-    B: Backend,
-    F: FnOnce(crate::backend::DeclaredType) -> Value<B>,
+    V: PgVersion + 'static,
+    F: FnOnce(crate::backend::DeclaredType) -> Value<Postgres<V>>,
 {
     let Some(custom) = kind.custom().copied() else {
         // Total: `custom()` answered `None`, so `builtin` answers `Some`.
@@ -504,7 +506,7 @@ where
         };
     };
 
-    let carrier = <B::Custom as CustomScalars>::carrier(custom);
+    let carrier = <<Postgres<V> as Backend>::Custom as CustomScalars>::carrier(custom);
     // A carrier is a family: a custom type declares no width, so the decode
     // reads the common case rather than inventing a refinement.
     let raw = decode(crate::backend::declared_type_of(
@@ -519,7 +521,7 @@ where
             kind: carrier,
         });
     };
-    <B::Custom as CustomScalars>::convert(custom, view)
+    <<Postgres<V> as Backend>::Custom as CustomScalars>::convert(custom, view)
         .map(Value::Custom)
         .ok_or_else(|| crate::ValueError::Custom {
             column,
@@ -538,7 +540,10 @@ where
 /// use [`crate::backend::GroupKeyEncoder`], whose backend policy follows database equality.
 ///
 /// Returns `None` when postcard cannot encode the tuple.
-pub fn encode_value_key<B: Backend>(values: &[Value<B>]) -> Option<alloc::vec::Vec<u8>> {
+#[must_use]
+pub fn encode_value_key<V: PgVersion + 'static>(
+    values: &[Value<Postgres<V>>],
+) -> Option<alloc::vec::Vec<u8>> {
     postcard::to_allocvec(values).ok()
 }
 
@@ -547,7 +552,7 @@ pub fn encode_value_key<B: Backend>(values: &[Value<B>]) -> Option<alloc::vec::V
 #[cfg(all(test, feature = "std"))]
 #[allow(clippy::unwrap_used)]
 mod cell_presence_tests {
-    use crate::backend::{CdcEvent, CellPresence, Postgres, RowKind, Value};
+    use crate::backend::{CdcEvent, CellPresence, Pg18, Postgres, RowKind, Value};
     use crate::testing::TestEvent;
     use alloc::vec;
     use sql_traits::structs::ParserDB;
@@ -560,10 +565,10 @@ mod cell_presence_tests {
             "CREATE TABLE t (id INT PRIMARY KEY, absent TEXT, nulled TEXT);",
         )
         .expect("the DDL parses");
-        let table = crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "t")
-            .expect("t is cataloged");
+        let table =
+            crate::catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is cataloged");
         let event =
-            TestEvent::<Postgres>::insert(table, vec![Value::Int(1), Value::Missing, Value::Null])
+            TestEvent::<Pg18>::insert(table, vec![Value::Int(1), Value::Missing, Value::Null])
                 .with_pk_columns([0u16]);
 
         assert_eq!(
@@ -583,7 +588,7 @@ mod cell_presence_tests {
         struct Corrupt(crate::TableId);
 
         impl CdcEvent for Corrupt {
-            type Backend = Postgres;
+            type Version = Pg18;
             type Checkpoint = crate::NoCheckpoint;
 
             fn kind(&self) -> crate::EventKind {
@@ -617,7 +622,7 @@ mod cell_presence_tests {
                 _db: &DB,
                 _row: RowKind,
                 col: crate::ColumnId,
-            ) -> Result<Value<Self::Backend>, crate::ValueError> {
+            ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
                 Err(crate::ValueError::Builtin {
                     column: col,
                     kind: crate::backend::ScalarFamily::Int,
@@ -629,7 +634,7 @@ mod cell_presence_tests {
                 _db: &DB,
                 _row: RowKind,
                 col: crate::ColumnId,
-            ) -> Result<super::ArrayCell<Self::Backend>, crate::ValueError> {
+            ) -> Result<super::ArrayCell<Self::Version>, crate::ValueError> {
                 Err(crate::ValueError::Array { column: col })
             }
         }
@@ -639,8 +644,8 @@ mod cell_presence_tests {
             "CREATE TABLE t (id INT PRIMARY KEY);",
         )
         .expect("the DDL parses");
-        let table = crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "t")
-            .expect("t is cataloged");
+        let table =
+            crate::catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is cataloged");
         assert_eq!(
             Corrupt(table).presence_at(&db, RowKind::New, 0),
             CellPresence::Undecodable
@@ -654,7 +659,7 @@ mod cell_presence_tests {
         use crate::backend::ArrayCell;
 
         let cells = [
-            ArrayCell::<Postgres>::Missing,
+            ArrayCell::<Pg18>::Missing,
             ArrayCell::Null,
             ArrayCell::Elements(alloc::vec::Vec::new()),
         ];
@@ -912,7 +917,7 @@ mod canonical_group_key_tests {
 #[allow(clippy::unwrap_used)]
 mod event_row_tests {
     use super::EventRow;
-    use crate::backend::{Postgres, RowKind, Value};
+    use crate::backend::{Pg18, Postgres, RowKind, Value};
     use crate::compiler::bytecode::ComparisonRef;
     use crate::compiler::{BytecodeProgram, Instruction, Possible, Tri, Vm};
     use crate::testing::TestEvent;
@@ -931,7 +936,7 @@ mod event_row_tests {
             Instruction::PushLiteral(Value::Int(1)),
             Instruction::Equal(ComparisonRef::NONE),
         ]);
-        let event = TestEvent::<Postgres> {
+        let event = TestEvent::<Pg18> {
             kind: EventKind::Update,
             table_id: 0,
             pk_columns: vec![1],

@@ -28,6 +28,7 @@
 //! the old and new value of every changed column and so can carry a
 //! primary-key-changing UPDATE that a patchset cannot.
 
+use crate::backend::{Pg18, PgVersion, Postgres};
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -178,7 +179,7 @@ pub struct WireCatalog {
 
 impl WireCatalog {
     /// Build a catalog over every table in `database`, naming each table,
-    /// its schema and its columns as the engine `B` stores them.
+    /// its schema and its columns as the PostgreSQL stores them.
     ///
     /// Columns whose declared SQL type does not map to a [`ScalarFamily`]
     /// travel as [`WireType::Opaque`], their type's text output, which a
@@ -187,7 +188,7 @@ impl WireCatalog {
     /// # Errors
     /// [`CatalogError`](crate::CatalogError) when any table's metadata cannot
     /// be resolved: a catalog that cannot describe itself must not emit.
-    pub fn from_database<B: crate::backend::Backend, DB: DatabaseLike>(
+    pub fn from_database<V: PgVersion + 'static, DB: DatabaseLike>(
         database: &DB,
     ) -> Result<Self, crate::CatalogError> {
         let mut tables: HashMap<String, Vec<(Option<String>, WireTable)>> = HashMap::new();
@@ -195,10 +196,10 @@ impl WireCatalog {
             let Ok(table_id) = TableId::try_from(index) else {
                 break;
             };
-            let schema = catalog_helpers::stored_table_name::<B, DB>(database, table_id)?
+            let schema = catalog_helpers::stored_table_name::<V, DB>(database, table_id)?
                 .schema
                 .map(alloc::borrow::Cow::into_owned);
-            let wire_table = build_wire_table::<B, DB>(database, table_id)?;
+            let wire_table = build_wire_table::<V, DB>(database, table_id)?;
             tables
                 .entry(wire_table.name().to_string())
                 .or_default()
@@ -392,7 +393,7 @@ impl StorageLayout {
 
 /// The [`StorageType`] of column `column_id` of table `table_id`, the type
 /// its rows travel as, or `None` when the catalog has no such column.
-pub(crate) fn column_storage_type<B: crate::backend::Backend, DB: DatabaseLike>(
+pub(crate) fn column_storage_type<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
     table_id: TableId,
     column_id: crate::ColumnId,
@@ -404,7 +405,7 @@ pub(crate) fn column_storage_type<B: crate::backend::Backend, DB: DatabaseLike>(
     Some(
         match column_wire_type(database, column).unwrap_or(WireType::Opaque) {
             WireType::Real
-                if catalog_helpers::classify_scalar_kind::<B>(
+                if catalog_helpers::classify_scalar_kind::<Postgres<V>>(
                     &column.data_type(database).name(database),
                 )
                 .and_then(|kind| kind.declared_type())
@@ -450,12 +451,12 @@ fn array_element<DB: DatabaseLike>(database: &DB, element: &DB::DataType) -> Opt
     })
 }
 
-/// Build one [`WireTable`] for `table_id`, named as the engine `B` stores it.
-fn build_wire_table<B: crate::backend::Backend, DB: DatabaseLike>(
+/// Build one [`WireTable`] for `table_id`, named as the PostgreSQL stores it.
+fn build_wire_table<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
     table_id: TableId,
 ) -> Result<WireTable, crate::CatalogError> {
-    let inner = catalog_helpers::simple_table::<B, DB>(database, table_id)?;
+    let inner = catalog_helpers::simple_table::<V, DB>(database, table_id)?;
     let wire_types = catalog_helpers::table_columns(database, table_id)?
         .map(|column| column_wire_type(database, column).unwrap_or(WireType::Opaque))
         .collect();
@@ -466,13 +467,13 @@ fn build_wire_table<B: crate::backend::Backend, DB: DatabaseLike>(
 /// each event's table through a [`WireCatalog`] and decoding its columns
 /// through `adapter`.
 ///
-/// Resolve `database` into a [`WireCatalog`] named as the engine `B` stores
+/// Resolve `database` into a [`WireCatalog`] named as the PostgreSQL stores
 /// its tables, the one spelling of the catalog failure that every vehicle
 /// below shares.
-fn wire_catalog<B: crate::backend::Backend, DB: DatabaseLike>(
+fn wire_catalog<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
 ) -> Result<WireCatalog, ConversionError> {
-    WireCatalog::from_database::<B, DB>(database)
+    WireCatalog::from_database::<V, DB>(database)
         .map_err(|e| ConversionError::TableNotFound(e.to_string()))
 }
 
@@ -681,7 +682,7 @@ where
         Error = ConversionError,
     >,
 {
-    let catalog = wire_catalog::<crate::backend::Postgres, DB>(database)?;
+    let catalog = wire_catalog::<Pg18, DB>(database)?;
     fold_events(&catalog, &wal2json_adapter(), events)
 }
 
@@ -740,7 +741,7 @@ where
         Error = ConversionError,
     >,
 {
-    let catalog = wire_catalog::<crate::backend::Postgres, DB>(database)?;
+    let catalog = wire_catalog::<Pg18, DB>(database)?;
     fold_events(&catalog, &wal2json_adapter(), events)
 }
 
@@ -805,7 +806,7 @@ pub fn pgoutput_patchset_builder<DB: DatabaseLike>(
     database: &DB,
     events: &[ChangeEvent],
 ) -> Result<PatchSet<WireTable, String, Vec<u8>>, PgConversionError> {
-    let catalog = wire_catalog::<crate::backend::Postgres, DB>(database)?;
+    let catalog = wire_catalog::<Pg18, DB>(database)?;
     fold_pg_events(
         &catalog,
         &pgoutput_adapter(),
@@ -843,7 +844,7 @@ pub fn pgoutput_changeset_builder<DB: DatabaseLike>(
     database: &DB,
     events: &[ChangeEvent],
 ) -> Result<ChangeSet<WireTable, String, Vec<u8>>, PgConversionError> {
-    let catalog = wire_catalog::<crate::backend::Postgres, DB>(database)?;
+    let catalog = wire_catalog::<Pg18, DB>(database)?;
     fold_pg_events(
         &catalog,
         &pgoutput_adapter(),
@@ -886,7 +887,7 @@ pub fn pgbinary_adapter() -> TypeMap<PgBinary, String, Vec<u8>> {
 /// same source the pgoutput CDC path folds through, so the patchset is
 /// byte-identical to that path for the same rows (a `uuid` lands as a
 /// 16-byte blob). `column_names` are the names the server reports, which
-/// are the names the engine `B` stores, and a catalog column absent from
+/// are the names the PostgreSQL stores, and a catalog column absent from
 /// them is stored as NULL.
 ///
 /// A snapshot is a set of rows to insert with no old images, so this
@@ -901,15 +902,15 @@ pub fn pgbinary_adapter() -> TypeMap<PgBinary, String, Vec<u8>> {
 /// row's width does not match `column_names`, and
 /// [`ConversionError::Decode`] when a column's bytes do not decode for its
 /// type.
-pub fn pgbinary_patchset_builder<B: crate::backend::Backend, DB: DatabaseLike>(
+pub fn pgbinary_patchset_builder<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
     table: &str,
     column_names: &[&str],
     rows: &[Vec<Option<&[u8]>>],
 ) -> Result<PatchSet<SimpleTable, String, Vec<u8>>, ConversionError> {
-    let table_id = catalog_helpers::table_id::<B, DB>(database, table)
+    let table_id = catalog_helpers::table_id::<Postgres<V>, DB>(database, table)
         .ok_or_else(|| ConversionError::TableNotFound(table.to_string()))?;
-    let simple = catalog_helpers::simple_table::<B, DB>(database, table_id)
+    let simple = catalog_helpers::simple_table::<V, DB>(database, table_id)
         .map_err(|e| ConversionError::TableNotFound(e.to_string()))?;
 
     // The same catalog columns the CDC path folds through, so the two encoders agree.
@@ -917,7 +918,7 @@ pub fn pgbinary_patchset_builder<B: crate::backend::Backend, DB: DatabaseLike>(
     for column in catalog_helpers::table_columns(database, table_id)
         .map_err(|e| ConversionError::TableNotFound(e.to_string()))?
     {
-        let name = catalog_helpers::stored_column_name::<B, _>(column).into_owned();
+        let name = catalog_helpers::stored_column_name::<V, _>(column).into_owned();
         let wire_type = column_wire_type(database, column)
             .ok_or_else(|| ConversionError::UnsupportedType(name.clone()))?;
         columns.push((name, wire_type));
@@ -964,19 +965,22 @@ pub fn pgbinary_patchset_builder<B: crate::backend::Backend, DB: DatabaseLike>(
 /// # Errors
 ///
 /// Propagates [`ConversionError`], as [`pgbinary_patchset_builder`] does.
-pub fn pgbinary_patchset<B: crate::backend::Backend, DB: DatabaseLike>(
+pub fn pgbinary_patchset<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
     table: &str,
     column_names: &[&str],
     rows: &[Vec<Option<&[u8]>>],
 ) -> Result<Vec<u8>, ConversionError> {
-    Ok(pgbinary_patchset_builder::<B, DB>(database, table, column_names, rows)?.build())
+    Ok(pgbinary_patchset_builder::<V, DB>(database, table, column_names, rows)?.build())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::backend::Pg18;
+    #[cfg(feature = "pgoutput-emit")]
+    use crate::backend::Postgres;
     use sql_traits::structs::ParserDB;
     #[cfg(feature = "pgoutput-emit")]
     use sqlite_diff_rs::Update;
@@ -1073,8 +1077,7 @@ mod tests {
     #[test]
     fn wire_catalog_resolves_declared_table() {
         let db = orders_db();
-        let catalog = WireCatalog::from_database::<crate::backend::Postgres, _>(&db)
-            .expect("catalog resolves");
+        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
         assert_eq!(catalog.len(), 1);
         let table = catalog.get(None, "orders").expect("orders resolves");
         assert_eq!(table.number_of_columns(), 3);
@@ -1090,8 +1093,7 @@ mod tests {
             "CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount NUMERIC, note TEXT);",
         )
         .unwrap();
-        let catalog = WireCatalog::from_database::<crate::backend::Postgres, _>(&db)
-            .expect("catalog resolves");
+        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
         let mut builder = PatchSet::<WireTable, String, Vec<u8>>::new();
         builder.add_table(catalog.get(None, "ledger").expect("ledger resolves"));
         builder
@@ -1368,13 +1370,8 @@ mod tests {
         let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let qty = 42i64.to_be_bytes();
         let rows = vec![vec![Some(uuid_bytes.as_slice()), Some(qty.as_slice())]];
-        let bytes = pgbinary_patchset::<crate::backend::Postgres, _>(
-            &db,
-            "orders",
-            &["id", "quantity"],
-            &rows,
-        )
-        .unwrap();
+        let bytes =
+            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "quantity"], &rows).unwrap();
         assert_eq!(
             only_insert_values(&bytes),
             vec![WireValue::Blob(uuid_bytes.to_vec()), WireValue::Integer(42)]
@@ -1393,13 +1390,8 @@ mod tests {
         .unwrap();
         let id = 7i64.to_be_bytes();
         let rows = vec![vec![Some(id.as_slice()), Some(b"admin".as_slice())]];
-        let bytes = pgbinary_patchset::<crate::backend::Postgres, _>(
-            &db,
-            "team_members",
-            &["id", "team_role"],
-            &rows,
-        )
-        .unwrap();
+        let bytes =
+            pgbinary_patchset::<Pg18, _>(&db, "team_members", &["id", "team_role"], &rows).unwrap();
         assert_eq!(
             only_insert_values(&bytes),
             vec![WireValue::Integer(7), WireValue::Text("admin".into())]
@@ -1428,13 +1420,8 @@ mod tests {
         let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let qty = 42i64.to_be_bytes();
         let rows = vec![vec![Some(uuid_bytes.as_slice()), Some(qty.as_slice())]];
-        let bytes = pgbinary_patchset::<crate::backend::Postgres, _>(
-            &db,
-            "orders",
-            &["id", "quantity"],
-            &rows,
-        )
-        .unwrap();
+        let bytes =
+            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "quantity"], &rows).unwrap();
         assert_eq!(
             only_insert_values(&bytes),
             vec![WireValue::Blob(uuid_bytes.to_vec()), WireValue::Integer(42),]
@@ -1456,13 +1443,8 @@ mod tests {
         // Snapshot path: raw 16 binary bytes.
         let qty = 7i64.to_be_bytes();
         let rows = vec![vec![Some(uuid_bytes.as_slice()), Some(qty.as_slice())]];
-        let binary_bytes = pgbinary_patchset::<crate::backend::Postgres, _>(
-            &db,
-            "orders",
-            &["id", "quantity"],
-            &rows,
-        )
-        .unwrap();
+        let binary_bytes =
+            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "quantity"], &rows).unwrap();
 
         // CDC path: the same uuid as pgoutput text.
         let ev = ChangeEvent {
@@ -1522,13 +1504,8 @@ mod tests {
             .unwrap()
             .to_be_bytes();
         let rows = vec![vec![Some(uuid_bytes.as_slice()), Some(micros.as_slice())]];
-        let binary_bytes = pgbinary_patchset::<crate::backend::Postgres, _>(
-            &db,
-            "orders",
-            &["id", "created_at"],
-            &rows,
-        )
-        .unwrap();
+        let binary_bytes =
+            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "created_at"], &rows).unwrap();
 
         let ev = ChangeEvent {
             event_type: EventType::Insert {
@@ -1568,8 +1545,7 @@ mod tests {
              whole NUMERIC(10), bare NUMERIC, hundreds NUMERIC(5,-2));",
         )
         .unwrap();
-        let catalog = WireCatalog::from_database::<crate::backend::Postgres, _>(&db)
-            .expect("catalog resolves");
+        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
         let table = catalog.get(None, "amounts").expect("amounts resolves");
         assert_eq!(table.column_type(1), WireType::ScaledDecimal { scale: 2 });
         assert_eq!(table.column_type(2), WireType::ScaledDecimal { scale: 0 });
@@ -1618,13 +1594,8 @@ mod tests {
             .zip(&ids)
             .map(|((_, amount), id)| vec![Some(id.as_slice()), amount.map(|(raw, _)| raw)])
             .collect();
-        let snapshot = pgbinary_patchset::<crate::backend::Postgres, _>(
-            &db,
-            "amounts",
-            &["id", "amount"],
-            &rows,
-        )
-        .unwrap();
+        let snapshot =
+            pgbinary_patchset::<Pg18, _>(&db, "amounts", &["id", "amount"], &rows).unwrap();
 
         let events: Vec<ChangeEvent> = amounts
             .iter()
@@ -1662,9 +1633,9 @@ mod tests {
 
         assert_eq!(snapshot, pgoutput, "the snapshot and pgoutput agree");
         assert_eq!(snapshot, wal2json, "the snapshot and wal2json agree");
-        let table = catalog_helpers::simple_table::<crate::backend::Postgres, _>(
+        let table = catalog_helpers::simple_table::<Pg18, _>(
             &db,
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "amounts").unwrap(),
+            catalog_helpers::table_id::<Postgres, _>(&db, "amounts").unwrap(),
         )
         .unwrap();
         let expected = [
@@ -1706,8 +1677,7 @@ mod tests {
     #[test]
     fn arrays_vectors_and_intervals_travel_as_their_replica_storage() {
         let db = ParserDB::parse(&PostgreSqlDialect {}, ARRAY_VECTOR_INTERVAL_DDL).unwrap();
-        let catalog = WireCatalog::from_database::<crate::backend::Postgres, _>(&db)
-            .expect("catalog resolves");
+        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
         let table = catalog.get(None, "things").expect("things resolves");
         let types: Vec<WireType> = (1..13).map(|column| table.column_type(column)).collect();
         assert_eq!(
@@ -1751,8 +1721,7 @@ mod tests {
              i JSONB[], j INTERVAL[]);",
         )
         .unwrap();
-        let catalog = WireCatalog::from_database::<crate::backend::Postgres, _>(&db)
-            .expect("catalog resolves");
+        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
         let table = catalog.get(None, "things").expect("things resolves");
         let elements: Vec<WireType> = (1..11).map(|column| table.column_type(column)).collect();
         let expected: Vec<WireType> = [
@@ -1782,8 +1751,7 @@ mod tests {
             "CREATE TABLE things (id INT PRIMARY KEY, emb vector(3));",
         )
         .unwrap();
-        let catalog = WireCatalog::from_database::<crate::backend::Postgres, _>(&db)
-            .expect("catalog resolves");
+        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
         let table = catalog.get(None, "things").expect("things resolves");
         assert_eq!(table.column_type(1), WireType::Opaque);
     }
@@ -1830,13 +1798,9 @@ mod tests {
             Some(emb.as_slice()),
             Some(span.as_slice()),
         ]];
-        let snapshot = pgbinary_patchset::<crate::backend::Postgres, _>(
-            &db,
-            "things",
-            &["id", "tags", "emb", "span"],
-            &rows,
-        )
-        .unwrap();
+        let snapshot =
+            pgbinary_patchset::<Pg18, _>(&db, "things", &["id", "tags", "emb", "span"], &rows)
+                .unwrap();
 
         let event = ChangeEvent {
             event_type: EventType::Insert {
@@ -1880,13 +1844,8 @@ mod tests {
         let db = orders_uuid_db();
         let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let rows = vec![vec![Some(uuid_bytes.as_slice()), None]];
-        let bytes = pgbinary_patchset::<crate::backend::Postgres, _>(
-            &db,
-            "orders",
-            &["id", "quantity"],
-            &rows,
-        )
-        .unwrap();
+        let bytes =
+            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "quantity"], &rows).unwrap();
         assert_eq!(
             only_insert_values(&bytes),
             vec![WireValue::Blob(uuid_bytes.to_vec()), WireValue::Null]
@@ -1900,8 +1859,7 @@ mod tests {
         // The result projects only `id`; `quantity` is absent, so the
         // catalog stores it as NULL.
         let rows = vec![vec![Some(uuid_bytes.as_slice())]];
-        let bytes = pgbinary_patchset::<crate::backend::Postgres, _>(&db, "orders", &["id"], &rows)
-            .unwrap();
+        let bytes = pgbinary_patchset::<Pg18, _>(&db, "orders", &["id"], &rows).unwrap();
         assert_eq!(
             only_insert_values(&bytes),
             vec![WireValue::Blob(uuid_bytes.to_vec()), WireValue::Null]
@@ -1914,13 +1872,8 @@ mod tests {
         let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         // Two column names but a one-cell row.
         let rows = vec![vec![Some(uuid_bytes.as_slice())]];
-        let err = pgbinary_patchset::<crate::backend::Postgres, _>(
-            &db,
-            "orders",
-            &["id", "quantity"],
-            &rows,
-        )
-        .unwrap_err();
+        let err =
+            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "quantity"], &rows).unwrap_err();
         assert!(matches!(err, ConversionError::MissingColumns));
     }
 
@@ -1929,8 +1882,7 @@ mod tests {
         let db = orders_uuid_db();
         let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let rows = vec![vec![Some(uuid_bytes.as_slice())]];
-        let err = pgbinary_patchset::<crate::backend::Postgres, _>(&db, "absent", &["id"], &rows)
-            .unwrap_err();
+        let err = pgbinary_patchset::<Pg18, _>(&db, "absent", &["id"], &rows).unwrap_err();
         assert!(matches!(err, ConversionError::TableNotFound(name) if name == "absent"));
     }
 
@@ -2066,9 +2018,9 @@ mod tests {
         };
 
         let bytes = pgoutput_patchset(&db, &[insert, update]).unwrap();
-        let table = catalog_helpers::simple_table::<crate::backend::Postgres, _>(
+        let table = catalog_helpers::simple_table::<Pg18, _>(
             &db,
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "orders").unwrap(),
+            catalog_helpers::table_id::<Postgres, _>(&db, "orders").unwrap(),
         )
         .unwrap();
         let expected = PatchSet::<SimpleTable, String, Vec<u8>>::new()
@@ -2193,9 +2145,9 @@ mod tests {
             xid: None,
         };
         let bytes = pgoutput_patchset(&db, core::slice::from_ref(&delete)).unwrap();
-        let table = catalog_helpers::simple_table::<crate::backend::Postgres, _>(
+        let table = catalog_helpers::simple_table::<Pg18, _>(
             &db,
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "orders").unwrap(),
+            catalog_helpers::table_id::<Postgres, _>(&db, "orders").unwrap(),
         )
         .unwrap();
         let expected = PatchSet::<SimpleTable, String, Vec<u8>>::new()
@@ -2261,9 +2213,9 @@ mod tests {
         };
 
         let bytes = pgoutput_changeset(&db, &[insert, update]).unwrap();
-        let table = catalog_helpers::simple_table::<crate::backend::Postgres, _>(
+        let table = catalog_helpers::simple_table::<Pg18, _>(
             &db,
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "orders").unwrap(),
+            catalog_helpers::table_id::<Postgres, _>(&db, "orders").unwrap(),
         )
         .unwrap();
         let expected = ChangeSet::<SimpleTable, String, Vec<u8>>::new()

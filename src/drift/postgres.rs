@@ -10,6 +10,7 @@
 //! of one server major version, and every read takes the catalog of the
 //! server it reaches.
 
+use crate::backend::{Pg18, Postgres};
 use diesel::sql_types::Bool;
 use diesel::{
     ExpressionMethods, NullableExpressionMethods, OptionalExtension, PgConnection, QueryDsl,
@@ -30,7 +31,7 @@ use sql_traits::structs::TargetName;
 
 use super::live::LiveCatalog;
 use super::shape::{Publication, PublishedChange, ReplicaIdentity, TableShape};
-use crate::backend::{Backend, Postgres};
+use crate::backend::Backend;
 
 diesel::define_sql_function! {
     /// The database the session is connected to.
@@ -82,7 +83,7 @@ impl PgLiveCatalog {
 }
 
 impl LiveCatalog for PgLiveCatalog {
-    type Backend = Postgres;
+    type Version = Pg18;
     type Database = PgDieselDatabase;
     type Error = PgShapeError;
 
@@ -153,7 +154,7 @@ impl LiveCatalog for PgLiveCatalog {
             table.schema(),
             table.table_name(),
         )?;
-        TableShape::from_table::<Postgres, _>(table, database)
+        TableShape::from_table::<Pg18, _>(table, database)
             .map_err(PgShapeError::Lookup)
             .and_then(|shape| facts.apply_to(shape))
     }
@@ -313,6 +314,7 @@ fn replica_identity(code: &str) -> Result<ReplicaIdentity, PgShapeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::Pg18;
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
 
@@ -321,7 +323,7 @@ mod tests {
         let catalog =
             ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t1 (id INT)").expect("DDL parses");
         let table = catalog.tables().next().expect("one table");
-        let shape = TableShape::from_table::<Postgres, _>(table, &catalog).expect("shape builds");
+        let shape = TableShape::from_table::<Pg18, _>(table, &catalog).expect("shape builds");
         let facts = LiveFacts {
             replica_identity: "x".to_owned(),
             operations: None,

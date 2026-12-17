@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, CatalogError, DefaultIds, RegisterError, SubscriptionEngine,
@@ -22,7 +23,7 @@ const SECURED_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, amount INT
 
 const ITEMS_ONLY_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, amount INTEGER);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn parse(ddl: &str) -> ParserDB {
     ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap()
@@ -32,11 +33,8 @@ fn served() -> (Engine, TableId, TableId) {
     let db = parse(SERVED_DDL);
     let items = catalog_helpers::table_id::<Postgres, _>(&db, "items").unwrap();
     let notes = catalog_helpers::table_id::<Postgres, _>(&db, "notes").unwrap();
-    (
-        SubscriptionEngine::new(db, PostgreSqlDialect {}),
-        items,
-        notes,
-    )
+
+    (SubscriptionEngine::new(db), items, notes)
 }
 
 #[test]
@@ -98,8 +96,7 @@ fn a_followed_membership_names_the_served_member_table() {
     const DOCS: &str = "CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER);";
     let described = |served: &str| {
         let mut engine: Engine =
-            SubscriptionEngine::new(deployment::db(served), PostgreSqlDialect {})
-                .with_deployment(deployment::callers());
+            SubscriptionEngine::new(deployment::db(served)).with_deployment(deployment::callers());
         engine.follow_access_rules(Arc::new(deployment::db(&format!("{MEMBERS} {DOCS}"))));
         engine.describe_terms(&SubscriptionRequest::new(
             1u64,

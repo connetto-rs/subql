@@ -2,7 +2,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
@@ -11,14 +11,13 @@ const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT, big BIGI
                       loose TEXT, flag BOOLEAN, at DATE, until DATE)";
 
 /// Why `predicate` is not served in process, `None` when it is.
-fn not_served<B, D>(ddl: &str, dialect: D, predicate: &str) -> Option<NotServed<B>>
+fn not_served<V>(ddl: &str, predicate: &str) -> Option<NotServed<V>>
 where
-    B: Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
-    D: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, dialect);
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     engine
         .register(SubscriptionRequest::new(
             7u64,
@@ -30,7 +29,7 @@ where
 
 fn served_everywhere(predicate: &str) {
     assert_eq!(
-        not_served::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, predicate),
+        not_served::<Pg18>(PG_DDL, predicate),
         None,
         "PostgreSQL serves {predicate}"
     );
@@ -38,7 +37,7 @@ fn served_everywhere(predicate: &str) {
 
 fn routed_everywhere(predicate: &str) {
     assert!(
-        not_served::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, predicate).is_some(),
+        not_served::<Pg18>(PG_DDL, predicate).is_some(),
         "PostgreSQL routes {predicate}"
     );
 }
@@ -95,7 +94,7 @@ fn a_coalesce_the_engines_type_differently_is_routed() {
 fn a_coalesce_without_a_column_is_served_where_constants_fold() {
     let predicate = "COALESCE(NULL, 3) = 3";
     assert_eq!(
-        not_served::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, predicate),
+        not_served::<Pg18>(PG_DDL, predicate),
         None,
         "PostgreSQL serves {predicate}"
     );
@@ -127,8 +126,8 @@ fn a_coalesce_carries_its_columns_facts() {
         ("n = price", "COALESCE(n, 0) = price"),
     ] {
         assert_eq!(
-            not_served::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, coalesced).is_some(),
-            not_served::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, column).is_some(),
+            not_served::<Pg18>(PG_DDL, coalesced).is_some(),
+            not_served::<Pg18>(PG_DDL, column).is_some(),
             "{coalesced} is classified as {column} is"
         );
     }
@@ -141,8 +140,8 @@ fn a_missing_cell_before_the_answer_leaves_it_unanswered() {
     let dispatch = |predicate: &str, row: Vec<Value<Postgres>>| {
         let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
         let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, PostgreSqlDialect {});
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
         engine
             .register(SubscriptionRequest::new(
                 1u64,
@@ -198,8 +197,9 @@ fn a_coalesce_outside_the_filter_is_routed() {
         "SELECT COUNT(*) FROM t GROUP BY COALESCE(n, 0)",
     ] {
         let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, PostgreSqlDialect {});
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
+
         let reason = engine
             .register(SubscriptionRequest::new(1u64, sql))
             .unwrap_or_else(|error| panic!("{sql} is routed, not refused: {error:?}"))

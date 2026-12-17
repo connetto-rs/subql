@@ -12,7 +12,7 @@ use sql_traits::structs::Deployment;
 use super::reach::Reach;
 use super::served::ServedIds;
 use super::{row_image, Reader, RowView, RowWrite, Verdict};
-use crate::backend::{PgVersion, Postgres};
+use crate::backend::PgVersion;
 use crate::{catalog_helpers, CatalogError, ColumnId, TableId, ValueError};
 
 /// Why a policy could not judge a row.
@@ -147,7 +147,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         concerned: &mut [bool],
     ) -> Result<(), JudgeError>
     where
-        R: RowView<Backend = Postgres<V>> + ?Sized,
+        R: RowView<Version = V> + ?Sized,
         V: PgVersion + 'static,
         W: Reader,
     {
@@ -213,7 +213,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         row: &R,
     ) -> Result<Image, JudgeError>
     where
-        R: RowView<Backend = Postgres<V>> + ?Sized,
+        R: RowView<Version = V> + ?Sized,
         V: PgVersion + 'static,
     {
         let carried = &self.served.table(table_id)?.carried;
@@ -239,7 +239,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         verdicts: &mut [Verdict],
     ) -> Result<UndecidedReads, JudgeError>
     where
-        R: RowView<Backend = Postgres<V>> + ?Sized,
+        R: RowView<Version = V> + ?Sized,
         V: PgVersion + 'static,
         W: Reader,
     {
@@ -283,7 +283,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         watcher: &W,
     ) -> Result<WriteJudgement, JudgeError>
     where
-        R: RowView<Backend = Postgres<V>> + ?Sized,
+        R: RowView<Version = V> + ?Sized,
         V: PgVersion + 'static,
         W: Reader + ?Sized,
     {

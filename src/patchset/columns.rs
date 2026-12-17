@@ -5,6 +5,7 @@
 //! whole schema, so each adapter builds this index at construction and
 //! answers every lookup with one hash lookup and one slice index.
 
+use crate::backend::{Backend, PgVersion, Postgres};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -46,15 +47,18 @@ struct IndexedColumn<'db, DB: DatabaseLike> {
 }
 
 impl<'db, DB: DatabaseLike> ColumnIndex<'db, DB> {
-    /// Walk the catalog once and index it under the names the engine `B`
+    /// Walk the catalog once and index it under the names the PostgreSQL
     /// stores.
     ///
     /// # Errors
     /// [`CatalogError::Lookup`](crate::CatalogError::Lookup) when the
     /// catalog fails to yield a table's columns.
-    pub fn new<B: crate::backend::Backend>(catalog: &'db DB) -> Result<Self, crate::CatalogError> {
+    pub fn new<V: PgVersion + 'static>(catalog: &'db DB) -> Result<Self, crate::CatalogError> {
         let mut index = Self {
-            caseless: matches!(B::WIRE_TABLE_NAME_CASE, IdentifierCase::Folded),
+            caseless: matches!(
+                <Postgres<V> as Backend>::WIRE_TABLE_NAME_CASE,
+                IdentifierCase::Folded
+            ),
             hasher: hashbrown::DefaultHashBuilder::default(),
             tables: hashbrown::HashTable::new(),
         };
@@ -70,10 +74,10 @@ impl<'db, DB: DatabaseLike> ColumnIndex<'db, DB> {
                 })?
                 .map(|column| IndexedColumn {
                     column,
-                    name: crate::catalog_helpers::stored_column_name::<B, _>(column),
+                    name: crate::catalog_helpers::stored_column_name::<V, _>(column),
                 })
                 .collect();
-            let name = crate::catalog_helpers::stored_name_of::<B, _>(table).name;
+            let name = crate::catalog_helpers::stored_name_of::<V, _>(table).name;
             if index.table(&name).is_none() {
                 let hash = name_hash(&index.hasher, &name);
                 index
@@ -195,6 +199,7 @@ enum BindRefusal {
 #[cfg(test)]
 mod tests {
     use super::{bind_error, shape_of, unknown_column_error, ColumnIndex};
+    use crate::backend::Pg18;
     use alloc::string::{String, ToString as _};
     use alloc::vec::Vec;
     use sql_traits::prelude::{ColumnLike, DatabaseLike, TableLike as _};
@@ -262,7 +267,7 @@ mod tests {
             "the fixture's two tables must differ for the tie-break to be visible"
         );
 
-        let index = ColumnIndex::new::<crate::backend::Postgres>(&db).expect("the catalog indexes");
+        let index = ColumnIndex::new::<Pg18>(&db).expect("the catalog indexes");
         let indexed: Vec<&str> = (0..first.len())
             .map(|position| {
                 index
@@ -286,7 +291,7 @@ mod tests {
     fn a_postgres_index_answers_the_folded_name_only() {
         let db =
             ParserDB::parse(&PostgreSqlDialect {}, MIXED_CASE).expect("the fixture DDL parses");
-        let index = ColumnIndex::new::<crate::backend::Postgres>(&db).expect("the catalog indexes");
+        let index = ColumnIndex::new::<Pg18>(&db).expect("the catalog indexes");
         assert_eq!(index.column_name_at("orders", 1), Some("status"));
         assert!(
             index.column_at("Orders", 1).is_none(),
@@ -301,8 +306,7 @@ mod tests {
             "CREATE TABLE \"Orders\" (\"Id\" INT PRIMARY KEY, \"Status\" TEXT);",
         )
         .expect("the fixture DDL parses");
-        let index =
-            ColumnIndex::new::<crate::backend::Postgres>(&catalog).expect("the catalog indexes");
+        let index = ColumnIndex::new::<Pg18>(&catalog).expect("the catalog indexes");
         assert_eq!(index.column_name_at("Orders", 1), Some("Status"));
         assert!(index.column_at("orders", 1).is_none());
     }
@@ -317,7 +321,7 @@ mod tests {
              CREATE TABLE Epsilon (E INT);",
         )
         .expect("the fixture DDL parses");
-        let index = ColumnIndex::new::<crate::backend::Postgres>(&db).expect("the catalog indexes");
+        let index = ColumnIndex::new::<Pg18>(&db).expect("the catalog indexes");
         for (table, column) in [
             ("alpha", "a"),
             ("beta", "b"),

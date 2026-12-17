@@ -2,18 +2,19 @@
 
 use sql_traits::structs::ParserDB;
 
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::RegisterError;
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 /// Register `predicate` against `ddl` and answer what registration said.
 macro_rules! registers {
-    ($backend:ty, $ddl:expr, $predicate:expr) => {{
-        type D = <$backend as subql::backend::Backend>::Dialect;
-        let db = ParserDB::parse(crate::common::parser_dialect::<D>(), $ddl).expect("DDL parses");
-        let mut engine: SubscriptionEngine<TestEvent<$backend>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(db, <D as Default>::default());
+    ($version:ty, $ddl:expr, $predicate:expr) => {{
+        let db =
+            ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, $ddl).expect("DDL parses");
+        let mut engine: SubscriptionEngine<TestEvent<$version>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(db);
+
         engine.register(SubscriptionRequest::new(1u64, $predicate))
     }};
 }
@@ -24,7 +25,7 @@ macro_rules! registers {
 fn pg_refuses_two_different_named_collations() {
     let ddl = "CREATE TABLE t (id INT PRIMARY KEY, c TEXT COLLATE \"C\", \
                p TEXT COLLATE \"POSIX\")";
-    let refused = registers!(Postgres, ddl, "SELECT * FROM t WHERE c = p");
+    let refused = registers!(Pg18, ddl, "SELECT * FROM t WHERE c = p");
     match refused {
         Err(RegisterError::RefusedByEngine { reason, .. }) => assert!(
             reason.contains("could not determine which collation"),
@@ -45,12 +46,7 @@ fn pg_resolves_a_named_collation_against_the_default() {
         Value::String("ab".to_string()),
     ];
     assert!(
-        crate::common::semantics::notifies::<Postgres>(
-            ddl,
-            "t",
-            "SELECT * FROM t WHERE c = d",
-            cells
-        ),
+        crate::common::semantics::notifies::<Pg18>(ddl, "t", "SELECT * FROM t WHERE c = d", cells),
         "measured: PostgreSQL answers t, so this is served rather than refused"
     );
 }

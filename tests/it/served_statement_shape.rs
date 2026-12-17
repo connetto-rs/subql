@@ -14,7 +14,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest, Tier};
 
@@ -23,12 +23,12 @@ const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, status TEXT, amount INT);
      CREATE TABLE g (id INT PRIMARY KEY, status TEXT, amount INT, price DOUBLE PRECISION, \
      paid NUMERIC, doc JSON, at TIMESTAMP);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
-type Wrapper = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Wrapper = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> Engine {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    SubscriptionEngine::new(db, PostgreSqlDialect {})
+    SubscriptionEngine::new(db)
 }
 
 /// Register `sql` and return why it is not served in process, failing loudly
@@ -268,7 +268,7 @@ fn a_wildcard_qualified_by_the_table_is_served_as_the_wildcard() {
         "CREATE SCHEMA s; CREATE TABLE s.u (id INT PRIMARY KEY, amount INT);",
     )
     .unwrap();
-    let registered = Engine::new(db, PostgreSqlDialect {})
+    let registered = Engine::new(db)
         .register(SubscriptionRequest::new(
             1u64,
             "SELECT u.* FROM s.u WHERE amount > 3",
@@ -405,7 +405,7 @@ fn in_is_classified_as_equality_is() {
                             strict TEXT COLLATE \"C\", folded TEXT COLLATE \"ci\")";
     let served = |predicate: &str| {
         let database = ParserDB::parse(&PostgreSqlDialect {}, COLLATED).unwrap();
-        let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
+        let mut engine: Engine = SubscriptionEngine::new(database);
         engine
             .register(SubscriptionRequest::new(
                 1u64,
@@ -564,7 +564,7 @@ fn a_dropped_clause_never_rides_a_scalar_reexecution() {
         refused_naming(sql, "not supported");
 
         let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-        let mut wrapper: Wrapper = SubscriptionEngine::new(db, PostgreSqlDialect {});
+        let mut wrapper: Wrapper = SubscriptionEngine::new(db);
         match wrapper.register(SubscriptionRequest::new(1u64, sql)) {
             Ok(Registered {
                 tier: Tier::WholeRows { query, .. },
@@ -586,7 +586,7 @@ fn a_dropped_clause_never_rides_a_scalar_reexecution() {
 #[test]
 fn the_reexecution_wrapper_still_captures_a_bare_scalar() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let mut wrapper: Wrapper = SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let mut wrapper: Wrapper = SubscriptionEngine::new(db);
     let outcome = wrapper.register(SubscriptionRequest::new(1u64, "SELECT MIN(amount) FROM t"));
     assert!(
         matches!(
@@ -644,8 +644,8 @@ fn text_grouping_is_served_on_postgres() {
 #[test]
 fn arithmetic_over_columns_types_the_paired_literal() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let table = subql::catalog_helpers::table_id::<Postgres, _>(&db, "t").unwrap();
+    let mut engine: Engine = SubscriptionEngine::new(db);
     let registered = engine
         .register(SubscriptionRequest::new(
             7u64,
@@ -665,10 +665,11 @@ fn arithmetic_over_columns_types_the_paired_literal() {
             Value::Int(amount),
         ]
     };
-    let over = TestEvent::<Postgres>::insert(table, row(20, 6));
+    let over = TestEvent::<Pg18>::insert(table, row(20, 6));
     assert_eq!(engine.consumers(&over).unwrap().inserted(), vec![7]);
 
-    let under = TestEvent::<Postgres>::insert(table, row(2, 6));
+    let under = TestEvent::<Pg18>::insert(table, row(2, 6));
+
     assert_eq!(engine.consumers(&under).unwrap().inserted(), &[] as &[u64]);
 }
 

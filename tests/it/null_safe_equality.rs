@@ -2,21 +2,20 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT)";
 
 /// Why `predicate` over `t` is not served in process, `None` when it is.
-fn not_served<B, D>(ddl: &str, dialect: D, predicate: &str) -> Option<NotServed<B>>
+fn not_served<V>(ddl: &str, predicate: &str) -> Option<NotServed<V>>
 where
-    B: Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
-    D: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, dialect);
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     engine
         .register(SubscriptionRequest::new(
             7u64,
@@ -36,14 +35,14 @@ fn each_engine_routes_the_spelling_it_rejects() {
         "NOT (n IS DISTINCT FROM NULL)",
     ] {
         assert_eq!(
-            not_served::<Postgres, _>(DDL, PostgreSqlDialect {}, predicate),
+            not_served::<Pg18>(DDL, predicate),
             None,
             "PostgreSQL serves {predicate}"
         );
     }
     for predicate in ["n <=> m", "NOT (n <=> 3)", "n <=> NULL"] {
         assert!(
-            not_served::<Postgres, _>(DDL, PostgreSqlDialect {}, predicate).is_some(),
+            not_served::<Pg18>(DDL, predicate).is_some(),
             "PostgreSQL rejects {predicate}"
         );
     }
@@ -52,7 +51,7 @@ fn each_engine_routes_the_spelling_it_rejects() {
 #[test]
 fn postgres_names_its_null_safe_equality_spelling() {
     for predicate in ["n <=> m", "NOT (n <=> 3)"] {
-        let postgres = not_served::<Postgres, _>(DDL, PostgreSqlDialect {}, predicate);
+        let postgres = not_served::<Pg18>(DDL, predicate);
         assert!(
             matches!(&postgres, Some(NotServed::UnsupportedSql(message)) if message.contains("IS [NOT] DISTINCT FROM")),
             "PostgreSQL is told its own spelling for {predicate}, got {postgres:?}"
@@ -73,8 +72,8 @@ fn null_safe_equality_is_classified_as_equality_is() {
     // Served in process, left to a read, or refused, with the refusal's words.
     let outcome = |predicate: &str| -> Result<bool, String> {
         let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, PostgreSqlDialect {});
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
         engine
             .register(SubscriptionRequest::new(
                 7u64,
@@ -111,8 +110,8 @@ fn a_missing_cell_leaves_null_safe_equality_unanswered() {
     ] {
         let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, PostgreSqlDialect {});
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
         engine
             .register(SubscriptionRequest::new(
                 1u64,
@@ -142,14 +141,13 @@ fn a_missing_cell_leaves_null_safe_equality_unanswered() {
 /// as two spellings of `=` are.
 #[test]
 fn spellings_of_one_null_safe_equality_share_a_predicate() {
-    fn created<B, D>(dialect: D, spellings: [&str; 2]) -> Vec<bool>
+    fn created<V>(spellings: [&str; 2]) -> Vec<bool>
     where
-        B: Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
-        D: sqlparser::dialect::Dialect + Default,
+        V: PgVersion + 'static,
     {
-        let database = ParserDB::parse(crate::common::parser_dialect::<D>(), DDL).unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, dialect);
+        let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL).unwrap();
+        let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
         spellings
             .iter()
             .enumerate()
@@ -173,7 +171,7 @@ fn spellings_of_one_null_safe_equality_share_a_predicate() {
         ["(n = m) IS TRUE", "(M = N) IS TRUE"],
     ] {
         assert_eq!(
-            created::<Postgres, _>(PostgreSqlDialect {}, spellings),
+            created::<Pg18>(spellings),
             vec![true, false],
             "{spellings:?}"
         );

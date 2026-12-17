@@ -28,14 +28,16 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::common;
+use subql::backend::Pg18;
 
 use diesel::{sql_query, Connection, PgConnection, QueryableByName, RunQueryDsl, SqliteConnection};
 use diesel_sqlite_session::SqliteSessionExt;
 use sql_traits::structs::ParserDB;
 use sqlite_diff_rs::PatchSet;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
 use subql::drift::NoRefusals;
+
 use subql::emit::{wal2json_patchset_builder, WireTable};
 use subql::patchset::{PgAdapter, SqliteAdapter};
 use subql::testing::TestEvent;
@@ -198,8 +200,9 @@ fn finish_loop(
     let mut sqlite = SqliteConnection::establish(":memory:").unwrap();
     sql_query(SQLITE_DDL).execute(&mut sqlite).unwrap();
     let sqlite_catalog = subql_catalog();
-    let sqlite_engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(sqlite_catalog, PostgreSqlDialect {});
+    let sqlite_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(sqlite_catalog);
+
     let sqlite_adapter = SqliteAdapter::new(sqlite_engine.database()).expect("the catalog indexes");
 
     sqlite_engine
@@ -230,7 +233,7 @@ fn finish_loop(
     sql_query("TRUNCATE regions").execute(pg).unwrap();
 
     let pg_engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(subql_catalog(), PostgreSqlDialect {});
+        SubscriptionEngine::new(subql_catalog());
     let pg_adapter = PgAdapter::new(pg_engine.database()).expect("the catalog indexes");
 
     pg_engine

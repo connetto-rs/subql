@@ -7,9 +7,9 @@
 //! accessor and evaluates the query's WHERE clause via the engine VM.
 
 use crate::backend::ComparisonContext;
-use crate::backend::{Backend, CdcEvent, EventRow, RowKind, ScalarText, Value};
+use crate::backend::{CdcEvent, EventRow, RowKind, ScalarText, Value};
+use crate::backend::{PgVersion, Postgres};
 use crate::checkpoint::{ReadFence, Seen, UnseenLog};
-use crate::compiler::literals::SqlLiteralParse;
 use crate::compiler::sql_shape::ScalarAggKind;
 use crate::compiler::value_cmp::{compare_ordered_values, values_equal};
 use crate::compiler::{BytecodeProgram, Possible, Tri, Vm};
@@ -23,11 +23,11 @@ use sql_traits::prelude::DatabaseLike;
 
 /// Outcome of feeding one CDC event to a maintained query.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Maintenance<B: Backend> {
+pub enum Maintenance<V: PgVersion + 'static> {
     /// The event does not change the query's result.
     Unchanged,
     /// The event produced a new result value in-process.
-    Updated(Value<B>),
+    Updated(Value<Postgres<V>>),
     /// The maintenance state machine cannot decide in-process, so the caller
     /// must re-execute against the authoritative store and install the new
     /// value.
@@ -40,11 +40,11 @@ pub enum Maintenance<B: Backend> {
 /// in-process they return [`Maintenance::NeedsReexecution`]. The engine
 /// then surfaces a [`ReExecutionTrigger`](super::ReExecutionTrigger) for
 /// the Subscription Materializer, which re-runs the SQL.
-pub trait MaintainedQuery<B: Backend> {
+pub trait MaintainedQuery<V: PgVersion + 'static> {
     /// Feed a CDC event. `vm` is lent for WHERE-membership evaluation.
-    fn on_event<E, DB>(&mut self, event: &E, vm: &mut Vm<B>, db: &DB) -> Maintenance<B>
+    fn on_event<E, DB>(&mut self, event: &E, vm: &mut Vm<Postgres<V>>, db: &DB) -> Maintenance<V>
     where
-        E: CdcEvent<Backend = B>,
+        E: CdcEvent<Version = V>,
         DB: DatabaseLike;
 
     /// Columns whose change can affect the result.
@@ -53,22 +53,22 @@ pub trait MaintainedQuery<B: Backend> {
 
 /// What one change does to a scalar extreme, decided from the event once so
 /// it can be applied live and again on top of a later read.
-struct ExtremeChange<B: Backend> {
+struct ExtremeChange<V: PgVersion + 'static> {
     /// A matching row left, or `None` when no matching row did.
-    removed: Option<Membership<B>>,
+    removed: Option<Membership<V>>,
     /// A matching row arrived, or `None` when no matching row did.
-    added: Option<Membership<B>>,
+    added: Option<Membership<V>>,
     emptied: bool,
 }
 
 /// A row the query may hold.
-enum Membership<B: Backend> {
+enum Membership<V: PgVersion + 'static> {
     /// Whether the row matches is not known: a cell the filter or the
     /// aggregate needs is missing from it, or the engine refuses to evaluate
     /// the filter.
     Unknown,
     /// The row matches, with its aggregated value.
-    Row(Value<B>),
+    Row(Value<Postgres<V>>),
 }
 
 /// The fence of the engine's latest fenced install, shared by every value.
@@ -126,9 +126,9 @@ impl<C: Checkpoint> Default for LatestFence<C> {
 
 /// What installing a read into a scalar extreme produced.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ScalarInstallOutcome<B: Backend> {
+pub enum ScalarInstallOutcome<V: PgVersion + 'static> {
     /// The value after the read and every change it missed.
-    Value(Value<B>),
+    Value(Value<Postgres<V>>),
     /// Only another read can say what the value is.
     ReadAgain,
 }
@@ -139,26 +139,26 @@ pub enum ScalarInstallOutcome<B: Backend> {
 /// re-query is required only when the current extreme value is removed
 /// or displaced (then we cannot know the next extreme without scanning),
 /// or when an event's row image is too incomplete to decide.
-pub struct MinMaxQuery<B: Backend, C: Checkpoint> {
+pub struct MinMaxQuery<V: PgVersion + 'static, C: Checkpoint> {
     kind: ScalarAggKind,
     agg_column: ColumnId,
-    where_program: Arc<BytecodeProgram<B>>,
+    where_program: Arc<BytecodeProgram<Postgres<V>>>,
     dependency_columns: Vec<ColumnId>,
     database_reads_per_consumer: bool,
     /// The extreme, once known. `Some(Value::Null)` means the filtered set is
     /// empty, `None` means nobody has said yet, which no change can decide.
-    current: Option<Value<B>>,
-    unseen: UnseenLog<C, ExtremeChange<B>>,
+    current: Option<Value<Postgres<V>>>,
+    unseen: UnseenLog<C, ExtremeChange<V>>,
     /// When the outstanding read was asked, per [`LatestFence::now`].
     asked: Option<u64>,
     fence: ReadFence<C>,
 }
 
-impl<B: Backend, C: Checkpoint> MinMaxQuery<B, C> {
+impl<V: PgVersion + 'static, C: Checkpoint> MinMaxQuery<V, C> {
     pub const fn new(
         kind: ScalarAggKind,
         agg_column: ColumnId,
-        where_program: Arc<BytecodeProgram<B>>,
+        where_program: Arc<BytecodeProgram<Postgres<V>>>,
         dependency_columns: Vec<ColumnId>,
         database_reads_per_consumer: bool,
     ) -> Self {
@@ -185,11 +185,11 @@ impl<B: Backend, C: Checkpoint> MinMaxQuery<B, C> {
         &self,
         event: &E,
         row: RowKind,
-        vm: &mut Vm<B>,
+        vm: &mut Vm<Postgres<V>>,
         db: &DB,
-    ) -> Option<Membership<B>>
+    ) -> Option<Membership<V>>
     where
-        E: CdcEvent<Backend = B>,
+        E: CdcEvent<Version = V>,
         DB: DatabaseLike,
     {
         match vm
@@ -211,9 +211,9 @@ impl<B: Backend, C: Checkpoint> MinMaxQuery<B, C> {
     }
 
     /// The aggregated column's value from the `row` view of `event`.
-    fn agg_value<E, DB>(&self, event: &E, row: RowKind, db: &DB) -> Value<B>
+    fn agg_value<E, DB>(&self, event: &E, row: RowKind, db: &DB) -> Value<Postgres<V>>
     where
-        E: CdcEvent<Backend = B>,
+        E: CdcEvent<Version = V>,
         DB: DatabaseLike,
     {
         event
@@ -221,9 +221,9 @@ impl<B: Backend, C: Checkpoint> MinMaxQuery<B, C> {
             .unwrap_or(Value::Missing)
     }
 
-    fn change<E, DB>(&self, event: &E, vm: &mut Vm<B>, db: &DB) -> ExtremeChange<B>
+    fn change<E, DB>(&self, event: &E, vm: &mut Vm<Postgres<V>>, db: &DB) -> ExtremeChange<V>
     where
-        E: CdcEvent<Backend = B>,
+        E: CdcEvent<Version = V>,
         DB: DatabaseLike,
     {
         let kind = event.kind();
@@ -244,7 +244,7 @@ impl<B: Backend, C: Checkpoint> MinMaxQuery<B, C> {
     /// current one is unknown and no comparison can be made.
     /// A non-present candidate (NULL / Missing) never participates. Into an
     /// empty set (`Some(Null)`) any present value wins.
-    fn is_more_extreme(&self, candidate: &Value<B>) -> Option<bool> {
+    fn is_more_extreme(&self, candidate: &Value<Postgres<V>>) -> Option<bool> {
         let current = self.current.as_ref()?;
         if candidate.is_absent() {
             return Some(false);
@@ -267,7 +267,7 @@ impl<B: Backend, C: Checkpoint> MinMaxQuery<B, C> {
         ))
     }
 
-    fn apply(&mut self, change: &ExtremeChange<B>) -> Maintenance<B> {
+    fn apply(&mut self, change: &ExtremeChange<V>) -> Maintenance<V> {
         if change.emptied {
             // The table is empty afterwards, so this resolves an unknown
             // extreme as well as replacing a known one.
@@ -317,13 +317,13 @@ impl<B: Backend, C: Checkpoint> MinMaxQuery<B, C> {
     pub fn on_event<E, DB>(
         &mut self,
         event: &E,
-        vm: &mut Vm<B>,
+        vm: &mut Vm<Postgres<V>>,
         db: &DB,
         cap: usize,
         latest: &LatestFence<C>,
-    ) -> Maintenance<B>
+    ) -> Maintenance<V>
     where
-        E: CdcEvent<Backend = B, Checkpoint = C>,
+        E: CdcEvent<Version = V, Checkpoint = C>,
         DB: DatabaseLike,
     {
         let at = event.checkpoint();
@@ -368,10 +368,10 @@ impl<B: Backend, C: Checkpoint> MinMaxQuery<B, C> {
     /// answer asks for another read.
     pub fn install(
         &mut self,
-        value: Value<B>,
+        value: Value<Postgres<V>>,
         fence: Option<C::Fence>,
         asked: u64,
-    ) -> ScalarInstallOutcome<B> {
+    ) -> ScalarInstallOutcome<V> {
         self.current = Some(value);
         let Some(fence) = fence else {
             self.unseen = UnseenLog::new();
@@ -409,28 +409,28 @@ impl<B: Backend, C: Checkpoint> MinMaxQuery<B, C> {
     }
 }
 
-struct GroupedExtreme<B: Backend, C: Checkpoint> {
-    values: Vec<Value<B>>,
-    current: Value<B>,
+struct GroupedExtreme<V: PgVersion + 'static, C: Checkpoint> {
+    values: Vec<Value<Postgres<V>>>,
+    current: Value<Postgres<V>>,
     rows: i64,
     /// The extreme the consumer last saw for this group, `None` while the
     /// group is outside the announced result. Emissions are diffs against
     /// this, so a value that moved under a pending read is announced by the
     /// read's install rather than twice or never.
-    announced: Option<Value<B>>,
+    announced: Option<Value<Postgres<V>>>,
     /// The fence of the scoped read that last set the group.
     fence: ReadFence<C>,
 }
 
-impl<B: Backend, C: Checkpoint> GroupedExtreme<B, C> {
-    fn identity(&self, key: &[u8]) -> crate::GroupIdentity<B> {
+impl<V: PgVersion + 'static, C: Checkpoint> GroupedExtreme<V, C> {
+    fn identity(&self, key: &[u8]) -> crate::GroupIdentity<V> {
         crate::GroupIdentity {
             key: key.to_vec(),
             values: self.values.clone(),
         }
     }
 
-    fn into_identity(self, key: Vec<u8>) -> crate::GroupIdentity<B> {
+    fn into_identity(self, key: Vec<u8>) -> crate::GroupIdentity<V> {
         crate::GroupIdentity {
             key,
             values: self.values,
@@ -438,13 +438,13 @@ impl<B: Backend, C: Checkpoint> GroupedExtreme<B, C> {
     }
 }
 
-struct ExtremeRow<B: Backend> {
+struct ExtremeRow<V: PgVersion + 'static> {
     key: Vec<u8>,
-    values: Vec<Value<B>>,
-    value: Value<B>,
+    values: Vec<Value<Postgres<V>>>,
+    value: Value<Postgres<V>>,
 }
 
-impl<B: Backend> Clone for ExtremeRow<B> {
+impl<V: PgVersion + 'static> Clone for ExtremeRow<V> {
     fn clone(&self) -> Self {
         Self {
             key: self.key.clone(),
@@ -454,14 +454,17 @@ impl<B: Backend> Clone for ExtremeRow<B> {
     }
 }
 
-enum GroupedRowChange<B: Backend> {
-    Insert(ExtremeRow<B>),
-    Delete(ExtremeRow<B>),
-    Refresh { key: Vec<u8>, values: Vec<Value<B>> },
+enum GroupedRowChange<V: PgVersion + 'static> {
+    Insert(ExtremeRow<V>),
+    Delete(ExtremeRow<V>),
+    Refresh {
+        key: Vec<u8>,
+        values: Vec<Value<Postgres<V>>>,
+    },
     MissingGroup,
 }
 
-impl<B: Backend> Clone for GroupedRowChange<B> {
+impl<V: PgVersion + 'static> Clone for GroupedRowChange<V> {
     fn clone(&self) -> Self {
         match self {
             Self::Insert(row) => Self::Insert(row.clone()),
@@ -475,7 +478,7 @@ impl<B: Backend> Clone for GroupedRowChange<B> {
     }
 }
 
-impl<B: Backend> GroupedRowChange<B> {
+impl<V: PgVersion + 'static> GroupedRowChange<V> {
     fn key(&self) -> Option<&[u8]> {
         match self {
             Self::Insert(row) | Self::Delete(row) => Some(&row.key),
@@ -486,30 +489,30 @@ impl<B: Backend> GroupedRowChange<B> {
 }
 
 /// One change a scoped read's answer may lack, in stream order.
-enum GroupEntry<'a, B: Backend> {
-    Row(&'a GroupedRowChange<B>),
+enum GroupEntry<'a, V: PgVersion + 'static> {
+    Row(&'a GroupedRowChange<V>),
     Emptied,
 }
 
 /// A scoped read asked for one group.
-struct GroupRead<B: Backend> {
-    values: Vec<Value<B>>,
+struct GroupRead<V: PgVersion + 'static> {
+    values: Vec<Value<Postgres<V>>>,
     /// When it was asked, per [`LatestFence::now`].
     asked: u64,
 }
 
 #[derive(Clone)]
-enum PendingGroupedEvent<B: Backend> {
-    Rows(Vec<GroupedRowChange<B>>),
+enum PendingGroupedEvent<V: PgVersion + 'static> {
+    Rows(Vec<GroupedRowChange<V>>),
     Truncate,
 }
 
-struct PendingGrouped<B: Backend, C: Checkpoint> {
-    events: Vec<(Option<C>, PendingGroupedEvent<B>)>,
+struct PendingGrouped<V: PgVersion + 'static, C: Checkpoint> {
+    events: Vec<(Option<C>, PendingGroupedEvent<V>)>,
     overflowed: bool,
 }
 
-impl<B: Backend, C: Checkpoint> PendingGrouped<B, C> {
+impl<V: PgVersion + 'static, C: Checkpoint> PendingGrouped<V, C> {
     const fn new() -> Self {
         Self {
             events: Vec::new(),
@@ -517,7 +520,7 @@ impl<B: Backend, C: Checkpoint> PendingGrouped<B, C> {
         }
     }
 
-    fn push(&mut self, checkpoint: Option<&C>, event: PendingGroupedEvent<B>, cap: usize) {
+    fn push(&mut self, checkpoint: Option<&C>, event: PendingGroupedEvent<V>, cap: usize) {
         if self.events.len() >= cap {
             self.overflowed = true;
             return;
@@ -526,30 +529,33 @@ impl<B: Backend, C: Checkpoint> PendingGrouped<B, C> {
     }
 }
 
-enum ObservedRow<B: Backend> {
+enum ObservedRow<V: PgVersion + 'static> {
     Excluded,
-    Included(ExtremeRow<B>),
-    Refresh { key: Vec<u8>, values: Vec<Value<B>> },
+    Included(ExtremeRow<V>),
+    Refresh {
+        key: Vec<u8>,
+        values: Vec<Value<Postgres<V>>>,
+    },
     MissingGroup,
 }
 
-pub struct GroupedRead<B: Backend, C: Checkpoint> {
+pub struct GroupedRead<V: PgVersion + 'static, C: Checkpoint> {
     pub group: Vec<u8>,
-    pub query: crate::reexec::BoundQuery<B>,
+    pub query: crate::reexec::BoundQuery<V>,
     pub column_kinds: [crate::backend::ScalarFamily; 2],
     pub checkpoint: Option<C>,
 }
 
-type GroupedValueChange<B> = (crate::GroupIdentity<B>, crate::AggregateValueChange<B>);
+type GroupedValueChange<V> = (crate::GroupIdentity<V>, crate::AggregateValueChange<V>);
 
-pub struct GroupedMaintenance<B: Backend, C: Checkpoint> {
-    pub changes: Vec<GroupedValueChange<B>>,
-    pub reads: Vec<GroupedRead<B, C>>,
+pub struct GroupedMaintenance<V: PgVersion + 'static, C: Checkpoint> {
+    pub changes: Vec<GroupedValueChange<V>>,
+    pub reads: Vec<GroupedRead<V, C>>,
     pub group_limit: bool,
     pub missing_group: bool,
 }
 
-impl<B: Backend, C: Checkpoint> GroupedMaintenance<B, C> {
+impl<V: PgVersion + 'static, C: Checkpoint> GroupedMaintenance<V, C> {
     const fn empty() -> Self {
         Self {
             changes: Vec::new(),
@@ -560,16 +566,16 @@ impl<B: Backend, C: Checkpoint> GroupedMaintenance<B, C> {
     }
 }
 
-pub struct GroupedMinMaxQuery<B: Backend, C: Checkpoint> {
-    plan: crate::reexec::plan::GroupedMinMaxPlan<B>,
-    groups: HashMap<Vec<u8>, GroupedExtreme<B, C>>,
-    pending: Option<PendingGrouped<B, C>>,
+pub struct GroupedMinMaxQuery<V: PgVersion + 'static, C: Checkpoint> {
+    plan: crate::reexec::plan::GroupedMinMaxPlan<V>,
+    groups: HashMap<Vec<u8>, GroupedExtreme<V, C>>,
+    pending: Option<PendingGrouped<V, C>>,
     /// The seed read's fence, judging every group no scoped read has set.
     fence: ReadFence<C>,
-    pending_reads: HashMap<Vec<u8>, GroupRead<B>>,
+    pending_reads: HashMap<Vec<u8>, GroupRead<V>>,
     /// Each group's changes no read of it has shown held, kept apart from the
     /// group so they outlive its removal.
-    unseen: HashMap<Vec<u8>, UnseenLog<C, GroupedRowChange<B>>>,
+    unseen: HashMap<Vec<u8>, UnseenLog<C, GroupedRowChange<V>>>,
     /// Truncates no fence has shown held, which every group's read replays.
     unseen_truncates: UnseenLog<C, ()>,
     /// A log crossed half its cap since the last fence-only read.
@@ -577,9 +583,9 @@ pub struct GroupedMinMaxQuery<B: Backend, C: Checkpoint> {
     database_reads_per_consumer: bool,
 }
 
-impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
+impl<V: PgVersion + 'static, C: Checkpoint> GroupedMinMaxQuery<V, C> {
     pub fn new(
-        plan: crate::reexec::plan::GroupedMinMaxPlan<B>,
+        plan: crate::reexec::plan::GroupedMinMaxPlan<V>,
         database_reads_per_consumer: bool,
     ) -> Self {
         Self {
@@ -603,11 +609,11 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
         &self,
         event: &E,
         row: RowKind,
-        vm: &mut Vm<B>,
+        vm: &mut Vm<Postgres<V>>,
         db: &DB,
-    ) -> Result<ObservedRow<B>, crate::ValueError>
+    ) -> Result<ObservedRow<V>, crate::ValueError>
     where
-        E: CdcEvent<Backend = B>,
+        E: CdcEvent<Version = V>,
         DB: DatabaseLike,
     {
         let values = self
@@ -645,11 +651,11 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
     fn event_changes<E, DB>(
         &self,
         event: &E,
-        vm: &mut Vm<B>,
+        vm: &mut Vm<Postgres<V>>,
         db: &DB,
-    ) -> Result<PendingGroupedEvent<B>, crate::ValueError>
+    ) -> Result<PendingGroupedEvent<V>, crate::ValueError>
     where
-        E: CdcEvent<Backend = B>,
+        E: CdcEvent<Version = V>,
         DB: DatabaseLike,
     {
         if event.kind() == EventKind::Truncate {
@@ -679,7 +685,11 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
         Ok(PendingGroupedEvent::Rows(changes))
     }
 
-    fn candidate_wins(kind: ScalarAggKind, candidate: &Value<B>, current: &Value<B>) -> bool {
+    fn candidate_wins(
+        kind: ScalarAggKind,
+        candidate: &Value<Postgres<V>>,
+        current: &Value<Postgres<V>>,
+    ) -> bool {
         if candidate.is_absent() {
             return false;
         }
@@ -700,8 +710,8 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
     /// announced result. `None` without a `HAVING`. A NULL extreme compares
     /// UNKNOWN and never passes, matching SQL.
     fn passes(
-        having: Option<&crate::reexec::plan::GroupedHavingCheck<B>>,
-        current: &Value<B>,
+        having: Option<&crate::reexec::plan::GroupedHavingCheck<V>>,
+        current: &Value<Postgres<V>>,
         rows: i64,
     ) -> bool {
         match having {
@@ -730,9 +740,9 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
     /// value must keep saying what the consumer holds until the read's
     /// install speaks.
     fn crossing(
-        having: Option<&crate::reexec::plan::GroupedHavingCheck<B>>,
-        group: &mut GroupedExtreme<B, C>,
-    ) -> Option<crate::AggregateValueChange<B>> {
+        having: Option<&crate::reexec::plan::GroupedHavingCheck<V>>,
+        group: &mut GroupedExtreme<V, C>,
+    ) -> Option<crate::AggregateValueChange<V>> {
         if Self::passes(having, &group.current, group.rows) {
             let repeat = group.announced.as_ref().is_some_and(|seen| {
                 values_equal(ComparisonContext::none(), seen, &group.current).unwrap_or(false)
@@ -755,10 +765,10 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
     fn request_read(
         &mut self,
         key: Vec<u8>,
-        values: Vec<Value<B>>,
+        values: Vec<Value<Postgres<V>>>,
         checkpoint: Option<&C>,
         asked: u64,
-        output: &mut GroupedMaintenance<B, C>,
+        output: &mut GroupedMaintenance<V, C>,
     ) -> Result<(), crate::RegisterError> {
         let query = crate::reexec::plan::render_grouped_scalar_read(&self.plan, &values)?;
         self.pending_reads
@@ -784,7 +794,7 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
         &mut self,
         key: &[u8],
         at: &C,
-        change: &GroupedRowChange<B>,
+        change: &GroupedRowChange<V>,
         cap: usize,
         latest: &LatestFence<C>,
     ) {
@@ -840,12 +850,12 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
     )]
     fn apply_event(
         &mut self,
-        event: &PendingGroupedEvent<B>,
+        event: &PendingGroupedEvent<V>,
         group_limit: usize,
         checkpoint: Option<&C>,
         pending_cap: usize,
         latest: &LatestFence<C>,
-    ) -> Result<GroupedMaintenance<B, C>, crate::RegisterError> {
+    ) -> Result<GroupedMaintenance<V, C>, crate::RegisterError> {
         let mut output = GroupedMaintenance::empty();
         let PendingGroupedEvent::Rows(changes) = event else {
             if let Some(at) = checkpoint {
@@ -866,7 +876,7 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
         // Phase one applies the row changes and remembers which groups
         // moved. Nothing is announced yet: a group that turns out to need a
         // re-read must reach the consumer through that read alone.
-        let mut refresh = HashMap::<Vec<u8>, Vec<Value<B>>>::new();
+        let mut refresh = HashMap::<Vec<u8>, Vec<Value<Postgres<V>>>>::new();
         let mut touched: Vec<Vec<u8>> = Vec::new();
         let touch = |touched: &mut Vec<Vec<u8>>, key: &[u8]| {
             if !touched.iter().any(|held| held == key) {
@@ -960,7 +970,7 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
     }
 
     /// Take one matching row out of `group`.
-    fn delete_row(group: &mut GroupedExtreme<B, C>, row: &ExtremeRow<B>) -> RowEffect {
+    fn delete_row(group: &mut GroupedExtreme<V, C>, row: &ExtremeRow<V>) -> RowEffect {
         group.rows -= 1;
         if group.rows <= 0 {
             RowEffect::Emptied
@@ -977,10 +987,10 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
     /// be trusted for this consumer.
     fn apply_insert(
         &mut self,
-        row: &ExtremeRow<B>,
+        row: &ExtremeRow<V>,
         group_limit: usize,
-        output: &mut GroupedMaintenance<B, C>,
-        refresh: &mut HashMap<Vec<u8>, Vec<Value<B>>>,
+        output: &mut GroupedMaintenance<V, C>,
+        refresh: &mut HashMap<Vec<u8>, Vec<Value<Postgres<V>>>>,
     ) -> bool {
         if self.database_reads_per_consumer {
             refresh.insert(row.key.clone(), row.values.clone());
@@ -1018,14 +1028,14 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
         &mut self,
         subscription: crate::SubscriptionId,
         event: &E,
-        vm: &mut Vm<B>,
+        vm: &mut Vm<Postgres<V>>,
         db: &DB,
         pending_cap: usize,
         group_limit: usize,
         latest: &LatestFence<C>,
-    ) -> Result<GroupedMaintenance<B, C>, crate::DispatchError>
+    ) -> Result<GroupedMaintenance<V, C>, crate::DispatchError>
     where
-        E: CdcEvent<Backend = B, Checkpoint = C>,
+        E: CdcEvent<Version = V, Checkpoint = C>,
         DB: DatabaseLike,
     {
         let at = event.checkpoint();
@@ -1062,12 +1072,12 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
     pub fn install_seed(
         &mut self,
         subscription: crate::SubscriptionId,
-        rows: &[Vec<Value<B>>],
+        rows: &[Vec<Value<Postgres<V>>>],
         fence: Option<C::Fence>,
         pending_cap: usize,
         group_limit: usize,
         latest: &LatestFence<C>,
-    ) -> Result<GroupedMaintenance<B, C>, crate::AggregateInstallError> {
+    ) -> Result<GroupedMaintenance<V, C>, crate::AggregateInstallError> {
         let Some(pending) = self.pending.take() else {
             return Err(crate::AggregateInstallError::AlreadySeeded(subscription));
         };
@@ -1197,12 +1207,12 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
         &mut self,
         subscription: crate::SubscriptionId,
         key: &[u8],
-        row: &[Value<B>],
+        row: &[Value<Postgres<V>>],
         fence: Option<C::Fence>,
         checkpoint: Option<&C>,
         group_limit: usize,
         asked: u64,
-    ) -> Result<GroupedMaintenance<B, C>, crate::AggregateInstallError> {
+    ) -> Result<GroupedMaintenance<V, C>, crate::AggregateInstallError> {
         if row.len() != 2 {
             return Err(crate::AggregateInstallError::GroupedRowArity {
                 subscription,
@@ -1293,8 +1303,8 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
     /// which point entries are kept without being applied.
     fn replay_unseen(
         &self,
-        group: &mut GroupedExtreme<B, C>,
-        log: &mut UnseenLog<C, GroupedRowChange<B>>,
+        group: &mut GroupedExtreme<V, C>,
+        log: &mut UnseenLog<C, GroupedRowChange<V>>,
         fence: &C::Fence,
     ) -> bool {
         let mut reread = false;
@@ -1305,7 +1315,7 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
             .map(|(at, ())| at)
             .filter(|at| at.seen_by(fence) != Seen::Held)
             .peekable();
-        let mut replay = |group: &mut GroupedExtreme<B, C>, entry: GroupEntry<'_, B>| {
+        let mut replay = |group: &mut GroupedExtreme<V, C>, entry: GroupEntry<'_, V>| {
             reread = reread || self.replay(group, &entry);
         };
         log.entries.retain(|(at, change)| {
@@ -1326,7 +1336,7 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> GroupedMinMaxQuery<B, C> {
 
     /// Apply one kept change on top of a scoped read's answer. `true` when
     /// only another read can say what the group holds.
-    fn replay(&self, group: &mut GroupedExtreme<B, C>, entry: &GroupEntry<'_, B>) -> bool {
+    fn replay(&self, group: &mut GroupedExtreme<V, C>, entry: &GroupEntry<'_, V>) -> bool {
         match entry {
             GroupEntry::Emptied => {
                 group.rows = 0;
@@ -1368,27 +1378,27 @@ enum RowEffect {
 }
 
 /// Enum-dispatch wrapper holding any maintained query.
-pub enum QueryRuntime<B: Backend, C: Checkpoint = crate::NoCheckpoint> {
-    Partial(MinMaxQuery<B, C>),
+pub enum QueryRuntime<V: PgVersion + 'static, C: Checkpoint = crate::NoCheckpoint> {
+    Partial(MinMaxQuery<V, C>),
     /// Grouped extrema with a checkpoint-aware seed window.
-    Grouped(alloc::boxed::Box<GroupedMinMaxQuery<B, C>>),
+    Grouped(alloc::boxed::Box<GroupedMinMaxQuery<V, C>>),
     /// Re-read in full on any relevant change, holding nothing.
     Total(TotalQuery),
     /// Ask only about the rows that changed.
-    Keyed(KeyedQuery<B>),
+    Keyed(KeyedQuery<V>),
 }
 
-impl<B: Backend + SqlLiteralParse, C: Checkpoint> QueryRuntime<B, C> {
+impl<V: PgVersion + 'static, C: Checkpoint> QueryRuntime<V, C> {
     pub fn on_event<E, DB>(
         &mut self,
         event: &E,
-        vm: &mut Vm<B>,
+        vm: &mut Vm<Postgres<V>>,
         db: &DB,
         cap: usize,
         latest: &LatestFence<C>,
-    ) -> Maintenance<B>
+    ) -> Maintenance<V>
     where
-        E: CdcEvent<Backend = B, Checkpoint = C>,
+        E: CdcEvent<Version = V, Checkpoint = C>,
         DB: DatabaseLike,
     {
         match self {
@@ -1403,10 +1413,10 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> QueryRuntime<B, C> {
 
     pub fn install(
         &mut self,
-        value: Value<B>,
+        value: Value<Postgres<V>>,
         fence: Option<C::Fence>,
         asked: u64,
-    ) -> ScalarInstallOutcome<B> {
+    ) -> ScalarInstallOutcome<V> {
         match self {
             Self::Partial(query) => query.install(value, fence, asked),
             Self::Grouped(_) => {
@@ -1440,8 +1450,8 @@ impl<B: Backend + SqlLiteralParse, C: Checkpoint> QueryRuntime<B, C> {
         match self {
             Self::Partial(query) => query.dependency_columns(),
             Self::Grouped(query) => query.dependency_columns(),
-            Self::Total(query) => MaintainedQuery::<B>::dependency_columns(query),
-            Self::Keyed(query) => MaintainedQuery::<B>::dependency_columns(query),
+            Self::Total(query) => MaintainedQuery::<V>::dependency_columns(query),
+            Self::Keyed(query) => MaintainedQuery::<V>::dependency_columns(query),
         }
     }
 }
@@ -1476,13 +1486,13 @@ impl TotalQuery {
     }
 }
 
-impl<B: Backend> MaintainedQuery<B> for TotalQuery {
-    fn on_event<E: crate::backend::CdcEvent<Backend = B>, DB: DatabaseLike>(
+impl<V: PgVersion + 'static> MaintainedQuery<V> for TotalQuery {
+    fn on_event<E: crate::backend::CdcEvent<Version = V>, DB: DatabaseLike>(
         &mut self,
         _event: &E,
-        _vm: &mut crate::compiler::Vm<B>,
+        _vm: &mut crate::compiler::Vm<Postgres<V>>,
         _database: &DB,
-    ) -> Maintenance<B> {
+    ) -> Maintenance<V> {
         Maintenance::NeedsReexecution
     }
 
@@ -1498,13 +1508,13 @@ impl<B: Backend> MaintainedQuery<B> for TotalQuery {
 /// volume of one batch rather than by the size of the answer, which is what
 /// makes this tier cost proportional to the change.
 #[derive(Debug, Clone, PartialEq)]
-pub struct KeyedQuery<B: Backend> {
+pub struct KeyedQuery<V: PgVersion + 'static> {
     /// Every column of the table: the filter is one the engine could not
     /// compile, so it may read any of them.
     dependency_columns: Vec<crate::ColumnId>,
     /// Keys whose membership has to be re-asked, accumulated across a batch so
     /// several changes to one query cost one read.
-    pending: Vec<Vec<Value<B>>>,
+    pending: Vec<Vec<Value<Postgres<V>>>>,
     /// The same keys encoded, so recording one is a hash lookup rather than a
     /// scan of every key already held. `Value` carries floats, so it has
     /// neither `Hash` nor `Ord`, and its serialized form is what can be
@@ -1517,7 +1527,7 @@ pub struct KeyedQuery<B: Backend> {
     keyless_change: Option<crate::TableId>,
 }
 
-impl<B: Backend> KeyedQuery<B> {
+impl<V: PgVersion + 'static> KeyedQuery<V> {
     pub fn new(dependency_columns: Vec<crate::ColumnId>) -> Self {
         Self {
             dependency_columns,
@@ -1531,7 +1541,7 @@ impl<B: Backend> KeyedQuery<B> {
     ///
     /// A key that cannot be encoded is recorded without the duplicate check,
     /// which costs a longer `IN` list and never a missed row.
-    fn record(&mut self, key: Vec<Value<B>>) {
+    fn record(&mut self, key: Vec<Value<Postgres<V>>>) {
         match crate::backend::encode_value_key(&key) {
             Some(encoded) => {
                 if self.seen.insert(encoded) {
@@ -1547,7 +1557,7 @@ impl<B: Backend> KeyedQuery<B> {
     /// A read works from this copy so that a failed or abandoned read loses
     /// nothing: the keys stay recorded until [`remove_pending`](Self::remove_pending)
     /// says they were delivered.
-    pub fn pending_snapshot(&self) -> Vec<Vec<Value<B>>> {
+    pub fn pending_snapshot(&self) -> Vec<Vec<Value<Postgres<V>>>> {
         self.pending.clone()
     }
 
@@ -1559,7 +1569,7 @@ impl<B: Backend> KeyedQuery<B> {
     /// this one asks only about the keys named in it, and a dropped key
     /// leaves that row wrong until it happens to change again. Removal after
     /// delivery is what makes a failed read cost a retry, never a row.
-    pub fn remove_pending(&mut self, delivered: &[Vec<Value<B>>]) {
+    pub fn remove_pending(&mut self, delivered: &[Vec<Value<Postgres<V>>>]) {
         let removed: hashbrown::HashSet<Vec<u8>> = delivered
             .iter()
             .filter_map(|key| crate::backend::encode_value_key(key))
@@ -1583,13 +1593,13 @@ impl<B: Backend> KeyedQuery<B> {
     }
 }
 
-impl<B: Backend> MaintainedQuery<B> for KeyedQuery<B> {
-    fn on_event<E: crate::backend::CdcEvent<Backend = B>, DB: DatabaseLike>(
+impl<V: PgVersion + 'static> MaintainedQuery<V> for KeyedQuery<V> {
+    fn on_event<E: crate::backend::CdcEvent<Version = V>, DB: DatabaseLike>(
         &mut self,
         event: &E,
-        _vm: &mut crate::compiler::Vm<B>,
+        _vm: &mut crate::compiler::Vm<Postgres<V>>,
         database: &DB,
-    ) -> Maintenance<B> {
+    ) -> Maintenance<V> {
         // The primary-key projection is always populated for a row-level event,
         // which is what lets this tier ask about the changed row by name
         // whatever the change was, including a delete whose row is gone.

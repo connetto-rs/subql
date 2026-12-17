@@ -2,14 +2,15 @@
 
 use crate::common;
 #[cfg(feature = "executor-diesel-postgres")]
+use subql::backend::Backend;
 use subql::backend::Pg18;
 
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use sql_traits::structs::TargetName;
 use subql::backend::{
-    Backend, ColumnCollation, ColumnComparison, NamedColumnCollation, NoCustom, Postgres,
-    ScalarFamily, Value,
+    ColumnCollation, ColumnComparison, NamedColumnCollation, NoCustom, Postgres, ScalarFamily,
+    Value,
 };
 #[cfg(feature = "executor-diesel-postgres")]
 use subql::reexec::PgDieselConnector;

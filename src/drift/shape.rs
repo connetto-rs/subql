@@ -10,6 +10,7 @@
 //! backend has one. A catalog side built from a parser catalog has no
 //! replica identity, since a `CREATE TABLE` never declares one.
 
+use crate::backend::{PgVersion, Postgres};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -426,13 +427,13 @@ pub struct TableShape {
 }
 
 impl TableShape {
-    /// Build the shape of `table` as `database` declares it, for backend `B`.
+    /// Build the shape of `table` as `database` declares it, for backend `V`.
     ///
     /// # Errors
     ///
     /// A [`sql_traits::errors::LookupError`] when a column, key or check
     /// lookup on the table fails.
-    pub fn from_table<B: Backend, DB: DatabaseLike>(
+    pub fn from_table<V: PgVersion + 'static, DB: DatabaseLike>(
         table: &DB::Table,
         database: &DB,
     ) -> Result<Self, sql_traits::errors::LookupError> {
@@ -440,8 +441,12 @@ impl TableShape {
         for column in table.columns(database)? {
             let boolean = database.dialect().is_bool(database, column);
             columns.push(ColumnShape {
-                name: column_name::<B, DB>(column),
-                data_type: TypeShape::of(column.data_type(database), database, B::TYPE_NAMES),
+                name: column_name::<V, DB>(column),
+                data_type: TypeShape::of(
+                    column.data_type(database),
+                    database,
+                    Postgres::<V>::TYPE_NAMES,
+                ),
                 collation: column.collation(database)?.into_owned(),
                 boolean: if boolean.is_yes() {
                     TypeMatch::Yes
@@ -457,11 +462,11 @@ impl TableShape {
         }
         let primary_key = table
             .primary_key_columns(database)?
-            .map(column_name::<B, DB>)
+            .map(column_name::<V, DB>)
             .collect();
         let checks = table
             .check_constraints(database)?
-            .map(|check| check_text::<B, DB>(table, database, check.expression(database)))
+            .map(|check| check_text::<V, DB>(table, database, check.expression(database)))
             .collect();
         Ok(Self {
             dialect: SqlparserDialect::PostgreSql,
@@ -522,20 +527,20 @@ impl TableShape {
     }
 }
 
-/// The name `column` compares under in backend `B`.
-fn column_name<B: Backend, DB: DatabaseLike>(column: &DB::Column) -> String {
-    B::COLUMN_NAME_CASE
+/// The name `column` compares under in backend `V`.
+fn column_name<V: PgVersion + 'static, DB: DatabaseLike>(column: &DB::Column) -> String {
+    Postgres::<V>::COLUMN_NAME_CASE
         .compared_form(column.column_name(), column.column_name_is_quoted())
         .into_owned()
 }
 
-/// The text `expression`, a `CHECK` of `table`, compares under in backend `B`.
-fn check_text<'db, B: Backend, DB: DatabaseLike>(
+/// The text `expression`, a `CHECK` of `table`, compares under in backend `V`.
+fn check_text<'db, V: PgVersion + 'static, DB: DatabaseLike>(
     table: &'db DB::Table,
     database: &'db DB,
     expression: &Expr,
 ) -> String {
-    match B::CHECK_TEXTS {
+    match Postgres::<V>::CHECK_TEXTS {
         CheckTexts::Declared => expression.to_string(),
         CheckTexts::Postgres => {
             let scope = ExpressionScope::Table(table);
@@ -560,7 +565,7 @@ fn check_text<'db, B: Backend, DB: DatabaseLike>(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::backend::Postgres;
+    use crate::backend::Pg18;
     use crate::drift::test_shape::shape_of;
     use crate::drift::verdict::{judge, Incompatibility, Verdict};
     use alloc::format;
@@ -571,7 +576,7 @@ mod tests {
     fn column(ddl: &str, name: &str) -> ColumnShape {
         let db = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("DDL parses");
         let table = db.tables().next().expect("one table");
-        TableShape::from_table::<Postgres, _>(table, &db)
+        TableShape::from_table::<Pg18, _>(table, &db)
             .expect("shape builds")
             .columns()
             .iter()
@@ -628,7 +633,7 @@ mod tests {
         let other = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE other (v INTEGER)")
             .expect("DDL parses");
         let table = source.tables().next().expect("one table");
-        assert!(TableShape::from_table::<Postgres, _>(table, &other).is_err());
+        assert!(TableShape::from_table::<Pg18, _>(table, &other).is_err());
     }
 
     #[test]

@@ -14,13 +14,14 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
 use subql::{
     DefaultIds, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest, TableId, Tier,
 };
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 const RLS_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, amount INT, status TEXT); \
      ALTER TABLE t ENABLE ROW LEVEL SECURITY;";
@@ -41,17 +42,17 @@ const INPROCESS_AGGREGATES: &[&str] = &[
 
 fn engine_from(ddl: &str) -> Engine {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
-    SubscriptionEngine::new(catalog, PostgreSqlDialect {})
+    SubscriptionEngine::new(catalog)
 }
 
 /// Deterministic `table_id` for `t` in a catalog parsed from `ddl`.
 fn table_id_of(ddl: &str) -> TableId {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
-    subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "t").unwrap()
+    subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "t").unwrap()
 }
 
 fn register(engine: &mut Engine, sql: &str) -> Result<Registered, RegisterError> {
-    engine.register(SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql))
+    engine.register(SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql))
 }
 
 #[test]

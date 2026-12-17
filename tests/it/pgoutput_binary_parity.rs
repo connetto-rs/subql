@@ -9,8 +9,7 @@
 
 use crate::common::decisions;
 
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{CdcEvent, RowKind};
+use subql::backend::{CdcEvent, Postgres, RowKind};
 use subql::{
     catalog_helpers, DefaultIds, EventKind, PgChangeEvent, PgSqliteEmuSource, SourceItem,
     SubscriptionEngine, SubscriptionRequest,
@@ -50,7 +49,7 @@ const STATEMENTS: &[&str] = &[
 type Engine = SubscriptionEngine<PgChangeEvent, DefaultIds, subql::ParserDB>;
 
 fn engine(source: &PgSqliteEmuSource) -> Engine {
-    let mut engine = Engine::new(source.pg_catalog().clone(), PostgreSqlDialect {});
+    let mut engine = Engine::new(source.pg_catalog().clone());
     for (consumer, filter) in (1u64..).zip(FILTERS) {
         engine
             .register(SubscriptionRequest::new(consumer, *filter))
@@ -78,7 +77,7 @@ fn binary_cells_read_and_dispatch_as_text_cells_do() {
     let mut text_engine = engine(&text);
     let mut binary_engine = engine(&binary);
     let db = text.pg_catalog().clone();
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "kinds").unwrap();
+    let table = catalog_helpers::table_id::<Postgres, _>(&db, "kinds").unwrap();
     let arity = u16::try_from(catalog_helpers::table_arity(&db, table).unwrap()).unwrap();
 
     for statement in STATEMENTS {

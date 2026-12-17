@@ -12,7 +12,8 @@
 //! additively without a trait-shape change.
 
 use super::connector::{ReadQuery, ScalarRowError, Snapshot};
-use crate::backend::{Backend, ScalarFamily, Value};
+use crate::backend::{PgVersion, Postgres};
+use crate::backend::{ScalarFamily, Value};
 use crate::Checkpoint;
 
 /// Async [`Connector`](super::Connector). Returned futures are `Send` so
@@ -53,7 +54,7 @@ pub trait AsyncConnector: Send + Sync {
     /// sync analogue.
     type Checkpoint: Checkpoint;
     /// Subql backend whose [`Value`] shape this connector produces.
-    type Backend: Backend;
+    type Version: PgVersion + 'static;
 
     /// Run the re-execution SQL and decode a single scalar value with the
     /// expected [`ScalarFamily`](crate::backend::ScalarFamily), reporting the
@@ -64,13 +65,13 @@ pub trait AsyncConnector: Send + Sync {
     /// returning a future.
     fn execute_scalar(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         kind: ScalarFamily,
         auth: &Self::AuthContext,
     ) -> impl core::future::Future<
         Output = Result<
             (
-                Value<Self::Backend>,
+                Value<Postgres<Self::Version>>,
                 Option<<Self::Checkpoint as Checkpoint>::Fence>,
             ),
             Self::Error,
@@ -82,18 +83,18 @@ pub trait AsyncConnector: Send + Sync {
     /// stateless.
     fn read_page(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         max_bytes: usize,
         auth: &Self::AuthContext,
     ) -> impl core::future::Future<
-        Output = Result<Snapshot<super::RowPage<Self::Backend>, Self::Checkpoint>, Self::Error>,
+        Output = Result<Snapshot<super::RowPage<Self::Version>, Self::Checkpoint>, Self::Error>,
     > + Send;
 
     /// Async peer of
     /// [`Connector::open_cursor`](super::Connector::open_cursor).
     fn open_cursor(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         auth: &Self::AuthContext,
     ) -> impl core::future::Future<Output = Result<super::CursorId, super::CursorError<Self::Error>>>
            + Send {
@@ -125,7 +126,7 @@ pub trait AsyncConnector: Send + Sync {
         max_bytes: usize,
     ) -> impl core::future::Future<
         Output = Result<
-            Snapshot<super::RowPage<Self::Backend>, Self::Checkpoint>,
+            Snapshot<super::RowPage<Self::Version>, Self::Checkpoint>,
             super::CursorError<Self::Error>,
         >,
     > + Send {
@@ -163,13 +164,13 @@ pub trait AsyncConnector: Send + Sync {
     /// external impls keep compiling.
     fn execute_scalar_row(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         kinds: &[ScalarFamily],
         auth: &Self::AuthContext,
     ) -> impl core::future::Future<
         Output = Result<
             (
-                alloc::vec::Vec<Value<Self::Backend>>,
+                alloc::vec::Vec<Value<Postgres<Self::Version>>>,
                 Option<<Self::Checkpoint as Checkpoint>::Fence>,
             ),
             ScalarRowError<Self::Error>,

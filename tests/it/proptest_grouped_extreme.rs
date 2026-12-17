@@ -2,14 +2,13 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, HashMap};
-use subql::backend::Pg18;
 
 use proptest::prelude::*;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{
-    Backend, ColumnCollation, ColumnComparison, NoCustom, Postgres, ScalarFamily, Value,
-};
+use subql::backend::{Backend, Pg18};
+use subql::backend::{ColumnCollation, ColumnComparison, NoCustom, Postgres, ScalarFamily, Value};
+
 use subql::reexec::ReExecutionRead;
 use subql::testing::TestEvent;
 use subql::{
@@ -25,7 +24,7 @@ fn row(id: i64, group: &str, amount: i64) -> Vec<Value<Postgres>> {
     ]
 }
 
-fn identity_group_name(identity: &GroupIdentity<Postgres>) -> &str {
+fn identity_group_name(identity: &GroupIdentity<Pg18>) -> &str {
     let [Value::String(name)] = identity.values.as_slice() else {
         panic!("group identity must carry one string value")
     };
@@ -48,7 +47,7 @@ fn text_group_key(name: &str) -> Vec<u8> {
 fn apply_updates(
     observed: &mut BTreeMap<Vec<u8>, i64>,
     group_keys: &HashMap<String, Vec<u8>>,
-    updates: &[subql::AggregateValueUpdate<DefaultIds, Postgres>],
+    updates: &[subql::AggregateValueUpdate<DefaultIds, Pg18>],
 ) {
     for update in updates {
         let identity = update.group.as_ref().expect("group identity");
@@ -81,12 +80,13 @@ proptest! {
             "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT);",
         )
         .expect("parse DDL");
-        let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").expect("orders");
+        let table = subql::catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders");
         let mut engine = SubscriptionEngine::<
-            TestEvent<Postgres>,
+            TestEvent<Pg18>,
+
             DefaultIds,
             ParserDB,
-        >::new(database, PostgreSqlDialect {});
+        >::new(database);
         let subscription = engine
             .register(SubscriptionRequest::new(
                 1u64,
@@ -219,12 +219,13 @@ proptest! {
             "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT);",
         )
         .expect("parse DDL");
-        let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").expect("orders");
+        let table = subql::catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders");
         let mut engine = SubscriptionEngine::<
-            TestEvent<Postgres>,
+            TestEvent<Pg18>,
+
             DefaultIds,
             ParserDB,
-        >::new(database, PostgreSqlDialect {});
+        >::new(database);
         let subscription = engine
             .register(SubscriptionRequest::new(
                 1u64,

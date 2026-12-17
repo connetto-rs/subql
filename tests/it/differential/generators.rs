@@ -40,7 +40,8 @@
 use bigdecimal::BigDecimal;
 use core::str::FromStr as _;
 use proptest::prelude::*;
-use subql::backend::{Backend, Interval, ScalarFamily, Value};
+use subql::backend::{Interval, ScalarFamily, Value};
+use subql::backend::{PgVersion, Postgres};
 
 use super::oracle::Engine;
 
@@ -359,15 +360,13 @@ impl Cell {
 
     /// This cell as a subql value, for the inner layer's hand-built event.
     #[must_use]
-    pub fn value<B>(&self) -> Value<B>
+    pub fn value<V>(&self) -> Value<Postgres<V>>
     where
-        B: Backend<Int = i64, Float = f64, String = String>,
-        B::Bool: From<bool>,
-        B::Bytes: From<Vec<u8>>,
+        V: PgVersion + 'static,
     {
         match self {
             Self::Null => Value::Null,
-            Self::Bool(flag) => Value::Bool((*flag).into()),
+            Self::Bool(flag) => Value::Bool(*flag),
             Self::Int(value) => Value::Int(*value),
             Self::Float(value) => Value::Float(*value),
             Self::Decimal(value) => Value::Decimal(
@@ -375,7 +374,7 @@ impl Cell {
                     .expect("a generated decimal every carrier holds"),
             ),
             Self::Text(text) => Value::String(text.clone()),
-            Self::Bytes(bytes) => Value::Bytes(bytes.clone().into()),
+            Self::Bytes(bytes) => Value::Bytes(bytes.clone()),
             Self::Interval(interval) => Value::Interval(*interval),
         }
     }
@@ -724,8 +723,7 @@ mod tests {
     use crate::differential::oracle::Engine;
     use proptest::prelude::*;
     use sql_traits::structs::ParserDB;
-    use subql::backend::{Backend, Postgres, ScalarFamily};
-    use subql::compiler::SqlLiteralParse;
+    use subql::backend::{Pg18, PgVersion, Postgres, ScalarFamily};
     use subql::testing::TestEvent;
     use subql::{DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
 
@@ -826,13 +824,12 @@ mod tests {
     }
 
     /// Every generated predicate is legal SQL over the generated schema.
-    fn assert_well_typed<B, D>(engine: Engine, dialect: &D)
+    fn assert_well_typed<V>(engine: Engine)
     where
-        B: Backend<Dialect = D> + SqlLiteralParse + 'static,
-        D: sqlparser::dialect::Dialect + Default + Clone,
+        V: PgVersion + 'static,
     {
         let ddl = schema_catalog_ddl(engine);
-        let database = ParserDB::parse(crate::common::parser_dialect::<D>(), &ddl)
+        let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &ddl)
             .expect("the generated DDL parses");
         let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
             cases: 256,
@@ -840,8 +837,8 @@ mod tests {
         });
         runner
             .run(&predicate_strategy(engine), |predicate| {
-                let mut subscriptions: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-                    SubscriptionEngine::new(database.clone(), dialect.clone());
+                let mut subscriptions: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+                    SubscriptionEngine::new(database.clone());
                 match subscriptions.register(SubscriptionRequest::new(
                     1u64,
                     format!("SELECT * FROM t WHERE {predicate}"),
@@ -860,10 +857,7 @@ mod tests {
 
     #[test]
     fn predicate_generator_only_emits_well_typed_sql() {
-        assert_well_typed::<Postgres, _>(
-            Engine::Postgres,
-            &sqlparser::dialect::PostgreSqlDialect {},
-        );
+        assert_well_typed::<Pg18>(Engine::Postgres);
     }
 
     /// The generated schema is not merely parseable, it creates.
@@ -944,18 +938,16 @@ mod tests {
         use subql::backend::Value;
 
         assert_eq!(
-            super::Cell::Int(9_007_199_254_740_993).value::<Postgres>(),
+            super::Cell::Int(9_007_199_254_740_993).value::<Pg18>(),
             Value::Int(9_007_199_254_740_993)
         );
         assert_eq!(
-            super::Cell::Text("ab   ".to_string()).value::<Postgres>(),
+            super::Cell::Text("ab   ".to_string()).value::<Pg18>(),
             Value::String("ab   ".to_string())
         );
-        assert_eq!(
-            super::Cell::Null.value::<Postgres>(),
-            Value::<Postgres>::Null
-        );
-        let nan = super::Cell::Float(f64::NAN).value::<Postgres>();
+        assert_eq!(super::Cell::Null.value::<Pg18>(), Value::<Postgres>::Null);
+        let nan = super::Cell::Float(f64::NAN).value::<Pg18>();
+
         assert!(
             matches!(nan, Value::Float(value) if value.is_nan()),
             "a NaN cell stays a NaN, which Phase D3 measured the engines folding"

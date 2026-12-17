@@ -1,6 +1,6 @@
 use sql_traits::prelude::DatabaseLike;
 
-use crate::backend::{ArrayCell, CdcEvent, RowKind, Value};
+use crate::backend::{ArrayCell, CdcEvent, Postgres, RowKind, Value};
 use crate::{ColumnId, EventKind, TableId, ValueError};
 
 use super::RowView;
@@ -112,17 +112,17 @@ impl<'a, E: CdcEvent, DB: DatabaseLike> EventRow<'a, E, DB> {
 }
 
 impl<E: CdcEvent, DB: DatabaseLike> RowView for EventRow<'_, E, DB> {
-    type Backend = E::Backend;
+    type Version = E::Version;
 
     fn table_id(&self) -> TableId {
         self.table
     }
 
-    fn value_at(&self, col: ColumnId) -> Result<Value<Self::Backend>, ValueError> {
+    fn value_at(&self, col: ColumnId) -> Result<Value<Postgres<Self::Version>>, ValueError> {
         self.event.value_at(self.db, self.row, col)
     }
 
-    fn list_at(&self, col: ColumnId) -> Result<ArrayCell<Self::Backend>, ValueError> {
+    fn list_at(&self, col: ColumnId) -> Result<ArrayCell<Self::Version>, ValueError> {
         self.event.list_at(self.db, self.row, col)
     }
 }

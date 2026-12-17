@@ -23,8 +23,9 @@ use diesel::prelude::*;
 use diesel::sql_types::{Integer, Text};
 use diesel::{sql_query, PgConnection, QueryableByName};
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
+
 use subql::term::{MembershipTermDescription, TermCaller, TermDescription};
 use subql::testing::{deployment, TestEvent};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
@@ -80,13 +81,14 @@ struct SeedValue {
     project_id: i32,
 }
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId) {
     let db = deployment::db(SCHEMA);
     let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
+
     (
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment::callers()),
+        SubscriptionEngine::new(db).with_deployment(deployment::callers()),
         docs,
     )
 }
@@ -315,7 +317,7 @@ fn the_set_spelled_seed_read_returns_every_held_subjects_rows() {
         .unwrap();
 
     let db = deployment::db(SCHEMA);
-    let engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+    let engine: Engine = SubscriptionEngine::new(db)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     let described = engine
         .describe_terms(&SubscriptionRequest::new(1u64, SET_TERM))

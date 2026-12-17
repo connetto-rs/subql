@@ -4,6 +4,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::Pg18;
 
 #[test]
 fn unregister_drops_auth_context() {
@@ -203,7 +204,7 @@ fn unregistering_by_statement_drops_the_queued_read() {
     // cannot answer it and a read is queued.
     let mut cells = row(1, 5.0);
     cells[3] = Value::Missing;
-    let event = TestEvent::<Postgres>::update(tid, row(1, 5.0), cells)
+    let event = TestEvent::<Pg18>::update(tid, row(1, 5.0), cells)
         .with_pk_columns([0u16])
         .with_changed_columns([1u16]);
     e.connector().push_page(crate::reexec::RowPage {

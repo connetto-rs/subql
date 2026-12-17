@@ -4,6 +4,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::{Pg18, Postgres};
 
 const EXTREME: &str = "SELECT MIN(price) FROM orders";
 
@@ -11,9 +12,8 @@ const EXTREME: &str = "SELECT MIN(price) FROM orders";
 fn saved_store() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_path_buf();
-    let mut engine = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::with_storage(
+    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(
         catalog(),
-        PostgreSqlDialect {},
         path.clone(),
     )
     .expect("open store")
@@ -36,12 +36,9 @@ fn saved_store() -> (tempfile::TempDir, std::path::PathBuf) {
 fn an_adopted_answer_resolves_through_the_connector() {
     let (_dir, path) = saved_store();
 
-    let restored = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::with_storage(
-        catalog(),
-        PostgreSqlDialect {},
-        path,
-    )
-    .expect("reopen store");
+    let restored =
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(catalog(), path)
+            .expect("reopen store");
     assert_eq!(restored.reads().restored.len(), 1, "the answer comes back");
     assert_eq!(restored.reads().dropped, [] as [crate::DroppedRead; 0]);
 
@@ -83,13 +80,9 @@ fn an_unadopted_answer_refuses_its_read() {
     let (_dir, path) = saved_store();
 
     let (inner, reads) =
-        SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::with_storage(
-            catalog(),
-            PostgreSqlDialect {},
-            path,
-        )
-        .expect("reopen store")
-        .into_parts();
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(catalog(), path)
+            .expect("reopen store")
+            .into_parts();
     let subscription = reads.restored[0].subscription_id;
 
     let orders = crate::catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders")
@@ -125,9 +118,8 @@ fn an_adopted_in_process_filter_reads_when_the_stream_cannot_answer() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_path_buf();
 
-    let mut engine = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::with_storage(
+    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(
         catalog(),
-        PostgreSqlDialect {},
         path.clone(),
     )
     .expect("open store")
@@ -148,12 +140,9 @@ fn an_adopted_in_process_filter_reads_when_the_stream_cannot_answer() {
     engine.snapshot_table(orders).expect("snapshot the table");
     drop(engine);
 
-    let restored = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::with_storage(
-        catalog(),
-        PostgreSqlDialect {},
-        path,
-    )
-    .expect("reopen store");
+    let restored =
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(catalog(), path)
+            .expect("reopen store");
     assert_eq!(
         restored.reads().in_process.len(),
         1,
@@ -180,7 +169,7 @@ fn an_adopted_in_process_filter_reads_when_the_stream_cannot_answer() {
     // cannot answer it in memory.
     let mut cells = row(1, 5.0);
     cells[3] = Value::Missing;
-    let event = TestEvent::<Postgres>::update(orders, row(1, 5.0), cells)
+    let event = TestEvent::<Pg18>::update(orders, row(1, 5.0), cells)
         .with_pk_columns([0u16])
         .with_changed_columns([1u16]);
 
@@ -199,9 +188,8 @@ fn adoption_keeps_the_session_an_answer_belongs_to() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_path_buf();
 
-    let mut engine = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::with_storage(
+    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(
         catalog(),
-        PostgreSqlDialect {},
         path.clone(),
     )
     .expect("open store")
@@ -226,12 +214,9 @@ fn adoption_keeps_the_session_an_answer_belongs_to() {
     engine.snapshot_table(orders).expect("snapshot the table");
     drop(engine);
 
-    let restored = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::with_storage(
-        catalog(),
-        PostgreSqlDialect {},
-        path,
-    )
-    .expect("reopen store");
+    let restored =
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(catalog(), path)
+            .expect("reopen store");
     assert_eq!(
         restored.reads().restored.len(),
         1,

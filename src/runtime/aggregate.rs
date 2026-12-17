@@ -5,7 +5,7 @@
 //! every change, buffered or late, is judged against the read's fence so a
 //! change the read already holds is never folded twice.
 
-use crate::backend::{Backend, Value};
+use crate::backend::{PgVersion, Postgres, Value};
 use crate::checkpoint::{Checkpoint, ReadFence, Seen, UnseenLog};
 use crate::compiler::AggSpec;
 use crate::reexec::maintain::LatestFence;
@@ -686,7 +686,7 @@ impl Total {
     }
 
     /// Seed this total from a decoded component cell.
-    fn seed<B: Backend>(&mut self, cell: &Value<B>) {
+    fn seed<V: PgVersion + 'static>(&mut self, cell: &Value<Postgres<V>>) {
         use core::any::Any;
         match self {
             Self::Integer { value, reals, .. } => {
@@ -860,7 +860,11 @@ impl AggAccumulator {
     /// variance and stddev family. A zero-row result (COUNT `0`, NULL
     /// sum components) seeds the empty-aggregate state, matching the
     /// "set went empty" semantics of the re-execution family.
-    pub fn seed_from_row<B: Backend>(spec: &AggSpec, rule: FoldRule, row: &[Value<B>]) -> Self {
+    pub fn seed_from_row<V: PgVersion + 'static>(
+        spec: &AggSpec,
+        rule: FoldRule,
+        row: &[Value<Postgres<V>>],
+    ) -> Self {
         use AggSpec as S;
         let mut acc = Self::from_spec(spec, rule);
         match spec {
@@ -901,7 +905,11 @@ impl AggAccumulator {
     }
 
     /// Seed full statistics, including a double sum after the count for a single-precision total.
-    pub fn seed_stats_row<B: Backend>(spec: &AggSpec, rule: FoldRule, row: &[Value<B>]) -> Self {
+    pub fn seed_stats_row<V: PgVersion + 'static>(
+        spec: &AggSpec,
+        rule: FoldRule,
+        row: &[Value<Postgres<V>>],
+    ) -> Self {
         let mut acc = Self::from_spec(spec, rule);
         if let Some(cell) = row.first() {
             acc.total.seed(cell);
@@ -912,7 +920,7 @@ impl AggAccumulator {
 
     /// Seed spread components from the accumulator's typed bootstrap layout.
     #[allow(clippy::cast_precision_loss)]
-    fn seed_spread<B: Backend>(&mut self, row: &[Value<B>]) {
+    fn seed_spread<V: PgVersion + 'static>(&mut self, row: &[Value<Postgres<V>>]) {
         let sum_index = if matches!(self.total, Total::Single(..)) {
             3
         } else {
@@ -954,7 +962,7 @@ impl AggAccumulator {
     /// of its own: a NULL seed became `0.0` and was reported as a total of
     /// zero, where all three engines answer NULL.
     #[allow(clippy::cast_precision_loss)]
-    fn seed_f64<B: Backend>(v: &Value<B>) -> Option<f64> {
+    fn seed_f64<V: PgVersion + 'static>(v: &Value<Postgres<V>>) -> Option<f64> {
         use core::any::Any;
         match v {
             // i64 -> f64 loses precision above 2^53; the seed path accepts
@@ -980,7 +988,7 @@ impl AggAccumulator {
 
     /// Decode the COUNT component cell to `i64`. COUNT is exact and integer
     /// on every backend, so only `Value::Int` is accepted.
-    fn seed_i64<B: Backend>(v: &Value<B>) -> Option<i64> {
+    fn seed_i64<V: PgVersion + 'static>(v: &Value<Postgres<V>>) -> Option<i64> {
         use core::any::Any;
         match v {
             Value::Int(i) => (i as &dyn Any).downcast_ref::<i64>().copied(),
@@ -1744,10 +1752,10 @@ impl<I: IdTypes, C: Checkpoint> AggregateTotal<I, C> {
     /// applied. The fence then stays until a change passes it, so a held
     /// change the stream delivers late is dropped too. The changes it did not
     /// hold stay kept for a later seed.
-    pub fn install<B: Backend>(
+    pub fn install<V: PgVersion + 'static>(
         &mut self,
         subscription: SubscriptionId,
-        row: &[Value<B>],
+        row: &[Value<Postgres<V>>],
         fence: Option<C::Fence>,
         cap: usize,
     ) -> Result<AggValue, AggregateInstallError> {
@@ -1781,23 +1789,23 @@ impl<I: IdTypes, C: Checkpoint> AggregateTotal<I, C> {
 }
 
 /// One live grouped SQL result row.
-struct GroupValue<B: Backend> {
-    values: Vec<Value<B>>,
+struct GroupValue<V: PgVersion + 'static> {
+    values: Vec<Value<Postgres<V>>>,
     accumulator: AggAccumulator,
     rows: i64,
     /// Whether the group is currently announced to the consumer.
     announced: bool,
 }
 
-impl<B: Backend> GroupValue<B> {
-    fn identity(&self, key: &[u8]) -> crate::GroupIdentity<B> {
+impl<V: PgVersion + 'static> GroupValue<V> {
+    fn identity(&self, key: &[u8]) -> crate::GroupIdentity<V> {
         crate::GroupIdentity {
             key: key.to_vec(),
             values: self.values.clone(),
         }
     }
 
-    fn into_identity(self, key: Vec<u8>) -> crate::GroupIdentity<B> {
+    fn into_identity(self, key: Vec<u8>) -> crate::GroupIdentity<V> {
         crate::GroupIdentity {
             key,
             values: self.values,
@@ -1811,10 +1819,10 @@ impl<B: Backend> GroupValue<B> {
     clippy::large_enum_variant,
     reason = "`Emptied` is one marker among the folds, which a box would allocate for each"
 )]
-enum PendingGroupChange<B: Backend> {
+enum PendingGroupChange<V: PgVersion + 'static> {
     Fold {
         key: Vec<u8>,
-        values: Vec<Value<B>>,
+        values: Vec<Value<Postgres<V>>>,
         delta: Option<AggDelta>,
         rows: i64,
     },
@@ -1823,7 +1831,7 @@ enum PendingGroupChange<B: Backend> {
 
 /// Merges only into a fold of the same group, so a transaction's many rows
 /// into one group cost one slot.
-impl<B: Backend> Absorb for PendingGroupChange<B> {
+impl<V: PgVersion + 'static> Absorb for PendingGroupChange<V> {
     fn absorb(&mut self, next: &Self) -> bool {
         let (
             Self::Fold {
@@ -1852,14 +1860,14 @@ impl<B: Backend> Absorb for PendingGroupChange<B> {
     }
 }
 
-type GroupedValueChanges<B> = Vec<(crate::GroupIdentity<B>, crate::AggregateValueChange<B>)>;
+type GroupedValueChanges<V> = Vec<(crate::GroupIdentity<V>, crate::AggregateValueChange<V>)>;
 
 /// Result of applying one grouped CDC change.
-pub enum GroupedFoldOutcome<B: Backend> {
+pub enum GroupedFoldOutcome<V: PgVersion + 'static> {
     /// Aggregate value and group existence did not change.
     Unchanged,
     /// Emit this write or removal.
-    Change(crate::GroupIdentity<B>, crate::AggregateValueChange<B>),
+    Change(crate::GroupIdentity<V>, crate::AggregateValueChange<V>),
     /// A new group would exceed the configured limit.
     GroupLimit,
     /// One group's total left what its engine can represent.
@@ -1875,15 +1883,15 @@ struct GroupedFold<'a> {
 }
 
 /// One group's write or removal, or nothing when its value did not move.
-type GroupChange<B> = Option<(crate::GroupIdentity<B>, crate::AggregateValueChange<B>)>;
+type GroupChange<V> = Option<(crate::GroupIdentity<V>, crate::AggregateValueChange<V>)>;
 
-pub struct GroupedAggregateTotal<I: IdTypes, B: Backend, C: Checkpoint> {
+pub struct GroupedAggregateTotal<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> {
     consumer: I::ConsumerId,
     spec: AggSpec,
     group_columns: usize,
-    group_key_encoder: crate::backend::GroupKeyEncoder<B>,
-    groups: HashMap<Vec<u8>, GroupValue<B>>,
-    seed: SeedState<C, PendingGroupChange<B>>,
+    group_key_encoder: crate::backend::GroupKeyEncoder<Postgres<V>>,
+    groups: HashMap<Vec<u8>, GroupValue<V>>,
+    seed: SeedState<C, PendingGroupChange<V>>,
     having: Option<GroupHaving>,
     /// Whether the seed carries components needed only by `HAVING`.
     widened: bool,
@@ -1891,18 +1899,18 @@ pub struct GroupedAggregateTotal<I: IdTypes, B: Backend, C: Checkpoint> {
     rule: FoldRule,
 }
 
-impl<I: IdTypes, B: Backend, C: Checkpoint> GroupedAggregateTotal<I, B, C> {
+impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> GroupedAggregateTotal<I, V, C> {
     pub fn new(
         consumer: I::ConsumerId,
         spec: AggSpec,
         group_columns: usize,
         having: Option<&crate::AggHaving>,
-        group_key_encoder: crate::backend::GroupKeyEncoder<B>,
+        group_key_encoder: crate::backend::GroupKeyEncoder<Postgres<V>>,
         rule: FoldRule,
     ) -> Self {
         let widened = having.is_some_and(|having| having.widens(&spec));
         let having = having.map(|having| {
-            GroupHaving::new::<B>(having).expect("a registered HAVING threshold is numeric")
+            GroupHaving::new::<V>(having).expect("a registered HAVING threshold is numeric")
         });
         Self {
             consumer,
@@ -1937,14 +1945,14 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> GroupedAggregateTotal<I, B, C> {
     )]
     pub fn fold(
         &mut self,
-        group: crate::GroupIdentity<B>,
+        group: crate::GroupIdentity<V>,
         delta: Option<AggDelta>,
         rows: i64,
         at: Option<&C>,
         cap: usize,
         group_limit: usize,
         latest: &LatestFence<C>,
-    ) -> GroupedFoldOutcome<B> {
+    ) -> GroupedFoldOutcome<V> {
         let change = PendingGroupChange::Fold {
             key: group.key,
             values: group.values,
@@ -1989,12 +1997,12 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> GroupedAggregateTotal<I, B, C> {
 
     fn apply_change(
         fold: &GroupedFold<'_>,
-        groups: &mut HashMap<Vec<u8>, GroupValue<B>>,
+        groups: &mut HashMap<Vec<u8>, GroupValue<V>>,
         key: &[u8],
-        values: &[Value<B>],
+        values: &[Value<Postgres<V>>],
         delta: Option<&AggDelta>,
         rows: i64,
-    ) -> Result<GroupChange<B>, SumOutOfRange> {
+    ) -> Result<GroupChange<V>, SumOutOfRange> {
         let group = groups.entry(key.to_vec()).or_insert_with(|| GroupValue {
             values: values.to_vec(),
             accumulator: AggAccumulator::from_spec(fold.spec, fold.rule),
@@ -2018,7 +2026,7 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> GroupedAggregateTotal<I, B, C> {
         }
         let after = group.accumulator.value();
         let passes = match fold.having {
-            Some(having) => having.passes::<B>(group.rows, &group.accumulator)?,
+            Some(having) => having.passes::<V>(group.rows, &group.accumulator)?,
             None => true,
         };
         group.announced = passes;
@@ -2038,7 +2046,7 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> GroupedAggregateTotal<I, B, C> {
         at: Option<&C>,
         cap: usize,
         latest: &LatestFence<C>,
-    ) -> GroupedValueChanges<B> {
+    ) -> GroupedValueChanges<V> {
         let Admit::Apply(change) = self.seed.admit(at, PendingGroupChange::Emptied, cap) else {
             return Vec::new();
         };
@@ -2077,8 +2085,8 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> GroupedAggregateTotal<I, B, C> {
         subscription: SubscriptionId,
         group_columns: usize,
         components_len: usize,
-        row: &[Value<B>],
-    ) -> Result<(Vec<u8>, GroupValue<B>), AggregateInstallError> {
+        row: &[Value<Postgres<V>>],
+    ) -> Result<(Vec<u8>, GroupValue<V>), AggregateInstallError> {
         if row.len() != group_columns + components_len + 1 {
             return Err(AggregateInstallError::GroupedRowArity {
                 subscription,
@@ -2120,11 +2128,11 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> GroupedAggregateTotal<I, B, C> {
         &mut self,
         subscription: SubscriptionId,
         group_columns: usize,
-        rows: &[Vec<Value<B>>],
+        rows: &[Vec<Value<Postgres<V>>>],
         fence: Option<C::Fence>,
         cap: usize,
         group_limit: usize,
-    ) -> Result<GroupedValueChanges<B>, AggregateInstallError> {
+    ) -> Result<GroupedValueChanges<V>, AggregateInstallError> {
         let kept_by = fence.clone();
         let pending = self.seed.to_install(subscription, kept_by.as_ref(), cap)?;
 
@@ -2194,7 +2202,7 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> GroupedAggregateTotal<I, B, C> {
                 .map_err(|_| AggregateInstallError::SumOutOfRange(subscription))?;
             group.announced = match &self.having {
                 Some(having) => having
-                    .passes::<B>(group.rows, &group.accumulator)
+                    .passes::<V>(group.rows, &group.accumulator)
                     .map_err(|_| AggregateInstallError::SumOutOfRange(subscription))?,
                 None => true,
             };
@@ -2217,6 +2225,7 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> GroupedAggregateTotal<I, B, C> {
 #[cfg(test)]
 mod tests {
     use super::{AggAccumulator, AggDelta, FoldRule, Spread};
+    use crate::backend::Pg18;
     use crate::compiler::sql_shape::{AggSpec, HavingFunction};
 
     /// Three rows, each as the exact value the total takes and the real
@@ -2363,7 +2372,7 @@ mod tests {
             ..RULE
         };
         let spec = AggSpec::Sum { column: 0 };
-        let mut accumulator = AggAccumulator::seed_stats_row::<crate::backend::Postgres>(
+        let mut accumulator = AggAccumulator::seed_stats_row::<Pg18>(
             &spec,
             rule,
             &[

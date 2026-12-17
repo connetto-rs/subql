@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{
     AggValue, AggregateSeedInstall, DefaultIds, Install, InstallError, InstalledPage,
@@ -16,7 +16,7 @@ use crate::common::postgres_engine;
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status TEXT);\
                    CREATE TABLE managers (id INT PRIMARY KEY);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn register(engine: &mut Engine, consumer: u64, sql: &str) -> subql::Registered {
     engine
@@ -163,7 +163,7 @@ fn a_concrete_input_for_the_wrong_tier_is_rejected() {
     let wrong = Install::install(
         &mut engine,
         registered.subscription_id,
-        WholeRowsInstall::<Postgres> {
+        WholeRowsInstall::<Pg18> {
             generation: 1,
             pages: Vec::new(),
         },
@@ -177,8 +177,8 @@ fn a_concrete_input_for_the_wrong_tier_is_rejected() {
     ));
 }
 
-fn insert(table: TableId, id: i64, price: f64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(
+fn insert(table: TableId, id: i64, price: f64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(
         table,
         vec![
             Value::Int(id),

@@ -26,7 +26,7 @@ use diesel::r2d2::ConnectionManager;
 use diesel::{sql_query, ExpressionMethods, PgConnection, QueryDsl, RunQueryDsl};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{CdcEvent, Postgres, ScalarFamily, Value};
+use subql::backend::{CdcEvent, Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{
     AutoResolvingEngine, Connector, PgR2D2DieselConnector, SessionSetup, SnapshotResult, SyncMode,
 };
@@ -104,10 +104,7 @@ fn build_engine(
     catalog: ParserDB,
     pool: r2d2::Pool<ConnectionManager<PgConnection>>,
 ) -> AutoResolvingEngine<Wal2JsonV2Event, DefaultIds, ParserDB, SyncMode<PgR2D2DieselConnector>> {
-    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(
-        catalog,
-        PostgreSqlDialect {},
-    );
+    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(catalog);
     AutoResolvingEngine::new(inner, SyncMode(PgR2D2DieselConnector::new(pool)))
 }
 
@@ -346,7 +343,7 @@ fn a_captured_query_delivers_its_rows_again_when_the_table_changes() {
         build_engine(common::pg::orders_catalog(), build_pool(&db.url())).with_max_page_bytes(64);
     let registered = engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 1u64,
                 "SELECT DISTINCT id, status FROM orders WHERE lower(status) = 'paid'",
             ),
@@ -438,7 +435,7 @@ fn a_captured_query_snapshots_its_answer_at_registration() {
         build_engine(common::pg::orders_catalog(), build_pool(&db.url())).with_max_page_bytes(64);
     let subscription_id = match engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 1u64,
                 "SELECT DISTINCT id, status FROM orders WHERE lower(status) = 'paid'",
             ),
@@ -517,7 +514,7 @@ fn a_joined_capture_is_triggered_by_either_table() {
 
     let tables = match engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 1u64,
                 "SELECT o.id, c.name FROM orders o JOIN couriers c ON c.status = o.status \
                  ORDER BY o.id",
@@ -865,7 +862,7 @@ impl Connector for PanicMidRead {
     type AuthContext = ();
     type Error = <PgR2D2DieselConnector as Connector>::Error;
     type Checkpoint = <PgR2D2DieselConnector as Connector>::Checkpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -873,7 +870,7 @@ impl Connector for PanicMidRead {
 
     fn execute_scalar(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         kind: subql::backend::ScalarFamily,
         auth: &(),
     ) -> Result<
@@ -888,19 +885,17 @@ impl Connector for PanicMidRead {
 
     fn read_page(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         max_bytes: usize,
         auth: &(),
-    ) -> Result<
-        subql::reexec::Snapshot<subql::reexec::RowPage<Postgres>, Self::Checkpoint>,
-        Self::Error,
-    > {
+    ) -> Result<subql::reexec::Snapshot<subql::reexec::RowPage<Pg18>, Self::Checkpoint>, Self::Error>
+    {
         self.inner.read_page(query, max_bytes, auth)
     }
 
     fn execute_scalar_row(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         kinds: &[subql::backend::ScalarFamily],
         auth: &(),
     ) -> Result<
@@ -915,7 +910,7 @@ impl Connector for PanicMidRead {
 
     fn open_cursor(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         auth: &(),
     ) -> Result<subql::reexec::CursorId, subql::reexec::CursorError<Self::Error>> {
         self.inner.open_cursor(query, auth)
@@ -926,7 +921,7 @@ impl Connector for PanicMidRead {
         cursor: subql::reexec::CursorId,
         max_bytes: usize,
     ) -> Result<
-        subql::reexec::Snapshot<subql::reexec::RowPage<Postgres>, Self::Checkpoint>,
+        subql::reexec::Snapshot<subql::reexec::RowPage<Pg18>, Self::Checkpoint>,
         subql::reexec::CursorError<Self::Error>,
     > {
         let seen = {
@@ -976,18 +971,14 @@ fn a_panic_during_a_read_leaves_no_transaction_behind() {
         fetches: parking_lot::Mutex::new(0),
     };
     let cat = common::pg::orders_catalog();
-    let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&cat, "orders")
-        .expect("orders");
+    let table = subql::catalog_helpers::table_id::<Postgres, _>(&cat, "orders").expect("orders");
     let inner =
-        SubscriptionEngine::<subql::testing::TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-            cat,
-            PostgreSqlDialect {},
-        );
+        SubscriptionEngine::<subql::testing::TestEvent<Pg18>, DefaultIds, ParserDB>::new(cat);
     // One row per page, so the read needs a second fetch and reaches the panic.
     let mut engine = AutoResolvingEngine::new(inner, SyncMode(connector)).with_max_page_bytes(1);
     engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 1u64,
                 "SELECT DISTINCT id, price FROM orders WHERE lower(status) = 'paid'",
             ),
@@ -995,7 +986,7 @@ fn a_panic_during_a_read_leaves_no_transaction_behind() {
         )
         .expect("captured");
 
-    let event = subql::testing::TestEvent::<Postgres>::update(
+    let event = subql::testing::TestEvent::<Pg18>::update(
         table,
         vec![
             Value::Int(1),
@@ -1052,7 +1043,7 @@ fn a_keyed_capture_snapshots_its_rows() {
         build_engine(common::pg::orders_catalog(), build_pool(&db.url())).with_max_page_bytes(1);
     let subscription_id = match engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 1u64,
                 "SELECT * FROM orders WHERE lower(status) = 'paid'",
             ),
@@ -1115,7 +1106,7 @@ fn a_keyless_change_transitions_and_runs_the_sync_replacement_read() {
     let mut engine = build_engine(common::pg::orders_catalog(), build_pool(&db.url()));
     let subscription_id = match engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 1u64,
                 "SELECT * FROM orders WHERE lower(status) = 'paid'",
             ),
@@ -1200,7 +1191,7 @@ fn grouped_min_snapshots_and_rereads_one_group_sync() {
     let mut engine = build_engine(grouped_catalog, build_pool(&db.url()));
     let subscription = match engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 1u64,
                 "SELECT bucket, MIN(price) FROM orders GROUP BY bucket",
             ),

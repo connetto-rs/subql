@@ -4,11 +4,11 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
-type PgEngine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 const KEY: &str = "550e8400-e29b-41d4-a716-446655440000";
 const OTHER_KEY: &str = "550e8400-e29b-41d4-a716-44665544ffff";
@@ -22,11 +22,11 @@ fn pg_engine() -> (PgEngine, TableId) {
     )
     .expect("parse DDL");
     let table_id = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("table t exists");
-    (SubscriptionEngine::new(db, PostgreSqlDialect {}), table_id)
+    (SubscriptionEngine::new(db), table_id)
 }
 
-fn pg_row(table_id: TableId, id: i64, key: &str, price: &str) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(
+fn pg_row(table_id: TableId, id: i64, key: &str, price: &str) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(
         table_id,
         vec![
             Value::Int(id),
@@ -37,7 +37,7 @@ fn pg_row(table_id: TableId, id: i64, key: &str, price: &str) -> TestEvent<Postg
     .with_pk_columns([0u16])
 }
 
-fn matched(engine: &mut PgEngine, event: &TestEvent<Postgres>) -> Vec<u64> {
+fn matched(engine: &mut PgEngine, event: &TestEvent<Pg18>) -> Vec<u64> {
     let mut ids = engine
         .consumers(event)
         .expect("dispatch")

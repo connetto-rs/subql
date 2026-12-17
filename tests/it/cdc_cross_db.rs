@@ -102,9 +102,10 @@ mod engine_setup {
     use super::iot_catalog;
     use crate::common::{assert_docker_available, drain_slot, pg_database};
     use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
+    use subql::backend::Pg18;
+
     use std::collections::BTreeSet;
-    use subql::backend::Postgres;
+
     use subql::{
         DefaultIds, SubscriptionEngine, SubscriptionRequest, Wal2JsonV2Event, Wal2JsonV2Reader,
     };
@@ -122,10 +123,10 @@ mod engine_setup {
     fn setup_pg_engine(
         catalog: ParserDB,
     ) -> SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> {
-        let mut engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+        let mut engine = SubscriptionEngine::new(catalog);
         for (consumer_id, sql) in SUBSCRIPTIONS {
             engine
-                .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+                .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
                     *consumer_id,
                     *sql,
                 ))
@@ -143,7 +144,6 @@ mod engine_setup {
     ) -> Vec<BTreeSet<u64>>
     where
         E: subql::backend::CdcEvent,
-        E::Backend: subql::compiler::literals::SqlLiteralParse,
     {
         let mut results = Vec::with_capacity(messages.len());
 

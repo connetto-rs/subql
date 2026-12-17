@@ -1,3 +1,4 @@
+use crate::backend::{Pg18, PgVersion};
 use crate::table_resolution::{resolve_table_parts, TableResolutionError};
 use crate::{catalog_helpers, ColumnId, TableId};
 use alloc::string::ToString;
@@ -12,12 +13,12 @@ use super::WalParseError;
 /// 1. If `schema.table` resolves, it is preferred.
 /// 2. If only `table` resolves, use it.
 /// 3. If both resolve to different IDs, return ambiguity instead of guessing.
-pub fn resolve_table<B: crate::backend::Backend, DB: DatabaseLike>(
+pub fn resolve_table<V: PgVersion + 'static, DB: DatabaseLike>(
     schema: &str,
     table: &str,
     database: &DB,
 ) -> Result<TableId, WalParseError> {
-    resolve_table_parts::<B, DB>((!schema.is_empty()).then_some(schema), table, database).map_err(
+    resolve_table_parts::<V, DB>((!schema.is_empty()).then_some(schema), table, database).map_err(
         |err| match err {
             TableResolutionError::Ambiguous {
                 qualified,
@@ -65,9 +66,7 @@ where
         let Ok(col) = ColumnId::try_from(idx) else {
             break;
         };
-        let Some(name) =
-            catalog_helpers::column_name::<crate::backend::Postgres, DB>(db, table_id, col)
-        else {
+        let Some(name) = catalog_helpers::column_name::<Pg18, DB>(db, table_id, col) else {
             continue;
         };
         if let (Some(old), Some(new)) = lookup(&name) {
@@ -82,6 +81,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::resolve_table;
+    use crate::backend::{Pg18, Postgres};
     use crate::wal::WalParseError;
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
@@ -101,16 +101,12 @@ mod tests {
              CREATE TABLE public.users (id INT PRIMARY KEY, name TEXT);",
         )
         .expect("ambiguous DDL parses");
-        let qualified_id = crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(
-            &catalog,
-            "public.users",
-        )
-        .expect("public.users id");
-        let unqualified_id = crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(
-            &catalog,
-            "other.users",
-        )
-        .expect("other.users id");
+        let qualified_id =
+            crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "public.users")
+                .expect("public.users id");
+        let unqualified_id =
+            crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "other.users")
+                .expect("other.users id");
         assert_ne!(qualified_id, unqualified_id);
 
         // `resolve_table("public", "users", ...)` looks up both
@@ -122,7 +118,7 @@ mod tests {
         // delegate to `resolve_table_reference` with two distinct
         // table names (one playing the role of qualified, the other
         // unqualified).
-        let err = resolve_table_reference::<crate::backend::Postgres, _>(
+        let err = resolve_table_reference::<Pg18, _>(
             Some(
                 &sql_traits::structs::TargetName::new("users", false).with_schema("public", false),
             ),
@@ -148,10 +144,9 @@ mod tests {
         )
         .expect("users DDL parses");
         let expected =
-            crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&catalog, "users")
-                .expect("users id");
+            crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "users").expect("users id");
 
-        let table_id = resolve_table::<crate::backend::Postgres, _>("public", "users", &catalog)
+        let table_id = resolve_table::<Pg18, _>("public", "users", &catalog)
             .expect("table should be resolved");
         assert_eq!(table_id, expected);
     }
@@ -166,13 +161,10 @@ mod tests {
              CREATE TABLE public.users (id INT PRIMARY KEY);",
         )
         .expect("public.users DDL parses");
-        let expected = crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(
-            &catalog,
-            "public.users",
-        )
-        .expect("public.users id");
+        let expected = crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "public.users")
+            .expect("public.users id");
 
-        let table_id = resolve_table::<crate::backend::Postgres, _>("public", "users", &catalog)
+        let table_id = resolve_table::<Pg18, _>("public", "users", &catalog)
             .expect("table should be resolved");
         assert_eq!(table_id, expected);
     }
@@ -182,8 +174,7 @@ mod tests {
         let catalog = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE other (id INT);")
             .expect("empty fixture DDL parses");
 
-        let err = resolve_table::<crate::backend::Postgres, _>("public", "users", &catalog)
-            .expect_err("must fail");
+        let err = resolve_table::<Pg18, _>("public", "users", &catalog).expect_err("must fail");
         match err {
             WalParseError::UnknownTable { schema, table } => {
                 assert_eq!(schema, "public");

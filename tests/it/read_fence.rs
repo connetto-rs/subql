@@ -13,7 +13,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{
     AsyncConnector, AsyncMode, AutoResolvingEngine, Connector, ReExecutionRead, ReadQuery, RowPage,
     ScalarInstalled, Snapshot, SyncMode,
@@ -28,16 +28,13 @@ use subql::{
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT, status TEXT);";
 
-type Event = TestEvent<Postgres, PgCommitPosition>;
+type Event = TestEvent<Pg18, PgCommitPosition>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId) {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
-    (
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {}),
-        orders,
-    )
+    (SubscriptionEngine::new(catalog), orders)
 }
 
 fn read_fence() -> PgSnapshotFence {
@@ -211,7 +208,7 @@ fn a_seeded_grouped_count_drops_a_late_change_its_read_holds() {
     assert_eq!(folded(&beyond), vec![AggValue::CountStar(4)]);
 }
 
-const fn scalar(value: i64) -> AggregateValueChange<Postgres> {
+const fn scalar(value: i64) -> AggregateValueChange<Pg18> {
     AggregateValueChange::Set(AggregateResultValue::Scalar(Value::Int(value)))
 }
 
@@ -288,9 +285,7 @@ fn a_scoped_group_read_keeps_what_it_missed_and_drops_what_it_holds() {
     );
 }
 
-fn scalar_value(
-    installed: ScalarInstalled<DefaultIds, Postgres, PgCommitPosition>,
-) -> Value<Postgres> {
+fn scalar_value(installed: ScalarInstalled<DefaultIds, Pg18, PgCommitPosition>) -> Value<Postgres> {
     let ScalarInstalled::Value(update) = installed else {
         panic!("expected a value, got {installed:?}")
     };
@@ -509,8 +504,8 @@ fn a_truncate_a_scoped_group_read_missed_empties_the_group_it_answers() {
 fn a_scalar_read_whose_kept_changes_overflowed_asks_again() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
-        .with_max_changes_during_aggregate_read(1);
+    let mut engine: Engine =
+        SubscriptionEngine::new(catalog).with_max_changes_during_aggregate_read(1);
     let sub = register(
         &mut engine,
         "SELECT MIN(amount) FROM orders WHERE status = 'paid'",
@@ -592,7 +587,7 @@ impl FencedReads {
     }
 
     /// A scoped group read, answered as the queued extreme over two rows.
-    fn group_page(&self) -> Result<Snapshot<RowPage<Postgres>, PgCommitPosition>, FencedReadError> {
+    fn group_page(&self) -> Result<Snapshot<RowPage<Pg18>, PgCommitPosition>, FencedReadError> {
         let (value, fence) = self.answer()?;
         Ok(Snapshot {
             value: RowPage {
@@ -615,7 +610,7 @@ impl Connector for FencedReads {
     type AuthContext = ();
     type Error = FencedReadError;
     type Checkpoint = PgCommitPosition;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -623,7 +618,7 @@ impl Connector for FencedReads {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> Result<(Value<Postgres>, Option<PgSnapshotFence>), FencedReadError> {
@@ -632,10 +627,10 @@ impl Connector for FencedReads {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> Result<Snapshot<RowPage<Postgres>, PgCommitPosition>, FencedReadError> {
+    ) -> Result<Snapshot<RowPage<Pg18>, PgCommitPosition>, FencedReadError> {
         self.group_page()
     }
 
@@ -649,7 +644,7 @@ impl AsyncConnector for FencedReads {
     type AuthContext = ();
     type Error = FencedReadError;
     type Checkpoint = PgCommitPosition;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -657,7 +652,7 @@ impl AsyncConnector for FencedReads {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> impl core::future::Future<
@@ -669,11 +664,11 @@ impl AsyncConnector for FencedReads {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
     ) -> impl core::future::Future<
-        Output = Result<Snapshot<RowPage<Postgres>, PgCommitPosition>, FencedReadError>,
+        Output = Result<Snapshot<RowPage<Pg18>, PgCommitPosition>, FencedReadError>,
     > + Send {
         let page = self.group_page();
         async move { page }
@@ -703,7 +698,7 @@ fn two_reads() -> FencedReads {
     ])
 }
 
-fn fenced_engine<M: subql::reexec::ResolverMode<Postgres, AuthContext = ()>>(
+fn fenced_engine<M: subql::reexec::ResolverMode<Pg18, AuthContext = ()>>(
     mode: M,
 ) -> (
     AutoResolvingEngine<Event, DefaultIds, ParserDB, M>,
@@ -713,7 +708,7 @@ fn fenced_engine<M: subql::reexec::ResolverMode<Postgres, AuthContext = ()>>(
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine = AutoResolvingEngine::new(
-        SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {}),
+        SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog),
         mode,
     );
     let sub = engine
@@ -820,7 +815,7 @@ fn install_min(
     engine: &mut Engine,
     sub: u64,
     value: i64,
-) -> ScalarInstalled<DefaultIds, Postgres, PgCommitPosition> {
+) -> ScalarInstalled<DefaultIds, Pg18, PgCommitPosition> {
     Install::install(
         engine,
         sub,
@@ -970,8 +965,8 @@ fn a_scoped_group_read_keeps_a_change_it_missed_that_arrived_before_it_was_asked
 fn small_cap_engine() -> (Engine, TableId, u64) {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
-        .with_max_changes_during_aggregate_read(4);
+    let mut engine: Engine =
+        SubscriptionEngine::new(catalog).with_max_changes_during_aggregate_read(4);
     let sub = register(&mut engine, MIN_PAID);
     Install::install(
         &mut engine,
@@ -986,7 +981,7 @@ fn small_cap_engine() -> (Engine, TableId, u64) {
     (engine, orders, sub)
 }
 
-fn fence_reads(output: &subql::DispatchOutput<DefaultIds, PgCommitPosition, Postgres>) -> usize {
+fn fence_reads(output: &subql::DispatchOutput<DefaultIds, PgCommitPosition, Pg18>) -> usize {
     output
         .triggers()
         .iter()
@@ -1064,7 +1059,7 @@ fn the_auto_resolving_engine_serves_a_fence_read_through_its_connector() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine = AutoResolvingEngine::new(
-        SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {})
+        SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog)
             .with_max_changes_during_aggregate_read(2),
         SyncMode(FencedReads::new(Vec::new())),
     );
@@ -1101,8 +1096,8 @@ const GROUPED_MIN: &str =
 fn grouped_engine(cap: usize, min: i64, rows: i64) -> (Engine, TableId, u64, Vec<u8>) {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
-        .with_max_changes_during_aggregate_read(cap);
+    let mut engine: Engine =
+        SubscriptionEngine::new(catalog).with_max_changes_during_aggregate_read(cap);
     let sub = register(&mut engine, GROUPED_MIN);
     let opening = Install::install(
         &mut engine,
@@ -1233,7 +1228,7 @@ fn the_async_engine_serves_a_fence_read_through_its_connector() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine = AutoResolvingEngine::new(
-        SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {})
+        SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog)
             .with_max_changes_during_aggregate_read(2),
         AsyncMode::new(FencedReads::new(Vec::new())),
     );
@@ -1327,8 +1322,8 @@ fn a_reset_grouped_total_keeps_a_change_its_new_seed_read_missed() {
 fn count_engine(cap: usize) -> (Engine, TableId, u64) {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
-        .with_max_changes_during_aggregate_read(cap);
+    let mut engine: Engine =
+        SubscriptionEngine::new(catalog).with_max_changes_during_aggregate_read(cap);
     let sub = register(
         &mut engine,
         "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
@@ -1425,8 +1420,8 @@ fn a_reset_after_its_kept_changes_overflowed_starts_over() {
 fn a_seed_buffers_one_transaction_in_one_slot() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
-        .with_max_changes_during_aggregate_read(1);
+    let mut engine: Engine =
+        SubscriptionEngine::new(catalog).with_max_changes_during_aggregate_read(1);
     let sub = register(
         &mut engine,
         "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
@@ -1451,8 +1446,8 @@ fn a_seed_buffers_one_transaction_in_one_slot() {
 fn grouped_count_engine(cap: usize) -> (Engine, TableId, u64) {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
-        .with_max_changes_during_aggregate_read(cap);
+    let mut engine: Engine =
+        SubscriptionEngine::new(catalog).with_max_changes_during_aggregate_read(cap);
     let sub = register(
         &mut engine,
         "SELECT region, COUNT(*) FROM orders WHERE status = 'paid' GROUP BY region",
@@ -1463,7 +1458,7 @@ fn grouped_count_engine(cap: usize) -> (Engine, TableId, u64) {
 fn grouped_seed(
     count: i64,
     fence: PgSnapshotFence,
-) -> AggregateSeedInstall<Postgres, PgCommitPosition> {
+) -> AggregateSeedInstall<Pg18, PgCommitPosition> {
     AggregateSeedInstall {
         rows: vec![vec![
             Value::String("north".into()),
@@ -1653,7 +1648,7 @@ fn north_read(
     north: &[u8],
     min: i64,
     rows: i64,
-) -> subql::AggregateMaintenanceOutput<DefaultIds, Postgres, PgCommitPosition> {
+) -> subql::AggregateMaintenanceOutput<DefaultIds, Pg18, PgCommitPosition> {
     Install::install(
         engine,
         sub,
@@ -1822,7 +1817,7 @@ fn the_auto_resolving_engine_holds_a_second_group_read_until_the_next_drain() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine = AutoResolvingEngine::new(
-        SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {}),
+        SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog),
         SyncMode(two_reads()),
     );
     let sub = engine
@@ -1868,7 +1863,7 @@ fn the_auto_resolving_engine_holds_a_second_group_read_until_the_next_drain() {
 fn one_event_asks_its_group_reads_in_key_order() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+    let mut engine: Engine = SubscriptionEngine::new(catalog);
     let sub = register(&mut engine, GROUPED_MIN);
     Install::install(
         &mut engine,

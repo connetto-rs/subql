@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, DefaultIds, NumericValue, PgLsn, SubscriptionEngine,
@@ -21,26 +21,20 @@ const SINGLE: usize = 5;
 /// `0.1` as a `real` cell arrives already rounded to single precision.
 const TENTH: f64 = 0.100_000_001_490_116_12;
 
-/// A backend on the standard carriers, which is what a running value is
-/// written in.
-trait Averaging: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
-
-impl<B> Averaging for B where B: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
-
 /// One seeded `AVG` subscription, seeded empty so every number came from a
 /// fold.
-struct Folding<B: Averaging> {
-    engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB>,
+struct Folding<V: PgVersion + 'static> {
+    engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB>,
     table: TableId,
     arity: usize,
     lsn: u64,
 }
 
-impl<B: Averaging> Folding<B> {
+impl<V: PgVersion + 'static> Folding<V> {
     /// Fold one row and answer the mean the engine now reports.
-    fn fold(&mut self, at: usize, cell: Value<B>) -> Option<AggValue> {
+    fn fold(&mut self, at: usize, cell: Value<Postgres<V>>) -> Option<AggValue> {
         self.lsn += 10;
-        let mut cells: Vec<Value<B>> = (0..self.arity).map(|_| Value::Null).collect();
+        let mut cells: Vec<Value<Postgres<V>>> = (0..self.arity).map(|_| Value::Null).collect();
         cells[0] = Value::Int(i64::try_from(self.lsn).unwrap());
         cells[at] = cell;
         let event = TestEvent::insert(self.table, cells)
@@ -55,15 +49,14 @@ impl<B: Averaging> Folding<B> {
     }
 }
 
-fn folding<B, D>(ddl: &str, dialect: D, column: &str, arity: usize) -> Folding<B>
+fn folding<V>(ddl: &str, column: &str, arity: usize) -> Folding<V>
 where
-    B: Averaging<Dialect = D>,
-    D: sqlparser::dialect::Dialect,
+    V: PgVersion + 'static,
 {
     let database = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, dialect);
+    let mut engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(
             7,
@@ -91,8 +84,8 @@ where
     }
 }
 
-fn pg(column: &str) -> Folding<Postgres> {
-    folding(PG_DDL, PostgreSqlDialect {}, column, 6)
+fn pg(column: &str) -> Folding<Pg18> {
+    folding(PG_DDL, column, 6)
 }
 
 fn decimal(text: &str) -> AggValue {

@@ -9,27 +9,24 @@ use super::subscription_types::MergeReport;
 use super::subscription_types::{
     Registered, SubscriptionRequest, Tier, TierKind, UnregisterReport,
 };
-use crate::backend::{Backend, CdcEvent, Value};
+use crate::backend::{CdcEvent, Pg18, Value};
+use crate::backend::{PgVersion, Postgres};
 use crate::checkpoint::{Checkpoint, NoCheckpoint};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use std::path::PathBuf;
 
-/// Subscription registration operations.
-///
-/// Parameterised on the observed [`crate::backend::Backend`] so
-/// `register` accepts a typed [`SubscriptionRequest`] whose bind values
-/// are `Value<B>`.
-pub trait SubscriptionRegistration<I: IdTypes, B: Backend>: Send {
+/// Registers subscriptions for the observed PostgreSQL version.
+pub trait SubscriptionRegistration<I: IdTypes, V: PgVersion + 'static>: Send {
     /// Register a new subscription.
     ///
     /// Parses SQL, compiles to bytecode, deduplicates predicates, and
     /// binds consumer. Returns error if SQL is unparseable or unsupported.
     fn register(
         &mut self,
-        spec: SubscriptionRequest<I, B>,
-    ) -> Result<Registered<B>, crate::RegisterError>;
+        spec: SubscriptionRequest<I, V>,
+    ) -> Result<Registered<V>, crate::RegisterError>;
 
     /// Unregister a subscription by ID.
     ///
@@ -213,10 +210,8 @@ impl core::fmt::Display for AggValue {
 /// Emitted rather than left silent because a subscription is a standing query: if
 /// the engine knows the answer changed and says nothing, a row that never changes
 /// again never arrives.
-// `Clone`, `Debug` and `PartialEq` are hand-implemented for the same reason
-// `Value<B>`'s are: a derive would put the bound on the backend marker `B`
-// rather than on the scalar types the value names.
-pub struct TermNarrowing<B: Backend> {
+// Manual implementations avoid bounds on the version marker.
+pub struct TermNarrowing<V: PgVersion + 'static> {
     /// The subscription whose answer changed.
     pub subscription: SubscriptionId,
     /// The table that subscription reads.
@@ -225,12 +220,12 @@ pub struct TermNarrowing<B: Backend> {
     pub columns: alloc::vec::Vec<ColumnId>,
     /// The value row those columns now match, or stopped matching, pairwise
     /// with [`columns`](Self::columns).
-    pub values: alloc::vec::Vec<Value<B>>,
+    pub values: alloc::vec::Vec<Value<Postgres<V>>>,
     /// Whether the values entered the subscription's set or left it.
     pub entered: bool,
 }
 
-impl<B: Backend> Clone for TermNarrowing<B> {
+impl<V: PgVersion + 'static> Clone for TermNarrowing<V> {
     fn clone(&self) -> Self {
         Self {
             subscription: self.subscription,
@@ -242,7 +237,7 @@ impl<B: Backend> Clone for TermNarrowing<B> {
     }
 }
 
-impl<B: Backend> core::fmt::Debug for TermNarrowing<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for TermNarrowing<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TermNarrowing")
             .field("subscription", &self.subscription)
@@ -254,7 +249,7 @@ impl<B: Backend> core::fmt::Debug for TermNarrowing<B> {
     }
 }
 
-impl<B: Backend> PartialEq for TermNarrowing<B> {
+impl<V: PgVersion + 'static> PartialEq for TermNarrowing<V> {
     fn eq(&self, other: &Self) -> bool {
         self.subscription == other.subscription
             && self.table == other.table
@@ -276,14 +271,11 @@ impl<B: Backend> PartialEq for TermNarrowing<B> {
 /// stream. Default `C = NoCheckpoint` preserves the original API for
 /// callers that do not care about positions.
 ///
-/// `B` defaults to `Postgres` for the same reason
-/// [`SubscriptionRequest`]'s does: it appears only in
-/// [`narrowings`](Self::narrowings), which is empty unless a membership subquery
-/// is registered.
+/// The PostgreSQL version defaults to `Pg18`.
 pub struct ConsumerNotifications<
     I: IdTypes,
     C: Checkpoint = NoCheckpoint,
-    B: Backend = crate::backend::Postgres,
+    V: PgVersion + 'static = Pg18,
 > {
     /// Consumers for whom a row appeared in their result set.
     /// (Base INSERT, or base UPDATE where new row matches but old didn't.)
@@ -299,7 +291,7 @@ pub struct ConsumerNotifications<
     /// Subscriptions whose answer changed because a relationship moved rather
     /// than because a row they read changed. Empty for every event on a table no
     /// membership subquery reads through.
-    pub(crate) narrowings: Vec<TermNarrowing<B>>,
+    pub(crate) narrowings: Vec<TermNarrowing<V>>,
     /// Subscriptions whose predicate the target engine refuses to evaluate
     /// for this row, with the cause. Reported rather than folded into a
     /// no-match, because `Value::Null` composes through `OR` and would turn
@@ -363,9 +355,7 @@ pub struct EvaluationFailure<I: IdTypes> {
     pub refusal: crate::compiler::vm::refusal::EvaluationRefusal,
 }
 
-// Hand-implemented for the same reason as `Value<B>`: `#[derive]` would
-// require `I: PartialEq`, which `IdTypes` does not imply, while the two
-// fields it compares are both comparable on their own.
+// Manual comparison avoids a `PartialEq` bound on `I`.
 impl<I: IdTypes> PartialEq for EvaluationFailure<I> {
     fn eq(&self, other: &Self) -> bool {
         self.subscription_id == other.subscription_id
@@ -376,7 +366,7 @@ impl<I: IdTypes> PartialEq for EvaluationFailure<I> {
 
 impl<I: IdTypes> Eq for EvaluationFailure<I> {}
 
-impl<I: IdTypes, C: Checkpoint, B: Backend> ConsumerNotifications<I, C, B> {
+impl<I: IdTypes, C: Checkpoint, V: PgVersion + 'static> ConsumerNotifications<I, C, V> {
     /// No consumer notified, no checkpoint, no narrowing.
     pub(crate) const fn empty() -> Self {
         Self::from_parts(Vec::new(), Vec::new(), Vec::new())
@@ -436,7 +426,7 @@ impl<I: IdTypes, C: Checkpoint, B: Backend> ConsumerNotifications<I, C, B> {
     /// which is every event until one is registered. Carries no rows: see
     /// [`TermNarrowing`].
     #[must_use]
-    pub fn narrowings(&self) -> &[TermNarrowing<B>] {
+    pub fn narrowings(&self) -> &[TermNarrowing<V>] {
         &self.narrowings
     }
 
@@ -486,7 +476,7 @@ impl<I: IdTypes, C: Checkpoint, B: Backend> ConsumerNotifications<I, C, B> {
 
     /// Attach the narrowings a membership change produced.
     #[must_use]
-    pub(crate) fn with_narrowings(mut self, narrowings: Vec<TermNarrowing<B>>) -> Self {
+    pub(crate) fn with_narrowings(mut self, narrowings: Vec<TermNarrowing<V>>) -> Self {
         self.narrowings = narrowings;
         self
     }
@@ -500,7 +490,9 @@ impl<I: IdTypes, C: Checkpoint, B: Backend> ConsumerNotifications<I, C, B> {
     }
 }
 
-impl<I: IdTypes, C: Checkpoint, B: Backend> core::fmt::Debug for ConsumerNotifications<I, C, B> {
+impl<I: IdTypes, C: Checkpoint, V: PgVersion + 'static> core::fmt::Debug
+    for ConsumerNotifications<I, C, V>
+{
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ConsumerNotifications")
             .field("inserted", &self.inserted)
@@ -541,14 +533,14 @@ impl<I: IdTypes, C: Checkpoint, B: Backend> core::fmt::Debug for ConsumerNotific
 }
 
 /// Identity of one grouped SQL result row.
-pub struct GroupIdentity<B: Backend = crate::backend::Postgres> {
+pub struct GroupIdentity<V: PgVersion + 'static = Pg18> {
     /// Opaque canonical identity used by maintenance, reads, and downstream storage.
     pub key: Vec<u8>,
     /// Typed `GROUP BY` values in statement order.
-    pub values: Vec<Value<B>>,
+    pub values: Vec<Value<Postgres<V>>>,
 }
 
-impl<B: Backend> Clone for GroupIdentity<B> {
+impl<V: PgVersion + 'static> Clone for GroupIdentity<V> {
     fn clone(&self) -> Self {
         Self {
             key: self.key.clone(),
@@ -557,7 +549,7 @@ impl<B: Backend> Clone for GroupIdentity<B> {
     }
 }
 
-impl<B: Backend> core::fmt::Debug for GroupIdentity<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for GroupIdentity<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("GroupIdentity")
             .field("key", &self.key)
@@ -566,7 +558,7 @@ impl<B: Backend> core::fmt::Debug for GroupIdentity<B> {
     }
 }
 
-impl<B: Backend> PartialEq for GroupIdentity<B> {
+impl<V: PgVersion + 'static> PartialEq for GroupIdentity<V> {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key && self.values == other.values
     }
@@ -574,39 +566,39 @@ impl<B: Backend> PartialEq for GroupIdentity<B> {
 
 /// One aggregate subscription's grouped SQL result changed.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AggregateValueUpdate<I: IdTypes, B: Backend = crate::backend::Postgres> {
+pub struct AggregateValueUpdate<I: IdTypes, V: PgVersion + 'static = Pg18> {
     /// The registration whose value moved.
     pub subscription: SubscriptionId,
     /// The consumer that registration belongs to.
     pub consumer: I::ConsumerId,
     /// Group identity, or `None` for an ungrouped aggregate.
-    pub group: Option<GroupIdentity<B>>,
+    pub group: Option<GroupIdentity<V>>,
     /// Write or remove the grouped SQL result row.
-    pub change: AggregateValueChange<B>,
+    pub change: AggregateValueChange<V>,
 }
 
 /// Value produced by either aggregate maintenance algorithm.
 #[derive(Clone, Debug, PartialEq)]
-pub enum AggregateResultValue<B: Backend> {
+pub enum AggregateResultValue<V: PgVersion + 'static> {
     /// Numeric value maintained by additive folding.
     Folded(AggValue),
     /// Ordered value maintained by grouped extreme reads.
-    Scalar(Value<B>),
+    Scalar(Value<Postgres<V>>),
 }
 
 /// Operation applied to one grouped aggregate result row.
 #[derive(Clone, Debug, PartialEq)]
-pub enum AggregateValueChange<B: Backend = crate::backend::Postgres> {
+pub enum AggregateValueChange<V: PgVersion + 'static = Pg18> {
     /// Write this aggregate value.
-    Set(AggregateResultValue<B>),
+    Set(AggregateResultValue<V>),
     /// Remove the group because it has no source rows left.
     Remove,
 }
 
-impl<I: IdTypes, B: Backend> AggregateValueUpdate<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> AggregateValueUpdate<I, V> {
     /// Value carried by `Set`, or `None` for `Remove`.
     #[must_use]
-    pub const fn result_value(&self) -> Option<&AggregateResultValue<B>> {
+    pub const fn result_value(&self) -> Option<&AggregateResultValue<V>> {
         match &self.change {
             AggregateValueChange::Set(value) => Some(value),
             AggregateValueChange::Remove => None,
@@ -673,13 +665,13 @@ pub enum MaintenanceStopReason {
 
 /// One subscription changed maintenance tier without changing identity.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MaintenanceTransition<B: Backend = crate::backend::Postgres> {
+pub struct MaintenanceTransition<V: PgVersion + 'static = Pg18> {
     /// Subscription that changed tier.
     pub subscription_id: SubscriptionId,
     /// Previous tier.
     pub from: TierKind,
     /// Replacement tier, including the bound query downstream Rust code executes.
-    pub to: Tier<B>,
+    pub to: Tier<V>,
     /// Why the previous tier could not continue.
     pub reason: MaintenanceStopReason,
 }
@@ -710,15 +702,15 @@ pub struct StoppedSubscription<I: IdTypes> {
 #[derive(Clone, Debug)]
 pub struct AggregateMaintenanceOutput<
     I: IdTypes,
-    B: Backend = crate::backend::Postgres,
+    V: PgVersion + 'static = Pg18,
     C: Checkpoint = NoCheckpoint,
 > {
     /// Aggregate result rows written or removed.
-    pub updates: Vec<AggregateValueUpdate<I, B>>,
+    pub updates: Vec<AggregateValueUpdate<I, V>>,
     /// Database reads required after a tier transition.
-    pub triggers: Vec<crate::reexec::ReExecutionTrigger<I, C, B>>,
+    pub triggers: Vec<crate::reexec::ReExecutionTrigger<I, C, V>>,
     /// Tier changes caused by this operation.
-    pub transitions: Vec<MaintenanceTransition<B>>,
+    pub transitions: Vec<MaintenanceTransition<V>>,
     /// Subscriptions whose filter the engine refuses to evaluate for this
     /// event, with the cause.
     ///
@@ -736,7 +728,7 @@ pub struct AggregateMaintenanceOutput<
     pub stopped: Vec<StoppedSubscription<I>>,
 }
 
-impl<I: IdTypes, B: Backend, C: Checkpoint> AggregateMaintenanceOutput<I, B, C> {
+impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> AggregateMaintenanceOutput<I, V, C> {
     pub(crate) const fn empty() -> Self {
         Self {
             updates: Vec::new(),
@@ -748,26 +740,28 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> AggregateMaintenanceOutput<I, B, C> 
     }
 }
 
-impl<I: IdTypes, B: Backend, C: Checkpoint> core::ops::Deref
-    for AggregateMaintenanceOutput<I, B, C>
+impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> core::ops::Deref
+    for AggregateMaintenanceOutput<I, V, C>
 {
-    type Target = [AggregateValueUpdate<I, B>];
+    type Target = [AggregateValueUpdate<I, V>];
 
     fn deref(&self) -> &Self::Target {
         &self.updates
     }
 }
 
-impl<I: IdTypes, B: Backend, C: Checkpoint> core::ops::DerefMut
-    for AggregateMaintenanceOutput<I, B, C>
+impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> core::ops::DerefMut
+    for AggregateMaintenanceOutput<I, V, C>
 {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.updates
     }
 }
 
-impl<I: IdTypes, B: Backend, C: Checkpoint> IntoIterator for AggregateMaintenanceOutput<I, B, C> {
-    type Item = AggregateValueUpdate<I, B>;
+impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> IntoIterator
+    for AggregateMaintenanceOutput<I, V, C>
+{
+    type Item = AggregateValueUpdate<I, V>;
     type IntoIter = alloc::vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -780,26 +774,22 @@ impl<I: IdTypes, B: Backend, C: Checkpoint> IntoIterator for AggregateMaintenanc
 /// Row matches, in-process aggregate changes, scalar changes and required
 /// database reads share this one registry output. A caller that ignores
 /// `triggers` leaves those subscriptions without a current result.
-pub struct DispatchOutput<
-    I: IdTypes,
-    C: Checkpoint = NoCheckpoint,
-    B: Backend = crate::backend::Postgres,
-> {
-    pub(crate) notifications: ConsumerNotifications<I, C, B>,
-    pub(crate) aggregate_updates: Vec<AggregateValueUpdate<I, B>>,
-    pub(crate) scalar_updates: Vec<crate::reexec::ScalarUpdate<I, B, C>>,
-    pub(crate) triggers: Vec<crate::reexec::ReExecutionTrigger<I, C, B>>,
-    pub(crate) transitions: Vec<MaintenanceTransition<B>>,
+pub struct DispatchOutput<I: IdTypes, C: Checkpoint = NoCheckpoint, V: PgVersion + 'static = Pg18> {
+    pub(crate) notifications: ConsumerNotifications<I, C, V>,
+    pub(crate) aggregate_updates: Vec<AggregateValueUpdate<I, V>>,
+    pub(crate) scalar_updates: Vec<crate::reexec::ScalarUpdate<I, V, C>>,
+    pub(crate) triggers: Vec<crate::reexec::ReExecutionTrigger<I, C, V>>,
+    pub(crate) transitions: Vec<MaintenanceTransition<V>>,
     pub(crate) stopped: Vec<StoppedSubscription<I>>,
 }
 
-impl<I: IdTypes, C: Checkpoint, B: Backend> DispatchOutput<I, C, B> {
+impl<I: IdTypes, C: Checkpoint, V: PgVersion + 'static> DispatchOutput<I, C, V> {
     pub(crate) const fn from_parts(
-        notifications: ConsumerNotifications<I, C, B>,
-        aggregate_updates: Vec<AggregateValueUpdate<I, B>>,
-        scalar_updates: Vec<crate::reexec::ScalarUpdate<I, B, C>>,
-        triggers: Vec<crate::reexec::ReExecutionTrigger<I, C, B>>,
-        transitions: Vec<MaintenanceTransition<B>>,
+        notifications: ConsumerNotifications<I, C, V>,
+        aggregate_updates: Vec<AggregateValueUpdate<I, V>>,
+        scalar_updates: Vec<crate::reexec::ScalarUpdate<I, V, C>>,
+        triggers: Vec<crate::reexec::ReExecutionTrigger<I, C, V>>,
+        transitions: Vec<MaintenanceTransition<V>>,
         stopped: Vec<StoppedSubscription<I>>,
     ) -> Self {
         Self {
@@ -814,7 +804,7 @@ impl<I: IdTypes, C: Checkpoint, B: Backend> DispatchOutput<I, C, B> {
 
     /// Per-consumer, view-relative row notifications.
     #[must_use]
-    pub const fn notifications(&self) -> &ConsumerNotifications<I, C, B> {
+    pub const fn notifications(&self) -> &ConsumerNotifications<I, C, V> {
         &self.notifications
     }
 
@@ -823,25 +813,25 @@ impl<I: IdTypes, C: Checkpoint, B: Backend> DispatchOutput<I, C, B> {
     /// An aggregate missing its starting rows appears in [`Self::triggers`]
     /// instead.
     #[must_use]
-    pub fn aggregate_updates(&self) -> &[AggregateValueUpdate<I, B>] {
+    pub fn aggregate_updates(&self) -> &[AggregateValueUpdate<I, V>] {
         &self.aggregate_updates
     }
 
     /// Scalar values a re-read subscription updated from this event alone.
     #[must_use]
-    pub fn scalar_updates(&self) -> &[crate::reexec::ScalarUpdate<I, B, C>] {
+    pub fn scalar_updates(&self) -> &[crate::reexec::ScalarUpdate<I, V, C>] {
         &self.scalar_updates
     }
 
     /// Database reads required by this event.
     #[must_use]
-    pub fn triggers(&self) -> &[crate::reexec::ReExecutionTrigger<I, C, B>] {
+    pub fn triggers(&self) -> &[crate::reexec::ReExecutionTrigger<I, C, V>] {
         &self.triggers
     }
 
     /// Subscriptions that changed maintenance tier during this event.
     #[must_use]
-    pub fn transitions(&self) -> &[MaintenanceTransition<B>] {
+    pub fn transitions(&self) -> &[MaintenanceTransition<V>] {
         &self.transitions
     }
 
@@ -909,7 +899,9 @@ impl<I: IdTypes> Iterator for ConsumerNotificationsIter<I> {
     }
 }
 
-impl<I: IdTypes, C: Checkpoint, B: Backend> IntoIterator for ConsumerNotifications<I, C, B> {
+impl<I: IdTypes, C: Checkpoint, V: PgVersion + 'static> IntoIterator
+    for ConsumerNotifications<I, C, V>
+{
     type Item = I::ConsumerId;
     type IntoIter = ConsumerNotificationsIter<I>;
 
@@ -955,7 +947,7 @@ pub trait AggregateDispatch<I: IdTypes, E: CdcEvent>: Send {
     fn aggregate_updates(
         &mut self,
         event: &E,
-    ) -> Result<AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint>, crate::DispatchError>;
+    ) -> Result<AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>, crate::DispatchError>;
 }
 
 /// Background merge operations

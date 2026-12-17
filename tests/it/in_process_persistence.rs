@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
@@ -12,7 +12,7 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status 
 
 use crate::common::store::{StoredEngine, TempStore};
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn catalog() -> ParserDB {
     ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
@@ -45,8 +45,7 @@ fn a_registration_that_forces_a_snapshot_saves_its_own_statement() {
     // No snapshot by hand: the durability mode is what writes.
     drop(engine);
 
-    let restored =
-        StoredEngine::with_storage(catalog(), PostgreSqlDialect {}, store.path()).expect("reopen");
+    let restored = StoredEngine::with_storage(catalog(), store.path()).expect("reopen");
     assert_eq!(
         restored.reads().in_process.len(),
         1,
@@ -82,8 +81,7 @@ fn a_statement_without_its_predicate_is_not_reported() {
     engine.snapshot_table(table("orders")).expect("snapshot");
     drop(engine);
 
-    let restored =
-        StoredEngine::with_storage(catalog(), PostgreSqlDialect {}, store.path()).expect("reopen");
+    let restored = StoredEngine::with_storage(catalog(), store.path()).expect("reopen");
     let reported: Vec<u64> = restored
         .reads()
         .in_process
@@ -117,8 +115,7 @@ fn an_ended_read_does_not_come_back() {
     assert!(engine.unregister_reread(answer), "the caller ends it");
     drop(engine);
 
-    let restored =
-        StoredEngine::with_storage(catalog(), PostgreSqlDialect {}, store.path()).expect("reopen");
+    let restored = StoredEngine::with_storage(catalog(), store.path()).expect("reopen");
     assert!(
         restored.reads().restored.is_empty(),
         "an ended answer stays ended, got {:?}",
@@ -292,11 +289,10 @@ fn ending_a_session_stops_its_answers_coming_back() {
 fn ending_a_session_keeps_the_consumers_that_remain() {
     const FILTER: &str = "SELECT * FROM orders WHERE status = 'paid'";
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut engine =
-        Engine::with_storage(catalog(), PostgreSqlDialect {}, dir.path().to_path_buf())
-            .expect("open store")
-            .into_parts()
-            .0;
+    let mut engine = Engine::with_storage(catalog(), dir.path().to_path_buf())
+        .expect("open store")
+        .into_parts()
+        .0;
     engine
         .register(
             SubscriptionRequest::new(1u64, FILTER).scope(subql::SubscriptionScope::Session(7)),

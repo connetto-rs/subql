@@ -79,7 +79,7 @@ pub use visibility_policy::VisibilityPolicy;
 #[cfg(test)]
 mod tests {
     use super::{EventRow, RowView, RowWrite, Verdict, VisibilityPolicy, WriteOp};
-    use crate::backend::{CdcEvent, Postgres, RowKind, Value};
+    use crate::backend::{CdcEvent, Pg18, Postgres, RowKind, Value};
     use crate::testing::{block_on, TestEvent, YieldOnce};
     use crate::{catalog_helpers, TableId};
     use alloc::sync::Arc;
@@ -104,8 +104,8 @@ mod tests {
             "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);",
         )
         .expect("catalog DDL parses");
-        let docs = catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "docs")
-            .expect("docs is in the catalog");
+        let docs =
+            catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
         (db, docs)
     }
 
@@ -118,7 +118,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     struct Unreachable;
 
-    fn owner_of<R: RowView<Backend = Postgres> + ?Sized>(row: &R) -> Option<i64> {
+    fn owner_of<R: RowView<Version = Pg18> + ?Sized>(row: &R) -> Option<i64> {
         match row.value_at(1) {
             Ok(Value::Int(id)) => Some(id),
             _ => None,
@@ -128,7 +128,7 @@ mod tests {
     impl VisibilityPolicy for OwnerPolicy {
         type Watcher = i64;
         type Error = Unreachable;
-        type Backend = Postgres;
+        type Version = Pg18;
 
         fn may_see<R>(
             &self,
@@ -137,7 +137,7 @@ mod tests {
             verdicts: &mut [Verdict],
         ) -> impl Future<Output = Result<(), Unreachable>> + Send
         where
-            R: RowView<Backend = Postgres> + Sync + ?Sized,
+            R: RowView<Version = Pg18> + Sync + ?Sized,
         {
             let owner = owner_of(row);
             let fail_from = self.fail_from;
@@ -165,7 +165,7 @@ mod tests {
             watcher: &i64,
         ) -> impl Future<Output = Result<Verdict, Unreachable>> + Send
         where
-            R: RowView<Backend = Postgres> + Sync + ?Sized,
+            R: RowView<Version = Pg18> + Sync + ?Sized,
         {
             let owns = match write {
                 RowWrite::Insert { new, .. } => owner_of(new) == Some(*watcher),
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn duplicate_watchers_get_independent_verdicts() {
         let (db, docs) = catalog();
-        let event = TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
+        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
         let row = EventRow::current(&event, &db).expect("insert carries a post-image");
 
         let watchers = [7i64, 9, 7];
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn failure_leaves_reached_verdicts_and_denies_the_rest() {
         let (db, docs) = catalog();
-        let event = TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
+        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
         let row = EventRow::current(&event, &db).expect("insert carries a post-image");
 
         let watchers = [7i64, 7, 7];
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn short_verdict_buffer_answers_what_it_can() {
         let (db, docs) = catalog();
-        let event = TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
+        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
         let row = EventRow::current(&event, &db).expect("insert carries a post-image");
 
         let watchers = [7i64, 7, 7];
@@ -277,7 +277,7 @@ mod tests {
     fn current_and_previous_read_different_images() {
         let (db, docs) = catalog();
         // `update` takes the old image first, then the new one.
-        let event = TestEvent::<Postgres>::update(
+        let event = TestEvent::<Pg18>::update(
             docs,
             vec![Value::Int(4), Value::Int(7)],
             vec![Value::Int(4), Value::Int(9)],
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn write_verdict_is_single_and_its_error_is_distinct_from_denial() {
         let (db, docs) = catalog();
-        let event = TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
+        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
         let row = EventRow::current(&event, &db).expect("insert carries a post-image");
 
         let allowed = block_on(OwnerPolicy { fail_from: None }.may_write(
@@ -339,9 +339,9 @@ mod tests {
     #[test]
     fn row_view_is_usable_behind_a_trait_object() {
         let (db, docs) = catalog();
-        let event = TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
+        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
         let concrete = EventRow::current(&event, &db).expect("insert carries a post-image");
-        let row: &(dyn RowView<Backend = Postgres> + Sync) = &concrete;
+        let row: &(dyn RowView<Version = Pg18> + Sync) = &concrete;
 
         let watchers = [7i64];
         let mut verdicts = Vec::new();
@@ -393,7 +393,7 @@ mod tests {
     fn policy_future_runs_inside_a_spawned_task() {
         let (db, docs) = catalog();
         let db = Arc::new(db);
-        let event = Arc::new(TestEvent::<Postgres>::insert(
+        let event = Arc::new(TestEvent::<Pg18>::insert(
             docs,
             vec![Value::Int(4), Value::Int(7)],
         ));
@@ -430,21 +430,21 @@ mod tests {
     fn no_view_for_a_version_the_event_does_not_carry() {
         let (db, docs) = catalog();
 
-        let insert = TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
+        let insert = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
         assert!(EventRow::current(&insert, &db).is_some());
         assert!(
             EventRow::previous(&insert, &db).is_none(),
             "an insert has no pre-image"
         );
 
-        let delete = TestEvent::<Postgres>::delete(docs, vec![Value::Int(4), Value::Int(7)]);
+        let delete = TestEvent::<Pg18>::delete(docs, vec![Value::Int(4), Value::Int(7)]);
         assert!(EventRow::previous(&delete, &db).is_some());
         assert!(
             EventRow::current(&delete, &db).is_none(),
             "a delete has no post-image"
         );
 
-        let truncate = TestEvent::<Postgres>::truncate(docs);
+        let truncate = TestEvent::<Pg18>::truncate(docs);
         assert!(EventRow::current(&truncate, &db).is_none());
         assert!(EventRow::previous(&truncate, &db).is_none());
         assert!(EventRow::new(&truncate, &db, RowKind::Pk).is_none());
@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn the_write_verb_reaches_the_policy() {
         let (db, docs) = catalog();
-        let event = TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
+        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
         let row = EventRow::current(&event, &db).expect("insert carries a post-image");
 
         let answer = |write| {
@@ -529,8 +529,8 @@ mod tests {
     #[test]
     fn a_replacement_is_judged_on_both_versions() {
         let (db, docs) = catalog();
-        let held = TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
-        let taken = TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(9)]);
+        let held = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
+        let taken = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(9)]);
         let old = EventRow::current(&held, &db).expect("insert carries a post-image");
         let new = EventRow::current(&taken, &db).expect("insert carries a post-image");
 

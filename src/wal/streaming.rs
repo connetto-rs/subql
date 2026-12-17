@@ -208,7 +208,8 @@ mod tests {
     #![allow(clippy::manual_async_fn)]
 
     use super::*;
-    use crate::backend::Postgres;
+
+    use crate::backend::Pg18;
     use crate::testing::TestEvent;
     use crate::NoCheckpoint;
     use core::convert::Infallible;
@@ -219,7 +220,7 @@ mod tests {
     struct NoopSource;
 
     impl CdcSource for NoopSource {
-        type Event = TestEvent<Postgres>;
+        type Event = TestEvent<Pg18>;
         type Commit = Infallible;
         type Relation = Infallible;
         type Error = Infallible;

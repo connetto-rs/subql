@@ -5,7 +5,8 @@
 #[cfg(feature = "executor-diesel-async-postgres")]
 use super::connector::boxed_postgres_read_query_owned;
 use super::connector::ReadQuery;
-use crate::backend::{Backend, ScalarFamily, Value};
+use crate::backend::{Pg18, PgVersion, Postgres};
+use crate::backend::{ScalarFamily, Value};
 use alloc::vec::Vec;
 use diesel::query_builder::SqlQuery;
 use diesel::sql_query;
@@ -62,9 +63,9 @@ pub enum DieselAsyncError {
 #[cfg(feature = "executor-diesel-async-postgres")]
 pub(super) async fn load_scalar_postgres_async(
     conn: &mut diesel_async::AsyncPgConnection,
-    query: &ReadQuery<'_, crate::backend::Postgres>,
+    query: &ReadQuery<'_, Pg18>,
     kind: ScalarFamily,
-) -> diesel::QueryResult<Value<crate::backend::Postgres>> {
+) -> diesel::QueryResult<Value<Postgres>> {
     if kind == ScalarFamily::Interval {
         return Ok(Value::Missing);
     }
@@ -77,11 +78,11 @@ pub(super) async fn load_scalar_postgres_async(
 #[cfg(feature = "executor-diesel-async-postgres")]
 pub(super) async fn load_scalar_row_postgres_async(
     conn: &mut diesel_async::AsyncPgConnection,
-    query: &ReadQuery<'_, crate::backend::Postgres>,
+    query: &ReadQuery<'_, Pg18>,
     kinds: &[ScalarFamily],
-) -> diesel::QueryResult<Vec<Value<crate::backend::Postgres>>> {
+) -> diesel::QueryResult<Vec<Value<Postgres>>> {
     let mut row = boxed_postgres_read_query_owned(query)?
-        .get_result::<crate::diesel_decode::DynamicRow<crate::backend::Postgres>>(conn)
+        .get_result::<crate::diesel_decode::DynamicRow<Pg18>>(conn)
         .await?;
     resolve_unresolved_postgres_async(conn, core::slice::from_mut(&mut row)).await?;
     seed_row_values(row, kinds)
@@ -92,7 +93,7 @@ pub(super) async fn load_scalar_row_postgres_async(
 #[cfg(feature = "executor-diesel-async-postgres")]
 async fn resolve_unresolved_postgres_async(
     conn: &mut diesel_async::AsyncPgConnection,
-    rows: &mut [crate::diesel_decode::DynamicRow<crate::backend::Postgres>],
+    rows: &mut [crate::diesel_decode::DynamicRow<Pg18>],
 ) -> diesel::QueryResult<()> {
     use diesel_async::RunQueryDsl;
 
@@ -114,10 +115,10 @@ async fn resolve_unresolved_postgres_async(
 /// [`diesel::result::Error::DeserializationError`] when the row width does
 /// not match `kinds`.
 #[cfg(feature = "executor-diesel-async-postgres")]
-fn seed_row_values<B: Backend>(
-    row: crate::diesel_decode::DynamicRow<B>,
+fn seed_row_values<V: PgVersion + 'static>(
+    row: crate::diesel_decode::DynamicRow<V>,
     kinds: &[ScalarFamily],
-) -> diesel::QueryResult<Vec<Value<B>>> {
+) -> diesel::QueryResult<Vec<Value<Postgres<V>>>> {
     if row.values.len() != kinds.len() {
         return Err(diesel::result::Error::DeserializationError(Box::new(
             crate::reexec::connector::ReadShapeError::ColumnCount {
@@ -142,21 +143,21 @@ fn seed_row_values<B: Backend>(
 #[cfg(feature = "executor-diesel-async-postgres")]
 pub(super) async fn load_page_postgres_async(
     conn: &mut diesel_async::AsyncPgConnection,
-    query: &ReadQuery<'_, crate::backend::Postgres>,
+    query: &ReadQuery<'_, Pg18>,
     max_bytes: usize,
-) -> diesel::QueryResult<crate::reexec::RowPage<crate::backend::Postgres>> {
+) -> diesel::QueryResult<crate::reexec::RowPage<Pg18>> {
     use diesel_async::RunQueryDsl;
 
-    let mut decoded: Vec<crate::diesel_decode::DynamicRow<crate::backend::Postgres>> =
+    let mut decoded: Vec<crate::diesel_decode::DynamicRow<Pg18>> =
         boxed_postgres_read_query_owned(query)?.load(conn).await?;
     resolve_unresolved_postgres_async(conn, &mut decoded).await?;
     Ok(finish_page(decoded, max_bytes))
 }
 
-fn finish_page<B: crate::backend::Backend>(
-    decoded: Vec<crate::diesel_decode::DynamicRow<B>>,
+fn finish_page<V: PgVersion + 'static>(
+    decoded: Vec<crate::diesel_decode::DynamicRow<V>>,
     max_bytes: usize,
-) -> crate::reexec::RowPage<B> {
+) -> crate::reexec::RowPage<V> {
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     let mut spent = 0_usize;
@@ -165,7 +166,7 @@ fn finish_page<B: crate::backend::Backend>(
         if columns.is_empty() {
             columns = row.columns;
         }
-        let cost = crate::reexec::RowPage::<B>::row_bytes_of(&row.values);
+        let cost = crate::reexec::RowPage::<V>::row_bytes_of(&row.values);
         if !rows.is_empty() && spent + cost > max_bytes {
             more = true;
             break;
@@ -183,14 +184,15 @@ fn finish_page<B: crate::backend::Backend>(
 #[cfg(all(test, feature = "executor-diesel-async-postgres"))]
 mod shared_loader_helpers_tests {
     use super::seed_row_values;
-    use crate::backend::{Postgres, ScalarFamily, Value};
+    use crate::backend::Pg18;
+    use crate::backend::{ScalarFamily, Value};
     use crate::diesel_decode::DynamicRow;
     use alloc::string::ToString as _;
     use alloc::vec;
 
     #[test]
     fn a_seed_row_of_matching_arity_decodes_column_by_column() {
-        let row = DynamicRow::<Postgres> {
+        let row = DynamicRow::<Pg18> {
             columns: vec!["id".to_string(), "note".to_string()],
             values: vec![Value::Int(7), Value::String("x".into())],
             unresolved: vec![],
@@ -202,7 +204,7 @@ mod shared_loader_helpers_tests {
 
     #[test]
     fn a_seed_row_of_wrong_arity_is_a_deserialization_error() {
-        let row = DynamicRow::<Postgres> {
+        let row = DynamicRow::<Pg18> {
             columns: vec!["id".to_string()],
             values: vec![Value::Int(7)],
             unresolved: vec![],
@@ -219,14 +221,15 @@ mod shared_loader_helpers_tests {
 #[cfg(test)]
 mod finish_page_tests {
     use super::finish_page;
-    use crate::backend::{Postgres, Value};
+    use crate::backend::Pg18;
+    use crate::backend::Value;
     use crate::diesel_decode::DynamicRow;
     use crate::reexec::RowPage;
     use alloc::string::ToString as _;
     use alloc::vec;
     use alloc::vec::Vec;
 
-    fn row(id: i64) -> DynamicRow<Postgres> {
+    fn row(id: i64) -> DynamicRow<Pg18> {
         DynamicRow {
             columns: vec!["id".to_string()],
             values: vec![Value::Int(id)],
@@ -239,7 +242,7 @@ mod finish_page_tests {
     /// the caller drop every row behind it.
     #[test]
     fn the_budget_stops_the_page_and_says_the_result_went_on() {
-        let cost = RowPage::<Postgres>::row_bytes_of(&row(1).values);
+        let cost = RowPage::<Pg18>::row_bytes_of(&row(1).values);
 
         let page = finish_page(vec![row(1), row(2), row(3)], cost * 2);
 
@@ -272,7 +275,7 @@ mod finish_page_tests {
     /// An empty result still answers, with no rows and no more pages.
     #[test]
     fn an_empty_result_is_an_empty_last_page() {
-        let page = finish_page(Vec::<DynamicRow<Postgres>>::new(), 4096);
+        let page = finish_page(Vec::<DynamicRow<Pg18>>::new(), 4096);
 
         assert!(page.rows.is_empty() && page.columns.is_empty() && !page.more);
     }

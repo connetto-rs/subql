@@ -13,6 +13,7 @@
 //!
 //! [`ScalarCore`]: crate::backend::ScalarCore
 
+use crate::backend::{Backend, PgVersion, Postgres};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::hash::{Hash, Hasher};
@@ -20,18 +21,18 @@ use core::mem::discriminant;
 use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::{Expr, InTarget};
 
-use crate::backend::{Backend, CustomScalars, ScalarFamily, ScalarKind, ScalarKindOf, Value};
+use crate::backend::{CustomScalars, ScalarFamily, ScalarKind, ScalarKindOf, Value};
 use crate::{catalog_helpers, ColumnId, RegisterError, TableId};
 
 /// The values one membership term compares, in the filter's column order.
 /// One-wide for the ordinary single-column term.
-pub type TermRow<B> = Vec<TermKey<B>>;
+pub type TermRow<V> = Vec<TermKey<V>>;
 
 /// A value row beside the subject granting it.
-pub type TermGrant<B> = (TermKey<B>, TermRow<B>);
+pub type TermGrant<V> = (TermKey<V>, TermRow<V>);
 
 /// The value rows a restatement admitted and withdrew, in that order.
-pub type TermRestated<B> = (Vec<TermRow<B>>, Vec<TermRow<B>>);
+pub type TermRestated<V> = (Vec<TermRow<V>>, Vec<TermRow<V>>);
 
 pub use sql_predicate_vm::compile::{term_columns, CompiledTerm};
 
@@ -112,12 +113,12 @@ pub struct TermRestatement {
 }
 
 /// What one subscription seeds one term with.
-pub struct TermSeed<B: Backend> {
+pub struct TermSeed<V: PgVersion + 'static> {
     /// The caller's values a record's subject is matched against.
-    pub subjects: Vec<TermKey<B>>,
+    pub subjects: Vec<TermKey<V>>,
     /// The value rows the subscription matches today, each under the subject
     /// granting it. A caller comparison seeds itself, one row per value.
-    pub rows: Vec<(TermKey<B>, TermRow<B>)>,
+    pub rows: Vec<(TermKey<V>, TermRow<V>)>,
 }
 
 /// What a caller has to state, and at which kinds, to register one membership
@@ -263,7 +264,7 @@ impl TermDescription {
     /// [`RegisterError::MembershipTermRefused`] when the catalog does not name
     /// one of the plan's ids, or when the term was lifted from a shape whose
     /// seed read cannot be named.
-    pub(crate) fn resolve<B: Backend, DB: DatabaseLike>(
+    pub(crate) fn resolve<V: PgVersion + 'static, DB: DatabaseLike>(
         plan: &TermPlan,
         term: &CompiledTerm,
         table: TableId,
@@ -272,12 +273,12 @@ impl TermDescription {
     ) -> Result<Self, RegisterError> {
         // A caller comparison seeds itself, so the kind its values are built at is all it needs.
         let Some(movement) = &plan.moved_by else {
-            let compared = kind::<B, DB>(database, table, plan.columns[0])?;
+            let compared = kind::<V, DB>(database, table, plan.columns[0])?;
             return Ok(Self::Caller(CallerTermDescription {
-                column: name::<B, DB>(database, table, plan.columns[0])?,
+                column: name::<V, DB>(database, table, plan.columns[0])?,
                 caller: plan.caller,
-                kind: carrier_of::<B>(compared),
-                custom: custom_name::<B>(compared),
+                kind: carrier_of::<V>(compared),
+                custom: custom_name::<V>(compared),
             }));
         };
 
@@ -286,18 +287,18 @@ impl TermDescription {
         // lifts a term from is refused rather than served with no seed read,
         // since an unseeded term admits nobody in silence.
         let member_subject =
-            name::<B, DB>(database, movement.member_table, movement.member_subject)?;
-        let seed_sql = seed_sql::<B, DB>(term, table, database, &member_subject, dialect)?;
+            name::<V, DB>(database, movement.member_table, movement.member_subject)?;
+        let seed_sql = seed_sql::<V, DB>(term, table, database, &member_subject, dialect)?;
 
-        let subject = kind::<B, DB>(database, movement.member_table, movement.member_subject)?;
+        let subject = kind::<V, DB>(database, movement.member_table, movement.member_subject)?;
         let mut pairs = Vec::with_capacity(plan.columns.len());
         for (compared, member_key) in plan.columns.iter().zip(&movement.member_keys) {
-            let compared_kind = kind::<B, DB>(database, table, *compared)?;
+            let compared_kind = kind::<V, DB>(database, table, *compared)?;
             pairs.push(TermColumnPair {
-                column: name::<B, DB>(database, table, *compared)?,
-                member_key: name::<B, DB>(database, movement.member_table, *member_key)?,
-                kind: carrier_of::<B>(compared_kind),
-                custom: custom_name::<B>(compared_kind),
+                column: name::<V, DB>(database, table, *compared)?,
+                member_key: name::<V, DB>(database, movement.member_table, *member_key)?,
+                kind: carrier_of::<V>(compared_kind),
+                custom: custom_name::<V>(compared_kind),
             });
         }
         let (dependencies, reads_clock) = match &movement.restated {
@@ -306,7 +307,7 @@ impl TermDescription {
                     .dependencies
                     .iter()
                     .map(|dependency| {
-                        catalog_helpers::stored_table_name::<B, DB>(database, *dependency)
+                        catalog_helpers::stored_table_name::<V, DB>(database, *dependency)
                             .map(catalog_helpers::StoredTableName::into_owned)
                     })
                     .collect::<Result<Vec<_>, _>>()?,
@@ -316,7 +317,7 @@ impl TermDescription {
         };
         Ok(Self::Membership(MembershipTermDescription {
             pairs,
-            member_table: catalog_helpers::stored_table_name::<B, DB>(
+            member_table: catalog_helpers::stored_table_name::<V, DB>(
                 database,
                 movement.member_table,
             )?
@@ -325,8 +326,8 @@ impl TermDescription {
             reads_clock,
             member_subject,
             caller: plan.caller,
-            subject_kind: carrier_of::<B>(subject),
-            subject_custom: custom_name::<B>(subject),
+            subject_kind: carrier_of::<V>(subject),
+            subject_custom: custom_name::<V>(subject),
             seed_sql,
         }))
     }
@@ -338,7 +339,7 @@ impl TermDescription {
 ///
 /// [`RegisterError::MembershipTermRefused`] when the term was lifted from a
 /// shape whose seed read cannot be named.
-pub(crate) fn seed_sql<B: Backend, DB: DatabaseLike>(
+pub(crate) fn seed_sql<V: PgVersion + 'static, DB: DatabaseLike>(
     term: &CompiledTerm,
     table: TableId,
     database: &DB,
@@ -358,7 +359,7 @@ pub(crate) fn seed_sql<B: Backend, DB: DatabaseLike>(
                 )
             }),
         Expr::Exists { subquery, .. } => {
-            crate::compiler::sql_shape::exists_seed_select::<B, DB>(subquery, table, database)
+            crate::compiler::sql_shape::exists_seed_select::<V, DB>(subquery, table, database)
                 .ok_or_else(|| {
                     RegisterError::MembershipTermRefused(
                         "this membership term's EXISTS lost its recognized shape, so SubQL cannot \
@@ -379,12 +380,12 @@ pub(crate) fn seed_sql<B: Backend, DB: DatabaseLike>(
 const CANNOT_SAY: &str = "so SubQL cannot say what seeds the membership subquery comparing it";
 
 /// A column's stored name, or the refusal for a column the catalog forgot.
-fn name<B: Backend, DB: DatabaseLike>(
+fn name<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
     table: TableId,
     column: ColumnId,
 ) -> Result<String, RegisterError> {
-    catalog_helpers::column_name::<B, DB>(database, table, column).ok_or_else(|| {
+    catalog_helpers::column_name::<V, DB>(database, table, column).ok_or_else(|| {
         RegisterError::MembershipTermRefused(alloc::format!(
             "column {column} of table {table} is not in the catalog under a name, {CANNOT_SAY}"
         ))
@@ -396,30 +397,31 @@ fn name<B: Backend, DB: DatabaseLike>(
 ///
 /// What a caller reads out of the database and supplies back, since the
 /// conversion into a custom value is subql's to run.
-fn carrier_of<B: Backend>(kind: ScalarKindOf<B>) -> ScalarFamily {
-    kind.family().unwrap_or_else(|| {
-        kind.custom().map_or(ScalarFamily::String, |custom| {
-            <B::Custom as CustomScalars>::carrier(*custom)
-        })
-    })
+const fn carrier_of<V: PgVersion + 'static>(kind: ScalarKindOf<Postgres<V>>) -> ScalarFamily {
+    match kind {
+        ScalarKind::Builtin(builtin) => builtin.family(),
+        ScalarKind::Custom(custom) => match custom {},
+    }
 }
 
 /// The custom type a kind names, as it prints, or `None` for a builtin.
-fn custom_name<B: Backend>(kind: ScalarKindOf<B>) -> Option<String> {
+fn custom_name<V: PgVersion + 'static>(kind: ScalarKindOf<Postgres<V>>) -> Option<String> {
     kind.custom().map(|custom| alloc::format!("{custom:?}"))
 }
 
 /// A column's scalar kind, or the refusal for one the catalog cannot type.
-fn kind<B: Backend, DB: DatabaseLike>(
+fn kind<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
     table: TableId,
     column: ColumnId,
-) -> Result<ScalarKindOf<B>, RegisterError> {
-    catalog_helpers::column_scalar_kind::<B, DB>(database, table, column).ok_or_else(|| {
-        RegisterError::MembershipTermRefused(alloc::format!(
-            "column {column} of table {table} holds a SQL type SubQL cannot read, {CANNOT_SAY}"
-        ))
-    })
+) -> Result<ScalarKindOf<Postgres<V>>, RegisterError> {
+    catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(database, table, column).ok_or_else(
+        || {
+            RegisterError::MembershipTermRefused(alloc::format!(
+                "column {column} of table {table} holds a SQL type SubQL cannot read, {CANNOT_SAY}"
+            ))
+        },
+    )
 }
 
 /// A changed row's link value, in the form the subscriber lookup is keyed by.
@@ -427,61 +429,58 @@ fn kind<B: Backend, DB: DatabaseLike>(
 /// Twelve of [`Value`]'s seventeen variants. `Float`, `Json` and `Jsonb` are absent
 /// because their equality is not reflexive, and `Missing` and `Null` are absent
 /// because they are not values (see [`TermLookup`]).
-pub enum TermKey<B: Backend> {
+pub enum TermKey<V: PgVersion + 'static> {
     /// [`Backend::Bool`] payload.
-    Bool(B::Bool),
+    Bool(<Postgres<V> as Backend>::Bool),
     /// [`Backend::Int`] payload.
-    Int(B::Int),
+    Int(<Postgres<V> as Backend>::Int),
     /// [`Backend::String`] payload.
-    String(B::String),
+    String(<Postgres<V> as Backend>::String),
     /// [`Backend::Bytes`] payload.
-    Bytes(B::Bytes),
+    Bytes(<Postgres<V> as Backend>::Bytes),
     /// [`Backend::Uuid`] payload.
-    Uuid(B::Uuid),
+    Uuid(<Postgres<V> as Backend>::Uuid),
     /// [`Backend::Timestamp`] payload.
-    Timestamp(B::Timestamp),
+    Timestamp(<Postgres<V> as Backend>::Timestamp),
     /// [`Backend::TimestampTz`] payload.
-    TimestampTz(B::TimestampTz),
+    TimestampTz(<Postgres<V> as Backend>::TimestampTz),
     /// [`Backend::Date`] payload.
-    Date(B::Date),
+    Date(<Postgres<V> as Backend>::Date),
     /// [`Backend::Time`] payload.
-    Time(B::Time),
+    Time(<Postgres<V> as Backend>::Time),
     /// [`Backend::Decimal`] payload.
-    Decimal(B::Decimal),
+    Decimal(<Postgres<V> as Backend>::Decimal),
     /// A custom type's converted value.
     ///
     /// Keyed on the value the type's own conversion produced, not on the
     /// carrier it arrived as, so two spellings meaning the same value match.
-    Custom(<B::Custom as CustomScalars>::Value),
+    Custom(<<Postgres<V> as Backend>::Custom as CustomScalars>::Value),
     /// A PostgreSQL interval, equal and hashed by span, so `1 mon` finds a
     /// subscriber keyed on `30 days` as PostgreSQL's `=` does.
     Interval(crate::backend::Interval),
 }
 
-// `Clone`, `Debug`, `PartialEq`, `Eq` and `Hash` are hand-implemented for the
-// same reason `Value<B>`'s are: a derive would put the bound on `B`, the
-// backend marker, rather than on the scalar types it names, so a third-party
-// marker lacking those derives would silently lose them here.
-impl<B: Backend> Clone for TermKey<B> {
+// Manual implementations avoid bounds on the version marker.
+impl<V: PgVersion + 'static> Clone for TermKey<V> {
     fn clone(&self) -> Self {
         match self {
-            Self::Custom(v) => Self::Custom(v.clone()),
-            Self::Bool(v) => Self::Bool(v.clone()),
-            Self::Int(v) => Self::Int(v.clone()),
+            &Self::Custom(value) => match value {},
+            Self::Bool(value) => Self::Bool(*value),
+            Self::Int(value) => Self::Int(*value),
             Self::String(v) => Self::String(v.clone()),
             Self::Bytes(v) => Self::Bytes(v.clone()),
-            Self::Uuid(v) => Self::Uuid(v.clone()),
-            Self::Timestamp(v) => Self::Timestamp(v.clone()),
-            Self::TimestampTz(v) => Self::TimestampTz(v.clone()),
-            Self::Date(v) => Self::Date(v.clone()),
-            Self::Time(v) => Self::Time(v.clone()),
+            Self::Uuid(value) => Self::Uuid(*value),
+            Self::Timestamp(value) => Self::Timestamp(*value),
+            Self::TimestampTz(value) => Self::TimestampTz(*value),
+            Self::Date(value) => Self::Date(*value),
+            Self::Time(value) => Self::Time(*value),
             Self::Decimal(v) => Self::Decimal(v.clone()),
             Self::Interval(v) => Self::Interval(*v),
         }
     }
 }
 
-impl<B: Backend> core::fmt::Debug for TermKey<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for TermKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Custom(v) => f.debug_tuple("Custom").field(v).finish(),
@@ -500,14 +499,14 @@ impl<B: Backend> core::fmt::Debug for TermKey<B> {
     }
 }
 
-impl<B: Backend> TermKey<B> {
+impl<V: PgVersion + 'static> TermKey<V> {
     /// The value this key was read from.
     ///
     /// Lossless, since every variant here is a variant of [`Value`]. Used to
     /// report a value back to the caller, which speaks [`Value`] everywhere
     /// else and would otherwise have to match a second enum to bind one.
     #[must_use]
-    pub fn into_value(self) -> Value<B> {
+    pub fn into_value(self) -> Value<Postgres<V>> {
         match self {
             Self::Custom(v) => Value::Custom(v),
             Self::Bool(v) => Value::Bool(v),
@@ -531,11 +530,9 @@ impl<B: Backend> TermKey<B> {
     /// kind would never find what it stored and the subscription would be
     /// served dead.
     #[must_use]
-    pub fn scalar_kind(&self) -> crate::backend::ValueKindOf<B> {
+    pub const fn scalar_kind(&self) -> crate::backend::ValueKindOf<Postgres<V>> {
         match self {
-            Self::Custom(value) => {
-                crate::backend::ValueKind::Custom(<B::Custom as CustomScalars>::kind_of(value))
-            }
+            &Self::Custom(value) => match value {},
             Self::Bool(_) => crate::backend::ValueKind::Builtin(ScalarFamily::Bool),
             Self::Int(_) => crate::backend::ValueKind::Builtin(ScalarFamily::Int),
             Self::String(_) => crate::backend::ValueKind::Builtin(ScalarFamily::String),
@@ -551,7 +548,7 @@ impl<B: Backend> TermKey<B> {
     }
 }
 
-impl<B: Backend> PartialEq for TermKey<B> {
+impl<V: PgVersion + 'static> PartialEq for TermKey<V> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Bool(a), Self::Bool(b)) => a == b,
@@ -571,9 +568,9 @@ impl<B: Backend> PartialEq for TermKey<B> {
 }
 
 // Sound because every scalar named above is `ScalarKey`, which requires `Eq`.
-impl<B: Backend> Eq for TermKey<B> {}
+impl<V: PgVersion + 'static> Eq for TermKey<V> {}
 
-impl<B: Backend> Hash for TermKey<B> {
+impl<V: PgVersion + 'static> Hash for TermKey<V> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         discriminant(self).hash(state);
         match self {
@@ -597,9 +594,9 @@ impl<B: Backend> Hash for TermKey<B> {
 ///
 /// Three outcomes rather than two, because `Null` and `Missing` mean different
 /// things and collapsing them would turn "cannot say" into "no".
-pub enum TermLookup<B: Backend> {
+pub enum TermLookup<V: PgVersion + 'static> {
     /// Look the subscribers up under this key.
-    Key(TermKey<B>),
+    Key(TermKey<V>),
     /// SQL `NULL`. `NULL IN (SELECT ...)` is never true, so the term admits
     /// nobody and the row reaches no subscriber through it.
     Nobody,
@@ -610,14 +607,15 @@ pub enum TermLookup<B: Backend> {
     Unknown,
 }
 
-impl<B: Backend> TermLookup<B> {
+impl<V: PgVersion + 'static> TermLookup<V> {
     /// Read a changed row's link value as a lookup.
     ///
     /// A `Float`, `Json` or `Jsonb` value answers [`TermLookup::Unknown`]. It
     /// cannot arrive, because a term comparing such a column is refused at
     /// registration, and answering "cannot say" rather than panicking keeps a
     /// registration bug from taking the dispatch loop down with it.
-    pub fn of(value: Value<B>) -> Self {
+    #[must_use]
+    pub fn of(value: Value<Postgres<V>>) -> Self {
         match value {
             Value::Custom(v) => Self::Key(TermKey::Custom(v)),
             Value::Bool(v) => Self::Key(TermKey::Bool(v)),
@@ -643,11 +641,13 @@ impl<B: Backend> TermLookup<B> {
 /// a lookup keyed on one could not find what it stored. Registration refuses a
 /// term on such a column rather than serving one that answers inconsistently.
 #[must_use]
-pub fn kind_can_key<B: Backend>(kind: ScalarKindOf<B>) -> bool {
+pub fn kind_can_key<V: PgVersion + 'static>(kind: ScalarKindOf<Postgres<V>>) -> bool {
     match kind {
         // A custom type answers for itself. Its value is `Eq + Hash`, so the
         // reflexivity the builtin rule demands is already promised.
-        ScalarKind::Custom(custom) => <B::Custom as CustomScalars>::can_key(custom),
+        ScalarKind::Custom(custom) => {
+            <<Postgres<V> as Backend>::Custom as CustomScalars>::can_key(custom)
+        }
         ScalarKind::Builtin(builtin) => match builtin.family() {
             ScalarFamily::Bool
             | ScalarFamily::Int
@@ -668,14 +668,14 @@ pub fn kind_can_key<B: Backend>(kind: ScalarKindOf<B>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{kind_can_key, TermKey, TermLookup};
-    use crate::backend::{Backend, Postgres, ScalarFamily, Value};
+    use crate::backend::{Backend, Pg18, PgVersion, Postgres, ScalarFamily, Value};
     use hashbrown::HashMap;
     use sql_values::postgres::{parse_timestamp, parse_timestamp_tz, PgJsonb, PgTime, PgUuid};
 
     /// Both keys must go through the *same* hasher. `DefaultHashBuilder` is
     /// randomly seeded per instance, so hashing each key with its own builder
     /// compares two unrelated numbers and would pass for identical keys.
-    fn hashes_alike<B: Backend>(left: &TermKey<B>, right: &TermKey<B>) -> bool {
+    fn hashes_alike<V: PgVersion + 'static>(left: &TermKey<V>, right: &TermKey<V>) -> bool {
         use core::hash::BuildHasher;
         let builder = hashbrown::DefaultHashBuilder::default();
         builder.hash_one(left) == builder.hash_one(right)
@@ -684,7 +684,7 @@ mod tests {
     /// The point of the type: it can key a map, which `Value` cannot.
     #[test]
     fn a_term_key_keys_a_map() {
-        let mut map: HashMap<TermKey<Postgres>, u32> = HashMap::new();
+        let mut map: HashMap<TermKey<Pg18>, u32> = HashMap::new();
         map.insert(TermKey::Int(7), 1);
         map.insert(TermKey::String("proj-7".to_string()), 2);
         assert_eq!(map.get(&TermKey::Int(7)), Some(&1));
@@ -698,7 +698,7 @@ mod tests {
     fn an_interval_term_key_is_found_by_span() {
         let interval =
             |text| crate::backend::Interval::parse(text).expect("PostgreSQL reads this interval");
-        let mut map: HashMap<TermKey<Postgres>, u32> = HashMap::new();
+        let mut map: HashMap<TermKey<Pg18>, u32> = HashMap::new();
         map.insert(TermKey::Interval(interval("1 mon")), 1);
         for (value, keyed) in [
             (Value::<Postgres>::Interval(interval("30 days")), true),
@@ -734,7 +734,7 @@ mod tests {
     /// inequality asserted below mean something.
     #[test]
     fn the_hash_comparison_is_not_vacuous() {
-        let key: TermKey<Postgres> = TermKey::String("same".to_string());
+        let key: TermKey<Pg18> = TermKey::String("same".to_string());
         assert!(
             hashes_alike(&key, &key.clone()),
             "equal keys must hash alike, or the comparison proves nothing"
@@ -816,7 +816,7 @@ mod tests {
             let lookup = TermLookup::of(value);
             let keyed = matches!(lookup, TermLookup::Key(_));
             assert_eq!(
-                kind_can_key::<Postgres>(kind.into()),
+                kind_can_key::<Pg18>(kind.into()),
                 keyed,
                 "{kind:?} disagrees between the gate and the conversion"
             );
@@ -833,7 +833,7 @@ mod tests {
     }
 
     /// `TermKey`'s `Eq` is sound only because every scalar it carries is
-    /// [`ScalarKey`], and `Eq` is a marker trait, so `impl Eq for TermKey<B> {}`
+    /// [`ScalarKey`], and `Eq` is a marker trait, so `impl Eq for TermKey<V> {}`
     /// would go on compiling even if that stopped being true. This ties the two
     /// together: drop `Eq` from `ScalarKey` and this stops compiling, which is
     /// the only way a type-level claim can be defended.

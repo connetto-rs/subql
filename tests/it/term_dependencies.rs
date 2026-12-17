@@ -5,8 +5,8 @@ use core::convert::Infallible;
 use std::sync::Arc;
 
 use sql_traits::structs::{Deployment, ParserDB};
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{
     AsyncConnector, AsyncMode, AutoResolvingEngine, Connector, CursorError, CursorId,
     ReExecutionRead, ReExecutionTrigger, RowPage, Snapshot, SyncMode,
@@ -45,7 +45,7 @@ const CLOCK_DDL: &str = "CREATE TABLE team_members(team_id INTEGER, user_id TEXT
 
 const QUERY: &str = "SELECT * FROM docs";
 
-type Engine<C = NoCheckpoint> = SubscriptionEngine<TestEvent<Postgres, C>, DefaultIds, ParserDB>;
+type Engine<C = NoCheckpoint> = SubscriptionEngine<TestEvent<Pg18, C>, DefaultIds, ParserDB>;
 
 fn deployment() -> Deployment {
     deployment::with_settings([deployment::set("app.subjects")])
@@ -71,11 +71,11 @@ fn tables() -> Tables {
     }
 }
 
-fn alice(teams: &[i64]) -> SubscriptionRequest<DefaultIds, Postgres> {
+fn alice(teams: &[i64]) -> SubscriptionRequest<DefaultIds, Pg18> {
     reader(1, "alice", teams)
 }
 
-fn reader(consumer: u64, user: &str, teams: &[i64]) -> SubscriptionRequest<DefaultIds, Postgres> {
+fn reader(consumer: u64, user: &str, teams: &[i64]) -> SubscriptionRequest<DefaultIds, Pg18> {
     SubscriptionRequest::new(consumer, QUERY)
         .subscriber(Value::String(user.into()))
         .request(deployment::reading(user, &[]))
@@ -89,10 +89,10 @@ fn reader(consumer: u64, user: &str, teams: &[i64]) -> SubscriptionRequest<Defau
 }
 
 fn served<C: Checkpoint>(ddl: &str) -> Engine<C> {
-    SubscriptionEngine::new(deployment::db(ddl), PostgreSqlDialect {}).with_deployment(deployment())
+    SubscriptionEngine::new(deployment::db(ddl)).with_deployment(deployment())
 }
 
-fn doc<C: Checkpoint>(docs: TableId, id: i64, team: i64) -> TestEvent<Postgres, C> {
+fn doc<C: Checkpoint>(docs: TableId, id: i64, team: i64) -> TestEvent<Pg18, C> {
     TestEvent::insert(
         docs,
         vec![
@@ -103,12 +103,7 @@ fn doc<C: Checkpoint>(docs: TableId, id: i64, team: i64) -> TestEvent<Postgres, 
     )
 }
 
-fn team<C: Checkpoint>(
-    teams: TableId,
-    id: i64,
-    before: bool,
-    after: bool,
-) -> TestEvent<Postgres, C> {
+fn team<C: Checkpoint>(teams: TableId, id: i64, before: bool, after: bool) -> TestEvent<Pg18, C> {
     TestEvent::update(
         teams,
         vec![Value::Int(id), Value::Bool(before)],
@@ -128,7 +123,7 @@ fn membership_as(team: i64, role: &str) -> Vec<Value<Postgres>> {
     ]
 }
 
-fn unanswered<C: Checkpoint>(engine: &mut Engine<C>, event: &TestEvent<Postgres, C>) -> Vec<u64> {
+fn unanswered<C: Checkpoint>(engine: &mut Engine<C>, event: &TestEvent<Pg18, C>) -> Vec<u64> {
     let output = engine.dispatch(event).unwrap();
     assert_eq!(output.notifications().inserted(), &[] as &[u64]);
     output
@@ -144,7 +139,7 @@ fn seed_row(team: i64) -> Vec<Value<Postgres>> {
 }
 
 fn seed_rereads<C: Checkpoint>(
-    triggers: &[ReExecutionTrigger<DefaultIds, C, Postgres>],
+    triggers: &[ReExecutionTrigger<DefaultIds, C, Pg18>],
 ) -> Vec<(SubscriptionId, u16, String)> {
     triggers
         .iter()
@@ -176,7 +171,7 @@ fn a_described_term_names_what_its_member_policies_read() {
         described
             .dependencies
             .iter()
-            .map(|table| catalog_helpers::stored_table_id::<Postgres, _>(&catalog, table))
+            .map(|table| catalog_helpers::stored_table_id::<Pg18, _>(&catalog, table))
             .collect::<Vec<_>>(),
         [Some(table_id(&catalog, "teams"))],
         "{:?}",
@@ -595,15 +590,11 @@ fn a_restart_rereads_every_restated_term() {
     let store = TempStore::new();
     let database = deployment::db(DEPENDENT_DDL);
     let docs = table_id(&database, "docs");
-    let mut engine = crate::common::store::StoredEngine::with_storage(
-        database,
-        PostgreSqlDialect {},
-        store.path(),
-    )
-    .unwrap()
-    .into_parts()
-    .0
-    .with_deployment(deployment());
+    let mut engine = crate::common::store::StoredEngine::with_storage(database, store.path())
+        .unwrap()
+        .into_parts()
+        .0
+        .with_deployment(deployment());
     let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
     engine.snapshot_table(docs).unwrap();
     drop(engine);
@@ -668,7 +659,7 @@ impl ScriptedReads {
         }
     }
 
-    fn open(&self, query: &subql::reexec::ReadQuery<'_, Postgres>, auth: &str) -> CursorId {
+    fn open(&self, query: &subql::reexec::ReadQuery<'_, Pg18>, auth: &str) -> CursorId {
         self.reads
             .lock()
             .push((query.sql().to_string(), auth.to_string()));
@@ -682,7 +673,7 @@ impl ScriptedReads {
         CursorId(u64::try_from(cursors.len() - 1).unwrap())
     }
 
-    fn fetch(&self, cursor: CursorId) -> Snapshot<RowPage<Postgres>, PgLsn> {
+    fn fetch(&self, cursor: CursorId) -> Snapshot<RowPage<Pg18>, PgLsn> {
         let rows = self.cursors.lock()[usize::try_from(cursor.0).unwrap()]
             .take()
             .unwrap_or_default();
@@ -701,7 +692,7 @@ impl Connector for Scripted {
     type AuthContext = String;
     type Error = Infallible;
     type Checkpoint = PgLsn;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -709,7 +700,7 @@ impl Connector for Scripted {
 
     fn execute_scalar(
         &self,
-        _query: &subql::reexec::ReadQuery<'_, Postgres>,
+        _query: &subql::reexec::ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &Self::AuthContext,
     ) -> Result<(Value<Postgres>, Option<PgLsn>), Self::Error> {
@@ -718,16 +709,16 @@ impl Connector for Scripted {
 
     fn read_page(
         &self,
-        _query: &subql::reexec::ReadQuery<'_, Postgres>,
+        _query: &subql::reexec::ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &Self::AuthContext,
-    ) -> Result<Snapshot<RowPage<Postgres>, PgLsn>, Self::Error> {
+    ) -> Result<Snapshot<RowPage<Pg18>, PgLsn>, Self::Error> {
         unreachable!("whole reads go through cursors")
     }
 
     fn open_cursor(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         auth: &Self::AuthContext,
     ) -> Result<CursorId, CursorError<Self::Error>> {
         Ok(self.0.open(query, auth))
@@ -737,7 +728,7 @@ impl Connector for Scripted {
         &self,
         cursor: CursorId,
         _max_bytes: usize,
-    ) -> Result<Snapshot<RowPage<Postgres>, PgLsn>, CursorError<Self::Error>> {
+    ) -> Result<Snapshot<RowPage<Pg18>, PgLsn>, CursorError<Self::Error>> {
         Ok(self.0.fetch(cursor))
     }
 
@@ -750,7 +741,7 @@ impl AsyncConnector for AsyncScripted {
     type AuthContext = String;
     type Error = Infallible;
     type Checkpoint = PgLsn;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -758,7 +749,7 @@ impl AsyncConnector for AsyncScripted {
 
     fn execute_scalar(
         &self,
-        _query: &subql::reexec::ReadQuery<'_, Postgres>,
+        _query: &subql::reexec::ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &Self::AuthContext,
     ) -> impl core::future::Future<Output = Result<(Value<Postgres>, Option<PgLsn>), Self::Error>> + Send
@@ -768,17 +759,17 @@ impl AsyncConnector for AsyncScripted {
 
     fn read_page(
         &self,
-        _query: &subql::reexec::ReadQuery<'_, Postgres>,
+        _query: &subql::reexec::ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &Self::AuthContext,
-    ) -> impl core::future::Future<Output = Result<Snapshot<RowPage<Postgres>, PgLsn>, Self::Error>> + Send
+    ) -> impl core::future::Future<Output = Result<Snapshot<RowPage<Pg18>, PgLsn>, Self::Error>> + Send
     {
         core::future::poll_fn(|_| unreachable!("whole reads go through cursors"))
     }
 
     fn open_cursor(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         auth: &Self::AuthContext,
     ) -> impl core::future::Future<Output = Result<CursorId, CursorError<Self::Error>>> + Send {
         core::future::ready(Ok(self.0.open(query, auth)))
@@ -789,7 +780,7 @@ impl AsyncConnector for AsyncScripted {
         cursor: CursorId,
         _max_bytes: usize,
     ) -> impl core::future::Future<
-        Output = Result<Snapshot<RowPage<Postgres>, PgLsn>, CursorError<Self::Error>>,
+        Output = Result<Snapshot<RowPage<Pg18>, PgLsn>, CursorError<Self::Error>>,
     > + Send {
         core::future::ready(Ok(self.0.fetch(cursor)))
     }
@@ -808,11 +799,8 @@ fn the_wrapper_reads_the_seed_as_the_subscriber_and_delivers_its_narrowings() {
     let docs = table_id(&database, "docs");
     let reads = Arc::new(ScriptedReads::new(vec![seed_row(7), seed_row(9)]));
     let mut engine = AutoResolvingEngine::new(
-        SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-            database,
-            PostgreSqlDialect {},
-        )
-        .with_deployment(deployment()),
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(database)
+            .with_deployment(deployment()),
         SyncMode(Scripted(Arc::clone(&reads))),
     );
     let seed_sql = {
@@ -870,17 +858,13 @@ async fn the_async_wrapper_reads_a_twice_queued_seed_once() {
 }
 
 /// A team change at 10 queues a reread whose first answer was taken at 5.
-fn team_change_read_early() -> (
-    Arc<ScriptedReads>,
-    Engine<PgLsn>,
-    TestEvent<Postgres, PgLsn>,
-) {
+fn team_change_read_early() -> (Arc<ScriptedReads>, Engine<PgLsn>, TestEvent<Pg18, PgLsn>) {
     let reads = Arc::new(ScriptedReads::fenced(Vec::new(), vec![PgLsn(5), PgLsn(10)]));
     let change = team(tables().teams, 7, true, false).with_checkpoint(PgLsn(10));
     (reads, served::<PgLsn>(DEPENDENT_DDL), change)
 }
 
-fn assert_left_on_first_read(reads: &ScriptedReads, narrowings: &[subql::TermNarrowing<Postgres>]) {
+fn assert_left_on_first_read(reads: &ScriptedReads, narrowings: &[subql::TermNarrowing<Pg18>]) {
     assert_eq!(reads.reads.lock().len(), 1);
     let [narrowing] = narrowings else {
         panic!("team 7 leaves, got {narrowings:?}")
@@ -971,7 +955,6 @@ fn an_adopted_engine_rereads_every_restated_term() {
     let store = TempStore::new();
     let mut engine = crate::common::store::StoredEngine::with_storage(
         deployment::db(DEPENDENT_DDL),
-        PostgreSqlDialect {},
         store.path(),
     )
     .unwrap()
@@ -986,7 +969,6 @@ fn an_adopted_engine_rereads_every_restated_term() {
     let reads = Arc::new(ScriptedReads::new(vec![seed_row(9)]));
     let restored = crate::common::store::StoredEngine::with_storage(
         deployment::db(DEPENDENT_DDL),
-        PostgreSqlDialect {},
         store.path(),
     )
     .unwrap();

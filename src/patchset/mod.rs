@@ -137,7 +137,6 @@ macro_rules! apply_batch {
 impl<E, I, DB> crate::SubscriptionEngine<E, I, DB>
 where
     E: crate::backend::CdcEvent,
-    E::Backend: crate::compiler::literals::SqlLiteralParse,
     I: crate::IdTypes,
     DB: DatabaseLike + 'static,
 {
@@ -285,7 +284,7 @@ where
         str: ToSql<Text, DBend>,
         [u8]: ToSql<Binary, DBend>,
     {
-        apply_diffset_bytes_with_catalog::<E::Backend, _, _, _, _, _>(
+        apply_diffset_bytes_with_catalog::<E::Version, _, _, _, _, _>(
             self.database(),
             bytes,
             refusals,
@@ -414,7 +413,7 @@ where
         str: ToSql<Text, DBend>,
         [u8]: ToSql<Binary, DBend>,
     {
-        apply_diffset_bytes_async_with_catalog::<E::Backend, _, _, _, _, _>(
+        apply_diffset_bytes_async_with_catalog::<E::Version, _, _, _, _, _>(
             self.database(),
             bytes,
             refusals,
@@ -427,6 +426,7 @@ where
 #[cfg(all(test, feature = "apply-patchset-sqlite"))]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use crate::backend::Pg18;
     use diesel::{sql_query, Connection, QueryableByName, RunQueryDsl, SqliteConnection};
     use sql_traits::structs::ParserDB;
     use sqlite_diff_rs::{
@@ -436,14 +436,13 @@ mod tests {
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::{ApplyError, SqliteAdapter};
-    use crate::backend::Postgres;
     use crate::drift::{Incompatibility, NoRefusals};
     use crate::testing::TestEvent;
     use crate::{DefaultIds, SubscriptionEngine};
 
     const DDL: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER);";
 
-    type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+    type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
     #[derive(QueryableByName, Debug, PartialEq)]
     struct Item {
@@ -504,7 +503,7 @@ mod tests {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(DDL).execute(&mut conn).unwrap();
         let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-        let engine = Engine::new(catalog, PostgreSqlDialect {});
+        let engine = Engine::new(catalog);
         (engine, conn)
     }
 
@@ -634,7 +633,7 @@ mod tests {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(COMPOSITE_DDL).execute(&mut conn).unwrap();
         let catalog = ParserDB::parse(&PostgreSqlDialect {}, COMPOSITE_DDL).unwrap();
-        let engine = Engine::new(catalog, PostgreSqlDialect {});
+        let engine = Engine::new(catalog);
         (engine, conn)
     }
 
@@ -909,21 +908,20 @@ mod tests {
         let (catalog, mut conn) = catalog_fixture();
         let adapter = SqliteAdapter::new(&catalog).expect("the catalog indexes");
 
-        let inserted =
-            super::apply_diffset_bytes_with_catalog::<crate::backend::Postgres, _, _, _, _, _>(
-                &catalog,
-                &insert_bytes(1, "a", 10),
-                &NoRefusals,
-                &mut conn,
-                &adapter,
-            )
-            .unwrap();
+        let inserted = super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _, _>(
+            &catalog,
+            &insert_bytes(1, "a", 10),
+            &NoRefusals,
+            &mut conn,
+            &adapter,
+        )
+        .unwrap();
         assert_eq!(
             inserted, 1,
             "one row inserted through the catalog entry point"
         );
 
-        super::apply_diffset_bytes_with_catalog::<crate::backend::Postgres, _, _, _, _, _>(
+        super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _, _>(
             &catalog,
             &update_qty_bytes(1, 42),
             &NoRefusals,
@@ -951,7 +949,7 @@ mod tests {
     fn apply_diffset_bytes_with_catalog_relocates_a_primary_key() {
         let (catalog, mut conn) = catalog_fixture();
         let adapter = SqliteAdapter::new(&catalog).expect("the catalog indexes");
-        super::apply_diffset_bytes_with_catalog::<crate::backend::Postgres, _, _, _, _, _>(
+        super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _, _>(
             &catalog,
             &insert_bytes(1, "a", 10),
             &NoRefusals,
@@ -960,15 +958,14 @@ mod tests {
         )
         .unwrap();
 
-        let touched =
-            super::apply_diffset_bytes_with_catalog::<crate::backend::Postgres, _, _, _, _, _>(
-                &catalog,
-                &changeset_relocate_pk_bytes(1, 2, "a", "b"),
-                &NoRefusals,
-                &mut conn,
-                &adapter,
-            )
-            .unwrap();
+        let touched = super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _, _>(
+            &catalog,
+            &changeset_relocate_pk_bytes(1, 2, "a", "b"),
+            &NoRefusals,
+            &mut conn,
+            &adapter,
+        )
+        .unwrap();
         assert_eq!(
             touched, 1,
             "the primary-key-changing update touches one row"
@@ -997,16 +994,15 @@ mod tests {
         .unwrap();
         let adapter = SqliteAdapter::new(&catalog).expect("the catalog indexes");
 
-        let err =
-            super::apply_diffset_bytes_with_catalog::<crate::backend::Postgres, _, _, _, _, _>(
-                &catalog,
-                &insert_bytes(1, "a", 10),
-                &NoRefusals,
-                &mut conn,
-                &adapter,
-            )
-            .unwrap_err()
-            .to_string();
+        let err = super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _, _>(
+            &catalog,
+            &insert_bytes(1, "a", 10),
+            &NoRefusals,
+            &mut conn,
+            &adapter,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("more than one catalog table answers"),
             "the refusal names the ambiguity, got {err:?}"
@@ -1041,7 +1037,7 @@ mod tests {
             .execute(&mut conn)
             .unwrap();
         let catalog = ParserDB::parse(&PostgreSqlDialect {}, TWO_TABLE_DDL).unwrap();
-        let engine = Engine::new(catalog, PostgreSqlDialect {});
+        let engine = Engine::new(catalog);
         (engine, conn)
     }
 

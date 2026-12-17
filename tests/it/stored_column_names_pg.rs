@@ -19,7 +19,7 @@ use diesel::sql_types::BigInt;
 use diesel::{sql_query, PgConnection, QueryableByName, RunQueryDsl};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Value};
 use subql::reexec::{AutoResolvingEngine, PgDieselConnector, SnapshotResult, SyncMode};
 use subql::{
     AggregateResultValue, AggregateValueChange, DefaultIds, Registered, SubscriptionEngine,
@@ -45,10 +45,7 @@ fn ledger(db: &common::pg::PgDatabase, slot: &str) -> (PgConnection, Engine) {
     }
     common::create_slot(&mut conn, slot);
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, LEDGER).expect("catalog");
-    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(
-        catalog,
-        PostgreSqlDialect {},
-    );
+    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(catalog);
     let engine = AutoResolvingEngine::new(inner, SyncMode(PgDieselConnector::new(db.connect())));
     (conn, engine)
 }
@@ -71,10 +68,7 @@ fn rows_answering(conn: &mut PgConnection, sql: &str) -> i64 {
 /// Register `sql`, asserting the tier `expected` accepts.
 fn register(engine: &mut Engine, sql: &str, expected: fn(&Tier) -> bool) -> Registered {
     let registered = engine
-        .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql),
-            (),
-        )
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql), ())
         .unwrap_or_else(|error| panic!("{sql} registers: {error:?}"));
     assert!(
         expected(&registered.tier),
@@ -179,8 +173,9 @@ mod membership {
 
     use diesel::{sql_query, RunQueryDsl};
     use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::{Postgres, Value};
+
+    use subql::backend::{Pg18, Value};
+
     use subql::term::TermDescription;
     use subql::testing::{deployment, TestEvent};
     use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
@@ -211,9 +206,8 @@ mod membership {
         ] {
             sql_query(statement).execute(&mut conn).expect(statement);
         }
-        let engine = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
+        let engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(
             deployment::db(SCHEMA),
-            PostgreSqlDialect {},
         )
         .with_deployment(deployment::callers());
         let request =

@@ -8,8 +8,8 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::{deployment, TestEvent};
 use subql::{
     catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, TableId,
@@ -42,24 +42,20 @@ const SET_TERM: &str = "SELECT * FROM docs WHERE project_id IN \
      (SELECT project_id FROM project_members \
       WHERE user_id = ANY(string_to_array(current_setting('app.subjects', true), ',')))";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId) {
     let db = deployment::db(DDL);
-    let docs = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "docs")
-        .expect("docs is in the catalog");
-    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+    let docs =
+        catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
+    let engine = SubscriptionEngine::new(db)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, docs)
 }
 
 /// One subscription for `consumer`, filtering for `user`'s identity, stating
 /// the projects it currently belongs to.
-fn subscribe(
-    consumer: u64,
-    user: &str,
-    projects: &[i64],
-) -> SubscriptionRequest<DefaultIds, Postgres> {
+fn subscribe(consumer: u64, user: &str, projects: &[i64]) -> SubscriptionRequest<DefaultIds, Pg18> {
     SubscriptionRequest::new(consumer, TERM)
         .subscriber(Value::String(user.into()))
         .term_values(
@@ -70,10 +66,7 @@ fn subscribe(
 
 /// One subscription for `consumer`, filtering for a set of subjects, stating
 /// which project each of them grants today.
-fn subscribe_as(
-    consumer: u64,
-    grants: &[(&str, i64)],
-) -> SubscriptionRequest<DefaultIds, Postgres> {
+fn subscribe_as(consumer: u64, grants: &[(&str, i64)]) -> SubscriptionRequest<DefaultIds, Pg18> {
     let mut subjects: Vec<Value<Postgres>> = Vec::new();
     for (subject, _) in grants {
         let subject = Value::String((*subject).into());
@@ -102,7 +95,7 @@ fn doc(id: i64, project: i64, title: &str) -> Vec<Value<Postgres>> {
 
 /// The refusal a filter carrying a term is met with, or a panic naming what
 /// happened instead.
-fn refusal(engine: &mut Engine, spec: SubscriptionRequest<DefaultIds, Postgres>) -> String {
+fn refusal(engine: &mut Engine, spec: SubscriptionRequest<DefaultIds, Pg18>) -> String {
     match engine.register(spec) {
         Err(RegisterError::MembershipTermRefused(reason)) => reason,
         other => panic!("expected a term refusal, got {other:?}"),
@@ -455,7 +448,7 @@ fn a_reversed_spelling_binds_its_values_to_the_columns_they_name() {
 
 mod refusals {
     use super::{engine, refusal, rows_of, subscribe, Engine, DDL, SET_TERM, TERM};
-    use sqlparser::dialect::PostgreSqlDialect;
+
     use subql::backend::Value;
     use subql::testing::deployment;
     use subql::{SubscriptionEngine, SubscriptionRequest};
@@ -466,7 +459,7 @@ mod refusals {
     #[test]
     fn a_term_is_refused_when_the_engine_has_no_translator() {
         let db = deployment::db(DDL);
-        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
+        let mut engine: Engine = SubscriptionEngine::new(db);
         let reason = refusal(&mut engine, subscribe(1, "alice", &[7]));
         assert!(
             reason.contains("with_deployment"),
@@ -650,11 +643,8 @@ mod changed_membership {
 
     /// The membership table, and a row of it: `(project_id, user_id)`.
     fn members_table(engine: &Engine) -> TableId {
-        catalog_helpers::table_id::<subql::backend::Postgres, _>(
-            engine.database(),
-            "project_members",
-        )
-        .expect("project_members is in the catalog")
+        catalog_helpers::table_id::<Postgres, _>(engine.database(), "project_members")
+            .expect("project_members is in the catalog")
     }
 
     fn membership(project: i64, user: &str) -> Vec<Value<Postgres>> {
@@ -1190,9 +1180,10 @@ mod changed_membership {
 
 mod describe_terms {
     use super::{engine, rows_of, subscribe, Engine, SET_TERM, TERM};
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::{Postgres, ScalarFamily, Value};
+
+    use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
     use subql::term::TermCaller;
+
     use subql::testing::{deployment, TestEvent};
     use subql::{catalog_helpers, RegisterError, SubscriptionEngine, SubscriptionRequest, Tier};
 
@@ -1450,9 +1441,9 @@ mod describe_terms {
          (SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true))";
 
         let db = deployment::db(CROSS_DDL);
-        let reports = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "reports")
+        let reports = catalog_helpers::table_id::<Postgres, _>(&db, "reports")
             .expect("reports is in the catalog");
-        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+        let mut engine: Engine = SubscriptionEngine::new(db)
             .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
 
         engine
@@ -1502,9 +1493,9 @@ mod describe_terms {
          (SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true))";
 
         let db = deployment::db(QUOTED_DDL);
-        let reports = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "reports")
+        let reports = catalog_helpers::table_id::<Postgres, _>(&db, "reports")
             .expect("reports is in the catalog");
-        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+        let mut engine: Engine = SubscriptionEngine::new(db)
             .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
         let request =
             SubscriptionRequest::new(1u64, QUOTED_TERM).subscriber(Value::String("alice".into()));
@@ -1544,9 +1535,9 @@ mod describe_terms {
     /// as SQL, a row of the project `term` admits alice to.
     fn admits_alice(ddl: &str, table: &str, term: &str) {
         let db = deployment::db(ddl);
-        let reports = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, table)
+        let reports = catalog_helpers::table_id::<Postgres, _>(&db, table)
             .expect("the subscribed table is in the catalog");
-        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+        let mut engine: Engine = SubscriptionEngine::new(db)
             .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
         let request =
             SubscriptionRequest::new(1u64, term).subscriber(Value::String("alice".into()));
@@ -1611,9 +1602,8 @@ mod describe_terms {
         const MIXED_TERM: &str = "SELECT * FROM docs WHERE project_id IN \
          (SELECT project_id FROM ProjectMembers WHERE user_id = current_setting('app.user_id', true))";
 
-        let engine: Engine =
-            SubscriptionEngine::new(deployment::db(MIXED_DDL), PostgreSqlDialect {})
-                .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
+        let engine: Engine = SubscriptionEngine::new(deployment::db(MIXED_DDL))
+            .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
         let described = engine
             .describe_terms(&SubscriptionRequest::new(1u64, MIXED_TERM))
             .expect("the term is describable");
@@ -1638,7 +1628,7 @@ mod describe_terms {
          (SELECT project_id FROM org.members WHERE user_id = current_setting('app.user_id', true))";
 
         let catalog = deployment::db(ORG_DDL);
-        let engine: Engine = SubscriptionEngine::new(deployment::db(ORG_DDL), PostgreSqlDialect {})
+        let engine: Engine = SubscriptionEngine::new(deployment::db(ORG_DDL))
             .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
         let described = engine
             .describe_terms(&SubscriptionRequest::new(1u64, ORG_TERM))
@@ -1649,8 +1639,7 @@ mod describe_terms {
 
         assert_eq!(term.member_table.schema.as_deref(), Some("org"));
         assert_eq!(term.member_table.name, "members");
-        let resolved =
-            catalog_helpers::stored_table_id::<Postgres, _>(&catalog, &term.member_table);
+        let resolved = catalog_helpers::stored_table_id::<Pg18, _>(&catalog, &term.member_table);
         assert_eq!(
             resolved,
             catalog_helpers::table_id::<Postgres, _>(&catalog, "org.members"),
@@ -1676,9 +1665,8 @@ mod describe_terms {
          (SELECT project_id FROM org.\"Members\" WHERE user_id = current_setting('app.user_id', true))";
 
         let catalog = deployment::db(QUOTED_DDL);
-        let engine: Engine =
-            SubscriptionEngine::new(deployment::db(QUOTED_DDL), PostgreSqlDialect {})
-                .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
+        let engine: Engine = SubscriptionEngine::new(deployment::db(QUOTED_DDL))
+            .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
         let described = engine
             .describe_terms(&SubscriptionRequest::new(1u64, QUOTED_TERM))
             .expect("the term is describable");
@@ -1689,7 +1677,7 @@ mod describe_terms {
         assert_eq!(term.member_table.schema.as_deref(), Some("org"));
         assert_eq!(term.member_table.name, "Members");
         assert_eq!(
-            catalog_helpers::stored_table_id::<Postgres, _>(&catalog, &term.member_table),
+            catalog_helpers::stored_table_id::<Pg18, _>(&catalog, &term.member_table),
             catalog_helpers::table_id::<Postgres, _>(&catalog, "org.\"Members\""),
         );
     }
@@ -1704,7 +1692,7 @@ mod acting_role {
     use sql_traits::structs::{Deployment, ParserDB};
     use sqlparser::dialect::PostgreSqlDialect;
     use std::collections::BTreeMap;
-    use subql::backend::{Postgres, Value};
+    use subql::backend::{Pg18, Postgres, Value};
     use subql::term::TermDescription;
     use subql::testing::{deployment, TestEvent};
     use subql::{catalog_helpers, RegisterError, SubscriptionEngine, SubscriptionRequest, TableId};
@@ -1746,24 +1734,20 @@ mod acting_role {
         let db = ParserDB::parse(&PostgreSqlDialect {}, TEAMS).expect("the fixture parses");
         let notes = catalog_helpers::table_id::<Postgres, _>(&db, "team_notes")
             .expect("team_notes is in the catalog");
-        let engine =
-            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
+        let engine = SubscriptionEngine::new(db).with_deployment(deployment());
         (engine, notes)
     }
 
     /// `alice`'s subscription to the notes of team `t1`, reading as `role`
     /// when one is given.
-    fn alice(
-        consumer: u64,
-        role: Option<&str>,
-    ) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
+    fn alice(consumer: u64, role: Option<&str>) -> SubscriptionRequest<subql::DefaultIds, Pg18> {
         role.map_or_else(
             || alice_unrequested(consumer),
             |role| stating(consumer, role, &[]),
         )
     }
 
-    fn alice_unrequested(consumer: u64) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
+    fn alice_unrequested(consumer: u64) -> SubscriptionRequest<subql::DefaultIds, Pg18> {
         SubscriptionRequest::new(consumer, TEAM_TERM)
             .subscriber(Value::String("alice".into()))
             .term_values(
@@ -1778,7 +1762,7 @@ mod acting_role {
         consumer: u64,
         role: &str,
         settings: &[(&str, &str)],
-    ) -> SubscriptionRequest<subql::DefaultIds, Postgres> {
+    ) -> SubscriptionRequest<subql::DefaultIds, Pg18> {
         let mut stated = BTreeMap::from([("app.user_id".into(), "alice".into())]);
         stated.extend(
             settings
@@ -1802,8 +1786,9 @@ mod acting_role {
 
     /// The reason `describe_terms` and `register` both give for `request`,
     /// asserting they give the same one.
-    fn refused(request: &SubscriptionRequest<subql::DefaultIds, Postgres>) -> String {
+    fn refused(request: &SubscriptionRequest<subql::DefaultIds, Pg18>) -> String {
         let (mut engine, _) = engine();
+
         let Err(RegisterError::MembershipTermRefused(described)) = engine.describe_terms(request)
         else {
             panic!("describe_terms must refuse the term");

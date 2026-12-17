@@ -6,7 +6,7 @@ use crate::common;
 use diesel::{sql_query, Connection, PgConnection, RunQueryDsl};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{
     AutoResolvingEngine, Connector, PgDieselConnector, SessionSetup, SnapshotResult, SyncMode,
 };
@@ -20,10 +20,7 @@ fn build_engine(
     catalog: ParserDB,
     conn_exec: PgConnection,
 ) -> AutoResolvingEngine<Wal2JsonV2Event, DefaultIds, ParserDB, SyncMode<PgDieselConnector>> {
-    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(
-        catalog,
-        PostgreSqlDialect {},
-    );
+    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(catalog);
     AutoResolvingEngine::new(inner, SyncMode(PgDieselConnector::new(conn_exec)))
 }
 
@@ -58,7 +55,7 @@ fn scaffold_registers_both_subscription_kinds() {
 
     let engine_reg = engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 1u64,
                 "SELECT * FROM orders WHERE price > 8.0",
             ),
@@ -75,7 +72,7 @@ fn scaffold_registers_both_subscription_kinds() {
 
     let captured_reg = engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(2u64, "SELECT MIN(price) FROM orders"),
+            SubscriptionRequest::<DefaultIds, Pg18>::new(2u64, "SELECT MIN(price) FROM orders"),
             (),
         )
         .expect("captured registration");
@@ -139,7 +136,7 @@ fn engine_and_captured_paths_coexist_through_pg_connector() {
     let engine_consumer: u64 = 1;
     let engine_reg = engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 engine_consumer,
                 "SELECT * FROM orders WHERE price > 8.0",
             ),
@@ -356,10 +353,9 @@ fn execute_scalar_row_decodes_integer_aggregate_seed() {
         "CREATE TABLE nums (id INT PRIMARY KEY, amount INT);",
     )
     .expect("parse nums DDL");
-    let mut engine =
-        SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(db, PostgreSqlDialect {});
+    let mut engine = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(db);
     let bundle = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             1u64,
             "SELECT VAR_POP(amount) FROM nums",
         ))
@@ -400,17 +396,13 @@ fn a_key_column_needing_quotes_is_still_readable() {
         r#"CREATE TABLE quoted ("OrderId" INT PRIMARY KEY, status TEXT);"#,
     )
     .expect("catalog");
-    let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&cat, "quoted")
-        .expect("quoted");
-    let inner = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-        cat,
-        PostgreSqlDialect {},
-    );
+    let table = subql::catalog_helpers::table_id::<Postgres, _>(&cat, "quoted").expect("quoted");
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(cat);
     let mut engine =
         AutoResolvingEngine::new(inner, SyncMode(PgDieselConnector::new(db.connect())));
     engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 1u64,
                 "SELECT * FROM quoted WHERE lower(status) = 'paid'",
             ),
@@ -418,7 +410,7 @@ fn a_key_column_needing_quotes_is_still_readable() {
         )
         .expect("captured");
 
-    let event = TestEvent::<Postgres>::update(
+    let event = TestEvent::<Pg18>::update(
         table,
         vec![Value::Int(1), Value::String("paid".into())],
         vec![Value::Int(1), Value::String("paid".into())],
@@ -462,17 +454,13 @@ fn a_reread_names_the_catalogs_columns_not_a_wildcard() {
         r#"CREATE TABLE quoted ("OrderId" INT PRIMARY KEY, status TEXT);"#,
     )
     .expect("catalog");
-    let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&cat, "quoted")
-        .expect("quoted");
-    let inner = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-        cat,
-        PostgreSqlDialect {},
-    );
+    let table = subql::catalog_helpers::table_id::<Postgres, _>(&cat, "quoted").expect("quoted");
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(cat);
     let mut engine =
         AutoResolvingEngine::new(inner, SyncMode(PgDieselConnector::new(db.connect())));
     engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 1u64,
                 "SELECT * FROM quoted WHERE lower(status) = 'paid'",
             ),
@@ -485,7 +473,7 @@ fn a_reread_names_the_catalogs_columns_not_a_wildcard() {
         .execute(&mut setup)
         .expect("add a column the catalog lacks");
 
-    let event = TestEvent::<Postgres>::update(
+    let event = TestEvent::<Pg18>::update(
         table,
         vec![Value::Int(1), Value::String("paid".into())],
         vec![Value::Int(1), Value::String("paid".into())],

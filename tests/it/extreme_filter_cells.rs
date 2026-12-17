@@ -2,7 +2,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, GroupedScalarSeedInstall, Install, PgLsn, ScalarInstall,
@@ -11,17 +11,15 @@ use subql::{
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT, status TEXT);";
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId) {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let orders =
         catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
-    (
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {}),
-        orders,
-    )
+
+    (SubscriptionEngine::new(catalog), orders)
 }
 
 /// An ungrouped extreme over `filter`, already read as 4.

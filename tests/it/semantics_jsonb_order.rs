@@ -17,28 +17,24 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, ColumnId, DefaultIds, NotServed, RegisterError, SubscriptionEngine,
     SubscriptionRequest, TableId,
 };
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 const DDL: &str = "CREATE TABLE docs (id INT PRIMARY KEY, doc JSONB)";
 
 fn engine() -> (Engine, TableId, ColumnId) {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "docs")
-        .expect("docs is in the catalog");
+    let table =
+        catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
     let column = catalog_helpers::column_id::<Postgres, _>(&db, table, "doc")
         .expect("doc is in the catalog");
-    (
-        SubscriptionEngine::new(db, PostgreSqlDialect {}),
-        table,
-        column,
-    )
+    (SubscriptionEngine::new(db), table, column)
 }
 
 /// The finding: `doc > '{}'` is not served in process, and the cause names
@@ -106,7 +102,7 @@ fn json_comparison_is_refused_not_read() {
         "SELECT * FROM payloads WHERE payload > '{}'",
         "SELECT * FROM payloads WHERE payload = '{}'",
     ] {
-        let mut engine: Engine = SubscriptionEngine::new(db.clone(), PostgreSqlDialect {});
+        let mut engine: Engine = SubscriptionEngine::new(db.clone());
         let error = engine
             .register(SubscriptionRequest::new(1u64, predicate))
             .expect_err("json has no comparison operator");

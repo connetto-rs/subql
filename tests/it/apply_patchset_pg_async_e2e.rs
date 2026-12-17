@@ -52,7 +52,7 @@ fn apply_patchset_async_bool_roundtrip_insert_update_delete() {
 
         let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
         let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+            SubscriptionEngine::new(catalog);
         let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
 
         let (inserts, updates, deletes) = common::patchset::bool_roundtrip_ops();

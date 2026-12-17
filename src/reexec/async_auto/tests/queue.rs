@@ -4,6 +4,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::Pg18;
 
 /// The async twin of the sync drop-on-install-failure contract: a
 /// grouped re-read answering the wrong row count can never install, so
@@ -37,7 +38,7 @@ fn a_failed_install_drops_the_read_instead_of_requeueing_it() {
     .expect("group map installs");
     engine
         .apply_leaving_reads_queued(
-            &TestEvent::<Postgres>::delete(
+            &TestEvent::<Pg18>::delete(
                 table,
                 vec![
                     Value::Int(1),
@@ -174,11 +175,11 @@ fn the_drain_is_send_before_the_connector_is_chosen() {
     use crate::AsyncSubscriptionDispatch;
 
     async fn dispatch<X>(
-        engine: &mut AutoResolvingEngine<TestEvent<Postgres>, DefaultIds, ParserDB, AsyncMode<X>>,
-        event: &TestEvent<Postgres>,
-    ) -> crate::reexec::Settled<DefaultIds, Postgres, NoCheckpoint, X::Error>
+        engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, AsyncMode<X>>,
+        event: &TestEvent<Pg18>,
+    ) -> crate::reexec::Settled<DefaultIds, Pg18, NoCheckpoint, X::Error>
     where
-        X: AsyncConnector<Backend = Postgres>,
+        X: AsyncConnector<Version = Pg18>,
     {
         engine
             .consumers(event)
@@ -189,11 +190,11 @@ fn the_drain_is_send_before_the_connector_is_chosen() {
     }
 
     async fn deliver<X>(
-        engine: &mut AutoResolvingEngine<TestEvent<Postgres>, DefaultIds, ParserDB, AsyncMode<X>>,
-        event: &TestEvent<Postgres>,
-    ) -> crate::reexec::Settled<DefaultIds, Postgres, NoCheckpoint, X::Error, ()>
+        engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, AsyncMode<X>>,
+        event: &TestEvent<Pg18>,
+    ) -> crate::reexec::Settled<DefaultIds, Pg18, NoCheckpoint, X::Error, ()>
     where
-        X: AsyncConnector<Backend = Postgres>,
+        X: AsyncConnector<Version = Pg18>,
     {
         engine
             .consumers(event)
@@ -206,10 +207,10 @@ fn the_drain_is_send_before_the_connector_is_chosen() {
     fn assert_send<T: Send>(_: &T) {}
 
     fn probe<X>(
-        engine: &mut AutoResolvingEngine<TestEvent<Postgres>, DefaultIds, ParserDB, AsyncMode<X>>,
-        event: &TestEvent<Postgres>,
+        engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, AsyncMode<X>>,
+        event: &TestEvent<Pg18>,
     ) where
-        X: AsyncConnector<Backend = Postgres>,
+        X: AsyncConnector<Version = Pg18>,
     {
         assert_send(&dispatch(engine, event));
         assert_send(&deliver(engine, event));
@@ -460,12 +461,8 @@ fn dropped_resolve_keeps_the_read_queued() {
     *e.connector().pend_next_read.lock() = true;
     {
         let mut ctx = Context::from_waker(core::task::Waker::noop());
-        let mut sink = |_delivery: crate::reexec::ReadDelivery<
-            DefaultIds,
-            Postgres,
-            NoCheckpoint,
-            MockError,
-        >| {};
+        let mut sink =
+            |_delivery: crate::reexec::ReadDelivery<DefaultIds, Pg18, NoCheckpoint, MockError>| {};
         let fut = e.resolve(&mut sink);
         let mut pinned = pin!(fut);
         assert!(

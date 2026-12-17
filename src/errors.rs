@@ -116,7 +116,7 @@ pub enum RegisterError {
     /// the engine routes on it and a caller branches on it.
     ///
     /// The engine catches this, plans a read, and lifts the cause into
-    /// [`NotServed<B>`](crate::NotServed), widening a builtin kind into that
+    /// [`NotServed<V>`](crate::NotServed), widening a builtin kind into that
     /// backend's scalar kind.
     #[error("{0}")]
     NotServedInProcess(Refusal),

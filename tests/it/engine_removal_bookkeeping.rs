@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, SubscriptionScope,
@@ -13,7 +13,7 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status 
 const PAID: &str = "SELECT * FROM orders WHERE status = 'paid'";
 const SHIPPED: &str = "SELECT * FROM orders WHERE status = 'shipped'";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn catalog() -> ParserDB {
     ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
@@ -23,7 +23,7 @@ fn orders() -> subql::TableId {
     catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders").expect("orders")
 }
 
-fn paid_row(id: i64) -> TestEvent<Postgres> {
+fn paid_row(id: i64) -> TestEvent<Pg18> {
     TestEvent::insert(
         orders(),
         vec![
@@ -43,7 +43,7 @@ fn paid_row(id: i64) -> TestEvent<Postgres> {
 /// remain, so ending the session later reaches nothing.
 #[test]
 fn ending_one_answer_leaves_the_rest_of_its_session() {
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     let first = engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT MIN(price) FROM orders")
@@ -79,7 +79,7 @@ fn ending_one_answer_leaves_the_rest_of_its_session() {
 /// being told anything.
 #[test]
 fn a_consumer_keeps_its_name_while_it_still_holds_an_answer() {
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     let ending = engine
         .register(SubscriptionRequest::new(1u64, SHIPPED))
         .expect("the answer that will end registers")
@@ -103,7 +103,7 @@ fn a_consumer_keeps_its_name_while_it_still_holds_an_answer() {
 /// The last answer a consumer holds takes its name with it.
 #[test]
 fn the_last_answer_takes_the_consumer_name_with_it() {
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     let only = engine
         .register(SubscriptionRequest::new(1u64, PAID))
         .expect("registers")
@@ -127,7 +127,7 @@ fn the_last_answer_takes_the_consumer_name_with_it() {
 /// Ending an answer forgets it was asked, so asking again serves the consumer.
 #[test]
 fn an_ended_answer_can_be_asked_for_again() {
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     let ended = engine
         .register(SubscriptionRequest::new(1u64, PAID))
         .expect("registers")
@@ -157,7 +157,7 @@ fn an_ended_answer_can_be_asked_for_again() {
 /// counts the wrong set, tells them nothing happened.
 #[test]
 fn ending_by_statement_reports_what_went() {
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     engine
         .register(SubscriptionRequest::new(1u64, PAID))
         .expect("registers");

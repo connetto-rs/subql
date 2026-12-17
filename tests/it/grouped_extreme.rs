@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, RowKind, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, RowKind, ScalarFamily, Value};
 use subql::reexec::ReExecutionRead;
 use subql::testing::TestEvent;
 use subql::{
@@ -17,7 +17,7 @@ use crate::common::postgres_engine;
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT, status TEXT);";
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 fn row(id: i64, region: Value<Postgres>, amount: Value<Postgres>) -> Vec<Value<Postgres>> {
@@ -45,7 +45,7 @@ fn seed(
     engine: &mut Engine,
     subscription: u64,
     rows: Vec<Vec<Value<Postgres>>>,
-) -> subql::AggregateMaintenanceOutput<DefaultIds, Postgres, PgLsn> {
+) -> subql::AggregateMaintenanceOutput<DefaultIds, Pg18, PgLsn> {
     Install::install(
         engine,
         subscription,
@@ -57,7 +57,7 @@ fn seed(
     .expect("grouped extreme seed installs")
 }
 
-const fn scalar(value: Value<Postgres>) -> AggregateValueChange<Postgres> {
+const fn scalar(value: Value<Postgres>) -> AggregateValueChange<Pg18> {
     AggregateValueChange::Set(AggregateResultValue::Scalar(value))
 }
 
@@ -697,8 +697,8 @@ fn every_postgres_group_kind_renders_into_a_scoped_read() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("parse DDL");
     let table =
         catalog_helpers::table_id::<Postgres, _>(&catalog, "samples").expect("samples resolves");
-    let mut engine =
-        SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {});
+
+    let mut engine = SubscriptionEngine::<Event, DefaultIds, ParserDB>::new(catalog);
     let sql = "SELECT enabled, payload, created, zoned, day, clock, label, token, metric, doc, MIN(amount) \
                FROM samples \
                GROUP BY enabled, payload, created, zoned, day, clock, label, token, metric, doc";

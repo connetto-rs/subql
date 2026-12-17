@@ -42,7 +42,7 @@ pub trait PolicyReach: VisibilityPolicy {
         concerned: &mut [bool],
     ) -> Result<(), Self::Error>
     where
-        R: RowView<Backend = Self::Backend> + ?Sized;
+        R: RowView<Version = Self::Version> + ?Sized;
 
     /// The columns of `table` the read answers for `request` read, every
     /// column for [`None`].

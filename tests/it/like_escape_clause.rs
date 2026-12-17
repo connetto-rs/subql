@@ -2,19 +2,11 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, label TEXT COLLATE \"C\")";
-
-/// A backend on the standard carriers.
-trait Matching: Backend<Int = i64, String = String> + subql::compiler::SqlLiteralParse {}
-
-impl<B> Matching for B where
-    B: Backend<Int = i64, String = String> + subql::compiler::SqlLiteralParse
-{
-}
 
 /// What an engine did with `predicate` over one row whose `label` is `text`.
 #[derive(Debug, PartialEq, Eq)]
@@ -27,15 +19,15 @@ enum Outcome {
     Routed,
 }
 
-fn outcome<B, D>(ddl: &str, dialect: D, predicate: &str, text: &str) -> Outcome
+fn outcome<V>(ddl: &str, predicate: &str, text: &str) -> Outcome
 where
-    B: Matching<Dialect = D>,
-    D: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, dialect);
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(
             7u64,
@@ -65,7 +57,7 @@ where
 }
 
 fn pg(predicate: &str, text: &str) -> Outcome {
-    outcome::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, predicate, text)
+    outcome::<Pg18>(PG_DDL, predicate, text)
 }
 
 /// The rows of the measured table every engine answers alike.
@@ -146,8 +138,9 @@ fn a_clause_the_engine_rejects_or_reads_by_setting_is_routed() {
 #[test]
 fn two_escapes_over_one_pattern_are_two_predicates() {
     let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
+
     let mut hashes = Vec::new();
     for (consumer, predicate) in [
         (1u64, "label LIKE 'a!%' ESCAPE '!'"),
@@ -170,6 +163,7 @@ fn two_escapes_over_one_pattern_are_two_predicates() {
     hashes.dedup();
     assert_eq!(hashes.len(), 3);
     let table = catalog_helpers::table_id::<Postgres, _>(&engine_database(), "t").unwrap();
+
     let notified = engine
         .consumers(&TestEvent::insert(
             table,

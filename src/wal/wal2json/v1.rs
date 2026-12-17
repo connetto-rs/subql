@@ -4,7 +4,7 @@ use hashbrown::HashMap;
 use sql_traits::prelude::DatabaseLike;
 use wal2json_events::ChangeV1;
 
-use crate::backend::{ArrayCell, Postgres, RowKind, Value};
+use crate::backend::{ArrayCell, Pg18, Postgres, RowKind, Value};
 use crate::catalog_helpers;
 use crate::types::{ColumnId, EventKind, TableId};
 use crate::wal::wire_event::{wire_cdc_event, WireEvent};
@@ -58,10 +58,10 @@ fn v1_index<'a>(
     index
 }
 
-wire_cdc_event!(ChangeV1, Postgres, crate::NoCheckpoint);
+wire_cdc_event!(ChangeV1, Pg18, crate::NoCheckpoint);
 
 impl WireEvent for ChangeV1 {
-    type Backend = Postgres;
+    type Version = Pg18;
     type Checkpoint = crate::NoCheckpoint;
 
     fn wire_kind(&self) -> EventKind {
@@ -72,9 +72,7 @@ impl WireEvent for ChangeV1 {
 
     fn wire_table_id<DB: DatabaseLike>(&self, db: &DB) -> TableId {
         v1_naming(self)
-            .and_then(|(schema, table)| {
-                resolve_table::<crate::backend::Postgres, DB>(schema, table, db).ok()
-            })
+            .and_then(|(schema, table)| resolve_table::<Pg18, DB>(schema, table, db).ok())
             .unwrap_or(TableId::MAX)
     }
 
@@ -121,7 +119,7 @@ impl WireEvent for ChangeV1 {
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<ArrayCell<Postgres>, crate::ValueError> {
+    ) -> Result<ArrayCell<Pg18>, crate::ValueError> {
         decode_list(v1_cell(self, db, table_id, row, col), db, table_id, col)
     }
 }
@@ -142,6 +140,6 @@ fn v1_cell<'a, DB: DatabaseLike>(
         return None;
     }
     let (names, values) = v1_image(change, row)?;
-    let name = catalog_helpers::column_name::<Postgres, DB>(db, table_id, col)?;
+    let name = catalog_helpers::column_name::<Pg18, DB>(db, table_id, col)?;
     v1_value(names, values, &name)
 }

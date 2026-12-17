@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use diesel::{sql_query, RunQueryDsl};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::CdcEvent;
+use subql::backend::{CdcEvent, Pg18};
 use subql::{
     CdcSource, EventKind, PgCommit, PgCommitPosition, PgStreamingCdcSource, PgStreamingConfig,
     PollingPgCdcConfig, PollingPgCdcSource, SourceItem,
@@ -172,8 +172,7 @@ fn spawn_receiver<S>(
 )
 where
     S: CdcSource<Commit = PgCommit> + Send + 'static,
-    S::Event:
-        subql::backend::CdcEvent<Backend = subql::backend::Postgres, Checkpoint = PgCommitPosition>,
+    S::Event: subql::backend::CdcEvent<Version = Pg18, Checkpoint = PgCommitPosition>,
 {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(i64, Instant)>();
     let schema = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");

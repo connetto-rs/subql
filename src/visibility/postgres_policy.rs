@@ -17,7 +17,7 @@ use sql_traits::structs::Deployment;
 
 use super::judging::{JudgeError, Question, Rules, WriteJudgement};
 use super::{PolicyReach, Reader, RowView, RowWrite, Verdict, VisibilityPolicy};
-use crate::backend::{Pg18, PgVersion, Postgres};
+use crate::backend::{Pg18, PgVersion};
 use crate::reexec::DieselAsyncError;
 use crate::{ColumnId, TableId};
 
@@ -541,7 +541,7 @@ where
 {
     type Watcher = W;
     type Error = PostgresPolicyError;
-    type Backend = Postgres<V>;
+    type Version = V;
 
     fn may_see<R>(
         &self,
@@ -550,7 +550,7 @@ where
         verdicts: &mut [Verdict],
     ) -> impl Future<Output = Result<(), PostgresPolicyError>> + Send
     where
-        R: RowView<Backend = Postgres<V>> + Sync + ?Sized,
+        R: RowView<Version = V> + Sync + ?Sized,
     {
         let prepared = self
             .rules
@@ -596,7 +596,7 @@ where
         watcher: &W,
     ) -> impl Future<Output = Result<Verdict, PostgresPolicyError>> + Send
     where
-        R: RowView<Backend = Postgres<V>> + Sync + ?Sized,
+        R: RowView<Version = V> + Sync + ?Sized,
     {
         let request = watcher.request();
         let prepared = self
@@ -669,7 +669,7 @@ where
         concerned: &mut [bool],
     ) -> Result<(), PostgresPolicyError>
     where
-        R: RowView<Backend = Postgres<V>> + ?Sized,
+        R: RowView<Version = V> + ?Sized,
     {
         Ok(self
             .rules

@@ -12,9 +12,8 @@ use std::collections::BTreeMap;
 use arbitrary::{Arbitrary, Unstructured};
 use pg_walstream::{Lsn, PgOutputDecoder};
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 
-use crate::backend::{CdcEvent, Postgres};
+use crate::backend::{CdcEvent, Pg18, Postgres};
 use crate::testing::TestEvent;
 use crate::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
@@ -63,7 +62,7 @@ fn snap_event_to_event(
     table_id: crate::TableId,
     pk_col: crate::ColumnId,
     virt: &mut BTreeMap<i64, VirtRow>,
-) -> Option<TestEvent<Postgres>> {
+) -> Option<TestEvent<Pg18>> {
     match op {
         SnapEvent::Insert { id, amount, status } => {
             let id = i64::from(id);
@@ -73,7 +72,7 @@ fn snap_event_to_event(
             let row = VirtRow::from_op(amount, status);
             let values = agg_row_values(id, &row);
             virt.insert(id, row);
-            Some(TestEvent::<Postgres>::insert(table_id, values).with_pk_columns([pk_col]))
+            Some(TestEvent::<Pg18>::insert(table_id, values).with_pk_columns([pk_col]))
         }
         SnapEvent::Update { id, amount, status } => {
             let id = i64::from(id);
@@ -83,7 +82,7 @@ fn snap_event_to_event(
             let new_values = agg_row_values(id, &new_row);
             virt.insert(id, new_row);
             Some(
-                TestEvent::<Postgres>::update(table_id, old_values, new_values)
+                TestEvent::<Pg18>::update(table_id, old_values, new_values)
                     .with_pk_columns([pk_col]),
             )
         }
@@ -91,7 +90,7 @@ fn snap_event_to_event(
             let id = i64::from(id);
             let old = virt.remove(&id)?;
             let old_values = agg_row_values(id, &old);
-            Some(TestEvent::<Postgres>::delete(table_id, old_values).with_pk_columns([pk_col]))
+            Some(TestEvent::<Pg18>::delete(table_id, old_values).with_pk_columns([pk_col]))
         }
     }
 }
@@ -167,9 +166,8 @@ pub fn harness_snapshot_restore_roundtrip(data: &[u8]) {
         None => return,
     };
 
-    let mut engine_a: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        match SubscriptionEngine::with_storage(agg_catalog(), PostgreSqlDialect {}, workdir.clone())
-        {
+    let mut engine_a: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        match SubscriptionEngine::with_storage(agg_catalog(), workdir.clone()) {
             // The oracle compares the in-process half, which needs no read,
             // so the answers are taken apart rather than adopted.
             Ok(restored) => restored.into_parts().0,
@@ -194,8 +192,8 @@ pub fn harness_snapshot_restore_roundtrip(data: &[u8]) {
         return;
     }
 
-    let mut engine_b: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        match SubscriptionEngine::with_storage(database, PostgreSqlDialect {}, workdir) {
+    let mut engine_b: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        match SubscriptionEngine::with_storage(database, workdir) {
             Ok(restored) => restored.into_parts().0,
             Err(_) => return,
         };
@@ -370,7 +368,7 @@ impl E2eFixture {
             .expect("fuzz fixture orders table must resolve");
 
         let mut engine: SubscriptionEngine<crate::PgChangeEvent, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(source.pg_catalog().clone(), PostgreSqlDialect {});
+            SubscriptionEngine::new(source.pg_catalog().clone());
         for (consumer_id, sql) in Self::SUBSCRIPTIONS {
             engine
                 .register(SubscriptionRequest::new(*consumer_id, *sql))

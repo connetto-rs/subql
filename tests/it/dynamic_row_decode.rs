@@ -3,7 +3,8 @@
 
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Value};
+
 use subql::diesel_decode::DynamicRow;
 
 fn conn() -> SqliteConnection {
@@ -24,7 +25,7 @@ fn conn() -> SqliteConnection {
 #[test]
 fn a_row_of_unknown_shape_decodes_every_storage_class() {
     let mut conn = conn();
-    let rows: Vec<DynamicRow<Postgres>> = diesel::sql_query("SELECT * FROM readings")
+    let rows: Vec<DynamicRow<Pg18>> = diesel::sql_query("SELECT * FROM readings")
         .load(&mut conn)
         .expect("load rows of unknown shape");
 
@@ -53,7 +54,7 @@ fn a_row_of_unknown_shape_decodes_every_storage_class() {
 #[test]
 fn a_computed_projection_decodes_under_its_own_aliases() {
     let mut conn = conn();
-    let rows: Vec<DynamicRow<Postgres>> = diesel::sql_query(
+    let rows: Vec<DynamicRow<Pg18>> = diesel::sql_query(
         "SELECT id * 2 AS doubled, upper(label) AS shout, length(raw) AS width FROM readings",
     )
     .load(&mut conn)
@@ -76,7 +77,7 @@ fn row_counts_follow_the_result() {
         .execute(&mut conn)
         .expect("insert second reading");
 
-    let rows: Vec<DynamicRow<Postgres>> = diesel::sql_query("SELECT id FROM readings ORDER BY id")
+    let rows: Vec<DynamicRow<Pg18>> = diesel::sql_query("SELECT id FROM readings ORDER BY id")
         .load(&mut conn)
         .expect("load two rows");
     assert_eq!(
@@ -84,12 +85,8 @@ fn row_counts_follow_the_result() {
         vec![vec![Value::Int(7)], vec![Value::Int(8)]]
     );
 
-    let none: Vec<DynamicRow<Postgres>> =
-        diesel::sql_query("SELECT id FROM readings WHERE id > 100")
-            .load(&mut conn)
-            .expect("load no rows");
-    assert_eq!(
-        none,
-        [] as [subql::diesel_decode::DynamicRow<subql::backend::Postgres>; 0]
-    );
+    let none: Vec<DynamicRow<Pg18>> = diesel::sql_query("SELECT id FROM readings WHERE id > 100")
+        .load(&mut conn)
+        .expect("load no rows");
+    assert_eq!(none, [] as [subql::diesel_decode::DynamicRow<Pg18>; 0]);
 }

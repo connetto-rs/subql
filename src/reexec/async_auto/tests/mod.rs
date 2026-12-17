@@ -5,7 +5,7 @@
 use super::super::connector::Snapshot;
 use super::super::test_fixtures::{catalog, delete_event, insert_event, row, update_status_only};
 use super::*;
-use crate::backend::{Postgres, ScalarFamily};
+use crate::backend::ScalarFamily;
 use crate::testing::{block_on, TestEvent, YieldOnce};
 use crate::{
     DefaultIds, NoCheckpoint, Registered, SubscriptionEngine, SubscriptionRequest, TableId, Tier,
@@ -15,7 +15,6 @@ use core::pin::pin;
 use core::task::Context;
 use parking_lot::Mutex;
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 
 mod aggregates;
 mod binds;

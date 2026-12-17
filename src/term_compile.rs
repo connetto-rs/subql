@@ -22,6 +22,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use crate::access_rules::AccessRules;
+use crate::backend::{PgVersion, Postgres};
 use crate::term::{CompiledTerm, TermCaller, TermMovement, TermPlan, TermRestatement};
 use crate::{catalog_helpers, RegisterError, TableId};
 
@@ -289,7 +290,7 @@ fn subject<DB: DatabaseLike>(
 ///
 /// [`RegisterError::MembershipTermRefused`] when the rules do not describe the
 /// term, or describe it reading something a changed row cannot answer.
-pub fn plan_term<B: crate::backend::Backend, DB: DatabaseLike>(
+pub fn plan_term<V: PgVersion + 'static, DB: DatabaseLike>(
     term: &CompiledTerm,
     table: TableId,
     database: &DB,
@@ -300,7 +301,7 @@ pub fn plan_term<B: crate::backend::Backend, DB: DatabaseLike>(
 ) -> Result<TermPlan, RegisterError> {
     match rules.describe_term(deployment, table, &term.expr, request)? {
         TermShape::Caller { column, caller } => {
-            if catalog_helpers::stored_column_id::<B, _>(database, table, &column)
+            if catalog_helpers::stored_column_id::<V, _>(database, table, &column)
                 != Some(term.columns[0])
             {
                 return Err(RegisterError::MembershipTermRefused(format!(
@@ -324,12 +325,12 @@ pub fn plan_term<B: crate::backend::Backend, DB: DatabaseLike>(
             reads_clock,
         } => {
             let mut movement =
-                movement::<B, DB>(term, table, database, member_table, &pairs, &subject)?;
+                movement::<V, DB>(term, table, database, member_table, &pairs, &subject)?;
             if !dependencies.is_empty() || reads_clock {
                 movement.restated = Some(TermRestatement {
                     dependencies,
                     reads_clock,
-                    seed_sql: crate::term::seed_sql::<B, DB>(
+                    seed_sql: crate::term::seed_sql::<V, DB>(
                         term, table, database, &subject, dialect,
                     )?,
                 });
@@ -338,9 +339,12 @@ pub fn plan_term<B: crate::backend::Backend, DB: DatabaseLike>(
             // row keys its object on at the same position, or the lookup
             // stores under one key and reads under another.
             for (compared_column, member_key) in term.columns.iter().zip(&movement.member_keys) {
-                let compared =
-                    catalog_helpers::column_scalar_kind::<B, DB>(database, table, *compared_column);
-                let keyed = catalog_helpers::column_scalar_kind::<B, DB>(
+                let compared = catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(
+                    database,
+                    table,
+                    *compared_column,
+                );
+                let keyed = catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(
                     database,
                     movement.member_table,
                     *member_key,
@@ -365,7 +369,7 @@ pub fn plan_term<B: crate::backend::Backend, DB: DatabaseLike>(
 
 /// The member table's columns `pairs` key the term on, aligned with the
 /// term's compared columns, and the column naming the subscriber.
-fn movement<B: crate::backend::Backend, DB: DatabaseLike>(
+fn movement<V: PgVersion + 'static, DB: DatabaseLike>(
     term: &CompiledTerm,
     table: TableId,
     database: &DB,
@@ -389,18 +393,19 @@ fn movement<B: crate::backend::Backend, DB: DatabaseLike>(
         .iter()
         .zip(pairs)
         .map(|(&compared, (outer, member))| {
-            (catalog_helpers::stored_column_id::<B, _>(database, table, outer) == Some(compared))
-                .then(|| catalog_helpers::stored_column_id::<B, _>(database, member_table, member))
+            (catalog_helpers::stored_column_id::<V, _>(database, table, outer) == Some(compared))
+                .then(|| catalog_helpers::stored_column_id::<V, _>(database, member_table, member))
                 .flatten()
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| refuse("pairs its columns differently than the filter compares them"))?;
-    let member_subject = catalog_helpers::stored_column_id::<B, _>(database, member_table, subject)
+    let member_subject = catalog_helpers::stored_column_id::<V, _>(database, member_table, subject)
         .ok_or_else(|| refuse("names the subscriber by a column the catalog does not hold"))?;
     if let Expr::Exists { subquery, .. } = &term.expr {
-        let parts =
-            crate::compiler::sql_shape::membership_exists_parts::<B, DB>(subquery, table, database)
-                .map_err(|_| refuse("lost the shape SubQL recognized"))?;
+        let parts = crate::compiler::sql_shape::membership_exists_parts::<Postgres<V>, DB>(
+            subquery, table, database,
+        )
+        .map_err(|_| refuse("lost the shape SubQL recognized"))?;
         if parts.member_table != member_table
             || !parts
                 .pairs
@@ -440,7 +445,7 @@ mod tests {
 
     use super::{describe, plan_term, TermShape};
     use crate::access_rules::AccessRules;
-    use crate::backend::Postgres;
+    use crate::backend::{Pg18, Postgres};
     use crate::term::{CompiledTerm, TermCaller};
     use crate::testing::deployment;
     use crate::{catalog_helpers, RegisterError};
@@ -637,7 +642,7 @@ mod tests {
         let database = deployment::db(DDL);
         let notes = catalog_helpers::table_id::<Postgres, _>(&database, "notes").unwrap();
         let column = |name: &str| {
-            catalog_helpers::stored_column_id::<Postgres, _>(&database, notes, name).unwrap()
+            catalog_helpers::stored_column_id::<Pg18, _>(&database, notes, name).unwrap()
         };
         let planned = |filter: &str, columns: &[&str]| {
             let term = CompiledTerm {
@@ -645,7 +650,7 @@ mod tests {
                 columns: columns.iter().map(|name| column(name)).collect(),
                 expr: expression(filter),
             };
-            match plan_term::<Postgres, _>(
+            match plan_term::<Pg18, _>(
                 &term,
                 notes,
                 &database,

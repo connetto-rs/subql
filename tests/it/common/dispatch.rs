@@ -164,8 +164,10 @@ mod schema_dml_fixtures {
     use sql_traits::structs::ParserDB;
     use sqlite_diff_rs::PatchSet;
     use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::Postgres;
+    use subql::backend::Pg18;
+
     use subql::drift::NoRefusals;
+
     use subql::emit::WireTable;
     use subql::patchset::{CustomTypePgAdapter, SqliteAdapter};
     use subql::testing::TestEvent;
@@ -509,8 +511,8 @@ mod schema_dml_fixtures {
         let mut sqlite = SqliteConnection::establish(":memory:").unwrap();
         sql_query(SQLITE_DDL).execute(&mut sqlite).unwrap();
         let sqlite_catalog = subql_catalog();
-        let sqlite_engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(sqlite_catalog, PostgreSqlDialect {});
+        let sqlite_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(sqlite_catalog);
         let sqlite_adapter =
             SqliteAdapter::new(sqlite_engine.database()).expect("the catalog indexes");
 
@@ -547,7 +549,7 @@ mod schema_dml_fixtures {
         sql_query("TRUNCATE orders").execute(pg).unwrap();
 
         let pg_engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(subql_catalog(), PostgreSqlDialect {});
+            SubscriptionEngine::new(subql_catalog());
         let pg_adapter = CustomTypePgAdapter::new(pg_engine.database())
             .expect("the catalog indexes")
             .register("mood", MoodBinding)

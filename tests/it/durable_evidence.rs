@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use std::collections::BTreeMap;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, DurableAuthorizationError, DurableContext, DurableEngine,
@@ -10,7 +10,7 @@ use subql::{
     PgLsn, ReplayError, ReplayTable, SubscriptionEngine, SubscriptionRequest,
 };
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = DurableEngine<Event, DefaultIds, ParserDB>;
 
 fn compiler() -> (
@@ -23,7 +23,7 @@ fn compiler() -> (
     )
     .expect("catalog");
     let table = catalog_helpers::table_id::<Postgres, _>(&db, "items").expect("items");
-    (SubscriptionEngine::new(db, PostgreSqlDialect {}), table)
+    (SubscriptionEngine::new(db), table)
 }
 
 fn context() -> DurableContext {
@@ -255,7 +255,7 @@ fn restore_refuses_only_the_instances_that_no_longer_authorize_or_fit() {
     drop(engine);
 
     // A denied owner loses only its own instance, and the revision holds.
-    let deny_43 = |instance: u64, _: &SubscriptionRequest<DefaultIds, Postgres>| {
+    let deny_43 = |instance: u64, _: &SubscriptionRequest<DefaultIds, Pg18>| {
         if instance == 43 {
             Err(DurableAuthorizationError::Denied)
         } else {
@@ -283,7 +283,7 @@ fn restore_refuses_only_the_instances_that_no_longer_authorize_or_fit() {
     )
     .expect("drifted catalog");
     let restored = Engine::restore(
-        SubscriptionEngine::new(drifted, PostgreSqlDialect {}),
+        SubscriptionEngine::new(drifted),
         context(),
         revision,
         PgLsn(1),
@@ -959,7 +959,7 @@ async fn persistence_errors_return_admission_and_transaction_for_retry() {
 
 fn refusals_agree(
     engine: &mut Engine,
-    spec: SubscriptionRequest<DefaultIds, Postgres>,
+    spec: SubscriptionRequest<DefaultIds, Pg18>,
     tables: &[subql::TableId],
 ) {
     let refused = engine
@@ -1005,8 +1005,8 @@ fn dependencies_name_the_membership_table_an_owners_read_rule_reads() {
     let notes = catalog_helpers::table_id::<Postgres, _>(&db, "team_notes").expect("team_notes");
     let members =
         catalog_helpers::table_id::<Postgres, _>(&db, "team_members").expect("team_members");
-    let compiler =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment::callers());
+
+    let compiler = SubscriptionEngine::new(db).with_deployment(deployment::callers());
     let mut engine = Engine::new(compiler, context(), PgLsn(1)).expect("durable engine");
     let spec = SubscriptionRequest::new(7, "SELECT COUNT(*) FROM team_notes")
         .request(deployment::reading("alice", &[]));

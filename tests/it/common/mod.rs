@@ -13,12 +13,10 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use core::any::TypeId;
-
 use sql_traits::structs::ParserDB;
-use sql_traits::traits::ParserDialect;
-use sqlparser::dialect::{Dialect, PostgreSqlDialect};
-use subql::backend::{CdcEvent, Postgres};
+use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::{CdcEvent, Pg18, Postgres};
+
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, TableId};
 use testcontainers::core::IntoContainerPort;
 use testcontainers::runners::SyncRunner;
@@ -49,18 +47,6 @@ pub mod semantics;
 pub mod store;
 pub mod throttle;
 
-/// The parser dialect object for dialect type `D`, the PostgreSQL dialect
-/// every backend parses with.
-pub fn parser_dialect<D: Dialect>() -> &'static dyn ParserDialect<ParserDB> {
-    assert_eq!(
-        TypeId::of::<D>(),
-        TypeId::of::<PostgreSqlDialect>(),
-        "no backend parses with {}",
-        core::any::type_name::<D>()
-    );
-    &PostgreSqlDialect {}
-}
-
 /// `text` as a decimal on carrier `D`, for a literal every carrier holds.
 pub fn decimal<D: subql::backend::ScalarDecimal>(text: &str) -> D {
     D::parse_decimal(text).expect("a fixed decimal")
@@ -68,16 +54,13 @@ pub fn decimal<D: subql::backend::ScalarDecimal>(text: &str) -> D {
 
 /// One `orders` engine over a Postgres-cataloged table, for whatever event
 /// type a test wraps `TestEvent` into.
-pub fn postgres_engine<E: CdcEvent<Backend = Postgres>>(
+pub fn postgres_engine<E: CdcEvent<Version = Pg18>>(
     ddl: &str,
 ) -> (SubscriptionEngine<E, DefaultIds, ParserDB>, TableId) {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("parse DDL");
     let table =
         catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
-    (
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {}),
-        table,
-    )
+    (SubscriptionEngine::new(catalog), table)
 }
 
 const PG_IMAGE: &str = "subql-test/postgres-wal2json";
@@ -268,7 +251,6 @@ fn fresh_db_name() -> String {
     )
 }
 
-pub mod foreign_carriers;
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
@@ -276,7 +258,6 @@ pub mod foreign_carriers;
 ))]
 mod parked_reads;
 pub mod pg;
-pub mod postgres_like;
 
 #[cfg(any(
     feature = "executor-diesel-postgres",

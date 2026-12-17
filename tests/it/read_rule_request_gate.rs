@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+
+use subql::backend::{Pg18, Postgres, Value};
 use subql::rlsish::Request;
 use subql::testing::{deployment, TestEvent};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
@@ -25,18 +25,16 @@ const MODED: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT);
        owner = current_setting('app.user_id', true)
        OR (owner = 'shared' AND current_setting('app.mode', true) = 'main'));";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine_with(ddl: &str) -> (Engine, TableId) {
     let db = deployment::db(ddl);
     let items = catalog_helpers::table_id::<Postgres, _>(&db, "items").expect("items exists");
-    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(
-        deployment::with_settings([
-            deployment::set("app.subjects"),
-            deployment::set("app.bot_list"),
-            deployment::scalar("app.mode"),
-        ]),
-    );
+    let engine = SubscriptionEngine::new(db).with_deployment(deployment::with_settings([
+        deployment::set("app.subjects"),
+        deployment::set("app.bot_list"),
+        deployment::scalar("app.mode"),
+    ]));
     (engine, items)
 }
 
@@ -52,7 +50,7 @@ fn reading(settings: &[(&str, &str)]) -> Request {
 }
 
 /// Alice, in team `a`, reading with `settings` set beside her identity.
-fn alice(consumer: u64, settings: &[(&str, &str)]) -> SubscriptionRequest<DefaultIds, Postgres> {
+fn alice(consumer: u64, settings: &[(&str, &str)]) -> SubscriptionRequest<DefaultIds, Pg18> {
     let mut stated = vec![("app.user_id", "alice"), ("app.subjects", "team:a")];
     stated.extend_from_slice(settings);
     SubscriptionRequest::new(consumer, "SELECT * FROM items")
@@ -62,7 +60,7 @@ fn alice(consumer: u64, settings: &[(&str, &str)]) -> SubscriptionRequest<Defaul
 }
 
 /// Register `request` and answer whether its read rule folded.
-fn folded(engine: &mut Engine, request: SubscriptionRequest<DefaultIds, Postgres>) -> bool {
+fn folded(engine: &mut Engine, request: SubscriptionRequest<DefaultIds, Pg18>) -> bool {
     engine
         .register(request)
         .expect("registers")

@@ -9,7 +9,7 @@
 
 use crate::common::semantics::{notifies, register};
 use sql_values::postgres::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
-use subql::backend::{Interval, Postgres, Value};
+use subql::backend::{Interval, Pg18, Postgres, Value};
 use subql::compiler::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 
 const DDL: &str = "CREATE TABLE shifts (id INT PRIMARY KEY, start TIMESTAMP, zoned TIMESTAMPTZ, \
@@ -56,7 +56,7 @@ impl Shift {
 }
 
 fn holds(shift: &Shift, predicate: &str) -> bool {
-    notifies::<Postgres>(
+    notifies::<Pg18>(
         DDL,
         "shifts",
         &format!("SELECT * FROM shifts WHERE {predicate}"),
@@ -193,8 +193,9 @@ fn refusals(shift: &Shift, predicates: &[&str]) -> Vec<EvaluationRefusal> {
 
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = subql::catalog_helpers::table_id::<Postgres, _>(&database, "shifts").unwrap();
-    let mut engine: subql::SubscriptionEngine<TestEvent<Postgres>, subql::DefaultIds, ParserDB> =
-        subql::SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: subql::SubscriptionEngine<TestEvent<Pg18>, subql::DefaultIds, ParserDB> =
+        subql::SubscriptionEngine::new(database);
+
     for (id, predicate) in (1u64..).zip(predicates) {
         let registered = engine
             .register(subql::SubscriptionRequest::new(
@@ -410,8 +411,8 @@ fn what_postgres_or_the_time_zone_decides_is_read() {
         "start + day > '2024-01-01 00:00:00'",
         "factor > (1 + 'a') / 2",
     ] {
-        let registered =
-            register::<Postgres>(DDL, &format!("SELECT * FROM shifts WHERE {predicate}"));
+        let registered = register::<Pg18>(DDL, &format!("SELECT * FROM shifts WHERE {predicate}"));
+
         assert!(
             registered.not_served_because.is_some(),
             "{predicate} is served in process"

@@ -31,18 +31,18 @@ use std::collections::HashSet;
 use proptest::prelude::*;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily};
+use subql::backend::{Pg18, ScalarFamily};
 use subql::testing::TestEvent;
 use subql::{DefaultIds, Registered, SubscriptionEngine, SubscriptionRequest, Tier};
 
 const CATALOG_DDL: &str = "CREATE TABLE orders (\
     id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn fresh_engine() -> Engine {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).unwrap();
-    SubscriptionEngine::new(catalog, PostgreSqlDialect {})
+    SubscriptionEngine::new(catalog)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,7 +199,7 @@ proptest! {
     ) {
         let mut engine = fresh_engine();
         let registered = engine
-            .register(SubscriptionRequest::<DefaultIds, Postgres>::new(consumer, sql.clone()))
+            .register(SubscriptionRequest::<DefaultIds, Pg18>::new(consumer, sql.clone()))
             .unwrap_or_else(|e| panic!("`{sql}` should classify as ReExec, got error: {e:?}"));
 
         match registered {
@@ -249,7 +249,9 @@ proptest! {
             let Some(_) = seen_sql.get(sql) else {
                 seen_sql.insert(sql.clone());
                 let registered = engine
-                    .register(SubscriptionRequest::<DefaultIds, Postgres>::new(i as u64, sql.clone()))
+                    .register(SubscriptionRequest::<DefaultIds, Pg18>
+::new(i as u64, sql.clone()))
+
                     .unwrap();
                 if let Registered {
                 subscription_id,

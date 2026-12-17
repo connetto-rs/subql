@@ -9,7 +9,8 @@
 //! form).
 
 use super::literals::SqlLiteralParse;
-use crate::backend::{Backend, Value};
+use crate::backend::Value;
+use crate::backend::{PgVersion, Postgres};
 use crate::{catalog_helpers, ColumnId, TableId};
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
@@ -50,7 +51,7 @@ pub enum PlannerValue {
 
 impl PlannerValue {
     #[must_use]
-    pub fn from_value<B: Backend>(v: &Value<B>) -> Option<Self> {
+    pub fn from_value<V: PgVersion + 'static>(v: &Value<Postgres<V>>) -> Option<Self> {
         use core::any::Any;
         match v {
             Value::Bool(x) => (x as &dyn Any)
@@ -162,14 +163,14 @@ impl Analysis {
 
 /// Build prefilter plan from WHERE clause expression.
 #[must_use]
-pub fn build_prefilter_plan<B: SqlLiteralParse, DB: DatabaseLike>(
+pub fn build_prefilter_plan<V: PgVersion + 'static, DB: DatabaseLike>(
     where_clause: Option<&Expr>,
     table_id: TableId,
     database: &DB,
 ) -> PrefilterPlan {
     let analysis = where_clause.map_or_else(
         || Analysis::constant(true),
-        |expr| analyze_expr::<B, DB>(expr, table_id, database, false),
+        |expr| analyze_expr::<V, DB>(expr, table_id, database, false),
     );
 
     let scan_required = analysis.true_possible && !analysis.hit_guaranteed_if_true;
@@ -181,7 +182,7 @@ pub fn build_prefilter_plan<B: SqlLiteralParse, DB: DatabaseLike>(
     }
 }
 
-fn analyze_expr<B: SqlLiteralParse, DB: DatabaseLike>(
+fn analyze_expr<V: PgVersion + 'static, DB: DatabaseLike>(
     expr: &Expr,
     table_id: TableId,
     database: &DB,
@@ -195,23 +196,23 @@ fn analyze_expr<B: SqlLiteralParse, DB: DatabaseLike>(
                 let child_negated = negated;
                 let effective_or = matches!(op, BinaryOperator::Or) ^ negated;
 
-                let lhs = analyze_expr::<B, DB>(left, table_id, database, child_negated);
-                let rhs = analyze_expr::<B, DB>(right, table_id, database, child_negated);
+                let lhs = analyze_expr::<V, DB>(left, table_id, database, child_negated);
+                let rhs = analyze_expr::<V, DB>(right, table_id, database, child_negated);
                 if effective_or {
                     Analysis::or(lhs, rhs)
                 } else {
                     Analysis::and(lhs, rhs)
                 }
             }
-            _ => analyze_comparison::<B, DB>(left, op.clone(), right, table_id, database, negated),
+            _ => analyze_comparison::<V, DB>(left, op.clone(), right, table_id, database, negated),
         },
 
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
-        } => analyze_expr::<B, DB>(expr, table_id, database, !negated),
+        } => analyze_expr::<V, DB>(expr, table_id, database, !negated),
 
-        Expr::Nested(expr) => analyze_expr::<B, DB>(expr, table_id, database, negated),
+        Expr::Nested(expr) => analyze_expr::<V, DB>(expr, table_id, database, negated),
 
         // A `GLOBAL` list never compiles, so it falls through to unknown.
         Expr::In {
@@ -224,7 +225,7 @@ fn analyze_expr<B: SqlLiteralParse, DB: DatabaseLike>(
                 .map_or_else(
                     |_| Analysis::unknown(),
                     |disjunction| {
-                        analyze_expr::<B, DB>(
+                        analyze_expr::<V, DB>(
                             &disjunction,
                             table_id,
                             database,
@@ -232,7 +233,7 @@ fn analyze_expr<B: SqlLiteralParse, DB: DatabaseLike>(
                         )
                     },
                 ),
-            _ => analyze_in_list::<B, DB>(expr, list, *list_negated ^ negated, table_id, database),
+            _ => analyze_in_list::<V, DB>(expr, list, *list_negated ^ negated, table_id, database),
         },
 
         Expr::Between {
@@ -240,7 +241,7 @@ fn analyze_expr<B: SqlLiteralParse, DB: DatabaseLike>(
             low,
             high,
             negated: between_negated,
-        } => analyze_between::<B, DB>(
+        } => analyze_between::<V, DB>(
             expr,
             low,
             high,
@@ -250,10 +251,10 @@ fn analyze_expr<B: SqlLiteralParse, DB: DatabaseLike>(
         ),
 
         Expr::IsNull { expr, .. } => {
-            analyze_null_check::<B, DB>(expr, true ^ negated, table_id, database)
+            analyze_null_check::<V, DB>(expr, true ^ negated, table_id, database)
         }
         Expr::IsNotNull { expr, .. } => {
-            analyze_null_check::<B, DB>(expr, false ^ negated, table_id, database)
+            analyze_null_check::<V, DB>(expr, false ^ negated, table_id, database)
         }
 
         Expr::Value(val) => match &val.value {
@@ -265,18 +266,18 @@ fn analyze_expr<B: SqlLiteralParse, DB: DatabaseLike>(
     }
 }
 
-fn analyze_null_check<B: crate::backend::Backend, DB: DatabaseLike>(
+fn analyze_null_check<V: PgVersion + 'static, DB: DatabaseLike>(
     expr: &Expr,
     is_null: bool,
     table_id: TableId,
     database: &DB,
 ) -> Analysis {
-    resolve_column::<B, DB>(expr, table_id, database).map_or_else(Analysis::unknown, |column_id| {
+    resolve_column::<V, DB>(expr, table_id, database).map_or_else(Analysis::unknown, |column_id| {
         Analysis::indexed_atom(PlannerAtom::Null { column_id, is_null })
     })
 }
 
-fn analyze_in_list<B: SqlLiteralParse, DB: DatabaseLike>(
+fn analyze_in_list<V: PgVersion + 'static, DB: DatabaseLike>(
     expr: &Expr,
     list: &[Expr],
     negated: bool,
@@ -287,7 +288,7 @@ fn analyze_in_list<B: SqlLiteralParse, DB: DatabaseLike>(
         return Analysis::unknown();
     }
 
-    let Some(column_id) = resolve_column::<B, DB>(expr, table_id, database) else {
+    let Some(column_id) = resolve_column::<V, DB>(expr, table_id, database) else {
         return Analysis::unknown();
     };
 
@@ -303,7 +304,7 @@ fn analyze_in_list<B: SqlLiteralParse, DB: DatabaseLike>(
     for item in list {
         match item {
             Expr::Value(_) | Expr::Interval(_) => {
-                if let Some(value) = literal_index_key::<B, DB>(item, table_id, column_id, database)
+                if let Some(value) = literal_index_key::<V, DB>(item, table_id, column_id, database)
                 {
                     disjuncts.push(Analysis::indexed_atom(PlannerAtom::Equality {
                         column_id,
@@ -341,7 +342,7 @@ fn analyze_in_list<B: SqlLiteralParse, DB: DatabaseLike>(
     }
 }
 
-fn analyze_between<B: crate::backend::Backend, DB: DatabaseLike>(
+fn analyze_between<V: PgVersion + 'static, DB: DatabaseLike>(
     expr: &Expr,
     low: &Expr,
     high: &Expr,
@@ -349,7 +350,7 @@ fn analyze_between<B: crate::backend::Backend, DB: DatabaseLike>(
     table_id: TableId,
     database: &DB,
 ) -> Analysis {
-    let Some(column_id) = resolve_column::<B, DB>(expr, table_id, database) else {
+    let Some(column_id) = resolve_column::<V, DB>(expr, table_id, database) else {
         return Analysis::unknown();
     };
     if !is_integer_column(database, table_id, column_id) {
@@ -386,7 +387,7 @@ fn analyze_between<B: crate::backend::Backend, DB: DatabaseLike>(
 
 /// Split a comparison into the column it names, the literal it compares
 /// against, and the operator oriented so the column reads on the left.
-fn column_and_literal<'e, B: crate::backend::Backend, DB: DatabaseLike>(
+fn column_and_literal<'e, V: PgVersion + 'static, DB: DatabaseLike>(
     left: &'e Expr,
     op: BinaryOperator,
     right: &'e Expr,
@@ -394,19 +395,19 @@ fn column_and_literal<'e, B: crate::backend::Backend, DB: DatabaseLike>(
     database: &DB,
 ) -> Option<(ColumnId, &'e Expr, BinaryOperator)> {
     if is_literal(right) {
-        if let Some(column_id) = resolve_column::<B, DB>(left, table_id, database) {
+        if let Some(column_id) = resolve_column::<V, DB>(left, table_id, database) {
             return Some((column_id, right, op));
         }
     }
     if is_literal(left) {
-        if let Some(column_id) = resolve_column::<B, DB>(right, table_id, database) {
+        if let Some(column_id) = resolve_column::<V, DB>(right, table_id, database) {
             return Some((column_id, left, flip_comparison(op)));
         }
     }
     None
 }
 
-fn analyze_comparison<B: SqlLiteralParse, DB: DatabaseLike>(
+fn analyze_comparison<V: PgVersion + 'static, DB: DatabaseLike>(
     left: &Expr,
     op: BinaryOperator,
     right: &Expr,
@@ -415,7 +416,7 @@ fn analyze_comparison<B: SqlLiteralParse, DB: DatabaseLike>(
     negated: bool,
 ) -> Analysis {
     let Some((column_id, literal, normalized_op)) =
-        column_and_literal::<B, DB>(left, op, right, table_id, database)
+        column_and_literal::<V, DB>(left, op, right, table_id, database)
     else {
         return Analysis::unknown();
     };
@@ -431,7 +432,7 @@ fn analyze_comparison<B: SqlLiteralParse, DB: DatabaseLike>(
         return Analysis::unknown();
     }
     match op {
-        BinaryOperator::Eq => literal_index_key::<B, DB>(literal, table_id, column_id, database)
+        BinaryOperator::Eq => literal_index_key::<V, DB>(literal, table_id, column_id, database)
             .map_or_else(Analysis::unknown, |value| {
                 Analysis::indexed_atom(PlannerAtom::Equality { column_id, value })
             }),
@@ -513,12 +514,12 @@ fn flip_comparison(op: BinaryOperator) -> BinaryOperator {
     }
 }
 
-fn resolve_column<B: crate::backend::Backend, DB: DatabaseLike>(
+fn resolve_column<V: PgVersion + 'static, DB: DatabaseLike>(
     expr: &Expr,
     table_id: TableId,
     database: &DB,
 ) -> Option<ColumnId> {
-    super::literals::resolve_column_ref::<B, DB>(expr, table_id, database)
+    super::literals::resolve_column_ref::<Postgres<V>, DB>(expr, table_id, database)
 }
 
 /// The index key for the literal in `expr` as compared against `column_id`,
@@ -530,19 +531,20 @@ fn resolve_column<B: crate::backend::Backend, DB: DatabaseLike>(
 /// from the SQL text instead is what made an atom unreachable: a UUID
 /// literal read as text filed a String key, while the row's `Value::Uuid`
 /// probed with no key at all.
-fn literal_index_key<B: SqlLiteralParse, DB: DatabaseLike>(
+fn literal_index_key<V: PgVersion + 'static, DB: DatabaseLike>(
     expr: &Expr,
     table_id: TableId,
     column_id: ColumnId,
     database: &DB,
 ) -> Option<PlannerValue> {
-    let kind = catalog_helpers::column_scalar_kind::<B, DB>(database, table_id, column_id)?;
+    let kind =
+        catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(database, table_id, column_id)?;
     let value = match expr {
         Expr::Value(value) => &value.value,
         Expr::Interval(interval)
             if kind.family() == Some(crate::backend::ScalarFamily::Interval) =>
         {
-            return PlannerValue::from_value(&Value::<B>::Interval(
+            return PlannerValue::from_value(&Value::<Postgres<V>>::Interval(
                 crate::compiler::literals::interval_literal(interval).ok()?,
             ));
         }
@@ -555,13 +557,16 @@ fn literal_index_key<B: SqlLiteralParse, DB: DatabaseLike>(
     // predicate stays unindexed and the comparator answers it, rather than
     // the probe pruning a row the comparator would have matched.
     if kind.family() == Some(crate::backend::ScalarFamily::String) {
-        let facts = catalog_helpers::column_comparison::<B, DB>(database, table_id, column_id)?;
-        let rule = crate::backend::single_column_rule::<B>(&facts);
+        let facts =
+            catalog_helpers::column_comparison::<Postgres<V>, DB>(database, table_id, column_id)?;
+        let rule = crate::backend::single_column_rule::<Postgres<V>>(&facts);
         if rule != Some(crate::backend::TextRule::EXACT) {
             return None;
         }
     }
-    PlannerValue::from_value(&B::parse_literal(value, kind.value_kind()).ok()?)
+    PlannerValue::from_value(
+        &<Postgres<V> as SqlLiteralParse>::parse_literal(value, kind.value_kind()).ok()?,
+    )
 }
 
 /// An integer bound for a range atom. Range entries hold `i64` bounds and
@@ -586,7 +591,7 @@ const fn is_literal(expr: &Expr) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::backend::Postgres;
+    use crate::backend::{Pg18, Postgres};
     use sql_values::postgres::PgUuid;
 
     /// The four payloads the bitmap indexes can hold keep a key, and every
@@ -646,12 +651,12 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            literal_index_key::<Postgres, _>(&literal("7"), table, nums, &db),
+            literal_index_key::<Pg18, _>(&literal("7"), table, nums, &db),
             Some(PlannerValue::Int(7)),
             "an integer literal keeps its key"
         );
         assert_eq!(
-            literal_index_key::<Postgres, _>(&literal("X'deadbeef'"), table, bins, &db),
+            literal_index_key::<Pg18, _>(&literal("X'deadbeef'"), table, bins, &db),
             None,
             "a bytea literal reads but has no index key"
         );
@@ -684,7 +689,7 @@ mod tests {
             "n = interval '1 hour'",
             "n = 'abc'",
         ] {
-            let plan = build_prefilter_plan::<Postgres, _>(Some(&expr(predicate)), table, &db);
+            let plan = build_prefilter_plan::<Pg18, _>(Some(&expr(predicate)), table, &db);
             assert!(
                 plan.scan_required,
                 "{predicate} stays a scan the VM answers"
@@ -713,7 +718,7 @@ mod tests {
                 .unwrap()
                 .parse_expr()
                 .unwrap();
-            let plan = build_prefilter_plan::<Postgres, _>(Some(&predicate), table, &db);
+            let plan = build_prefilter_plan::<Pg18, _>(Some(&predicate), table, &db);
             (plan.trigger_atoms.to_vec(), plan.scan_required)
         };
         for (rows, disjunction) in [

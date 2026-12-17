@@ -2,7 +2,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
@@ -22,7 +22,7 @@ fn row(code: &str, loose: &str, free: &str) -> Vec<Value<Postgres>> {
 }
 
 fn pg_notifies(predicate: &str, cells: Vec<Value<Postgres>>) -> bool {
-    crate::common::semantics::notifies::<Postgres>(PG_DDL, "codes", predicate, cells)
+    crate::common::semantics::notifies::<Pg18>(PG_DDL, "codes", predicate, cells)
 }
 
 /// The finding: the padding a `char(n)` column carries is not part of its
@@ -61,7 +61,7 @@ fn char_ordering_ignores_trailing_spaces() {
     let ddl = "CREATE TABLE codes (id INT PRIMARY KEY, code CHAR(5) COLLATE \"C\")";
     let notifies = |predicate: &str, code: &str| {
         let cells = vec![Value::<Postgres>::Int(1), Value::String(code.to_string())];
-        crate::common::semantics::notifies::<Postgres>(ddl, "codes", predicate, cells)
+        crate::common::semantics::notifies::<Pg18>(ddl, "codes", predicate, cells)
     };
     assert!(
         !notifies("SELECT * FROM codes WHERE code > 'ab'", "ab   "),
@@ -83,8 +83,8 @@ fn char_ordering_ignores_trailing_spaces() {
 #[test]
 fn char_ordering_under_a_locale_collation_is_a_read() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     let registered = engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -172,7 +172,7 @@ fn between_applies_the_padding_rule_to_both_bounds() {
     let ddl = "CREATE TABLE codes (id INT PRIMARY KEY, code CHAR(5) COLLATE \"C\")";
     let notifies = |predicate: &str, code: &str| {
         let cells = vec![Value::<Postgres>::Int(1), Value::String(code.to_string())];
-        crate::common::semantics::notifies::<Postgres>(ddl, "codes", predicate, cells)
+        crate::common::semantics::notifies::<Pg18>(ddl, "codes", predicate, cells)
     };
 
     assert!(
@@ -228,7 +228,7 @@ fn each_between_bound_resolves_its_own_rule() {
         Value::String("ab   ".to_string()),
     ];
     assert!(
-        !crate::common::semantics::notifies::<Postgres>(
+        !crate::common::semantics::notifies::<Pg18>(
             ddl,
             "codes",
             "SELECT * FROM codes WHERE free BETWEEN loose AND code",
@@ -238,7 +238,7 @@ fn each_between_bound_resolves_its_own_rule() {
          char's padding while the lower bound compares exactly"
     );
     assert!(
-        crate::common::semantics::notifies::<Postgres>(
+        crate::common::semantics::notifies::<Pg18>(
             ddl,
             "codes",
             "SELECT * FROM codes WHERE free >= loose",

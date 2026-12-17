@@ -4,7 +4,8 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{
     DefaultIds, Registered, SubscriptionEngine, SubscriptionId, SubscriptionRequest, Tier,
@@ -12,11 +13,11 @@ use subql::{
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status TEXT);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> Engine {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    SubscriptionEngine::new(catalog, PostgreSqlDialect {})
+    SubscriptionEngine::new(catalog)
 }
 
 /// The core engine serves this one itself, so its id comes from the registry.

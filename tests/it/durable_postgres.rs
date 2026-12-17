@@ -15,7 +15,7 @@ use diesel::prelude::*;
 use diesel::sql_query;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{CdcEvent, Postgres, Value};
+use subql::backend::{CdcEvent, Pg18, Postgres, Value};
 use subql::reexec::ReExecutionRead;
 #[cfg(feature = "membership-term")]
 use subql::term::TermDescription;
@@ -32,7 +32,7 @@ type Event = Wal2JsonV2Event;
 type C = PgCommitPosition;
 type Compiler = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 type Engine = DurableEngine<Event, DefaultIds, ParserDB>;
-type LiveEvent = TestEvent<Postgres, PgLsn>;
+type LiveEvent = TestEvent<Pg18, PgLsn>;
 type StoreReceipt = DurableCommit<DefaultIds, C>;
 
 const SOURCE: &[u8] = b"pg-source-generation-1";
@@ -359,9 +359,8 @@ enum RestoreAuth {
 
 fn authorize(
     outcome: RestoreAuth,
-) -> impl FnMut(&SubscriptionRequest<DefaultIds, Postgres>) -> Result<(), DurableAuthorizationError>
-{
-    move |_request: &SubscriptionRequest<DefaultIds, Postgres>| match outcome {
+) -> impl FnMut(&SubscriptionRequest<DefaultIds, Pg18>) -> Result<(), DurableAuthorizationError> {
+    move |_request: &SubscriptionRequest<DefaultIds, Pg18>| match outcome {
         RestoreAuth::Ok => Ok(()),
         RestoreAuth::Denied => Err(DurableAuthorizationError::Denied),
         RestoreAuth::Unavailable => Err(DurableAuthorizationError::Unavailable),
@@ -371,7 +370,7 @@ fn authorize(
 /// The same decision, as a restore asks it of each stored instance.
 fn restore_authorize(
     outcome: RestoreAuth,
-) -> impl FnMut(u64, &SubscriptionRequest<DefaultIds, Postgres>) -> Result<(), DurableAuthorizationError>
+) -> impl FnMut(u64, &SubscriptionRequest<DefaultIds, Pg18>) -> Result<(), DurableAuthorizationError>
 {
     let mut decide = authorize(outcome);
     move |_instance, request| decide(request)
@@ -393,7 +392,7 @@ fn table_id(name: &str) -> TableId {
 }
 
 fn compiler() -> Compiler {
-    SubscriptionEngine::new(catalog(), PostgreSqlDialect {})
+    SubscriptionEngine::new(catalog())
 }
 
 #[cfg(feature = "membership-term")]
@@ -486,21 +485,21 @@ fn bootstrap_items(pg: &mut PgConnection) -> Vec<Vec<Value<Postgres>>> {
         .collect()
 }
 
-fn items_table(rows: Vec<Vec<Value<Postgres>>>) -> ReplayTable<Postgres> {
+fn items_table(rows: Vec<Vec<Value<Postgres>>>) -> ReplayTable<Pg18> {
     ReplayTable {
         table_id: table_id("items"),
         rows,
     }
 }
 
-fn docs_table(rows: Vec<Vec<Value<Postgres>>>) -> ReplayTable<Postgres> {
+fn docs_table(rows: Vec<Vec<Value<Postgres>>>) -> ReplayTable<Pg18> {
     ReplayTable {
         table_id: table_id("docs"),
         rows,
     }
 }
 
-fn members_table(rows: Vec<Vec<Value<Postgres>>>) -> ReplayTable<Postgres> {
+fn members_table(rows: Vec<Vec<Value<Postgres>>>) -> ReplayTable<Pg18> {
     ReplayTable {
         table_id: table_id("project_members"),
         rows,
@@ -532,7 +531,7 @@ fn admit(
     id: i64,
     instance: u64,
     sql: &str,
-    tables: Vec<ReplayTable<Postgres>>,
+    tables: Vec<ReplayTable<Pg18>>,
     quota: usize,
 ) {
     engine
@@ -555,8 +554,8 @@ fn admit_request(
     store: &mut Store,
     id: i64,
     instance: u64,
-    request: SubscriptionRequest<DefaultIds, Postgres>,
-    tables: Vec<ReplayTable<Postgres>>,
+    request: SubscriptionRequest<DefaultIds, Pg18>,
+    tables: Vec<ReplayTable<Pg18>>,
     quota: usize,
 ) {
     engine
@@ -634,7 +633,7 @@ fn remove(
     Ok(captured.into_inner().expect("the callback ran"))
 }
 
-fn answer(engine: &Engine, instance: u64) -> ReplayAnswer<Postgres> {
+fn answer(engine: &Engine, instance: u64) -> ReplayAnswer<Pg18> {
     engine
         .answer(instance)
         .cloned()
@@ -642,7 +641,7 @@ fn answer(engine: &Engine, instance: u64) -> ReplayAnswer<Postgres> {
 }
 
 /// The fold a scalar aggregate answered.
-fn folded_of(answer: ReplayAnswer<Postgres>) -> AggValue {
+fn folded_of(answer: ReplayAnswer<Pg18>) -> AggValue {
     match answer {
         ReplayAnswer::Scalar(ReplayValue::Folded(fold)) => fold,
         other => panic!("a fold query answers a fold, got {other:?}"),
@@ -650,21 +649,21 @@ fn folded_of(answer: ReplayAnswer<Postgres>) -> AggValue {
 }
 
 /// The value an extreme answered.
-fn scalar_of(answer: ReplayAnswer<Postgres>) -> Value<Postgres> {
+fn scalar_of(answer: ReplayAnswer<Pg18>) -> Value<Postgres> {
     match answer {
         ReplayAnswer::Scalar(ReplayValue::Scalar(value)) => value,
         other => panic!("an extreme query answers a value, got {other:?}"),
     }
 }
 
-const fn fold_of(value: &ReplayValue<Postgres>) -> Option<&AggValue> {
+const fn fold_of(value: &ReplayValue<Pg18>) -> Option<&AggValue> {
     match value {
         ReplayValue::Folded(fold) => Some(fold),
         ReplayValue::Scalar(_) => None,
     }
 }
 
-const fn value_of(value: &ReplayValue<Postgres>) -> Option<&Value<Postgres>> {
+const fn value_of(value: &ReplayValue<Pg18>) -> Option<&Value<Postgres>> {
     match value {
         ReplayValue::Folded(_) => None,
         ReplayValue::Scalar(value) => Some(value),
@@ -672,7 +671,7 @@ const fn value_of(value: &ReplayValue<Postgres>) -> Option<&Value<Postgres>> {
 }
 
 /// A grouped result keyed by its first group cell's text.
-fn grouped_of(answer: ReplayAnswer<Postgres>) -> BTreeMap<String, ReplayValue<Postgres>> {
+fn grouped_of(answer: ReplayAnswer<Pg18>) -> BTreeMap<String, ReplayValue<Pg18>> {
     match answer {
         ReplayAnswer::Grouped(groups) => {
             let mut by_group = BTreeMap::new();
@@ -778,7 +777,7 @@ fn sql_items(pg: &mut PgConnection) -> BTreeMap<Vec<CellKey>, u64> {
 }
 
 /// The row bag a row query answered, with multiplicity.
-fn answer_bag(answer: ReplayAnswer<Postgres>) -> BTreeMap<Vec<CellKey>, u64> {
+fn answer_bag(answer: ReplayAnswer<Pg18>) -> BTreeMap<Vec<CellKey>, u64> {
     match answer {
         ReplayAnswer::Rows(rows) => {
             let mut bag = BTreeMap::new();
@@ -828,8 +827,7 @@ fn sql_member_docs(pg: &mut PgConnection, caller: &str) -> BTreeMap<Vec<CellKey>
 #[test]
 fn live_extremes_enter_read_tiers_and_emit_read_triggers() {
     // The ordinary scalar MIN query.
-    let mut engine =
-        SubscriptionEngine::<LiveEvent, DefaultIds, _>::new(catalog(), PostgreSqlDialect {});
+    let mut engine = SubscriptionEngine::<LiveEvent, DefaultIds, _>::new(catalog());
     let registered = engine
         .register(SubscriptionRequest::new(1, "SELECT MIN(cost) FROM items"))
         .expect("a scalar extreme registers");
@@ -870,8 +868,7 @@ fn live_extremes_enter_read_tiers_and_emit_read_triggers() {
     );
 
     // The ordinary grouped MAX query.
-    let mut engine =
-        SubscriptionEngine::<LiveEvent, DefaultIds, _>::new(catalog(), PostgreSqlDialect {});
+    let mut engine = SubscriptionEngine::<LiveEvent, DefaultIds, _>::new(catalog());
     let registered = engine
         .register(SubscriptionRequest::new(
             2,
@@ -2515,7 +2512,7 @@ fn restore_refuses_mismatched_receipts_and_retires_unfit_instances() {
     )
     .expect("the drifted catalog parses");
     let restored = DurableEngine::restore(
-        Compiler::new(drifted, PostgreSqlDialect {}),
+        Compiler::new(drifted),
         context(),
         revision,
         at1,

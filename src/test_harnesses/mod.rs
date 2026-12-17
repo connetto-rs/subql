@@ -103,9 +103,8 @@ mod tests {
         use sql_traits::prelude::DatabaseLike;
 
         let catalog = fuzz_catalog();
-        let tid =
-            crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(catalog, "orders")
-                .expect("orders must be resolvable in fuzz fixture");
+        let tid = crate::catalog_helpers::table_id::<Postgres, _>(catalog, "orders")
+            .expect("orders must be resolvable in fuzz fixture");
         assert!(catalog.number_of_tables() > 0);
         let arity = crate::catalog_helpers::table_arity(catalog, tid)
             .expect("orders arity should be known");
@@ -114,11 +113,8 @@ mod tests {
             "fuzz orders should have at least id/amount/status"
         );
 
-        let id_col =
-            crate::catalog_helpers::column_id::<crate::backend::Postgres, _>(catalog, tid, "id");
-        let amount_col = crate::catalog_helpers::column_id::<crate::backend::Postgres, _>(
-            catalog, tid, "amount",
-        );
+        let id_col = crate::catalog_helpers::column_id::<Postgres, _>(catalog, tid, "id");
+        let amount_col = crate::catalog_helpers::column_id::<Postgres, _>(catalog, tid, "amount");
         assert!(id_col.is_some());
         assert!(amount_col.is_some());
         assert_ne!(id_col, amount_col);
@@ -230,6 +226,7 @@ mod regression_tests {
         harness_deserialize_shard, harness_parse_sql, harness_pgoutput,
         harness_snapshot_restore_roundtrip, harness_vm_eval, harness_wal_json_postparse,
     };
+
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::fs;
     use std::path::Path;

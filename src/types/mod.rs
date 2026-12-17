@@ -14,9 +14,9 @@ pub use subscription_types::{
     EvictionPolicy, FenceInstall, GroupedScalarInstall, GroupedScalarSeedInstall, Install,
     InstallError, InstalledPage, InstalledRowDelta, KeyedRowsInstall, NotServed,
     PerConsumerDatabaseReads, ReadTier, Registered, RegistrationRequest, RestoredInProcess,
-    RestoredRead, RestoredReads, ScalarInstall, Served, StatedTermValues, SubscriptionMetadata,
-    SubscriptionRequest, SubscriptionsView, TermSeedInstall, Tier, TierKind, UnregisterReport,
-    WholeRowsInstall,
+    RestoredRead, RestoredReads, ScalarInstall, Served, StatedTermRow, StatedTermValues,
+    SubscriptionMetadata, SubscriptionRequest, SubscriptionsView, TermSeedInstall, Tier, TierKind,
+    UnregisterReport, WholeRowsInstall,
 };
 #[cfg(feature = "std")]
 pub use subscription_types::{DurabilityMode, MergeReport};

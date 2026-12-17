@@ -21,7 +21,7 @@
 //! ```
 //! use sql_traits::structs::ParserDB;
 //! use sqlparser::dialect::PostgreSqlDialect;
-//! use subql::backend::Postgres;
+//! use subql::backend::Pg18;
 //! use subql::testing::TestEvent;
 //! use subql::{DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
 //!
@@ -30,8 +30,8 @@
 //!      ALTER TABLE t ENABLE ROW LEVEL SECURITY;",
 //! )
 //! .expect("DDL parses");
-//! let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-//!     SubscriptionEngine::new(database, PostgreSqlDialect {});
+//! let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+//!     SubscriptionEngine::new(database);
 //!
 //! let count = engine.register(SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM t"));
 //! assert!(matches!(count, Err(RegisterError::AggregatorOnRlsTable { .. })));
@@ -76,7 +76,7 @@ pub use connector::{
     ScalarRowError, SessionSetup, Snapshot,
 };
 #[cfg(feature = "executor-diesel")]
-pub use connector::{DieselBackend, DieselConnector, DieselFailureClass};
+pub use connector::{DieselConnector, DieselFailureClass};
 #[cfg(feature = "executor-diesel-postgres-r2d2")]
 pub use connector::{PgR2D2DieselConnector, PgR2D2Error};
 pub use dispatch::{Dispatch, Settled};

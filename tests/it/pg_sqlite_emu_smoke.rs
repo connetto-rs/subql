@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use subql::backend::{CdcEvent, RowKind, Value};
+use subql::backend::{CdcEvent, Postgres, RowKind, Value};
 use subql::{catalog_helpers, EventKind, PgSqliteEmuSource, SourceItem};
 
 const PG_DDL: &str =
@@ -17,9 +17,8 @@ fn insert_round_trips_through_the_emulator() {
         .expect("INSERT succeeds");
     assert_eq!(rows, 1);
 
-    let expected_table_id =
-        catalog_helpers::table_id::<subql::backend::Postgres, _>(source.pg_catalog(), "orders")
-            .expect("orders resolves");
+    let expected_table_id = catalog_helpers::table_id::<Postgres, _>(source.pg_catalog(), "orders")
+        .expect("orders resolves");
 
     let relation = source
         .poll_next_item()

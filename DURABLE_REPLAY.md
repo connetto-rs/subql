@@ -53,16 +53,17 @@ The caller's source must keep serving every transaction it has delivered from th
 ## Example
 
 ```rust
+
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, DurableContext, DurableEngine, PgLsn, ReplayTable,
     SubscriptionEngine, SubscriptionRequest,
 };
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = DurableEngine<Event, DefaultIds, ParserDB>;
 
 fn catalog() -> ParserDB {
@@ -75,7 +76,8 @@ fn catalog() -> ParserDB {
 
 let database = catalog();
 let table = catalog_helpers::table_id::<Postgres, _>(&database, "items").unwrap();
-let compiler = SubscriptionEngine::new(database, PostgreSqlDialect {});
+
+let compiler = SubscriptionEngine::new(database);
 
 let context = DurableContext {
     source: b"source-generation-1".to_vec(),
@@ -110,7 +112,8 @@ assert_eq!(engine.unread(42), Some(&PgLsn(2)));
 
 let bytes = engine.checkpoint().unwrap();
 let revision = engine.revision();
-let compiler = SubscriptionEngine::new(catalog(), PostgreSqlDialect {});
+let compiler = SubscriptionEngine::new(catalog());
+
 let restored: Engine =
     DurableEngine::restore(compiler, context, revision, PgLsn(2), &bytes, |_, _| Ok(()))
         .unwrap()

@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Backend, Postgres, Value};
+
+use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
@@ -10,33 +10,24 @@ use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, Subscrip
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, label TEXT, \
                       strict TEXT COLLATE \"C\")";
 
-/// A backend on the standard carriers.
-trait Matching: Backend<Int = i64, String = String> + subql::compiler::SqlLiteralParse {}
-
-impl<B> Matching for B where
-    B: Backend<Int = i64, String = String> + subql::compiler::SqlLiteralParse
-{
-}
-
 /// Register `predicate`, insert one row whose text column holds `text`,
 /// and answer whether the row matched. `None` when the predicate is not
 /// served in process.
-fn matched<B, D>(ddl: &str, dialect: D, predicate: &str, column: usize, text: &str) -> Option<bool>
+fn matched<V>(ddl: &str, predicate: &str, column: usize, text: &str) -> Option<bool>
 where
-    B: Matching<Dialect = D>,
-    D: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, dialect);
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+    let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(7, predicate))
         .expect("the predicate registers on some tier");
     if registered.not_served_because.is_some() {
         return None;
     }
-    let mut cells: Vec<Value<B>> = (0..3).map(|_| Value::Null).collect();
+    let mut cells: Vec<Value<Postgres<V>>> = (0..3).map(|_| Value::Null).collect();
     cells[0] = Value::Int(1);
     cells[column] = Value::String(text.to_string());
     Some(
@@ -49,14 +40,13 @@ where
 }
 
 /// Why a predicate is not served, or `None` when it is.
-fn refusal<B, D>(ddl: &str, dialect: D, predicate: &str) -> Option<NotServed<B>>
+fn refusal<V>(ddl: &str, predicate: &str) -> Option<NotServed<V>>
 where
-    B: Matching<Dialect = D>,
-    D: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, dialect);
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     engine
         .register(SubscriptionRequest::new(7, predicate))
         .expect("the predicate registers on some tier")
@@ -64,29 +54,20 @@ where
 }
 
 fn pg(predicate: &str, column: usize, text: &str) -> Option<bool> {
-    matched::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, predicate, column, text)
+    matched::<Pg18>(PG_DDL, predicate, column, text)
 }
 
 /// The finding: `ILIKE` is served only where the collation folds ASCII
 /// only, since no other folding is reproducible.
 #[test]
 fn ilike_is_restricted_to_a_reproducible_collation() {
-    let refused = refusal::<Postgres, _>(
-        PG_DDL,
-        PostgreSqlDialect {},
-        "SELECT * FROM t WHERE label ILIKE 'abc'",
-    );
+    let refused = refusal::<Pg18>(PG_DDL, "SELECT * FROM t WHERE label ILIKE 'abc'");
     assert!(
         matches!(refused, Some(NotServed::CollationNotReproducible { .. })),
         "the database default folds by locale, which is not reproducible, got {refused:?}"
     );
     assert!(
-        refusal::<Postgres, _>(
-            PG_DDL,
-            PostgreSqlDialect {},
-            "SELECT * FROM t WHERE strict ILIKE 'abc'",
-        )
-        .is_none(),
+        refusal::<Pg18>(PG_DDL, "SELECT * FROM t WHERE strict ILIKE 'abc'",).is_none(),
         "a `C` collation folds ASCII only, which is exactly reproducible"
     );
 }

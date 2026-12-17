@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{
     AggValue, AggregateSeedInstall, AggregateValueChange, DefaultIds, Install, NumericValue, PgLsn,
@@ -15,7 +15,7 @@ use crate::common::postgres_engine;
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT, status TEXT);";
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 /// Register `sql` expecting the in-process fold tier, returning the seed
@@ -76,7 +76,7 @@ fn seed(
     .updates
 }
 
-const fn folded(value: AggValue) -> AggregateValueChange<Postgres> {
+const fn folded(value: AggValue) -> AggregateValueChange<Pg18> {
     AggregateValueChange::Set(subql::AggregateResultValue::Folded(value))
 }
 

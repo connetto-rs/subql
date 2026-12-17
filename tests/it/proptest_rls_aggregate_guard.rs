@@ -15,13 +15,14 @@ use core::fmt::Write as _;
 use proptest::prelude::*;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
 use subql::{
     DefaultIds, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest, TableId, Tier,
 };
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 /// Aggregate flavors spanning both families. `engine_accepts` records
 /// whether a non-RLS acceptance is the delta-composable an in-process tier
@@ -88,7 +89,7 @@ fn build_ddl(rls_flags: &[bool]) -> String {
 }
 
 fn table_id_of(catalog: &ParserDB, name: &str) -> TableId {
-    subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(catalog, name).unwrap()
+    subql::catalog_helpers::table_id::<Postgres, _>(catalog, name).unwrap()
 }
 
 proptest! {
@@ -106,14 +107,17 @@ proptest! {
             .map(|i| table_id_of(&catalog, &format!("t{i}")))
             .collect();
 
-        let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+        let mut engine: Engine = SubscriptionEngine::new(catalog);
+
 
         let mut consumer_id = 1u64;
         for (i, &rls) in rls_flags.iter().enumerate() {
             for flavor in FLAVORS {
                 let sql = format!("SELECT {} FROM t{i}", flavor.keyword);
                 let registered = engine.register(
-                    SubscriptionRequest::<DefaultIds, Postgres>::new(consumer_id, &sql),
+                    SubscriptionRequest::<DefaultIds, Pg18>::new(consumer_id, &sql),
+
+
                 );
                 consumer_id += 1;
 

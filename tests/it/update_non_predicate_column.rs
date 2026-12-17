@@ -14,7 +14,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, DefaultIds, SubscriptionEngine, SubscriptionId, SubscriptionRequest,
@@ -35,7 +35,7 @@ const STATUS: u16 = 3;
 
 const CONSUMER: u64 = 1;
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine_with(sql: &str) -> (Engine, TableId) {
     let (engine, orders, _) = engine_and_subscription(sql);
@@ -44,12 +44,10 @@ fn engine_with(sql: &str) -> (Engine, TableId) {
 
 fn engine_and_subscription(sql: &str) -> (Engine, TableId, SubscriptionId) {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let orders = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "orders").unwrap();
-    let mut engine = Engine::new(db, PostgreSqlDialect {});
+    let orders = catalog_helpers::table_id::<Postgres, _>(&db, "orders").unwrap();
+    let mut engine = Engine::new(db);
     let registered = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
-            CONSUMER, sql,
-        ))
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(CONSUMER, sql))
         .unwrap();
     (engine, orders, registered.subscription_id)
 }
@@ -69,7 +67,7 @@ fn update(
     old: Vec<Value<Postgres>>,
     new: Vec<Value<Postgres>>,
     changed: impl IntoIterator<Item = u16>,
-) -> TestEvent<Postgres> {
+) -> TestEvent<Pg18> {
     TestEvent::update(table, old, new)
         .with_pk_columns([0u16])
         .with_changed_columns(changed)
@@ -205,8 +203,9 @@ fn aggregate_subscription_sees_an_update_of_the_column_it_sums() {
 /// materializer sees.
 #[cfg(feature = "pg-sqlite-emu")]
 mod real_source {
-    use sqlparser::dialect::PostgreSqlDialect;
+
     use subql::backend::CdcEvent;
+
     use subql::{
         DefaultIds, EventKind, PgChangeEvent, PgSqliteEmuSource, SubscriptionEngine,
         SubscriptionRequest,
@@ -242,10 +241,8 @@ mod real_source {
     #[test]
     fn status_only_update_reaches_the_subscription() {
         let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("build source");
-        let mut engine = SubscriptionEngine::<PgChangeEvent, DefaultIds, _>::new(
-            source.pg_catalog().clone(),
-            PostgreSqlDialect {},
-        );
+        let mut engine =
+            SubscriptionEngine::<PgChangeEvent, DefaultIds, _>::new(source.pg_catalog().clone());
         engine
             .register(SubscriptionRequest::new(
                 1u64,

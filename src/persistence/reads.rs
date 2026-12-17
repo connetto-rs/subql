@@ -18,7 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-use crate::backend::Backend;
+use crate::backend::{PgVersion, Postgres};
 use crate::persistence::shard::ShardFingerprintEnvelope;
 use crate::{IdTypes, ReadTier, StorageError, SubscriptionId, TableId};
 
@@ -35,35 +35,36 @@ const HEADER_LEN: usize = 15;
 const MAX_PAYLOAD_LEN: u64 = 64 * 1024 * 1024;
 
 mod bound_query_wire {
-    use super::{Backend, String, Vec};
+    use super::{PgVersion, Postgres, String, Vec};
+    use crate::backend::Backend;
     use crate::backend::Value;
     use serde::ser::{Error as _, SerializeSeq};
     use serde::{Deserialize, Serialize};
 
     #[derive(Deserialize)]
     #[serde(bound = "")]
-    enum Bind<B: Backend> {
+    enum Bind<V: PgVersion + 'static> {
         Missing,
         Null,
-        Bool(B::Bool),
-        Int(B::Int),
-        Float(B::Float),
-        String(B::String),
-        Bytes(B::Bytes),
-        Uuid(B::Uuid),
-        Timestamp(B::Timestamp),
-        TimestampTz(B::TimestampTz),
-        Date(B::Date),
-        Time(B::Time),
+        Bool(<Postgres<V> as Backend>::Bool),
+        Int(<Postgres<V> as Backend>::Int),
+        Float(<Postgres<V> as Backend>::Float),
+        String(<Postgres<V> as Backend>::String),
+        Bytes(<Postgres<V> as Backend>::Bytes),
+        Uuid(<Postgres<V> as Backend>::Uuid),
+        Timestamp(<Postgres<V> as Backend>::Timestamp),
+        TimestampTz(<Postgres<V> as Backend>::TimestampTz),
+        Date(<Postgres<V> as Backend>::Date),
+        Time(<Postgres<V> as Backend>::Time),
         Decimal(Vec<u8>),
         Json(Vec<u8>),
         Jsonb(Vec<u8>),
-        Custom(<B::Custom as crate::backend::CustomScalars>::Value),
+        Custom(<<Postgres<V> as Backend>::Custom as crate::backend::CustomScalars>::Value),
         Interval(crate::backend::Interval),
     }
 
-    impl<B: Backend> Bind<B> {
-        fn into_value(self) -> Result<Value<B>, serde_json::Error> {
+    impl<V: PgVersion + 'static> Bind<V> {
+        fn into_value(self) -> Result<Value<Postgres<V>>, serde_json::Error> {
             Ok(match self {
                 Self::Missing => Value::Missing,
                 Self::Null => Value::Null,
@@ -86,9 +87,9 @@ mod bound_query_wire {
         }
     }
 
-    struct BindRef<'a, B: Backend>(&'a Value<B>);
+    struct BindRef<'a, V: PgVersion + 'static>(&'a Value<Postgres<V>>);
 
-    impl<B: Backend> Serialize for BindRef<'_, B> {
+    impl<V: PgVersion + 'static> Serialize for BindRef<'_, V> {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             match self.0 {
                 Value::Missing => serializer.serialize_unit_variant("Bind", 0, "Missing"),
@@ -149,9 +150,9 @@ mod bound_query_wire {
         }
     }
 
-    struct BindsRef<'a, B: Backend>(&'a [Value<B>]);
+    struct BindsRef<'a, V: PgVersion + 'static>(&'a [Value<Postgres<V>>]);
 
-    impl<B: Backend> Serialize for BindsRef<'_, B> {
+    impl<V: PgVersion + 'static> Serialize for BindsRef<'_, V> {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
             for bind in self.0 {
@@ -163,20 +164,20 @@ mod bound_query_wire {
 
     #[derive(Serialize)]
     #[serde(bound = "")]
-    struct QueryRef<'a, B: Backend> {
+    struct QueryRef<'a, V: PgVersion + 'static> {
         sql: &'a str,
-        binds: BindsRef<'a, B>,
+        binds: BindsRef<'a, V>,
     }
 
     #[derive(Deserialize)]
     #[serde(bound = "")]
-    struct Query<B: Backend> {
+    struct Query<V: PgVersion + 'static> {
         sql: String,
-        binds: Vec<Bind<B>>,
+        binds: Vec<Bind<V>>,
     }
 
-    pub fn serialize<B: Backend, S: serde::Serializer>(
-        query: &crate::reexec::BoundQuery<B>,
+    pub fn serialize<V: PgVersion + 'static, S: serde::Serializer>(
+        query: &crate::reexec::BoundQuery<V>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         QueryRef {
@@ -186,10 +187,10 @@ mod bound_query_wire {
         .serialize(serializer)
     }
 
-    pub fn deserialize<'de, B: Backend, D: serde::Deserializer<'de>>(
+    pub fn deserialize<'de, V: PgVersion + 'static, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<crate::reexec::BoundQuery<B>, D::Error> {
-        let query = Query::<B>::deserialize(deserializer)?;
+    ) -> Result<crate::reexec::BoundQuery<V>, D::Error> {
+        let query = Query::<V>::deserialize(deserializer)?;
         let binds = query
             .binds
             .into_iter()
@@ -203,7 +204,7 @@ mod bound_query_wire {
 /// One stored re-read answer.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
-pub struct ReadEntry<I: IdTypes, B: Backend> {
+pub struct ReadEntry<I: IdTypes, V: PgVersion + 'static> {
     /// Identity it had, and keeps: a caller holds this id.
     pub subscription_id: SubscriptionId,
     /// Consumer that registered it.
@@ -212,7 +213,7 @@ pub struct ReadEntry<I: IdTypes, B: Backend> {
     pub scope: crate::SubscriptionScope<I>,
     /// Original query used to rebuild the plan.
     #[serde(with = "bound_query_wire")]
-    pub source_query: crate::reexec::BoundQuery<B>,
+    pub source_query: crate::reexec::BoundQuery<V>,
     /// Tables it reads, each with the fingerprint it was saved under.
     pub tables: Vec<(TableId, ShardFingerprintEnvelope)>,
     /// The tier it had when saved.
@@ -222,7 +223,7 @@ pub struct ReadEntry<I: IdTypes, B: Backend> {
     pub database_reads_per_consumer: bool,
 }
 
-impl<I: IdTypes, B: Backend> Clone for ReadEntry<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> Clone for ReadEntry<I, V> {
     fn clone(&self) -> Self {
         Self {
             subscription_id: self.subscription_id,
@@ -243,7 +244,7 @@ impl<I: IdTypes, B: Backend> Clone for ReadEntry<I, B> {
 /// stream that cannot answer the filter falls back to reading it.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
-pub struct InProcessEntry<I: IdTypes, B: Backend> {
+pub struct InProcessEntry<I: IdTypes, V: PgVersion + 'static> {
     /// Identity it had, and keeps.
     pub subscription_id: SubscriptionId,
     /// Consumer that registered it.
@@ -252,13 +253,13 @@ pub struct InProcessEntry<I: IdTypes, B: Backend> {
     pub scope: crate::SubscriptionScope<I>,
     /// The statement it was registered with.
     #[serde(with = "bound_query_wire")]
-    pub source_query: crate::reexec::BoundQuery<B>,
+    pub source_query: crate::reexec::BoundQuery<V>,
     /// Whether each database read runs under the individual consumer's
     /// database identity.
     pub database_reads_per_consumer: bool,
 }
 
-impl<I: IdTypes, B: Backend> Clone for InProcessEntry<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> Clone for InProcessEntry<I, V> {
     fn clone(&self) -> Self {
         Self {
             subscription_id: self.subscription_id,
@@ -273,18 +274,18 @@ impl<I: IdTypes, B: Backend> Clone for InProcessEntry<I, B> {
 /// Everything the file holds.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
-pub struct ReadsPayload<I: IdTypes, B: Backend> {
+pub struct ReadsPayload<I: IdTypes, V: PgVersion + 'static> {
     /// One per re-read answer.
-    pub entries: Vec<ReadEntry<I, B>>,
+    pub entries: Vec<ReadEntry<I, V>>,
     /// One per answer the engine maintains itself.
-    pub in_process: Vec<InProcessEntry<I, B>>,
+    pub in_process: Vec<InProcessEntry<I, V>>,
     /// When the file was written, milliseconds since the Unix epoch.
     pub created_at_unix_ms: u64,
 }
 
 /// Encode `payload` into the file's bytes.
-pub fn serialize<I: IdTypes, B: Backend>(
-    payload: &ReadsPayload<I, B>,
+pub fn serialize<I: IdTypes, V: PgVersion + 'static>(
+    payload: &ReadsPayload<I, V>,
 ) -> Result<Vec<u8>, StorageError> {
     let body = crate::persistence::codec::serialize(payload)
         .map_err(|e| StorageError::Codec(alloc::format!("reads serialize failed: {e}")))?;
@@ -302,9 +303,9 @@ pub fn serialize<I: IdTypes, B: Backend>(
 ///
 /// Refuses a wrong magic, a version this build does not write, a truncated
 /// body, and a length past this module's own ceiling.
-pub fn deserialize<I: IdTypes, B: Backend>(
+pub fn deserialize<I: IdTypes, V: PgVersion + 'static>(
     bytes: &[u8],
-) -> Result<ReadsPayload<I, B>, StorageError> {
+) -> Result<ReadsPayload<I, V>, StorageError> {
     if bytes.len() < HEADER_LEN {
         return Err(StorageError::Corrupt(String::from(
             "reads file shorter than its header",
@@ -342,20 +343,20 @@ pub fn deserialize<I: IdTypes, B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Postgres, Value};
+    use crate::backend::{Pg18, Postgres, Value};
     use crate::DefaultIds;
     use proptest::prelude::*;
     use sql_values::postgres::{
         parse_timestamp, PgDate, PgJsonb, PgTime, PgTimestamp, PgTimestampTz, PgUuid,
     };
 
-    fn payload() -> ReadsPayload<DefaultIds, Postgres> {
+    fn payload() -> ReadsPayload<DefaultIds, Pg18> {
         payload_with_binds(alloc::vec![Value::Float(5.0)])
     }
 
-    fn payload_with_binds(binds: Vec<Value<Postgres>>) -> ReadsPayload<DefaultIds, Postgres> {
+    fn payload_with_binds(binds: Vec<Value<Postgres>>) -> ReadsPayload<DefaultIds, Pg18> {
         ReadsPayload {
-            in_process: alloc::vec![InProcessEntry::<DefaultIds, Postgres> {
+            in_process: alloc::vec![InProcessEntry::<DefaultIds, Pg18> {
                 subscription_id: 8,
                 consumer_id: 4,
                 scope: crate::SubscriptionScope::Durable,
@@ -365,7 +366,7 @@ mod tests {
                 ),
                 database_reads_per_consumer: true,
             }],
-            entries: alloc::vec![ReadEntry::<DefaultIds, Postgres> {
+            entries: alloc::vec![ReadEntry::<DefaultIds, Pg18> {
                 subscription_id: 7,
                 consumer_id: 3,
                 scope: crate::SubscriptionScope::Durable,
@@ -390,8 +391,8 @@ mod tests {
     }
 
     fn payloads_equal(
-        left: &ReadsPayload<DefaultIds, Postgres>,
-        right: &ReadsPayload<DefaultIds, Postgres>,
+        left: &ReadsPayload<DefaultIds, Pg18>,
+        right: &ReadsPayload<DefaultIds, Pg18>,
     ) -> bool {
         left.created_at_unix_ms == right.created_at_unix_ms
             && left.entries.len() == right.entries.len()
@@ -534,8 +535,7 @@ mod tests {
     fn every_builtin_bind_round_trips() {
         let original = payload_with_binds(every_builtin_bind());
         let encoded = serialize(&original).expect("serialize");
-        let decoded: ReadsPayload<DefaultIds, Postgres> =
-            deserialize(&encoded).expect("deserialize");
+        let decoded: ReadsPayload<DefaultIds, Pg18> = deserialize(&encoded).expect("deserialize");
 
         assert!(payloads_equal(&decoded, &original), "{decoded:?}");
     }
@@ -549,7 +549,7 @@ mod tests {
         ) {
             let original = payload_with_binds(binds);
             let encoded = serialize(&original).expect("serialize");
-            let decoded: ReadsPayload<DefaultIds, Postgres> =
+            let decoded: ReadsPayload<DefaultIds, Pg18> =
                 deserialize(&encoded).expect("deserialize");
 
             prop_assert!(payloads_equal(&decoded, &original), "{decoded:?}");
@@ -559,7 +559,7 @@ mod tests {
     #[test]
     fn a_written_file_reads_back_the_same() {
         let bytes = serialize(&payload()).expect("serialize");
-        let back: ReadsPayload<DefaultIds, Postgres> = deserialize(&bytes).expect("deserialize");
+        let back: ReadsPayload<DefaultIds, Pg18> = deserialize(&bytes).expect("deserialize");
         assert_eq!(back.entries.len(), 1);
         assert_eq!(back.entries[0].subscription_id, 7);
         assert_eq!(back.entries[0].tier, ReadTier::Scalar);
@@ -575,7 +575,7 @@ mod tests {
     fn a_file_from_another_format_is_refused() {
         let mut bytes = serialize(&payload()).expect("serialize");
         bytes[5..7].copy_from_slice(&99u16.to_be_bytes());
-        let refused = deserialize::<DefaultIds, Postgres>(&bytes).expect_err("version is checked");
+        let refused = deserialize::<DefaultIds, Pg18>(&bytes).expect_err("version is checked");
         assert!(
             alloc::format!("{refused}").contains("version 99"),
             "the refusal names the version it found, got {refused}"
@@ -586,20 +586,20 @@ mod tests {
     /// field.
     #[derive(Debug, Serialize)]
     #[serde(bound = "")]
-    struct InProcessEntryWithoutReadMode<I: IdTypes, B: Backend> {
+    struct InProcessEntryWithoutReadMode<I: IdTypes, V: PgVersion + 'static> {
         subscription_id: SubscriptionId,
         consumer_id: I::ConsumerId,
         scope: crate::SubscriptionScope<I>,
         #[serde(with = "bound_query_wire")]
-        source_query: crate::reexec::BoundQuery<B>,
+        source_query: crate::reexec::BoundQuery<V>,
     }
 
     /// A payload an old writer stored, holding the old entry.
     #[derive(Debug, Serialize)]
     #[serde(bound = "")]
-    struct ReadsPayloadWithoutReadMode<I: IdTypes, B: Backend> {
-        entries: Vec<ReadEntry<I, B>>,
-        in_process: Vec<InProcessEntryWithoutReadMode<I, B>>,
+    struct ReadsPayloadWithoutReadMode<I: IdTypes, V: PgVersion + 'static> {
+        entries: Vec<ReadEntry<I, V>>,
+        in_process: Vec<InProcessEntryWithoutReadMode<I, V>>,
         created_at_unix_ms: u64,
     }
 
@@ -608,9 +608,9 @@ mod tests {
     /// every older file.
     #[test]
     fn an_entry_written_before_the_read_mode_field_is_refused() {
-        let old = ReadsPayloadWithoutReadMode::<DefaultIds, Postgres> {
+        let old = ReadsPayloadWithoutReadMode::<DefaultIds, Pg18> {
             entries: Vec::new(),
-            in_process: alloc::vec![InProcessEntryWithoutReadMode::<DefaultIds, Postgres> {
+            in_process: alloc::vec![InProcessEntryWithoutReadMode::<DefaultIds, Pg18> {
                 subscription_id: 8,
                 consumer_id: 4,
                 scope: crate::SubscriptionScope::Durable,
@@ -631,8 +631,7 @@ mod tests {
         bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(&body);
-        let refused =
-            deserialize::<DefaultIds, Postgres>(&bytes).expect_err("the version is checked");
+        let refused = deserialize::<DefaultIds, Pg18>(&bytes).expect_err("the version is checked");
         let message = alloc::format!("{refused}");
         assert!(
             message.contains("version 5"),
@@ -647,7 +646,7 @@ mod tests {
     #[test]
     fn a_truncated_file_is_refused() {
         let bytes = serialize(&payload()).expect("serialize");
-        let refused = deserialize::<DefaultIds, Postgres>(&bytes[..bytes.len() - 3])
+        let refused = deserialize::<DefaultIds, Pg18>(&bytes[..bytes.len() - 3])
             .expect_err("length is checked");
         assert!(alloc::format!("{refused}").contains("length"), "{refused}");
     }
@@ -661,14 +660,14 @@ mod tests {
     fn the_header_boundary_is_the_header_length() {
         let bytes = serialize(&payload()).expect("serialize");
 
-        let short = deserialize::<DefaultIds, Postgres>(&bytes[..HEADER_LEN - 1])
+        let short = deserialize::<DefaultIds, Pg18>(&bytes[..HEADER_LEN - 1])
             .expect_err("a byte short of a header is not a file");
         assert!(
             alloc::format!("{short}").contains("shorter than its header"),
             "{short}"
         );
 
-        let header_only = deserialize::<DefaultIds, Postgres>(&bytes[..HEADER_LEN])
+        let header_only = deserialize::<DefaultIds, Pg18>(&bytes[..HEADER_LEN])
             .expect_err("a header claiming a body it does not carry");
         assert!(
             !alloc::format!("{header_only}").contains("shorter than its header"),
@@ -689,12 +688,12 @@ mod tests {
         // The ceiling does not fit in the header's four bytes, so the
         // check above it is reached with the largest length that does.
         write_len(&mut bytes, u64::from(u32::MAX));
-        let over = deserialize::<DefaultIds, Postgres>(&bytes)
+        let over = deserialize::<DefaultIds, Pg18>(&bytes)
             .expect_err("a claim past the ceiling is refused");
         assert!(alloc::format!("{over}").contains("claims"), "{over}");
 
         write_len(&mut bytes, MAX_PAYLOAD_LEN);
-        let on_it = deserialize::<DefaultIds, Postgres>(&bytes)
+        let on_it = deserialize::<DefaultIds, Pg18>(&bytes)
             .expect_err("the body does not match that claim");
         assert!(
             !alloc::format!("{on_it}").contains("claims"),
@@ -724,7 +723,7 @@ mod tests {
             "the fixture has to outweigh a shrunken ceiling to test one, got {}",
             bytes.len()
         );
-        let back = deserialize::<DefaultIds, Postgres>(&bytes).expect("a real store reopens");
+        let back = deserialize::<DefaultIds, Pg18>(&bytes).expect("a real store reopens");
         assert_eq!(back.entries.len(), big.entries.len());
     }
 }

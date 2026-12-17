@@ -120,10 +120,7 @@ fn round_trip_pk_change_via_changeset() {
 
     // Apply the client changeset to the server
     let pg_engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(
-            ParserDB::parse(&PostgreSqlDialect {}, SUBQL_PG_DDL).unwrap(),
-            PostgreSqlDialect {},
-        );
+        SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, SUBQL_PG_DDL).unwrap());
     let pg_adapter = PgAdapter::new(pg_engine.database()).expect("the catalog indexes");
     pg_engine
         .apply_diffset_bytes(&changeset, &NoRefusals, &mut pg, &pg_adapter)

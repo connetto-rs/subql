@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::compiler::canonicalize::{hash_sql, normalize_sql};
 use subql::persistence::shard::{deserialize_shard, serialize_shard};
 use subql::testing::TestEvent;
@@ -62,7 +62,7 @@ fn respell_saved_predicate(store: &TempStore, spellings: &[(u64, &str)]) {
     std::fs::write(&path, bytes).unwrap();
 }
 
-fn paid_order() -> TestEvent<Postgres> {
+fn paid_order() -> TestEvent<Pg18> {
     TestEvent::insert(
         orders(),
         vec![Value::Int(1), Value::Int(20), Value::String("paid".into())],

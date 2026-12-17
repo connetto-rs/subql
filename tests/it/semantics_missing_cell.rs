@@ -10,19 +10,19 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 #[cfg(feature = "pg-streaming")]
 use subql::backend::CdcEvent;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, tag TEXT)";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, subql::TableId) {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "docs")
-        .expect("docs is in the catalog");
-    (SubscriptionEngine::new(db, PostgreSqlDialect {}), table)
+    let table =
+        catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
+    (SubscriptionEngine::new(db), table)
 }
 
 /// The finding: a predicate that reads a cell the event does not carry is
@@ -211,9 +211,9 @@ fn arithmetic_over_a_missing_cell_leaves_a_null_test_unanswered() {
             "CREATE TABLE nums (id INT PRIMARY KEY, n INT)",
         )
         .expect("DDL parses");
-        let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "nums")
-            .expect("nums is in the catalog");
-        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
+        let table =
+            catalog_helpers::table_id::<Postgres, _>(&db, "nums").expect("nums is in the catalog");
+        let mut engine: Engine = SubscriptionEngine::new(db);
         let registered = engine
             .register(SubscriptionRequest::new(
                 1u64,
@@ -505,12 +505,11 @@ fn an_absent_membership_term_column_is_reported() {
           WHERE user_id = current_setting('app.user_id', true))";
 
     let db = deployment::db(DDL_TERM);
-    let notes = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "notes")
-        .expect("notes is in the catalog");
+    let notes =
+        catalog_helpers::table_id::<Postgres, _>(&db, "notes").expect("notes is in the catalog");
     let project_id = catalog_helpers::column_id::<Postgres, _>(&db, notes, "project_id")
         .expect("project_id resolves");
-    let mut engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment::callers());
+    let mut engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment::callers());
     let subscription = engine
         .register(
             SubscriptionRequest::new(1u64, TERM)
@@ -631,16 +630,14 @@ fn unchanged_toast_does_not_drop_a_subscription() {
         .expect("insert the toasted row");
 
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "docs")
-        .expect("docs is cataloged");
+    let table =
+        catalog_helpers::table_id::<Postgres, _>(&catalog, "docs").expect("docs is cataloged");
     let column = catalog_helpers::column_id::<Postgres, _>(&catalog, table, "body")
         .expect("body is cataloged");
     let config = PgStreamingConfig::new(db.url(), &slot, publication);
 
-    let mut engine: SubscriptionEngine<_, DefaultIds, ParserDB> = SubscriptionEngine::new(
-        ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
-        PostgreSqlDialect {},
-    );
+    let mut engine: SubscriptionEngine<_, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap());
     let registered = engine
         .register(SubscriptionRequest::new(
             1u64,

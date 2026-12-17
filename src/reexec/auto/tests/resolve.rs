@@ -4,6 +4,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::Pg18;
 
 /// Full path: register, bootstrap install, insert that does not displace
 /// the extreme (in-process scalar update, no connector call), delete of
@@ -303,7 +304,7 @@ fn an_unanswered_cell_is_re_executed_by_the_auto_engine() {
     // way.
     let mut cells = row(1, 5.0);
     cells[3] = Value::Missing;
-    let event = TestEvent::<Postgres>::update(tid, row(1, 5.0), cells)
+    let event = TestEvent::<Pg18>::update(tid, row(1, 5.0), cells)
         .with_pk_columns([0u16])
         .with_changed_columns([1u16]);
 

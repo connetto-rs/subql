@@ -2,7 +2,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, EvaluationRefusal, SubscriptionEngine, SubscriptionRequest,
@@ -16,7 +16,7 @@ const DDL: &str = "CREATE TABLE names (id INT PRIMARY KEY, name TEXT)";
 const PG_FOLDING_DDL: &str = "CREATE TABLE names (id INT PRIMARY KEY, name TEXT COLLATE \"C\")";
 
 fn pg_notifies(predicate: &str, name: &str) -> bool {
-    crate::common::semantics::notifies::<Postgres>(
+    crate::common::semantics::notifies::<Pg18>(
         DDL,
         "names",
         predicate,
@@ -26,7 +26,7 @@ fn pg_notifies(predicate: &str, name: &str) -> bool {
 
 /// As [`pg_notifies`], on a column whose collation folds ASCII only.
 fn pg_folding_notifies(predicate: &str, name: &str) -> bool {
-    crate::common::semantics::notifies::<Postgres>(
+    crate::common::semantics::notifies::<Pg18>(
         PG_FOLDING_DDL,
         "names",
         predicate,
@@ -112,10 +112,10 @@ fn case_insensitive_like_honours_the_escape() {
 #[test]
 fn a_pattern_ending_with_the_escape_fails_the_subscription() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "names")
-        .expect("names is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let table =
+        catalog_helpers::table_id::<Postgres, _>(&db, "names").expect("names is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     let subscription = engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -124,7 +124,7 @@ fn a_pattern_ending_with_the_escape_fails_the_subscription() {
         .expect("the predicate registers")
         .subscription_id;
 
-    let dispatch = |engine: &mut SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>,
+    let dispatch = |engine: &mut SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
                     name: &str| {
         engine
             .consumers(&TestEvent::insert(

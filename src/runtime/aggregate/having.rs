@@ -1,5 +1,5 @@
 use super::{AggAccumulator, FoldRule, SumOutOfRange, Total};
-use crate::backend::{Backend, NumericWidening, ScalarFamily};
+use crate::backend::{Backend, NumericWidening, PgVersion, Postgres, ScalarFamily};
 use crate::compiler::sql_shape::HavingFunction;
 use crate::{AggHaving, AggValue, HavingOp, HavingSubject, NumericValue};
 use bigdecimal::{BigDecimal, FromPrimitive, ToPrimitive};
@@ -14,15 +14,15 @@ pub struct GroupHaving {
 }
 
 impl GroupHaving {
-    pub(crate) fn new<B: Backend>(having: &AggHaving) -> Option<Self> {
+    pub(crate) fn new<V: PgVersion + 'static>(having: &AggHaving) -> Option<Self> {
         Some(Self {
             subject: having.subject,
             op: having.op,
-            threshold: NumericThreshold::new::<B>(&having.threshold)?,
+            threshold: NumericThreshold::new::<V>(&having.threshold)?,
         })
     }
 
-    pub(crate) fn comparisons_served<B: Backend>(&self, rule: FoldRule) -> bool {
+    pub(crate) fn comparisons_served<V: PgVersion + 'static>(&self, rule: FoldRule) -> bool {
         use crate::backend::{MeanRule, SumRule};
         let mut promoted = None;
         let family = match self.subject {
@@ -53,19 +53,19 @@ impl GroupHaving {
                 | HavingFunction::StddevSamp,
             ) => ScalarFamily::Float,
         };
-        self.threshold.widening::<B>(family).is_some()
-            && promoted.is_none_or(|family| self.threshold.widening::<B>(family).is_some())
+        self.threshold.widening::<V>(family).is_some()
+            && promoted.is_none_or(|family| self.threshold.widening::<V>(family).is_some())
     }
 
-    pub(crate) fn passes<B: Backend>(
+    pub(crate) fn passes<V: PgVersion + 'static>(
         &self,
         rows: i64,
         accumulator: &AggAccumulator,
     ) -> Result<bool, SumOutOfRange> {
         let ordering = match self.subject {
-            HavingSubject::RowCount => self.threshold.integer::<B>(rows),
+            HavingSubject::RowCount => self.threshold.integer::<V>(rows),
             HavingSubject::Aggregate(HavingFunction::CountColumn) => {
-                self.threshold.integer::<B>(accumulator.contributions)
+                self.threshold.integer::<V>(accumulator.contributions)
             }
             HavingSubject::Aggregate(HavingFunction::Sum) => {
                 if accumulator.contributions == 0 {
@@ -73,12 +73,12 @@ impl GroupHaving {
                 }
                 match &accumulator.total {
                     Total::Integer { value, reals, .. } if reals.is_zero() => {
-                        self.threshold.integer::<B>(*value)
+                        self.threshold.integer::<V>(*value)
                     }
-                    Total::Integer { .. } => self.threshold.number::<B>(&accumulator.total.value()),
-                    Total::Decimal { value, .. } => self.threshold.decimal::<B>(value),
+                    Total::Integer { .. } => self.threshold.number::<V>(&accumulator.total.value()),
+                    Total::Decimal { value, .. } => self.threshold.decimal::<V>(value),
                     Total::Single(parts, _) | Total::Double(parts, _) => {
-                        self.threshold.float::<B>(parts.value())
+                        self.threshold.float::<V>(parts.value())
                     }
                     // A numeric threshold never compares with an interval,
                     // and registration reads any such condition instead.
@@ -87,17 +87,17 @@ impl GroupHaving {
             }
             HavingSubject::Aggregate(function) => match accumulator.value_as(function) {
                 AggValue::CountStar(count) | AggValue::CountColumn(count) => {
-                    self.threshold.integer::<B>(count)
+                    self.threshold.integer::<V>(count)
                 }
                 AggValue::Sum(value) | AggValue::Avg(value) => match value {
-                    Some(value) => self.threshold.number::<B>(&value),
+                    Some(value) => self.threshold.number::<V>(&value),
                     None => return Ok(false),
                 },
                 AggValue::VarPop(value)
                 | AggValue::VarSamp(value)
                 | AggValue::StddevPop(value)
                 | AggValue::StddevSamp(value) => match value {
-                    Some(value) => self.threshold.float::<B>(value),
+                    Some(value) => self.threshold.float::<V>(value),
                     None => return Ok(false),
                 },
             },
@@ -131,8 +131,8 @@ impl serde::Serialize for NumericThreshold {
 }
 
 impl NumericThreshold {
-    fn new<B: Backend>(text: &str) -> Option<Self> {
-        let family = B::numeric_literal_family(text);
+    fn new<V: PgVersion + 'static>(text: &str) -> Option<Self> {
+        let family = Postgres::<V>::numeric_literal_family(text);
         let float = sql_values::parse_f64(text)?;
         let exact = if family == ScalarFamily::Float {
             BigDecimal::from_f64(float)
@@ -161,7 +161,7 @@ impl NumericThreshold {
         })
     }
 
-    fn widening<B: Backend>(&self, left: ScalarFamily) -> Option<NumericWidening> {
+    fn widening<V: PgVersion + 'static>(&self, left: ScalarFamily) -> Option<NumericWidening> {
         if left == self.family {
             Some(if left == ScalarFamily::Float {
                 NumericWidening::AtFloatWidth
@@ -169,63 +169,75 @@ impl NumericThreshold {
                 NumericWidening::Exact
             })
         } else {
-            B::numeric_widening(left, self.family)
+            Postgres::<V>::numeric_widening(left, self.family)
         }
     }
 
-    fn float_width<B: Backend>(&self, left: f64) -> Result<Option<Ordering>, SumOutOfRange> {
+    fn float_width<V: PgVersion + 'static>(
+        &self,
+        left: f64,
+    ) -> Result<Option<Ordering>, SumOutOfRange> {
         if self.family != ScalarFamily::Float && !self.float.is_finite() {
             return Err(SumOutOfRange);
         }
-        Ok(B::FLOAT_ORDER.compare(left, self.float))
+        Ok(Postgres::<V>::FLOAT_ORDER.compare(left, self.float))
     }
 
-    fn integer<B: Backend>(&self, left: i64) -> Result<Option<Ordering>, SumOutOfRange> {
-        match self.widening::<B>(ScalarFamily::Int) {
+    fn integer<V: PgVersion + 'static>(
+        &self,
+        left: i64,
+    ) -> Result<Option<Ordering>, SumOutOfRange> {
+        match self.widening::<V>(ScalarFamily::Int) {
             Some(NumericWidening::AtFloatWidth) => {
-                self.float_width::<B>(crate::backend::widen_i64_to_f64(left))
+                self.float_width::<V>(crate::backend::widen_i64_to_f64(left))
             }
             Some(NumericWidening::Exact) => Ok(self.integer.as_ref().map_or_else(
-                || B::FLOAT_ORDER.compare(0.0, self.float),
+                || Postgres::<V>::FLOAT_ORDER.compare(0.0, self.float),
                 |threshold| Some(threshold.compare(left)),
             )),
             None => Ok(None),
         }
     }
 
-    fn decimal<B: Backend>(&self, left: &BigDecimal) -> Result<Option<Ordering>, SumOutOfRange> {
-        match self.widening::<B>(ScalarFamily::Decimal) {
+    fn decimal<V: PgVersion + 'static>(
+        &self,
+        left: &BigDecimal,
+    ) -> Result<Option<Ordering>, SumOutOfRange> {
+        match self.widening::<V>(ScalarFamily::Decimal) {
             Some(NumericWidening::AtFloatWidth) => {
                 let left = left
                     .to_f64()
                     .filter(|value| value.is_finite())
                     .ok_or(SumOutOfRange)?;
-                self.float_width::<B>(left)
+                self.float_width::<V>(left)
             }
             Some(NumericWidening::Exact) => Ok(self.exact.as_ref().map_or_else(
-                || B::FLOAT_ORDER.compare(0.0, self.float),
+                || Postgres::<V>::FLOAT_ORDER.compare(0.0, self.float),
                 |right| Some(left.cmp(right)),
             )),
             None => Ok(None),
         }
     }
 
-    fn float<B: Backend>(&self, left: f64) -> Result<Option<Ordering>, SumOutOfRange> {
-        match self.widening::<B>(ScalarFamily::Float) {
-            Some(NumericWidening::AtFloatWidth) => self.float_width::<B>(left),
+    fn float<V: PgVersion + 'static>(&self, left: f64) -> Result<Option<Ordering>, SumOutOfRange> {
+        match self.widening::<V>(ScalarFamily::Float) {
+            Some(NumericWidening::AtFloatWidth) => self.float_width::<V>(left),
             // Break rounded equality using the constant's exact boundary.
-            Some(NumericWidening::Exact) => Ok(B::FLOAT_ORDER
+            Some(NumericWidening::Exact) => Ok(Postgres::<V>::FLOAT_ORDER
                 .compare(left, self.float)
                 .map(|ordering| ordering.then(self.float_residual))),
             None => Ok(None),
         }
     }
 
-    fn number<B: Backend>(&self, left: &NumericValue) -> Result<Option<Ordering>, SumOutOfRange> {
+    fn number<V: PgVersion + 'static>(
+        &self,
+        left: &NumericValue,
+    ) -> Result<Option<Ordering>, SumOutOfRange> {
         match left {
-            NumericValue::Integer(value) => self.integer::<B>(*value),
-            NumericValue::Decimal(value) => self.decimal::<B>(value),
-            NumericValue::Double(value) => self.float::<B>(*value),
+            NumericValue::Integer(value) => self.integer::<V>(*value),
+            NumericValue::Decimal(value) => self.decimal::<V>(value),
+            NumericValue::Double(value) => self.float::<V>(*value),
             NumericValue::Interval(_) => Ok(None),
         }
     }
@@ -273,17 +285,17 @@ impl IntegerThreshold {
 #[cfg(test)]
 mod tests {
     use super::{GroupHaving, NumericThreshold, SumOutOfRange};
-    use crate::backend::{Backend, Postgres};
+    use crate::backend::{Pg18, PgVersion};
     use crate::compiler::sql_shape::{AggSpec, HavingFunction};
     use crate::runtime::aggregate::{AggAccumulator, AggDelta, FoldRule, TotalDelta};
     use crate::{AggHaving, HavingOp, HavingSubject, NumericValue};
     use bigdecimal::BigDecimal;
     use core::cmp::Ordering;
 
-    fn compare<B: Backend>(value: &NumericValue, literal: &str) -> Option<Ordering> {
-        NumericThreshold::new::<B>(literal)
+    fn compare<V: PgVersion + 'static>(value: &NumericValue, literal: &str) -> Option<Ordering> {
+        NumericThreshold::new::<V>(literal)
             .expect("the numeric literal parses")
-            .number::<B>(value)
+            .number::<V>(value)
             .expect("the comparison stays in range")
     }
 
@@ -306,7 +318,7 @@ mod tests {
             (i64::MIN, "-1e10000", Ordering::Greater),
         ] {
             assert_eq!(
-                compare::<Postgres>(&NumericValue::Integer(integer), literal),
+                compare::<Pg18>(&NumericValue::Integer(integer), literal),
                 Some(ordering),
                 "{integer} against {literal}"
             );
@@ -317,7 +329,7 @@ mod tests {
     fn exponent_literals_follow_backend_numeric_widening() {
         let total = NumericValue::Decimal(BigDecimal::from(9_007_199_254_740_993_i64));
         assert_eq!(
-            compare::<Postgres>(&total, "9.0071992547409925e15"),
+            compare::<Pg18>(&total, "9.0071992547409925e15"),
             Some(Ordering::Greater)
         );
     }
@@ -326,15 +338,15 @@ mod tests {
     fn postgres_rounds_integer_float_pairs() {
         let real = NumericValue::Double(9_007_199_254_740_992.0);
         assert_eq!(
-            compare::<Postgres>(&real, "9007199254740993"),
+            compare::<Pg18>(&real, "9007199254740993"),
             Some(Ordering::Equal)
         );
     }
 
     #[test]
     fn overflowing_float_coercion_fails_instead_of_comparing_infinities() {
-        let threshold = NumericThreshold::new::<Postgres>("1e10000").expect("an exact literal");
-        assert_eq!(threshold.float::<Postgres>(1.0), Err(SumOutOfRange));
+        let threshold = NumericThreshold::new::<Pg18>("1e10000").expect("an exact literal");
+        assert_eq!(threshold.float::<Pg18>(1.0), Err(SumOutOfRange));
     }
 
     /// Registration never builds a HAVING over an interval total, but the
@@ -349,7 +361,7 @@ mod tests {
     };
 
     fn having_condition(function: HavingFunction) -> GroupHaving {
-        GroupHaving::new::<Postgres>(&AggHaving {
+        GroupHaving::new::<Pg18>(&AggHaving {
             subject: HavingSubject::Aggregate(function),
             op: HavingOp::Gt,
             threshold: "1".to_string(),
@@ -359,12 +371,8 @@ mod tests {
 
     #[test]
     fn an_interval_total_is_not_compared_in_process() {
-        assert!(
-            !having_condition(HavingFunction::Sum).comparisons_served::<Postgres>(INTERVAL_RULE)
-        );
-        assert!(
-            !having_condition(HavingFunction::Avg).comparisons_served::<Postgres>(INTERVAL_RULE)
-        );
+        assert!(!having_condition(HavingFunction::Sum).comparisons_served::<Pg18>(INTERVAL_RULE));
+        assert!(!having_condition(HavingFunction::Avg).comparisons_served::<Pg18>(INTERVAL_RULE));
         let mut accumulator = AggAccumulator::from_spec(&AggSpec::Sum { column: 0 }, INTERVAL_RULE);
         accumulator
             .apply(&AggDelta::Totalled {
@@ -376,7 +384,7 @@ mod tests {
             })
             .expect("a month fits the range");
         assert_eq!(
-            having_condition(HavingFunction::Sum).passes::<Postgres>(0, &accumulator),
+            having_condition(HavingFunction::Sum).passes::<Pg18>(0, &accumulator),
             Ok(false),
         );
     }
@@ -388,9 +396,9 @@ mod tests {
             crate::backend::Interval::parse("1 mon").expect("a month parses"),
         );
         assert_eq!(
-            NumericThreshold::new::<Postgres>("1")
+            NumericThreshold::new::<Pg18>("1")
                 .expect("the literal parses")
-                .number::<Postgres>(&value),
+                .number::<Pg18>(&value),
             Ok(None),
         );
     }
@@ -404,10 +412,7 @@ mod tests {
                 op: HavingOp::Gt,
                 threshold: threshold.to_string(),
             };
-            assert!(
-                GroupHaving::new::<Postgres>(&having).is_none(),
-                "{threshold}"
-            );
+            assert!(GroupHaving::new::<Pg18>(&having).is_none(), "{threshold}");
         }
     }
 }

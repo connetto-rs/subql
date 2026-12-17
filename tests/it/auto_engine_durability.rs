@@ -7,13 +7,13 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot, SyncMode};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionId, SubscriptionRequest};
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
-type Auto = AutoResolvingEngine<TestEvent<Postgres>, DefaultIds, ParserDB, SyncMode<NoReads>>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Auto = AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, SyncMode<NoReads>>;
 
 const DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
 
@@ -25,10 +25,9 @@ impl Store {
         Self(tempfile::tempdir().expect("temp dir"))
     }
 
-    fn open(&self) -> subql::Restored<TestEvent<Postgres>, DefaultIds, ParserDB> {
+    fn open(&self) -> subql::Restored<TestEvent<Pg18>, DefaultIds, ParserDB> {
         Engine::with_storage(
             ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
-            PostgreSqlDialect {},
             self.0.path().to_path_buf(),
         )
         .unwrap()
@@ -54,7 +53,7 @@ impl Connector for NoReads {
     type AuthContext = ();
     type Error = std::convert::Infallible;
     type Checkpoint = subql::NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -62,7 +61,7 @@ impl Connector for NoReads {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> Result<(Value<Postgres>, Option<std::convert::Infallible>), Self::Error> {
@@ -71,10 +70,10 @@ impl Connector for NoReads {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> Result<Snapshot<RowPage<Postgres>, subql::NoCheckpoint>, Self::Error> {
+    ) -> Result<Snapshot<RowPage<Pg18>, subql::NoCheckpoint>, Self::Error> {
         unreachable!("in-process subscriptions do not read")
     }
 }
@@ -115,6 +114,7 @@ fn a_table_snapshot_writes_registrations_below_the_threshold() {
     let registered = register(&mut engine, "SELECT * FROM t WHERE a > 1");
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
+
     engine.snapshot_table(table).unwrap();
     drop(engine);
 

@@ -1,20 +1,21 @@
 //! Per-subscription resolve state and the queue of pending reads.
 
-use super::{Backend, IdTypes, ScalarFamily, SubscriptionId, Vec};
+use super::{IdTypes, ScalarFamily, SubscriptionId, Vec};
+use crate::backend::PgVersion;
 use crate::reexec::engine::ReadSlot;
 
 /// Per-query state needed to drive an automatic re-execution.
 ///
 /// Shared by both the sync and async engines. Private to the `reexec`
 /// module so the engine internals can read its fields directly.
-pub struct ResolveContext<I: IdTypes, B: Backend, A> {
+pub struct ResolveContext<I: IdTypes, V: PgVersion + 'static, A> {
     /// Executable query produced by the plan.
-    pub query: crate::reexec::BoundQuery<B>,
+    pub query: crate::reexec::BoundQuery<V>,
     /// Decode kind for the scalar result. Meaningless for a whole re-read,
     /// which has no single column.
     pub column_kind: ScalarFamily,
     /// Initial grouped extreme read, present only for that tier.
-    pub grouped_bootstrap: Option<crate::AggregateBootstrap<B>>,
+    pub grouped_bootstrap: Option<crate::AggregateBootstrap<V>>,
     /// Whether resolving means reading one scalar or re-reading every row.
     /// The trigger does not say, and the two are resolved differently.
     pub whole_result: bool,
@@ -34,7 +35,7 @@ pub struct ResolveContext<I: IdTypes, B: Backend, A> {
     pub auth: A,
 }
 
-impl<I: IdTypes, B: Backend, A> ResolveContext<I, B, A> {
+impl<I: IdTypes, V: PgVersion + 'static, A> ResolveContext<I, V, A> {
     /// Whether a snapshot has nothing to prime for this subscription.
     ///
     /// One predicate, read by both the sync and the async engine, rather
@@ -77,8 +78,8 @@ pub enum InProcessKind {
 /// place, and the index maps each live key to a monotonically assigned
 /// sequence number, so enqueue deduplication, in-place replacement, and
 /// removal by key are each one hash lookup instead of a scan of the queue.
-pub struct ReadQueue<I: IdTypes, C: crate::Checkpoint, B: Backend> {
-    entries: alloc::collections::VecDeque<Option<crate::reexec::ReExecutionTrigger<I, C, B>>>,
+pub struct ReadQueue<I: IdTypes, C: crate::Checkpoint, V: PgVersion + 'static> {
+    entries: alloc::collections::VecDeque<Option<crate::reexec::ReExecutionTrigger<I, C, V>>>,
     /// Live keys to the sequence number of their entry.
     queued: hashbrown::HashMap<(SubscriptionId, ReadSlot), u64>,
     /// Sequence number of the front entry of `entries`.
@@ -89,7 +90,7 @@ pub struct ReadQueue<I: IdTypes, C: crate::Checkpoint, B: Backend> {
     tombstones: usize,
 }
 
-impl<I: IdTypes, C: crate::Checkpoint, B: Backend> ReadQueue<I, C, B> {
+impl<I: IdTypes, C: crate::Checkpoint, V: PgVersion + 'static> ReadQueue<I, C, V> {
     pub fn new() -> Self {
         Self {
             entries: alloc::collections::VecDeque::new(),
@@ -99,7 +100,7 @@ impl<I: IdTypes, C: crate::Checkpoint, B: Backend> ReadQueue<I, C, B> {
         }
     }
     pub fn key_of(
-        trigger: &crate::reexec::ReExecutionTrigger<I, C, B>,
+        trigger: &crate::reexec::ReExecutionTrigger<I, C, V>,
     ) -> (SubscriptionId, ReadSlot) {
         (trigger.subscription_id, trigger.read.slot())
     }
@@ -118,7 +119,7 @@ impl<I: IdTypes, C: crate::Checkpoint, B: Backend> ReadQueue<I, C, B> {
 
     /// Queue `trigger`, replacing a queued read of the same subscription and
     /// slot in place, so a burst keeps one read at its original position.
-    pub fn enqueue(&mut self, trigger: crate::reexec::ReExecutionTrigger<I, C, B>) {
+    pub fn enqueue(&mut self, trigger: crate::reexec::ReExecutionTrigger<I, C, V>) {
         let key = Self::key_of(&trigger);
         if let Some(&seq) = self.queued.get(&key) {
             let index = self.index_of(seq);
@@ -144,7 +145,7 @@ impl<I: IdTypes, C: crate::Checkpoint, B: Backend> ReadQueue<I, C, B> {
     }
 
     /// The oldest queued read, skipping tombstones.
-    pub fn pop_front(&mut self) -> Option<crate::reexec::ReExecutionTrigger<I, C, B>> {
+    pub fn pop_front(&mut self) -> Option<crate::reexec::ReExecutionTrigger<I, C, V>> {
         while let Some(slot) = self.entries.pop_front() {
             self.head_seq += 1;
             if let Some(trigger) = slot {
@@ -159,7 +160,7 @@ impl<I: IdTypes, C: crate::Checkpoint, B: Backend> ReadQueue<I, C, B> {
     /// Put back the read `pop_front` just handed out, at the front sequence
     /// it vacated. Only that read may come back, which is what keeps the
     /// head sequence from underflowing.
-    pub fn push_front(&mut self, trigger: crate::reexec::ReExecutionTrigger<I, C, B>) {
+    pub fn push_front(&mut self, trigger: crate::reexec::ReExecutionTrigger<I, C, V>) {
         self.head_seq -= 1;
         self.queued.insert(Self::key_of(&trigger), self.head_seq);
         self.entries.push_front(Some(trigger));
@@ -170,7 +171,7 @@ impl<I: IdTypes, C: crate::Checkpoint, B: Backend> ReadQueue<I, C, B> {
     /// tombstones outnumber the live reads.
     pub fn retain(
         &mut self,
-        mut keep: impl FnMut(&crate::reexec::ReExecutionTrigger<I, C, B>) -> bool,
+        mut keep: impl FnMut(&crate::reexec::ReExecutionTrigger<I, C, V>) -> bool,
     ) {
         for slot in &mut self.entries {
             let Some(trigger) = slot else {
@@ -203,7 +204,7 @@ impl<I: IdTypes, C: crate::Checkpoint, B: Backend> ReadQueue<I, C, B> {
     }
 
     /// The live queued reads in order, cloned.
-    pub fn snapshot(&self) -> Vec<crate::reexec::ReExecutionTrigger<I, C, B>> {
+    pub fn snapshot(&self) -> Vec<crate::reexec::ReExecutionTrigger<I, C, V>> {
         self.entries.iter().flatten().cloned().collect()
     }
 

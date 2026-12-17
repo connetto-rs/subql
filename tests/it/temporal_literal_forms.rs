@@ -13,11 +13,11 @@
 use sql_traits::structs::ParserDB;
 use sql_values::postgres::{parse_timestamp_tz, PgDate, PgTimestampTz};
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
-type PgEngine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn pg_engine() -> (PgEngine, TableId) {
     let db = ParserDB::parse(
@@ -25,17 +25,17 @@ fn pg_engine() -> (PgEngine, TableId) {
         "CREATE TABLE readings (id INT PRIMARY KEY, taken_at TIMESTAMPTZ, seen_on DATE);",
     )
     .expect("parse DDL");
-    let table_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
-        .expect("table readings exists");
-    (SubscriptionEngine::new(db, PostgreSqlDialect {}), table_id)
+    let table_id =
+        catalog_helpers::table_id::<Postgres, _>(&db, "readings").expect("table readings exists");
+    (SubscriptionEngine::new(db), table_id)
 }
 
 fn midnight() -> PgTimestampTz {
     parse_timestamp_tz("2026-01-01 00:00:00+00").expect("valid instant")
 }
 
-fn reading(table_id: TableId, id: i64, taken_at: PgTimestampTz) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(
+fn reading(table_id: TableId, id: i64, taken_at: PgTimestampTz) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(
         table_id,
         vec![
             Value::Int(id),
@@ -52,7 +52,7 @@ fn reading(table_id: TableId, id: i64, taken_at: PgTimestampTz) -> TestEvent<Pos
     .with_pk_columns([0u16])
 }
 
-fn matched(engine: &mut PgEngine, event: &TestEvent<Postgres>) -> Vec<u64> {
+fn matched(engine: &mut PgEngine, event: &TestEvent<Pg18>) -> Vec<u64> {
     let mut ids = engine
         .consumers(event)
         .expect("dispatch")

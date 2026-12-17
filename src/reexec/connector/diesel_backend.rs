@@ -2,9 +2,15 @@
 //! Typed binds and boxed queries for diesel connectors.
 
 use super::ReadQuery;
+use crate::backend::Backend;
+#[cfg(any(
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres"
+))]
+use crate::backend::Pg18;
 use crate::backend::Value;
+use crate::backend::{PgVersion, Postgres};
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::vec::Vec;
 use diesel::query_builder::{BoxedSqlQuery, SqlQuery};
 use diesel::sql_query;
@@ -19,23 +25,9 @@ use diesel::QueryResult;
 #[error("this diesel connector does not support typed read binds")]
 struct UnsupportedReadBinds;
 
-/// Spells backend values as diesel binds.
+/// A PostgreSQL value spelled as one of the bind types the boxed read query sends.
 #[cfg(feature = "executor-diesel")]
-pub trait DieselBackend:
-    crate::backend::Backend<Int = i64, Float = f64, String = String> + Sized
-{
-    /// Converts a subql value to the shared diesel bind vocabulary.
-    fn read_bind(value: &Value<Self>) -> Option<DieselReadBind<'_>>;
-    /// The floating-point type used for aggregate casts.
-    #[must_use]
-    fn double_cast_type() -> &'static str {
-        "DOUBLE PRECISION"
-    }
-}
-
-#[cfg(feature = "executor-diesel")]
-#[doc(hidden)]
-pub enum DieselReadBind<'a> {
+enum DieselReadBind<'a> {
     Bool(&'a bool),
     Int(&'a i64),
     Float(&'a f64),
@@ -48,37 +40,36 @@ pub enum DieselReadBind<'a> {
     Json(&'a serde_json::Value),
 }
 
+/// Spell `value` as a diesel bind, or `None` for a kind the boxed read query has no bind for.
 #[cfg(feature = "executor-diesel")]
-impl DieselBackend for crate::backend::Postgres {
-    fn read_bind(value: &Value<Self>) -> Option<DieselReadBind<'_>> {
-        Some(match value {
-            Value::Bool(value) => DieselReadBind::Bool(value),
-            Value::Int(value) => DieselReadBind::Int(value),
-            Value::Float(value) => DieselReadBind::Float(value),
-            Value::String(value) => DieselReadBind::Text(value),
-            Value::Bytes(value) => DieselReadBind::Bytes(value),
-            Value::Timestamp(value) => DieselReadBind::Timestamp(
-                crate::diesel_decode::pg_chrono::timestamp_from_pg(*value)?,
-            ),
-            Value::Date(value) => {
-                DieselReadBind::Date(crate::diesel_decode::pg_chrono::date_from_pg(*value)?)
-            }
-            Value::Time(value) => {
-                DieselReadBind::Time(crate::diesel_decode::pg_chrono::time_from_pg(*value)?)
-            }
-            Value::Decimal(value) => {
-                DieselReadBind::Decimal(crate::backend::ScalarDecimal::to_big_decimal(value)?)
-            }
-            Value::Json(value) => DieselReadBind::Json(value),
-            Value::Missing
-            | Value::Null
-            | Value::Uuid(_)
-            | Value::TimestampTz(_)
-            | Value::Jsonb(_)
-            | Value::Custom(_)
-            | Value::Interval(_) => return None,
-        })
-    }
+fn read_bind<V: PgVersion + 'static>(value: &Value<Postgres<V>>) -> Option<DieselReadBind<'_>> {
+    Some(match value {
+        Value::Bool(value) => DieselReadBind::Bool(value),
+        Value::Int(value) => DieselReadBind::Int(value),
+        Value::Float(value) => DieselReadBind::Float(value),
+        Value::String(value) => DieselReadBind::Text(value),
+        Value::Bytes(value) => DieselReadBind::Bytes(value),
+        Value::Timestamp(value) => {
+            DieselReadBind::Timestamp(crate::diesel_decode::pg_chrono::timestamp_from_pg(*value)?)
+        }
+        Value::Date(value) => {
+            DieselReadBind::Date(crate::diesel_decode::pg_chrono::date_from_pg(*value)?)
+        }
+        Value::Time(value) => {
+            DieselReadBind::Time(crate::diesel_decode::pg_chrono::time_from_pg(*value)?)
+        }
+        Value::Decimal(value) => {
+            DieselReadBind::Decimal(crate::backend::ScalarDecimal::to_big_decimal(value)?)
+        }
+        Value::Json(value) => DieselReadBind::Json(value),
+        Value::Missing
+        | Value::Null
+        | Value::Uuid(_)
+        | Value::TimestampTz(_)
+        | Value::Jsonb(_)
+        | Value::Custom(_)
+        | Value::Interval(_) => return None,
+    })
 }
 
 /// Defines [`ScalarSqlBackend`] and its blanket impl from one bound list,
@@ -120,15 +111,15 @@ define_scalar_sql_backend!(
 /// their own error type before calling.
 #[must_use]
 #[cfg(feature = "executor-diesel")]
-pub fn decoded_group_values<B: crate::backend::Backend>(
-    row: crate::diesel_decode::DynamicRow<B>,
+pub fn decoded_group_values<V: PgVersion + 'static>(
+    row: crate::diesel_decode::DynamicRow<V>,
     kinds: &[crate::backend::ScalarFamily],
-) -> Vec<Value<B>> {
+) -> Vec<Value<Postgres<V>>> {
     row.values
         .into_iter()
         .zip(kinds)
         .map(|(value, kind)| {
-            B::decode_group_value(crate::backend::ValueKind::from(*kind), value)
+            Postgres::<V>::decode_group_value(crate::backend::ValueKind::from(*kind), value)
                 .unwrap_or(Value::Missing)
         })
         .collect()
@@ -139,12 +130,12 @@ pub fn decoded_group_values<B: crate::backend::Backend>(
 /// The re-execution SQL is user-supplied and cannot be expressed through the
 /// typed DSL, so `sql_query` with typed binds is the correct tool here.
 #[cfg(feature = "executor-diesel")]
-pub(super) fn boxed_read_query<'a, DB, B>(
-    query: &'a ReadQuery<'_, B>,
+pub(super) fn boxed_read_query<'a, DB, V>(
+    query: &'a ReadQuery<'_, V>,
 ) -> QueryResult<BoxedSqlQuery<'a, DB, SqlQuery>>
 where
     DB: ScalarSqlBackend,
-    B: DieselBackend,
+    V: PgVersion + 'static,
     bool: diesel::serialize::ToSql<Bool, DB>,
     i64: diesel::serialize::ToSql<BigInt, DB>,
     f64: diesel::serialize::ToSql<Double, DB>,
@@ -159,7 +150,7 @@ where
 {
     let mut boxed = sql_query(query.sql()).into_boxed::<DB>();
     for value in query.binds() {
-        boxed = match B::read_bind(value) {
+        boxed = match read_bind::<V>(value) {
             Some(DieselReadBind::Bool(value)) => boxed.bind::<Bool, _>(*value),
             Some(DieselReadBind::Int(value)) => boxed.bind::<BigInt, _>(*value),
             Some(DieselReadBind::Float(value)) => boxed.bind::<Double, _>(*value),
@@ -235,7 +226,7 @@ use crate::diesel_decode::diesel_numeric;
 /// that the typed DSL cannot express.
 #[cfg(feature = "executor-diesel-postgres")]
 pub(super) fn boxed_postgres_read_query<'a>(
-    query: &'a ReadQuery<'_, crate::backend::Postgres>,
+    query: &'a ReadQuery<'_, Pg18>,
 ) -> QueryResult<BoxedSqlQuery<'a, diesel::pg::Pg, SqlQuery>> {
     let mut boxed = sql_query(query.sql()).into_boxed::<diesel::pg::Pg>();
     for value in query.binds() {
@@ -285,7 +276,7 @@ pub(super) fn boxed_postgres_read_query<'a>(
 /// Uses `sql_query` because the re-execution query is user-supplied SQL.
 #[cfg(feature = "executor-diesel-async-postgres")]
 pub fn boxed_postgres_read_query_owned(
-    query: &ReadQuery<'_, crate::backend::Postgres>,
+    query: &ReadQuery<'_, Pg18>,
 ) -> QueryResult<BoxedSqlQuery<'static, diesel::pg::Pg, SqlQuery>> {
     let mut boxed = sql_query(query.sql()).into_boxed::<diesel::pg::Pg>();
     for value in query.binds() {
@@ -331,15 +322,16 @@ pub fn boxed_postgres_read_query_owned(
 
 #[cfg(test)]
 mod tests {
+    use crate::backend::Pg18;
     use alloc::string::String;
 
     use super::{boxed_read_query, ReadQuery, Value};
-    use crate::backend::{Interval, Postgres};
+    use crate::backend::Interval;
     use diesel::result::Error;
 
     /// A one-bind PostgreSQL read of the `numeric` `text` spells.
-    fn numeric_read(text: &str) -> ReadQuery<'static, Postgres> {
-        ReadQuery::<Postgres>::owned(
+    fn numeric_read(text: &str) -> ReadQuery<'static, Pg18> {
+        ReadQuery::<Pg18>::owned(
             String::from("SELECT 1"),
             vec![Value::Decimal(
                 sql_values::postgres::PgNumeric::parse(text)
@@ -355,7 +347,7 @@ mod tests {
     fn the_generic_read_binds_a_finite_numeric_and_refuses_a_non_finite_one() {
         let finite = numeric_read("12.50");
         let boxed =
-            boxed_read_query::<diesel::pg::Pg, Postgres>(&finite).expect("a finite numeric binds");
+            boxed_read_query::<diesel::pg::Pg, Pg18>(&finite).expect("a finite numeric binds");
         let rendered = diesel::debug_query::<diesel::pg::Pg, _>(&boxed).to_string();
         let expected = format!(
             "{:?}",
@@ -367,7 +359,7 @@ mod tests {
         for text in ["NaN", "Infinity", "-Infinity"] {
             assert!(
                 matches!(
-                    boxed_read_query::<diesel::pg::Pg, Postgres>(&numeric_read(text)),
+                    boxed_read_query::<diesel::pg::Pg, Pg18>(&numeric_read(text)),
                     Err(Error::QueryBuilderError(_))
                 ),
                 "{text}"
@@ -427,10 +419,10 @@ mod tests {
     fn a_generic_read_query_refuses_an_interval_bind() {
         let span = Interval::parse("1 day").expect("PostgreSQL reads this interval");
         let postgres =
-            ReadQuery::<Postgres>::owned(String::from("SELECT 1"), vec![Value::Interval(span)]);
+            ReadQuery::<Pg18>::owned(String::from("SELECT 1"), vec![Value::Interval(span)]);
         assert!(
             matches!(
-                boxed_read_query::<diesel::pg::Pg, Postgres>(&postgres),
+                boxed_read_query::<diesel::pg::Pg, Pg18>(&postgres),
                 Err(Error::QueryBuilderError(_))
             ),
             "the generic read refuses an interval bind"
@@ -442,11 +434,11 @@ mod tests {
     /// the connection once the query runs.
     #[test]
     fn read_bind_refuses_an_interval() {
-        use super::DieselBackend;
+        use super::read_bind;
 
         let span = Interval::parse("1 day").expect("PostgreSQL reads this interval");
         assert!(
-            <Postgres as DieselBackend>::read_bind(&Value::Interval(span)).is_none(),
+            read_bind::<Pg18>(&Value::Interval(span)).is_none(),
             "PostgreSQL answers an interval only through its own page read"
         );
     }
@@ -457,8 +449,7 @@ mod tests {
     #[test]
     fn the_postgres_page_read_binds_the_interval_span() {
         let span = Interval::parse("1 mon 01:02:03").expect("PostgreSQL reads this interval");
-        let query =
-            ReadQuery::<Postgres>::owned(String::from("SELECT 1"), vec![Value::Interval(span)]);
+        let query = ReadQuery::<Pg18>::owned(String::from("SELECT 1"), vec![Value::Interval(span)]);
         let boxed = super::boxed_postgres_read_query_owned(&query)
             .expect("the page read binds an interval natively");
         let rendered = diesel::debug_query::<diesel::pg::Pg, _>(&boxed).to_string();

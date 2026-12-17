@@ -10,7 +10,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Interval, Postgres, ScalarFamily, Value};
+use subql::backend::{Interval, Pg18, Postgres, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, AggregateInstallError, AggregateResultValue, AggregateSeedInstall,
@@ -20,16 +20,13 @@ use subql::{
 
 const DDL: &str = "CREATE TABLE shifts (id INT PRIMARY KEY, crew TEXT, span INTERVAL);";
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId) {
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let shifts = catalog_helpers::table_id::<Postgres, _>(&database, "shifts").unwrap();
-    (
-        SubscriptionEngine::new(database, PostgreSqlDialect {}),
-        shifts,
-    )
+    (SubscriptionEngine::new(database), shifts)
 }
 
 fn interval(text: &str) -> Interval {
@@ -73,7 +70,7 @@ fn seed_row(sum: Option<&str>, finite: i64, infinite: i64, negative: i64) -> Vec
     ]
 }
 
-fn register(engine: &mut Engine, id: u64, sql: &str) -> subql::AggregateBootstrap<Postgres> {
+fn register(engine: &mut Engine, id: u64, sql: &str) -> subql::AggregateBootstrap<Pg18> {
     engine
         .register(SubscriptionRequest::new(id, sql))
         .unwrap()
@@ -507,7 +504,7 @@ fn a_drifted_cell_stops_a_decimal_total() {
     )
     .unwrap();
     let ledger = catalog_helpers::table_id::<Postgres, _>(&database, "ledger").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: Engine = SubscriptionEngine::new(database);
     engine
         .register(SubscriptionRequest::new(
             1,
@@ -593,10 +590,10 @@ fn what_is_not_maintained_is_read() {
         "SELECT crew, SUM(span) FROM shifts GROUP BY crew HAVING SUM(span) > 1",
         "SELECT crew, AVG(span) FROM shifts GROUP BY crew HAVING COUNT(span) > 1",
     ] {
-        let registered = crate::common::semantics::register::<Postgres>(DDL, statement);
+        let registered = crate::common::semantics::register::<Pg18>(DDL, statement);
         assert!(registered.not_served_because.is_some(), "{statement}");
     }
-    assert!(crate::common::semantics::register::<Postgres>(
+    assert!(crate::common::semantics::register::<Pg18>(
         DDL,
         "SELECT crew, SUM(span) FROM shifts GROUP BY crew HAVING COUNT(*) > 1"
     )
@@ -613,10 +610,10 @@ fn the_replay_detector_folds_an_interval_sum() {
 
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let shifts = catalog_helpers::table_id::<Postgres, _>(&catalog, "shifts").unwrap();
-    let engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog.clone(), PostgreSqlDialect {});
+    let engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(catalog.clone());
     let spec = || SubscriptionRequest::new(1, "SELECT SUM(span) FROM shifts");
-    let mut detector: ReplayDetector<Postgres> = engine
+    let mut detector: ReplayDetector<Pg18> = engine
         .replay_detector(
             &spec(),
             vec![ReplayTable {
@@ -625,7 +622,7 @@ fn the_replay_detector_folds_an_interval_sum() {
             }],
         )
         .unwrap();
-    let sum = |detector: &ReplayDetector<Postgres>| match detector.answer() {
+    let sum = |detector: &ReplayDetector<Pg18>| match detector.answer() {
         ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::Sum(sum))) => sum.clone(),
         other => panic!("{other:?}"),
     };
@@ -633,19 +630,18 @@ fn the_replay_detector_folds_an_interval_sum() {
         sum(&detector),
         Some(NumericValue::Interval(interval("infinity")))
     );
-    let removal = TestEvent::<Postgres>::delete(shifts, row(2, "a", Some("infinity")))
-        .with_pk_columns([0u16]);
+    let removal =
+        TestEvent::<Pg18>::delete(shifts, row(2, "a", Some("infinity"))).with_pk_columns([0u16]);
     assert!(detector.apply_transaction(&[removal], &catalog).unwrap());
     assert_eq!(
         sum(&detector),
         Some(NumericValue::Interval(interval("1 mon")))
     );
-    let truncate = TestEvent::<Postgres>::truncate(shifts);
+    let truncate = TestEvent::<Pg18>::truncate(shifts);
     assert!(detector.apply_transaction(&[truncate], &catalog).unwrap());
     assert_eq!(sum(&detector), None);
 
     let bytes = detector.checkpoint().unwrap();
-    let restored: ReplayDetector<Postgres> =
-        engine.restore_replay_detector(&spec(), &bytes).unwrap();
+    let restored: ReplayDetector<Pg18> = engine.restore_replay_detector(&spec(), &bytes).unwrap();
     assert_eq!(restored.answer(), detector.answer());
 }

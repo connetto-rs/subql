@@ -4,6 +4,7 @@
 //! subscription and watch its siblings keep folding.
 
 use sql_traits::prelude::DatabaseLike;
+use subql::backend::Postgres;
 use subql::backend::{CdcEvent, RowKind, ScalarFamily, Value};
 use subql::{ColumnId, EventKind, TableId, ValueError};
 
@@ -41,7 +42,7 @@ impl<E: CdcEvent> AlteredCell<E> {
 }
 
 impl<E: CdcEvent> CdcEvent for AlteredCell<E> {
-    type Backend = E::Backend;
+    type Version = E::Version;
     type Checkpoint = E::Checkpoint;
 
     fn kind(&self) -> EventKind {
@@ -69,7 +70,7 @@ impl<E: CdcEvent> CdcEvent for AlteredCell<E> {
         db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<Value<E::Backend>, ValueError> {
+    ) -> Result<Value<Postgres<E::Version>>, ValueError> {
         if self.altered && row == self.row && col == self.column {
             return Err(ValueError::Builtin {
                 column: col,
@@ -84,7 +85,7 @@ impl<E: CdcEvent> CdcEvent for AlteredCell<E> {
         db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<subql::backend::ArrayCell<E::Backend>, ValueError> {
+    ) -> Result<subql::backend::ArrayCell<E::Version>, ValueError> {
         self.inner.list_at(db, row, col)
     }
 }

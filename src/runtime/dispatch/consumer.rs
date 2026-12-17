@@ -3,7 +3,7 @@ use super::{
     EvalContext, EventKind, IdTypes, Predicate, PredicateStore, ProjectedChange, RowKind, Slot,
     TermFacts, Tri, Vm, VmError,
 };
-use crate::backend::{CdcEvent, CellPresence, EventRow};
+use crate::backend::{CdcEvent, CellPresence, EventRow, Postgres};
 use crate::compiler::Possible;
 use crate::runtime::{ids::ConsumerOrdinal, partition::TablePartition};
 use crate::types::{ConsumerMatch, EvaluationFailure, UnansweredCell};
@@ -16,8 +16,8 @@ struct Verdict {
 }
 
 fn evaluate<I, E, DB>(
-    pred: &Predicate<E::Backend>,
-    store: &PredicateStore<I, E::Backend>,
+    pred: &Predicate<E::Version>,
+    store: &PredicateStore<I, E::Version>,
     ordinal: ConsumerOrdinal,
     context: &mut EvalContext<'_, E, DB>,
 ) -> Result<Verdict, DispatchError>
@@ -75,7 +75,7 @@ where
 }
 
 fn candidate<E, DB>(
-    pred: &Predicate<E::Backend>,
+    pred: &Predicate<E::Version>,
     context: &EvalContext<'_, E, DB>,
     arity: &mut Option<usize>,
 ) -> Result<bool, DispatchError>
@@ -128,8 +128,8 @@ where
 }
 
 fn report<I, E>(
-    store: &PredicateStore<I, E::Backend>,
-    pred: &Predicate<E::Backend>,
+    store: &PredicateStore<I, E::Version>,
+    pred: &Predicate<E::Version>,
     ordinal: ConsumerOrdinal,
     consumer: I::ConsumerId,
     verdict: &Verdict,
@@ -156,8 +156,8 @@ fn report<I, E>(
 }
 
 fn report_unanswered<I, E>(
-    store: &PredicateStore<I, E::Backend>,
-    pred: &Predicate<E::Backend>,
+    store: &PredicateStore<I, E::Version>,
+    pred: &Predicate<E::Version>,
     ordinal: ConsumerOrdinal,
     consumer: I::ConsumerId,
     column: crate::ColumnId,
@@ -178,8 +178,8 @@ fn report_unanswered<I, E>(
 }
 
 fn update<I, E, DB>(
-    pred: &Predicate<E::Backend>,
-    store: &PredicateStore<I, E::Backend>,
+    pred: &Predicate<E::Version>,
+    store: &PredicateStore<I, E::Version>,
     ordinal: ConsumerOrdinal,
     consumer: I::ConsumerId,
     context: &mut EvalContext<'_, E, DB>,
@@ -229,10 +229,10 @@ where
 
 pub fn match_consumer<I, E, DB>(
     event: &E,
-    partition: &TablePartition<I, E::Backend>,
+    partition: &TablePartition<I, E::Version>,
     ordinal: ConsumerOrdinal,
     consumer: I::ConsumerId,
-    vm: &mut Vm<E::Backend>,
+    vm: &mut Vm<Postgres<E::Version>>,
     db: &DB,
 ) -> Result<ConsumerMatch<I, E::Checkpoint>, DispatchError>
 where

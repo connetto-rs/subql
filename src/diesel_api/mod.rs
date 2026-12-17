@@ -3,11 +3,12 @@
 //! Diesel-typed subscription API.
 //!
 //! Renders a typed diesel query to placeholder SQL plus a list of resolved bind
-//! [`Value<B>`](crate::backend::Value)s, so callers get compile-time-checked
+//! [`Value<Postgres<V>>`](crate::backend::Value)s, so callers get compile-time-checked
 //! queries from their diesel `table!` schema while the engine keeps consuming
 //! SQL + binds (see [`crate::SubscriptionRequest::binds`]).
 //!
 //! PostgreSQL binds decode from binary wire bytes, and SQLite storage binds retain their storage classes.
+use crate::backend::{PgVersion, Postgres};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -29,12 +30,11 @@ type PkReturningInsert<T, U, Op> =
     InsertStatement<T, U, Op, ReturningClause<<T as Table>::PrimaryKey>>;
 use sql_traits::prelude::DatabaseLike;
 
-use crate::backend::{CdcEvent, Postgres, Value};
-use crate::compiler::literals::SqlLiteralParse;
+use crate::backend::{CdcEvent, Value};
 #[cfg(feature = "diesel-typed-sqlite")]
 use crate::diesel_decode::owned_sqlite_canonical;
 use crate::diesel_decode::pg_canonical;
-use crate::diesel_decode::{RowFieldDecode, SpellCanonical};
+use crate::diesel_decode::RowFieldDecode;
 use crate::{IdTypes, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest};
 
 /// A metadata lookup that resolves nothing. Built-in scalar Postgres types
@@ -52,9 +52,7 @@ impl PgMetadataLookup for NoLookup {
 
 /// Render a typed diesel query to placeholder SQL plus its bind values.
 ///
-/// The binds are decoded to [`Value<B>`](crate::backend::Value)s, in
-/// placeholder order, where `B` is the subql
-/// [`crate::backend::Backend`] the diesel backend corresponds to.
+/// Binds decode in placeholder order for PostgreSQL version `V`.
 ///
 /// Generic over the diesel backend `D` that decodes its own binds
 /// ([`BindDecode`]): `Pg` yields `$N` placeholders and decodes the
@@ -65,10 +63,10 @@ impl PgMetadataLookup for NoLookup {
 /// Returns [`RegisterError::UnsupportedSql`] if diesel fails to render
 /// the query or a bind uses a type outside the supported scalar set
 /// (bool, integer, float, text, uuid).
-pub fn render_typed<B, D, Q>(query: &Q) -> Result<(String, Vec<Value<B>>), RegisterError>
+pub fn render_typed<V, D, Q>(query: &Q) -> Result<(String, Vec<Value<Postgres<V>>>), RegisterError>
 where
-    B: crate::backend::Backend,
-    D: BindDecode<B>,
+    V: PgVersion + 'static,
+    D: BindDecode<V>,
     Q: QueryFragment<D>,
 {
     D::render_sql_and_binds(query)
@@ -90,19 +88,23 @@ where
 }
 
 /// Render a typed diesel query to placeholder SQL plus its bind [`Value`]s.
-pub trait BindDecode<B: crate::backend::Backend>: Backend {
+pub trait BindDecode<V: PgVersion + 'static>: Backend {
     /// Render `query` to `(placeholder SQL, ordered bind values)`.
     ///
     /// # Errors
     /// [`RegisterError::UnsupportedSql`] if rendering fails or a bind
     /// uses a type outside the supported scalar set.
-    fn render_sql_and_binds<Q>(query: &Q) -> Result<(String, Vec<Value<B>>), RegisterError>
+    fn render_sql_and_binds<Q>(
+        query: &Q,
+    ) -> Result<(String, Vec<Value<Postgres<V>>>), RegisterError>
     where
         Q: QueryFragment<Self>;
 }
 
-impl BindDecode<Postgres> for Pg {
-    fn render_sql_and_binds<Q>(query: &Q) -> Result<(String, Vec<Value<Postgres>>), RegisterError>
+impl<V: PgVersion + 'static> BindDecode<V> for Pg {
+    fn render_sql_and_binds<Q>(
+        query: &Q,
+    ) -> Result<(String, Vec<Value<Postgres<V>>>), RegisterError>
     where
         Q: QueryFragment<Self>,
     {
@@ -121,18 +123,19 @@ impl BindDecode<Postgres> for Pg {
             let type_oid = meta.oid().map_err(|_| {
                 RegisterError::UnsupportedSql("diesel bind has an unresolved type OID".to_string())
             })?;
-            values.push(Postgres::value_from_canonical(pg_canonical(
-                bytes.as_deref(),
-                type_oid,
-            )?));
+            values.push(crate::diesel_decode::value_from_canonical::<V>(
+                pg_canonical(bytes.as_deref(), type_oid)?,
+            ));
         }
         Ok((sql, values))
     }
 }
 
 #[cfg(feature = "diesel-typed-sqlite")]
-impl BindDecode<Postgres> for diesel::sqlite::Sqlite {
-    fn render_sql_and_binds<Q>(query: &Q) -> Result<(String, Vec<Value<Postgres>>), RegisterError>
+impl<V: PgVersion + 'static> BindDecode<V> for diesel::sqlite::Sqlite {
+    fn render_sql_and_binds<Q>(
+        query: &Q,
+    ) -> Result<(String, Vec<Value<Postgres<V>>>), RegisterError>
     where
         Q: QueryFragment<Self>,
     {
@@ -150,9 +153,9 @@ impl BindDecode<Postgres> for diesel::sqlite::Sqlite {
         let data = collector.moveable();
         let mut values = Vec::with_capacity(data.binds().len());
         for (value, _ty) in data.binds() {
-            values.push(Postgres::value_from_canonical(owned_sqlite_canonical(
-                value,
-            )));
+            values.push(crate::diesel_decode::value_from_canonical::<V>(
+                owned_sqlite_canonical(value),
+            ));
         }
         Ok((sql, values))
     }
@@ -178,12 +181,12 @@ impl QueryDialect for diesel::sqlite::Sqlite {
 }
 
 /// Resolve the catalog table targeted by the typed insert.
-fn insert_target_table<T, C, B, DB>(database: &DB) -> Result<crate::TableId, RegisterError>
+fn insert_target_table<T, C, V, DB>(database: &DB) -> Result<crate::TableId, RegisterError>
 where
     T: Table + QueryFragment<C> + Default,
     C: QueryDialect + Default,
     <C as Backend>::QueryBuilder: Default,
-    B: crate::backend::Backend,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
     let rendered = render_sql::<C, T>(&T::default(), "table")?;
@@ -191,7 +194,7 @@ where
         .try_with_sql(&rendered)
         .and_then(|mut parser| parser.parse_object_name(false))
         .map_err(|error| crate::compiler::sql_shape::parse_error(&error))?;
-    crate::table_resolution::SqlTableName::new(&name)?.resolve::<B, DB>(database)
+    crate::table_resolution::SqlTableName::new(&name)?.resolve::<V, DB>(database)
 }
 
 /// Error from [`SubscriptionEngine::register_follow_insert`].
@@ -211,7 +214,6 @@ pub enum FollowInsertError {
 impl<E, I, DB> SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
 {
@@ -220,12 +222,12 @@ where
         &mut self,
         consumer_id: I::ConsumerId,
         query: &Q,
-    ) -> Result<Registered<E::Backend>, RegisterError>
+    ) -> Result<Registered<E::Version>, RegisterError>
     where
-        D: BindDecode<E::Backend>,
+        D: BindDecode<E::Version>,
         Q: QueryFragment<D>,
     {
-        let (sql, binds) = render_typed::<E::Backend, D, _>(query)?;
+        let (sql, binds) = render_typed::<E::Version, D, _>(query)?;
         self.register(SubscriptionRequest::new(consumer_id, sql).binds(binds))
     }
 
@@ -234,12 +236,12 @@ where
         &mut self,
         consumer_id: I::ConsumerId,
         update: &Q,
-    ) -> Result<Registered<E::Backend>, RegisterError>
+    ) -> Result<Registered<E::Version>, RegisterError>
     where
-        D: BindDecode<E::Backend>,
+        D: BindDecode<E::Version>,
         Q: QueryFragment<D>,
     {
-        let (sql, binds) = render_typed::<E::Backend, D, _>(update)?;
+        let (sql, binds) = render_typed::<E::Version, D, _>(update)?;
         // Diesel emits binds in placeholder order (SET first, then WHERE).
         // The follow SELECT drops the SET clause, so its `?` positional
         // placeholders bind against the wrong end of the collected list
@@ -248,8 +250,12 @@ where
         // how many SET binds it discarded and to renumber surviving `$N`s
         // so the caller's slice + engine round-trip line up.
         let (select_sql, set_bind_count) =
-            crate::compiler::derive_update_follow_select_with_set_binds(&sql, self.dialect())?;
-        let where_binds: Vec<Value<E::Backend>> = binds.into_iter().skip(set_bind_count).collect();
+            crate::compiler::derive_update_follow_select_with_set_binds(
+                &sql,
+                &sqlparser::dialect::PostgreSqlDialect {},
+            )?;
+        let where_binds: Vec<Value<Postgres<E::Version>>> =
+            binds.into_iter().skip(set_bind_count).collect();
         self.register(SubscriptionRequest::new(consumer_id, select_sql).binds(where_binds))
     }
 
@@ -260,10 +266,9 @@ where
         consumer_id: I::ConsumerId,
         insert: InsertStatement<T, U, Op>,
         conn: &mut C,
-    ) -> Result<alloc::vec::Vec<Registered<E::Backend>>, FollowInsertError>
+    ) -> Result<alloc::vec::Vec<Registered<E::Version>>, FollowInsertError>
     where
         C: LoadConnection<DefaultLoadingMode>,
-        E::Backend: SpellCanonical,
         C::Backend: RowFieldDecode
             + QueryDialect
             + Default
@@ -272,12 +277,12 @@ where
         T: Table + QueryFragment<C::Backend> + Default,
         PkReturningInsert<T, U, Op>: Query + QueryFragment<C::Backend> + QueryId,
     {
-        let table = insert_target_table::<T, C::Backend, E::Backend, DB>(self.database())
+        let table = insert_target_table::<T, C::Backend, E::Version, DB>(self.database())
             .map_err(FollowInsertError::Register)?;
 
         let insert = insert.returning(T::default().primary_key());
 
-        let rows: alloc::vec::Vec<alloc::vec::Vec<Value<E::Backend>>> = {
+        let rows: alloc::vec::Vec<alloc::vec::Vec<Value<Postgres<E::Version>>>> = {
             let cursor = conn.load(insert)?;
             let mut out = alloc::vec::Vec::new();
             for row in cursor {
@@ -286,7 +291,7 @@ where
                 let mut values = alloc::vec::Vec::with_capacity(n);
                 for i in 0..n {
                     let value = match row.get(i) {
-                        Some(field) => E::Backend::value_from_canonical(
+                        Some(field) => crate::diesel_decode::value_from_canonical::<E::Version>(
                             <C::Backend as RowFieldDecode>::field_to_canonical(field.value())
                                 .map_err(FollowInsertError::Register)?,
                         ),
@@ -343,7 +348,7 @@ term_columns_tuple!(C1, C2, C3, C4, C5, C6);
 term_columns_tuple!(C1, C2, C3, C4, C5, C6, C7);
 term_columns_tuple!(C1, C2, C3, C4, C5, C6, C7, C8);
 
-impl<I: IdTypes, B: crate::backend::Backend> SubscriptionRequest<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     /// State the value rows this caller's subjects currently match, naming the
     /// compared columns as diesel columns rather than as strings.
     ///
@@ -357,7 +362,7 @@ impl<I: IdTypes, B: crate::backend::Backend> SubscriptionRequest<I, B> {
     pub fn term_values_for<T: TermColumns>(
         self,
         _columns: T,
-        rows: Vec<(Value<B>, Vec<Value<B>>)>,
+        rows: Vec<(Value<Postgres<V>>, Vec<Value<Postgres<V>>>)>,
     ) -> Self {
         self.term_values(T::names(), rows)
     }
@@ -366,7 +371,8 @@ impl<I: IdTypes, B: crate::backend::Backend> SubscriptionRequest<I, B> {
 #[cfg(test)]
 mod term_columns_tests {
     use super::TermColumns;
-    use crate::backend::{Postgres, Value};
+    use crate::backend::Value;
+    use crate::backend::{Pg18, Postgres};
     use crate::{DefaultIds, SubscriptionRequest};
 
     diesel::table! {
@@ -396,10 +402,10 @@ mod term_columns_tests {
             Value::<Postgres>::String("alice".into()),
             vec![Value::<Postgres>::Int(1), Value::<Postgres>::Int(5)],
         )];
-        let typed: SubscriptionRequest<DefaultIds, Postgres> =
+        let typed: SubscriptionRequest<DefaultIds, Pg18> =
             SubscriptionRequest::new(1u64, "SELECT 1")
                 .term_values_for((docs::tenant_id, docs::id), rows.clone());
-        let spelled: SubscriptionRequest<DefaultIds, Postgres> =
+        let spelled: SubscriptionRequest<DefaultIds, Pg18> =
             SubscriptionRequest::new(1u64, "SELECT 1").term_values(vec!["tenant_id", "id"], rows);
         assert_eq!(
             typed.term_values, spelled.term_values,
@@ -412,7 +418,8 @@ mod term_columns_tests {
 #[allow(clippy::unwrap_used)]
 mod render_tests {
     use super::render_typed;
-    use crate::backend::{Postgres, Value};
+    use crate::backend::Value;
+    use crate::backend::{Pg18, Postgres};
     use crate::testing::TestEvent;
     use diesel::pg::Pg;
     use diesel::prelude::*;
@@ -483,7 +490,7 @@ mod render_tests {
             .filter(readings::docb.eq(docb))
             .filter(readings::raw.eq(raw.clone()));
 
-        let (_sql, binds) = render_typed::<Postgres, Pg, _>(&query).expect("render");
+        let (_sql, binds) = render_typed::<Pg18, Pg, _>(&query).expect("render");
         assert_eq!(
             binds,
             alloc::vec![
@@ -509,7 +516,7 @@ mod render_tests {
         use core::str::FromStr;
         use diesel::sql_types;
 
-        let encoded = render_typed::<Postgres, Pg, _>(
+        let encoded = render_typed::<Pg18, Pg, _>(
             &diesel::dsl::sql::<sql_types::Bool>("")
                 .bind::<sql_types::Numeric, _>(bigdecimal::BigDecimal::from_str("-0.5").unwrap()),
         )
@@ -528,7 +535,7 @@ mod render_tests {
             .filter(users::id.eq(5))
             .filter(users::name.eq("ann"))
             .filter(users::active.eq(true));
-        let (sql, binds) = render_typed::<Postgres, Pg, _>(&query).expect("render");
+        let (sql, binds) = render_typed::<Pg18, Pg, _>(&query).expect("render");
         assert!(sql.contains("$1"), "sql: {sql}");
         assert_eq!(
             binds,
@@ -551,10 +558,7 @@ mod render_tests {
             "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
         )
         .expect("catalog");
-        let mut engine = SubscriptionEngine::<TestEvent<Postgres>, crate::DefaultIds, _>::new(
-            catalog,
-            PostgreSqlDialect {},
-        );
+        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
 
         // Diesel renders a row query as a fully-qualified all-columns list plus a
         // parameterized WHERE. The typed path must accept it (complete column
@@ -581,10 +585,7 @@ mod render_tests {
             "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
         )
         .expect("catalog");
-        let mut engine = SubscriptionEngine::<TestEvent<Postgres>, crate::DefaultIds, _>::new(
-            catalog,
-            PostgreSqlDialect {},
-        );
+        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
 
         // A typed diesel UPDATE registers as a follow on its target rows.
         let update = diesel::update(users::table.filter(users::id.eq(5))).set(users::name.eq("x"));
@@ -607,7 +608,7 @@ mod render_tests {
             .filter(users::id.eq(5))
             .filter(users::name.eq("ann"))
             .filter(users::active.eq(true));
-        let (sql, binds) = render_typed::<Postgres, Sqlite, _>(&query).expect("render sqlite");
+        let (sql, binds) = render_typed::<Pg18, Sqlite, _>(&query).expect("render sqlite");
         assert!(sql.contains('?'), "sql: {sql}");
         // SQLite stores boolean binds as integers.
         assert_eq!(
@@ -628,7 +629,7 @@ mod render_tests {
         use diesel::sqlite::Sqlite;
 
         let query = blobs::table.filter(blobs::payload.eq(alloc::vec![1u8, 2, 3]));
-        let (sql, binds) = render_typed::<Postgres, Sqlite, _>(&query).expect("render blob");
+        let (sql, binds) = render_typed::<Pg18, Sqlite, _>(&query).expect("render blob");
         assert!(sql.contains('?'), "sql: {sql}");
         // The value rides as a bind, never inlined as a hex literal.
         assert!(!sql.contains("X'"), "blob must not be inlined: {sql}");
@@ -638,7 +639,7 @@ mod render_tests {
         );
 
         let empty = blobs::table.filter(blobs::payload.eq(alloc::vec::Vec::<u8>::new()));
-        let (_, binds) = render_typed::<Postgres, Sqlite, _>(&empty).expect("render empty blob");
+        let (_, binds) = render_typed::<Pg18, Sqlite, _>(&empty).expect("render empty blob");
         assert_eq!(binds, alloc::vec![Value::<Postgres>::Bytes(alloc::vec![])]);
     }
 
@@ -654,7 +655,7 @@ mod render_tests {
             .filter(blobs::name.eq("ann"))
             .filter(blobs::payload.eq(alloc::vec![0xaau8, 0xbb]))
             .filter(blobs::id.eq(7));
-        let (_, binds) = render_typed::<Postgres, Sqlite, _>(&query).expect("render ordered");
+        let (_, binds) = render_typed::<Pg18, Sqlite, _>(&query).expect("render ordered");
         assert_eq!(
             binds,
             alloc::vec![
@@ -700,13 +701,9 @@ mod render_tests {
             "CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT, payload BYTEA);",
         )
         .expect("catalog");
-        let table_id =
-            crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&catalog, "blobs")
-                .expect("blobs table");
-        let mut engine = SubscriptionEngine::<TestEvent<Postgres>, crate::DefaultIds, _>::new(
-            catalog,
-            PostgreSqlDialect {},
-        );
+        let table_id = crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "blobs")
+            .expect("blobs table");
+        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
 
         let bytes = alloc::vec![0xde, 0xad, 0xbe, 0xef];
         let query = blobs::table.filter(blobs::payload.eq(bytes.clone()));
@@ -714,14 +711,14 @@ mod render_tests {
             .register_select_typed::<Pg, _>(1, &query)
             .expect("register typed blob");
 
-        let hit = TestEvent::<Postgres>::insert(
+        let hit = TestEvent::<Pg18>::insert(
             table_id,
             alloc::vec![Value::Int(1), Value::Null, Value::Bytes(bytes)],
         )
         .with_pk_columns([0u16]);
         let notif = engine.consumers(&hit).expect("dispatch hit");
         assert_eq!(notif.inserted(), &[1u64]);
-        let miss = TestEvent::<Postgres>::insert(
+        let miss = TestEvent::<Pg18>::insert(
             table_id,
             alloc::vec![Value::Int(2), Value::Null, Value::Bytes(alloc::vec![0x00])],
         )
@@ -745,13 +742,9 @@ mod render_tests {
             "CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT, payload BYTEA);",
         )
         .expect("catalog");
-        let table_id =
-            crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&catalog, "blobs")
-                .expect("blobs table");
-        let mut engine = SubscriptionEngine::<TestEvent<Postgres>, crate::DefaultIds, _>::new(
-            catalog,
-            PostgreSqlDialect {},
-        );
+        let table_id = crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "blobs")
+            .expect("blobs table");
+        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
 
         let bytes = alloc::vec![0xcau8, 0xfe];
         let update = diesel::update(blobs::table.filter(blobs::payload.eq(bytes.clone())))
@@ -760,7 +753,7 @@ mod render_tests {
             .register_follow_update_typed::<Pg, _>(1, &update)
             .expect("register update follow");
 
-        let hit = TestEvent::<Postgres>::insert(
+        let hit = TestEvent::<Pg18>::insert(
             table_id,
             alloc::vec![
                 Value::Int(1),
@@ -771,7 +764,7 @@ mod render_tests {
         .with_pk_columns([0u16]);
         let notif = engine.consumers(&hit).expect("dispatch hit");
         assert_eq!(notif.inserted(), &[1u64]);
-        let miss = TestEvent::<Postgres>::insert(
+        let miss = TestEvent::<Pg18>::insert(
             table_id,
             alloc::vec![
                 Value::Int(2),

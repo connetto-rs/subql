@@ -16,7 +16,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, NotServed, QueryProjection, SubscriptionEngine,
@@ -27,18 +27,15 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT, amount 
                    CREATE TABLE other (id INT PRIMARY KEY, status TEXT); \
                    CREATE TABLE bag (a INT, b INT)";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, subql::TableId) {
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    (
-        SubscriptionEngine::new(database, PostgreSqlDialect {}),
-        table,
-    )
+    (SubscriptionEngine::new(database), table)
 }
 
-fn projection_of(sql: &str) -> Result<QueryProjection, Option<NotServed<Postgres>>> {
+fn projection_of(sql: &str) -> Result<QueryProjection, Option<NotServed<Pg18>>> {
     let (mut engine, _) = engine();
     let registered = engine
         .register(SubscriptionRequest::new(1u64, sql))
@@ -137,7 +134,7 @@ fn an_update_of_unprojected_columns_only_is_not_reported() {
             "SELECT * FROM orders WHERE amount > 3",
         ))
         .unwrap();
-    let mut changes = |event: TestEvent<Postgres>| {
+    let mut changes = |event: TestEvent<Pg18>| {
         let notifications = engine.consumers(&event).unwrap();
         (
             notifications.inserted().to_vec(),
@@ -201,10 +198,7 @@ fn an_update_of_unprojected_columns_only_is_not_reported() {
 }
 
 /// What a subset reports for each image, `(updated, deleted, unanswered)`.
-fn image_outcomes(
-    sql: &str,
-    events: &[TestEvent<Postgres>],
-) -> Vec<(Vec<u64>, Vec<u64>, Vec<u16>)> {
+fn image_outcomes(sql: &str, events: &[TestEvent<Pg18>]) -> Vec<(Vec<u64>, Vec<u64>, Vec<u16>)> {
     let (mut engine, _) = engine();
     engine
         .register(SubscriptionRequest::new(1u64, sql))

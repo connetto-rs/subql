@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::testing::{deployment, TestEvent};
 use subql::{
     catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, TableId,
@@ -26,7 +26,7 @@ const TERM: &str = "SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM shares s \
      WHERE s.tenant_id = docs.tenant_id AND s.doc_id = docs.id \
        AND s.viewer = current_setting('app.user_id', true))";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId, TableId) {
     let db = deployment::db(DDL);
@@ -34,7 +34,7 @@ fn engine() -> (Engine, TableId, TableId) {
         catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
     let shares =
         catalog_helpers::table_id::<Postgres, _>(&db, "shares").expect("shares is in the catalog");
-    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+    let engine = SubscriptionEngine::new(db)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, docs, shares)
 }
@@ -45,7 +45,7 @@ fn subscribe(
     consumer: u64,
     user: &str,
     pairs: &[(i64, i64)],
-) -> SubscriptionRequest<DefaultIds, Postgres> {
+) -> SubscriptionRequest<DefaultIds, Pg18> {
     SubscriptionRequest::new(consumer, TERM)
         .subscriber(Value::String(user.into()))
         .term_values(
@@ -439,6 +439,7 @@ fn a_set_spelled_exists_names_the_caller_by_its_subjects() {
 
 mod refusals {
     use super::*;
+    use subql::backend::Pg18;
     /// Register a filter the bounded form rejects, expecting the reread tier to
     /// serve it, and return the reason the in-process path gave up.
     fn reread_reason(engine: &mut Engine, sql: &str) -> String {
@@ -458,7 +459,7 @@ mod refusals {
 
     /// The refusal a filter carrying a term is met with, or a panic naming what
     /// happened instead.
-    fn refusal(engine: &mut Engine, spec: SubscriptionRequest<DefaultIds, Postgres>) -> String {
+    fn refusal(engine: &mut Engine, spec: SubscriptionRequest<DefaultIds, Pg18>) -> String {
         match engine.register(spec) {
             Err(
                 RegisterError::MembershipTermRefused(reason)

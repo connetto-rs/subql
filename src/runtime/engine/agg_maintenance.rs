@@ -5,10 +5,10 @@
 //! [`SubscriptionEngine`] and was moved verbatim.
 use super::{
     catalog_helpers, AggregateRegistration, CdcEvent, DatabaseLike, DispatchError, EventKind,
-    IdTypes, RereadRegistration, SqlLiteralParse, SubscriptionEngine, SubscriptionId,
-    SubscriptionRequest, SubscriptionScope, TableId, ToString, Value, Vec,
+    IdTypes, RereadRegistration, SubscriptionEngine, SubscriptionId, SubscriptionRequest,
+    SubscriptionScope, TableId, ToString, Value, Vec,
 };
-use crate::backend::Backend;
+use crate::backend::{Backend, Postgres};
 
 /// The per-subscription reasons one event stops an aggregate's
 /// stream maintenance, gathered so the reporting takes one argument.
@@ -31,10 +31,7 @@ struct AggregateStops {
     unanswered_filter: Vec<(SubscriptionId, crate::ColumnId)>,
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, I, DB>
-where
-    E::Backend: SqlLiteralParse,
-{
+impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, I, DB> {
     /// Replace one in-process aggregate with a complete row read under the
     /// same subscription identity.
     pub(super) fn transition_aggregate_to_whole(
@@ -44,8 +41,8 @@ where
         checkpoint: Option<&E::Checkpoint>,
     ) -> Result<
         (
-            crate::MaintenanceTransition<E::Backend>,
-            crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
+            crate::MaintenanceTransition<E::Version>,
+            crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
         ),
         DispatchError,
     > {
@@ -57,9 +54,8 @@ where
                 subscription: subscription_id,
                 message: "aggregate registration metadata is missing".to_string(),
             })?;
-        let plan = crate::reexec::plan::build_whole_rows_plan::<E::Backend, DB>(
+        let plan = crate::reexec::plan::build_whole_rows_plan::<E::Version, DB>(
             &registration.source_query,
-            &self.dialect,
             &self.database,
         )
         .map_err(|error| DispatchError::TierTransition {
@@ -113,7 +109,7 @@ where
         subscription: SubscriptionId,
         reason: crate::MaintenanceStopReason,
         checkpoint: Option<&E::Checkpoint>,
-        output: &mut crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint>,
+        output: &mut crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>,
     ) -> Result<(), DispatchError> {
         if output
             .transitions
@@ -134,7 +130,7 @@ where
         table_id: TableId,
         stops: AggregateStops,
         checkpoint: Option<&E::Checkpoint>,
-        output: &mut crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint>,
+        output: &mut crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>,
     ) -> Result<(), DispatchError> {
         let AggregateStops {
             missing_old,
@@ -223,7 +219,7 @@ where
     /// ```
     /// use sql_traits::structs::ParserDB;
     /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Postgres, Value};
+    /// use subql::backend::{Pg18, Postgres, Value};
     /// use subql::testing::TestEvent;
     /// use subql::{
     ///     catalog_helpers, AggValue, DefaultIds, Install, SubscriptionEngine,
@@ -234,9 +230,9 @@ where
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT);",
     /// )
     /// .expect("the DDL parses");
-    /// let orders_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").expect("orders is cataloged");
-    /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database, PostgreSqlDialect {});
+    /// let orders_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders is cataloged");
+    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    ///     SubscriptionEngine::new(database);
     ///
     /// let registered = engine
     ///     .register(SubscriptionRequest::new(
@@ -257,7 +253,7 @@ where
     /// )
     /// .expect("the starting numbers land");
     ///
-    /// let event = TestEvent::<Postgres>::insert(
+    /// let event = TestEvent::<Pg18>::insert(
     ///     orders_id,
     ///     vec![Value::Int(1), Value::String("paid".into())],
     /// )
@@ -281,7 +277,7 @@ where
     pub fn aggregate_updates(
         &mut self,
         event: &E,
-    ) -> Result<crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint>, DispatchError>
+    ) -> Result<crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>, DispatchError>
     {
         let event = crate::backend::ResolvedEvent::new(event, &self.database);
         self.aggregate_updates_resolved(&event)
@@ -294,7 +290,7 @@ where
     pub(super) fn aggregate_updates_resolved(
         &mut self,
         event: &crate::backend::ResolvedEvent<'_, E>,
-    ) -> Result<crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint>, DispatchError>
+    ) -> Result<crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>, DispatchError>
     {
         let table_id = event.table_id();
         if !self.partitions.contains_key(&table_id) {
@@ -307,7 +303,7 @@ where
 
         if event.kind() == EventKind::Truncate {
             let at = event.checkpoint();
-            let mut output: crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint> =
+            let mut output: crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint> =
                 crate::AggregateMaintenanceOutput::empty();
             output.updates = self.empty_aggregate_totals(table_id, at.as_ref());
             self.push_fence_probe(table_id, at, &mut output);
@@ -338,7 +334,7 @@ where
 
         let cap = self.max_changes_during_aggregate_read;
         let at = event.checkpoint();
-        let mut output: crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint> =
+        let mut output: crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint> =
             crate::AggregateMaintenanceOutput::empty();
         output.stopped = stopped;
         let mut group_limit = Vec::new();
@@ -442,7 +438,7 @@ where
         &mut self,
         table_id: TableId,
         at: Option<E::Checkpoint>,
-        output: &mut crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint>,
+        output: &mut crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>,
     ) {
         if self.latest_fence.probing {
             return;
@@ -478,7 +474,7 @@ where
     pub(super) fn install_aggregate_rows_inner(
         &mut self,
         subscription: SubscriptionId,
-        row: &[Value<E::Backend>],
+        row: &[Value<Postgres<E::Version>>],
         fence: Option<<E::Checkpoint as crate::Checkpoint>::Fence>,
     ) -> Result<crate::AggValue, crate::AggregateInstallError> {
         let cap = self.max_changes_during_aggregate_read;
@@ -510,7 +506,7 @@ where
     pub(super) fn open_aggregate_total(
         &mut self,
         subscription: SubscriptionId,
-        request: &SubscriptionRequest<I, E::Backend>,
+        request: &SubscriptionRequest<I, E::Version>,
         table_id: crate::TableId,
         projection: &crate::compiler::sql_shape::QueryProjection,
         database_reads_per_consumer: bool,
@@ -523,7 +519,7 @@ where
                     crate::runtime::aggregate::AggregateTotal::new(
                         consumer,
                         spec.clone(),
-                        crate::catalog_helpers::fold_rule::<E::Backend, _>(
+                        crate::catalog_helpers::fold_rule::<E::Version, _>(
                             spec,
                             &self.database,
                             table_id,
@@ -540,7 +536,7 @@ where
                 let columns = groups
                     .iter()
                     .map(|column| {
-                        crate::catalog_helpers::column_comparison::<E::Backend, _>(
+                        crate::catalog_helpers::column_comparison::<Postgres<E::Version>, _>(
                             &self.database,
                             table_id,
                             *column,
@@ -548,7 +544,7 @@ where
                     })
                     .collect::<Option<Vec<_>>>()
                     .expect("the grouped planner resolved every key column");
-                let group_key_encoder = E::Backend::group_key_encoder(columns)
+                let group_key_encoder = Postgres::<E::Version>::group_key_encoder(columns)
                     .expect("the grouped planner selected a canonical key encoder");
                 self.grouped_aggregates.insert(
                     subscription,
@@ -558,7 +554,7 @@ where
                         groups.len(),
                         having.as_ref(),
                         group_key_encoder,
-                        crate::catalog_helpers::grouped_fold_rule::<E::Backend, _>(
+                        crate::catalog_helpers::grouped_fold_rule::<E::Version, _>(
                             agg,
                             having.as_ref(),
                             &self.database,
@@ -601,7 +597,7 @@ where
         &mut self,
         table_id: TableId,
         at: Option<&E::Checkpoint>,
-    ) -> Vec<crate::AggregateValueUpdate<I, E::Backend>> {
+    ) -> Vec<crate::AggregateValueUpdate<I, E::Version>> {
         let cap = self.max_changes_during_aggregate_read;
         let mut updates = Vec::new();
         for (&subscription, total) in &mut self.aggregates {
@@ -640,7 +636,7 @@ where
     pub(super) fn unseeded_aggregate_triggers(
         &self,
         event: &crate::backend::ResolvedEvent<'_, E>,
-    ) -> Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>> {
+    ) -> Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Version>> {
         let table_id = event.table_id();
         let mut triggers: Vec<_> = self
             .aggregates

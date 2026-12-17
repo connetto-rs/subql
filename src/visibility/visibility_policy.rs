@@ -1,4 +1,4 @@
-use crate::backend::Backend;
+use crate::backend::PgVersion;
 
 use super::{RowView, RowWrite, Verdict};
 
@@ -31,7 +31,7 @@ use super::{RowView, RowWrite, Verdict};
 /// use core::future::Future;
 ///
 /// use sqlparser::dialect::PostgreSqlDialect;
-/// use subql::backend::{Postgres, Value};
+/// use subql::backend::{Pg18, Postgres, Value};
 /// use subql::testing::TestEvent;
 /// use subql::visibility::{EventRow, RowView, RowWrite, Verdict, VisibilityPolicy};
 /// use subql::{catalog_helpers, ParserDB};
@@ -39,7 +39,7 @@ use super::{RowView, RowWrite, Verdict};
 /// struct OwnerPolicy;
 ///
 /// /// Read the `owner` column (ordinal 1) off any row view.
-/// fn owner_of<R: RowView<Backend = Postgres> + ?Sized>(row: &R) -> Option<i64> {
+/// fn owner_of<R: RowView<Version = Pg18> + ?Sized>(row: &R) -> Option<i64> {
 ///     match row.value_at(1) {
 ///         Ok(Value::Int(id)) => Some(id),
 ///         _ => None,
@@ -49,7 +49,7 @@ use super::{RowView, RowWrite, Verdict};
 /// impl VisibilityPolicy for OwnerPolicy {
 ///     type Watcher = i64;
 ///     type Error = Infallible;
-///     type Backend = Postgres;
+///     type Version = Pg18;
 ///
 ///     fn may_see<R>(
 ///         &self,
@@ -58,7 +58,7 @@ use super::{RowView, RowWrite, Verdict};
 ///         verdicts: &mut [Verdict],
 ///     ) -> impl Future<Output = Result<(), Infallible>> + Send
 ///     where
-///         R: RowView<Backend = Postgres> + Sync + ?Sized,
+///         R: RowView<Version = Pg18> + Sync + ?Sized,
 ///     {
 ///         let owner = owner_of(row);
 ///         async move {
@@ -77,7 +77,7 @@ use super::{RowView, RowWrite, Verdict};
 ///         watcher: &i64,
 ///     ) -> impl Future<Output = Result<Verdict, Infallible>> + Send
 ///     where
-///         R: RowView<Backend = Postgres> + Sync + ?Sized,
+///         R: RowView<Version = Pg18> + Sync + ?Sized,
 ///     {
 ///         // A replacement is granted only if this watcher owns the row both
 ///         // before and after, so it cannot write itself in as the new owner.
@@ -99,11 +99,11 @@ use super::{RowView, RowWrite, Verdict};
 /// let db = ParserDB::parse(&PostgreSqlDialect {},
 ///     "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);",
 /// )?;
-/// let docs = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "docs").expect("docs is in the catalog");
+/// let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
 ///
 /// // Row 4 is owned by watcher 7.
 /// let event =
-///     TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(7)]).with_pk_columns([0u16]);
+///     TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]).with_pk_columns([0u16]);
 /// let row = EventRow::current(&event, &db).expect("an insert carries a post-image");
 ///
 /// // Watcher 7 twice, because one client with two subscriptions over one
@@ -124,7 +124,7 @@ use super::{RowView, RowWrite, Verdict};
 ///
 /// // Watcher 7 owns row 4 and may delete it, and may not hand it to 9.
 /// let handover =
-///     TestEvent::<Postgres>::insert(docs, vec![Value::Int(4), Value::Int(9)]).with_pk_columns([0u16]);
+///     TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(9)]).with_pk_columns([0u16]);
 /// let next = EventRow::current(&handover, &db).expect("an insert carries a post-image");
 /// // `SET owner = 9 WHERE id = 4` assigns the owner column and reads the key.
 /// let rewrite = runtime.block_on(
@@ -147,7 +147,7 @@ pub trait VisibilityPolicy: Send + Sync {
     /// Failure to reach an answer, never an answer of "denied".
     type Error: Send;
     /// Database whose [`Value`](crate::backend::Value) shape the row views carry.
-    type Backend: Backend;
+    type Version: PgVersion + 'static;
 
     /// Decide, for each watcher, whether it may see `row`.
     ///
@@ -174,7 +174,7 @@ pub trait VisibilityPolicy: Send + Sync {
         verdicts: &mut [Verdict],
     ) -> impl core::future::Future<Output = Result<(), Self::Error>> + Send
     where
-        R: RowView<Backend = Self::Backend> + Sync + ?Sized;
+        R: RowView<Version = Self::Version> + Sync + ?Sized;
 
     /// Decide, for each watcher, whether it may read the columns it reads of
     /// `row`, where the row itself is already known to be visible to it.
@@ -195,7 +195,7 @@ pub trait VisibilityPolicy: Send + Sync {
         verdicts: &mut [Verdict],
     ) -> impl core::future::Future<Output = Result<(), Self::Error>> + Send
     where
-        R: RowView<Backend = Self::Backend> + Sync + ?Sized,
+        R: RowView<Version = Self::Version> + Sync + ?Sized,
     {
         self.may_see(row, watchers, verdicts)
     }
@@ -215,5 +215,5 @@ pub trait VisibilityPolicy: Send + Sync {
         watcher: &Self::Watcher,
     ) -> impl core::future::Future<Output = Result<Verdict, Self::Error>> + Send
     where
-        R: RowView<Backend = Self::Backend> + Sync + ?Sized;
+        R: RowView<Version = Self::Version> + Sync + ?Sized;
 }

@@ -4,7 +4,8 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
+
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine};
 
@@ -17,24 +18,22 @@ const CONSUMER: u64 = 1;
 fn follows_its_row_under_postgres(ddl: &str) {
     let db = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
     let users = catalog_helpers::table_id::<Postgres, _>(&db, "users").unwrap();
-    let mut engine =
-        SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, _>::new(db, PostgreSqlDialect {});
+    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, _>::new(db);
 
     engine
         .follow_row(CONSUMER, "users", vec![Value::Int(7)])
         .expect("follow row");
 
     let followed =
-        TestEvent::<Postgres>::insert(users, vec![Value::Int(7), Value::String("ann".into())])
+        TestEvent::<Pg18>::insert(users, vec![Value::Int(7), Value::String("ann".into())])
             .with_pk_columns([0u16]);
     assert_eq!(
         engine.consumers(&followed).unwrap().inserted(),
         vec![CONSUMER]
     );
 
-    let other =
-        TestEvent::<Postgres>::insert(users, vec![Value::Int(8), Value::String("bob".into())])
-            .with_pk_columns([0u16]);
+    let other = TestEvent::<Pg18>::insert(users, vec![Value::Int(8), Value::String("bob".into())])
+        .with_pk_columns([0u16]);
     assert!(
         engine.consumers(&other).unwrap().inserted().is_empty(),
         "user id 8 was not followed, only id 7"
@@ -71,24 +70,22 @@ fn follow_row_survives_a_quoted_key_column() {
 
     let db = ParserDB::parse(&PostgreSqlDialect {}, QUOTED_DDL).unwrap();
     let users = catalog_helpers::table_id::<Postgres, _>(&db, "users").unwrap();
-    let mut engine =
-        SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, _>::new(db, PostgreSqlDialect {});
+    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, _>::new(db);
 
     engine
         .follow_row(CONSUMER, "users", vec![Value::Int(7)])
         .expect("follow row keyed on a delimiter-carrying column");
 
     let followed =
-        TestEvent::<Postgres>::insert(users, vec![Value::Int(7), Value::String("ann".into())])
+        TestEvent::<Pg18>::insert(users, vec![Value::Int(7), Value::String("ann".into())])
             .with_pk_columns([0u16]);
     assert_eq!(
         engine.consumers(&followed).unwrap().inserted(),
         vec![CONSUMER]
     );
 
-    let other =
-        TestEvent::<Postgres>::insert(users, vec![Value::Int(8), Value::String("bob".into())])
-            .with_pk_columns([0u16]);
+    let other = TestEvent::<Pg18>::insert(users, vec![Value::Int(8), Value::String("bob".into())])
+        .with_pk_columns([0u16]);
     assert!(
         engine.consumers(&other).unwrap().inserted().is_empty(),
         "row 8 was not followed, only row 7"

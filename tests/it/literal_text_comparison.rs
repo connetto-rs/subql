@@ -1,17 +1,16 @@
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Pg18, PgVersion, Value};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT)";
 
 /// `None` when `predicate` is not served in process, otherwise whether it
 /// delivers the row `(1, 0)`.
-fn delivers<B>(predicate: &str) -> Option<bool>
+fn delivers<V>(predicate: &str) -> Option<bool>
 where
-    B: Backend<Int = i64> + subql::compiler::SqlLiteralParse + core::fmt::Debug,
-    B::Dialect: sqlparser::dialect::Dialect + Default + 'static,
+    V: PgVersion + 'static,
 {
     let sql = format!("SELECT * FROM t WHERE {predicate}");
-    crate::common::semantics::served::<B>(DDL, &sql).then(|| {
-        crate::common::semantics::notifies::<B>(DDL, "t", &sql, vec![Value::Int(1), Value::Int(0)])
+    crate::common::semantics::served::<V>(DDL, &sql).then(|| {
+        crate::common::semantics::notifies::<V>(DDL, "t", &sql, vec![Value::Int(1), Value::Int(0)])
     })
 }
 
@@ -19,14 +18,14 @@ where
 fn two_strings_are_a_read_where_the_default_is_unnamed() {
     for predicate in ["'a%' < 'A'", "'b' >= 'B'"] {
         assert_eq!(
-            delivers::<Postgres>(predicate),
+            delivers::<Pg18>(predicate),
             None,
             "PostgreSQL routes {predicate}"
         );
     }
     for (predicate, selected) in [("'a' = 'A'", false), ("'a' LIKE 'a%'", true)] {
         assert_eq!(
-            delivers::<Postgres>(predicate),
+            delivers::<Pg18>(predicate),
             Some(selected),
             "PostgreSQL compares the bytes of {predicate}"
         );

@@ -12,6 +12,7 @@ use super::{
     load_page_postgres_async, load_scalar_postgres_async, load_scalar_row_postgres_async,
     run_setup_statements_async, DieselAsyncError,
 };
+use crate::backend::{Pg18, Postgres};
 use crate::backend::{ScalarFamily, Value};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -27,7 +28,7 @@ use diesel_async::{AsyncConnection, RunQueryDsl as _};
 /// `execute_scalar` opens a `READ ONLY REPEATABLE READ` transaction for the
 /// user's SQL, reads that transaction's own snapshot and the WAL insert
 /// position after it, and returns the
-/// [`Value<Postgres>`](crate::backend::Postgres) with the read's
+/// [`Value<Postgres>`](Postgres) with the read's
 /// [`PgSnapshotFence`](crate::PgSnapshotFence). Pure Rust: `diesel-async` speaks the PG wire
 /// protocol through `tokio-postgres`, no libpq.
 ///
@@ -118,7 +119,7 @@ struct PgAsyncCursor {
     name: alloc::string::String,
     fence: Option<crate::PgSnapshotFence>,
     columns: alloc::vec::Vec<alloc::string::String>,
-    leftover: alloc::collections::VecDeque<alloc::vec::Vec<Value<crate::backend::Postgres>>>,
+    leftover: alloc::collections::VecDeque<alloc::vec::Vec<Value<Postgres>>>,
 }
 
 #[cfg(feature = "executor-diesel-async-postgres")]
@@ -191,10 +192,8 @@ impl<S> PgAsyncDieselConnector<S> {
         held: &mut PgAsyncCursor,
         max_bytes: usize,
         batch: usize,
-    ) -> diesel::QueryResult<Snapshot<RowPage<crate::backend::Postgres>, crate::PgCommitPosition>>
-    {
-        let mut rows: alloc::vec::Vec<alloc::vec::Vec<Value<crate::backend::Postgres>>> =
-            alloc::vec::Vec::new();
+    ) -> diesel::QueryResult<Snapshot<RowPage<Pg18>, crate::PgCommitPosition>> {
+        let mut rows: alloc::vec::Vec<alloc::vec::Vec<Value<Postgres>>> = alloc::vec::Vec::new();
         let mut spent = 0_usize;
         loop {
             if drain_cursor_buffer(&mut held.leftover, &mut rows, &mut spent, max_bytes) {
@@ -269,7 +268,7 @@ impl<S: SessionSetup + Send + Sync> AsyncConnector for PgAsyncDieselConnector<S>
     type AuthContext = S;
     type Error = DieselAsyncError;
     type Checkpoint = crate::PgCommitPosition;
-    type Backend = crate::backend::Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, error: &Self::Error) -> super::super::connector::FailureClass {
         use super::super::connector::{DieselFailureClass, FailureClass};
@@ -282,27 +281,30 @@ impl<S: SessionSetup + Send + Sync> AsyncConnector for PgAsyncDieselConnector<S>
 
     fn execute_scalar(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         kind: ScalarFamily,
         auth: &S,
     ) -> impl Future<
-        Output = Result<(Value<Self::Backend>, Option<crate::PgSnapshotFence>), Self::Error>,
+        Output = Result<
+            (
+                Value<Postgres<Self::Version>>,
+                Option<crate::PgSnapshotFence>,
+            ),
+            Self::Error,
+        >,
     > + Send {
         let query = query.clone().into_owned();
         async move {
             let mut pooled = self.pool.get().await.map_err(DieselAsyncError::Pool)?;
             let conn: &mut diesel_async::AsyncPgConnection = &mut pooled;
-            conn.transaction::<
-                (Value<Self::Backend>, Option<crate::PgSnapshotFence>),
-                diesel::result::Error,
-                _,
-            >(
-                async move |c| {
-                    let fence = begin_read_snapshot(c, auth.setup_statements()).await?;
-                    let value = load_scalar_postgres_async(c, &query, kind).await?;
-                    Ok((value, Some(fence)))
-                },
-            )
+            conn.transaction::<(
+                Value<Postgres<Self::Version>>,
+                Option<crate::PgSnapshotFence>,
+            ), diesel::result::Error, _>(async move |c| {
+                let fence = begin_read_snapshot(c, auth.setup_statements()).await?;
+                let value = load_scalar_postgres_async(c, &query, kind).await?;
+                Ok((value, Some(fence)))
+            })
             .await
             .map_err(DieselAsyncError::Diesel)
         }
@@ -310,17 +312,17 @@ impl<S: SessionSetup + Send + Sync> AsyncConnector for PgAsyncDieselConnector<S>
 
     fn read_page(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         max_bytes: usize,
         auth: &S,
-    ) -> impl Future<Output = Result<Snapshot<RowPage<Self::Backend>, Self::Checkpoint>, Self::Error>>
+    ) -> impl Future<Output = Result<Snapshot<RowPage<Self::Version>, Self::Checkpoint>, Self::Error>>
            + Send {
         let query = query.clone().into_owned();
         async move {
             let mut pooled = self.pool.get().await.map_err(DieselAsyncError::Pool)?;
             let conn: &mut diesel_async::AsyncPgConnection = &mut pooled;
             conn.transaction::<
-                Snapshot<RowPage<Self::Backend>, crate::PgCommitPosition>,
+                Snapshot<RowPage<Self::Version>, crate::PgCommitPosition>,
                 diesel::result::Error,
                 _,
             >(
@@ -340,7 +342,7 @@ impl<S: SessionSetup + Send + Sync> AsyncConnector for PgAsyncDieselConnector<S>
 
     fn open_cursor(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         auth: &S,
     ) -> impl Future<Output = Result<CursorId, CursorError<Self::Error>>> + Send {
         let query = query.clone().into_owned();
@@ -412,7 +414,7 @@ impl<S: SessionSetup + Send + Sync> AsyncConnector for PgAsyncDieselConnector<S>
         max_bytes: usize,
     ) -> impl Future<
         Output = Result<
-            Snapshot<RowPage<Self::Backend>, Self::Checkpoint>,
+            Snapshot<RowPage<Self::Version>, Self::Checkpoint>,
             CursorError<Self::Error>,
         >,
     > + Send {
@@ -516,12 +518,15 @@ impl<S: SessionSetup + Send + Sync> AsyncConnector for PgAsyncDieselConnector<S>
 
     fn execute_scalar_row(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         kinds: &[ScalarFamily],
         auth: &S,
     ) -> impl Future<
         Output = Result<
-            (Vec<Value<Self::Backend>>, Option<crate::PgSnapshotFence>),
+            (
+                Vec<Value<Postgres<Self::Version>>>,
+                Option<crate::PgSnapshotFence>,
+            ),
             ScalarRowError<Self::Error>,
         >,
     > + Send {
@@ -534,17 +539,14 @@ impl<S: SessionSetup + Send + Sync> AsyncConnector for PgAsyncDieselConnector<S>
                 .await
                 .map_err(|e| ScalarRowError::Connector(DieselAsyncError::Pool(e)))?;
             let conn: &mut diesel_async::AsyncPgConnection = &mut pooled;
-            conn.transaction::<
-                (Vec<Value<Self::Backend>>, Option<crate::PgSnapshotFence>),
-                diesel::result::Error,
-                _,
-            >(
-                async move |c| {
-                    let fence = begin_read_snapshot(c, auth.setup_statements()).await?;
-                    let values = load_scalar_row_postgres_async(c, &query, &kinds).await?;
-                    Ok((values, Some(fence)))
-                },
-            )
+            conn.transaction::<(
+                Vec<Value<Postgres<Self::Version>>>,
+                Option<crate::PgSnapshotFence>,
+            ), diesel::result::Error, _>(async move |c| {
+                let fence = begin_read_snapshot(c, auth.setup_statements()).await?;
+                let values = load_scalar_row_postgres_async(c, &query, &kinds).await?;
+                Ok((values, Some(fence)))
+            })
             .await
             .map_err(|e| ScalarRowError::Connector(DieselAsyncError::Diesel(e)))
         }

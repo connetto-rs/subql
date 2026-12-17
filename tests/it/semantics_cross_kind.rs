@@ -2,7 +2,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
@@ -25,7 +25,7 @@ fn row(qty: i64, price: f64, amount: &str, label: &str) -> Vec<Value<Postgres>> 
 #[test]
 fn int_column_compares_against_real_column() {
     assert!(
-        crate::common::semantics::notifies::<Postgres>(
+        crate::common::semantics::notifies::<Pg18>(
             PG_DDL,
             "t",
             "SELECT * FROM t WHERE qty > price",
@@ -34,7 +34,7 @@ fn int_column_compares_against_real_column() {
         "5 is above 1.0"
     );
     assert!(
-        !crate::common::semantics::notifies::<Postgres>(
+        !crate::common::semantics::notifies::<Pg18>(
             PG_DDL,
             "t",
             "SELECT * FROM t WHERE qty > price",
@@ -49,7 +49,7 @@ fn int_column_compares_against_real_column() {
 #[test]
 fn numeric_column_equals_int_column() {
     assert!(
-        crate::common::semantics::notifies::<Postgres>(
+        crate::common::semantics::notifies::<Pg18>(
             PG_DDL,
             "t",
             "SELECT * FROM t WHERE amount = qty",
@@ -58,7 +58,7 @@ fn numeric_column_equals_int_column() {
         "10 equals 10 across the two kinds"
     );
     assert!(
-        !crate::common::semantics::notifies::<Postgres>(
+        !crate::common::semantics::notifies::<Pg18>(
             PG_DDL,
             "t",
             "SELECT * FROM t WHERE amount = qty",
@@ -74,7 +74,7 @@ fn numeric_column_equals_int_column() {
 #[test]
 fn pg_int_against_float_compares_at_float_width() {
     assert!(
-        crate::common::semantics::notifies::<Postgres>(
+        crate::common::semantics::notifies::<Pg18>(
             PG_DDL,
             "t",
             "SELECT * FROM t WHERE qty = price",
@@ -90,15 +90,14 @@ fn pg_int_against_float_compares_at_float_width() {
 #[test]
 fn non_numeric_cross_kind_is_not_served_in_process() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
-        .expect("t is in the catalog");
+    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
     let qty = catalog_helpers::column_id::<Postgres, _>(&db, table, "qty")
         .expect("qty is in the catalog");
     let label = catalog_helpers::column_id::<Postgres, _>(&db, table, "label")
         .expect("label is in the catalog");
 
     let registered =
-        crate::common::semantics::register::<Postgres>(PG_DDL, "SELECT * FROM t WHERE qty = label");
+        crate::common::semantics::register::<Pg18>(PG_DDL, "SELECT * FROM t WHERE qty = label");
     assert!(
         registered.served().is_none(),
         "there is no in-process answer to reproduce"
@@ -124,13 +123,13 @@ fn an_expression_against_a_column_of_another_kind_is_not_served() {
     ] {
         let sql = format!("SELECT * FROM t WHERE {predicate}");
         assert!(
-            crate::common::semantics::register::<Postgres>(PG_DDL, &sql)
+            crate::common::semantics::register::<Pg18>(PG_DDL, &sql)
                 .served()
                 .is_none(),
             "PostgreSQL does not serve {predicate}"
         );
     }
-    let widened = crate::common::semantics::register::<Postgres>(
+    let widened = crate::common::semantics::register::<Pg18>(
         PG_DDL,
         "SELECT * FROM t WHERE (qty + 1) > price",
     );
@@ -150,14 +149,14 @@ fn unary_plus_over_a_non_number_is_not_served() {
     ] {
         let sql = format!("SELECT * FROM t WHERE {predicate}");
         assert!(
-            crate::common::semantics::register::<Postgres>(PG_DDL, &sql)
+            crate::common::semantics::register::<Pg18>(PG_DDL, &sql)
                 .served()
                 .is_none(),
             "PostgreSQL does not serve {predicate}"
         );
     }
     assert!(
-        crate::common::semantics::notifies::<Postgres>(
+        crate::common::semantics::notifies::<Pg18>(
             PG_DDL,
             "t",
             "SELECT * FROM t WHERE qty = +qty",
@@ -171,9 +170,9 @@ fn unary_plus_over_a_non_number_is_not_served() {
 #[test]
 fn same_kind_comparison_still_folds_in_process() {
     let registered =
-        crate::common::semantics::register::<Postgres>(PG_DDL, "SELECT * FROM t WHERE qty > 3");
+        crate::common::semantics::register::<Pg18>(PG_DDL, "SELECT * FROM t WHERE qty > 3");
     assert!(registered.served().is_some());
-    assert!(crate::common::semantics::notifies::<Postgres>(
+    assert!(crate::common::semantics::notifies::<Pg18>(
         PG_DDL,
         "t",
         "SELECT * FROM t WHERE qty > 3",
@@ -184,10 +183,9 @@ fn same_kind_comparison_still_folds_in_process() {
 #[test]
 fn a_decimal_past_the_double_range_refuses_the_comparison() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
-        .expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     let subscription = engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -240,7 +238,7 @@ fn a_decimal_past_the_double_range_refuses_the_comparison() {
     // A decimal the double range holds is answered, so the refusal is
     // about the range and not about the pairing.
     assert!(
-        crate::common::semantics::notifies::<Postgres>(
+        crate::common::semantics::notifies::<Pg18>(
             PG_DDL,
             "t",
             "SELECT * FROM t WHERE amount > price",

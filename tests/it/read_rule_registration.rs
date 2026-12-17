@@ -5,10 +5,10 @@ use sql_traits::structs::ParserDB;
 use sql_traits::structs::SessionSetting;
 use sql_traits::structs::SettingValue;
 use sqlparser::ast::DataType;
-use sqlparser::dialect::PostgreSqlDialect;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::term::{TermCaller, TermDescription};
 use subql::testing::{deployment, TestEvent};
 use subql::{
@@ -196,7 +196,7 @@ const BOUND: &str = "SELECT id, title FROM items WHERE title = $1";
 
 const MEMBERS_QUERY: &str = "SELECT * FROM docs";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn deployment() -> Deployment {
     deployment::with_settings([deployment::set("app.subjects")])
@@ -213,23 +213,19 @@ fn table_id(db: &ParserDB, name: &str) -> TableId {
 fn engine_with(ddl: &str) -> (Engine, TableId) {
     let db = parse(ddl);
     let items = table_id(&db, "items");
-    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
+    let engine = SubscriptionEngine::new(db).with_deployment(deployment());
     (engine, items)
 }
 
 fn stored_with(path: std::path::PathBuf, db: ParserDB) -> Engine {
-    StoredEngine::with_storage(db, PostgreSqlDialect {}, path)
+    StoredEngine::with_storage(db, path)
         .expect("the store opens")
         .into_parts()
         .0
         .with_deployment(deployment())
 }
 
-fn for_user(
-    consumer: u64,
-    user: &str,
-    subjects: &[&str],
-) -> SubscriptionRequest<DefaultIds, Postgres> {
+fn for_user(consumer: u64, user: &str, subjects: &[&str]) -> SubscriptionRequest<DefaultIds, Pg18> {
     SubscriptionRequest::new(consumer, QUERY)
         .subscriber(Value::String(user.into()))
         .subjects(
@@ -989,8 +985,7 @@ fn a_membership_rule_describes_its_seed_and_moves_its_admissions() {
     let db = parse(MEMBERSHIP_DDL);
     let docs = table_id(&db, "docs");
     let members = table_id(&db, "team_members");
-    let engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
+    let engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
 
     let described = engine
         .describe_terms(
@@ -1091,8 +1086,7 @@ fn a_membership_rule_describes_its_seed_and_moves_its_admissions() {
 fn followed_rules_judge_a_replacement_while_the_earlier_registration_keeps_its_fold() {
     let db = parse(MEMBERSHIP_DDL);
     let docs = table_id(&db, "docs");
-    let mut engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
+    let mut engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
     engine
         .register(
             SubscriptionRequest::new(1u64, MEMBERS_QUERY)
@@ -1620,8 +1614,7 @@ fn a_parent_inheritance_rule_folds_its_parent_gate() {
     let db = parse(PARENT_DDL);
     let docs = table_id(&db, "docs");
     let projects = table_id(&db, "projects");
-    let engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
+    let engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
 
     let described = engine
         .describe_terms(
@@ -1722,8 +1715,7 @@ fn a_row_secured_parent_keeps_the_child_query_only() {
         "{PARENT_DDL} ALTER TABLE projects ENABLE ROW LEVEL SECURITY;"
     ));
     let docs = table_id(&db, "docs");
-    let mut engine: Engine =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
+    let mut engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
     for (consumer, owner) in [(1u64, "alice"), (2, "bob")] {
         let registered = engine
             .register(
@@ -1817,8 +1809,7 @@ fn a_partial_grade_abac_rule_folds_when_the_floor_allows_it() {
     for ddl in [ABAC_DDL.to_string(), byte_ordered_ilike] {
         let db = parse(&ddl);
         let docs = table_id(&db, "docs");
-        let mut engine: Engine =
-            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
+        let mut engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
 
         let described = engine
             .describe_terms(
@@ -1891,7 +1882,7 @@ fn a_rule_over_a_column_the_planner_cannot_key_keeps_query_only_matching() {
     const INTEREST: &str = "SELECT * FROM items WHERE id = $1";
     let db = parse(FLOAT_RULE_DDL);
     let items = table_id(&db, "items");
-    let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+    let mut engine: Engine = SubscriptionEngine::new(db)
         .with_deployment(deployment::with_settings([deployment::scalar("app.score")]));
     let registered = engine
         .register(
@@ -2043,8 +2034,7 @@ fn a_deparsed_membership_rule_moves_the_admissions_its_written_form_moves() {
     for ddl in [MEMBERSHIP_DDL, DEPARSED_MEMBERSHIP_DDL] {
         let db = parse(ddl);
         let docs = table_id(&db, "docs");
-        let mut engine: Engine =
-            SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment());
+        let mut engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
         let registered = engine
             .register(
                 SubscriptionRequest::new(1u64, MEMBERS_QUERY)
@@ -2175,13 +2165,12 @@ fn a_deparsed_uuid_caller_rule_folds_as_its_written_form_folds() {
              CREATE POLICY owned_p ON owned FOR ALL USING ({rule});"
         ));
         let owned = table_id(&db, "owned");
-        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(
-            deployment::with_settings([
+        let mut engine: Engine =
+            SubscriptionEngine::new(db).with_deployment(deployment::with_settings([
                 SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
                     .expect("a caller setting"),
                 deployment::set("app.subjects"),
-            ]),
-        );
+            ]));
         let registered = engine
             .register(
                 SubscriptionRequest::new(1u64, "SELECT * FROM owned")

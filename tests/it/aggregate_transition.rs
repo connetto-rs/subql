@@ -4,7 +4,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggregateSeedInstall, AggregateValueChange, DefaultIds, Install,
@@ -18,7 +18,7 @@ const FILTERED_SQL: &str = "SELECT COUNT(*) FROM orders WHERE status = 'paid'";
 const BOUND_GROUPED_SQL: &str =
     "SELECT region, COUNT(*) FROM orders WHERE amount > $1 GROUP BY region";
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 fn engine(group_limit: usize) -> (Engine, TableId) {
@@ -26,8 +26,7 @@ fn engine(group_limit: usize) -> (Engine, TableId) {
     let table =
         catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
     (
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {})
-            .with_max_groups_per_aggregate(group_limit),
+        SubscriptionEngine::new(catalog).with_max_groups_per_aggregate(group_limit),
         table,
     )
 }
@@ -383,7 +382,6 @@ fn a_stopped_aggregate_comes_back_as_its_whole_reread() {
     let open = || {
         Engine::with_storage(
             ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
-            PostgreSqlDialect {},
             store.path().to_path_buf(),
         )
         .unwrap()
@@ -391,6 +389,7 @@ fn a_stopped_aggregate_comes_back_as_its_whole_reread() {
     let (mut engine, _) = open().into_parts();
     engine.set_rotation_threshold(0);
     let orders = catalog_helpers::table_id::<Postgres, _>(engine.database(), "orders").unwrap();
+
     let aggregate = engine
         .register(SubscriptionRequest::new(7u64, FILTERED_SQL))
         .unwrap();

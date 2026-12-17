@@ -6,7 +6,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{Connector, ReadQuery, RowPage, ScalarRowError, Snapshot};
 use subql::NoCheckpoint;
 
@@ -18,7 +18,7 @@ impl Connector for MinimalConnector {
     type AuthContext = ();
     type Error = String;
     type Checkpoint = NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -26,7 +26,7 @@ impl Connector for MinimalConnector {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> Result<
@@ -41,17 +41,17 @@ impl Connector for MinimalConnector {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, String> {
+    ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, String> {
         Err("this connector reads no rows".to_string())
     }
 }
 
 #[test]
 fn read_query_carries_sql_and_typed_binds() {
-    let query = ReadQuery::<Postgres>::owned(
+    let query = ReadQuery::<Pg18>::owned(
         "SELECT value FROM t WHERE id = $1".to_string(),
         vec![Value::Int(7)],
     );

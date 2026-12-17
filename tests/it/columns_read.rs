@@ -2,8 +2,8 @@
 //! against what PostgreSQL holds a reader with column grants to.
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::{deployment, TestEvent};
 use subql::{
     catalog_helpers, ColumnId, ColumnsRead, DefaultIds, SubscriptionEngine, SubscriptionRequest,
@@ -94,14 +94,14 @@ const CASES: [Case; 10] = [
     },
 ];
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn table(db: &ParserDB, name: &str) -> TableId {
     catalog_helpers::table_id::<Postgres, _>(db, name).expect("the table is in the catalog")
 }
 
 fn engine(db: ParserDB) -> Engine {
-    SubscriptionEngine::new(db, PostgreSqlDialect {})
+    SubscriptionEngine::new(db)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]))
 }
 

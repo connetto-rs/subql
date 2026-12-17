@@ -7,16 +7,17 @@
 
 use proptest::prelude::*;
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+
 use std::collections::{HashMap, HashSet};
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Value};
 use subql::testing::TestEvent;
+
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 mod test_schema {
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
-    use subql::{catalog_helpers, TableId};
+    use subql::{backend::Postgres, catalog_helpers, TableId};
 
     /// Build the proptest fixture: a single 3-column `items` table.
     pub(super) fn proptest_catalog() -> ParserDB {
@@ -29,19 +30,18 @@ mod test_schema {
     }
 
     pub(super) fn items_id(database: &ParserDB) -> TableId {
-        catalog_helpers::table_id::<subql::backend::Postgres, _>(database, "items")
-            .expect("items table exists")
+        catalog_helpers::table_id::<Postgres, _>(database, "items").expect("items table exists")
     }
 
     pub(super) fn pad_id(database: &ParserDB) -> TableId {
-        catalog_helpers::table_id::<subql::backend::Postgres, _>(database, "_items_pad")
+        catalog_helpers::table_id::<Postgres, _>(database, "_items_pad")
             .expect("_items_pad table exists")
     }
 }
 
 mod strategies {
     use proptest::prelude::*;
-    use subql::backend::{Postgres, Value};
+    use subql::backend::{Pg18, Postgres, Value};
     use subql::testing::TestEvent;
     use subql::TableId;
 
@@ -185,8 +185,8 @@ mod strategies {
         id: &Value<Postgres>,
         amount: &Value<Postgres>,
         status: &Value<Postgres>,
-    ) -> TestEvent<Postgres> {
-        TestEvent::<Postgres>::insert(tid, vec![id.clone(), amount.clone(), status.clone()])
+    ) -> TestEvent<Pg18> {
+        TestEvent::<Pg18>::insert(tid, vec![id.clone(), amount.clone(), status.clone()])
             .with_pk_columns([0u16])
     }
 
@@ -195,8 +195,8 @@ mod strategies {
         id: &Value<Postgres>,
         amount: &Value<Postgres>,
         status: &Value<Postgres>,
-    ) -> TestEvent<Postgres> {
-        TestEvent::<Postgres>::delete(tid, vec![id.clone(), amount.clone(), status.clone()])
+    ) -> TestEvent<Pg18> {
+        TestEvent::<Pg18>::delete(tid, vec![id.clone(), amount.clone(), status.clone()])
             .with_pk_columns([0u16])
     }
 
@@ -207,8 +207,8 @@ mod strategies {
         new_amount: &Value<Postgres>,
         status: &Value<Postgres>,
         changed: impl IntoIterator<Item = u16>,
-    ) -> TestEvent<Postgres> {
-        TestEvent::<Postgres>::update(
+    ) -> TestEvent<Pg18> {
+        TestEvent::<Pg18>::update(
             tid,
             vec![id.clone(), old_amount, status.clone()],
             vec![id.clone(), new_amount.clone(), status.clone()],
@@ -234,16 +234,16 @@ proptest! {
     ) {
         let catalog = proptest_catalog();
         let tid = items_id(&catalog);
-        let dialect = PostgreSqlDialect {};
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog, dialect);
+
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(catalog);
 
         let mut consumer_predicates: HashMap<u64, TestPredicate> = HashMap::new();
 
         for (i, pred) in predicates.iter().enumerate() {
             let sql = format!("SELECT * FROM items WHERE {}", pred.to_sql());
             let consumer_id = (i as u64) + 1;
-            let spec = SubscriptionRequest::<DefaultIds, Postgres>::new(consumer_id, sql);
+            let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(consumer_id, sql);
 
             if engine.register(spec).is_ok() {
                 consumer_predicates.insert(consumer_id, pred.clone());
@@ -289,15 +289,15 @@ proptest! {
     ) {
         let catalog = proptest_catalog();
         let tid = items_id(&catalog);
-        let dialect = PostgreSqlDialect {};
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog, dialect);
+
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(catalog);
 
         let mut consumer_predicates: HashMap<u64, TestPredicate> = HashMap::new();
         for (i, pred) in predicates.iter().enumerate() {
             let sql = format!("SELECT * FROM items WHERE {}", pred.to_sql());
             let consumer_id = (i as u64) + 1;
-            let spec = SubscriptionRequest::<DefaultIds, Postgres>::new(consumer_id, sql);
+            let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(consumer_id, sql);
             if engine.register(spec).is_ok() {
                 consumer_predicates.insert(consumer_id, pred.clone());
             }
@@ -362,15 +362,15 @@ proptest! {
     ) {
         let catalog = proptest_catalog();
         let tid = items_id(&catalog);
-        let dialect = PostgreSqlDialect {};
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog, dialect);
+
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(catalog);
 
         let mut consumer_predicates: HashMap<u64, TestPredicate> = HashMap::new();
         for (i, pred) in predicates.iter().enumerate() {
             let sql = format!("SELECT * FROM items WHERE {}", pred.to_sql());
             let consumer_id = (i as u64) + 1;
-            let spec = SubscriptionRequest::<DefaultIds, Postgres>::new(consumer_id, sql);
+            let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(consumer_id, sql);
             if engine.register(spec).is_ok() {
                 consumer_predicates.insert(consumer_id, pred.clone());
             }
@@ -411,25 +411,26 @@ proptest! {
     ) {
         let catalog1 = proptest_catalog();
         let tid1 = items_id(&catalog1);
-        let mut engine1: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog1, PostgreSqlDialect {});
+        let mut engine1: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(catalog1);
 
         let catalog2 = proptest_catalog();
         let tid2 = items_id(&catalog2);
         prop_assert_eq!(tid1, tid2);
-        let mut engine2: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog2, PostgreSqlDialect {});
+        let mut engine2: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(catalog2);
+
 
         let mut specs = Vec::new();
         for (i, pred) in predicates.iter().enumerate() {
             let sql = format!("SELECT * FROM items WHERE {}", pred.to_sql());
             let consumer_id = (i as u64) + 1;
 
-            let _ = engine1.register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+            let _ = engine1.register(SubscriptionRequest::<DefaultIds, Pg18>::new(
                 consumer_id,
                 sql.clone(),
             ));
-            specs.push(SubscriptionRequest::<DefaultIds, Postgres>::new(
+            specs.push(SubscriptionRequest::<DefaultIds, Pg18>::new(
                 consumer_id, sql,
             ));
         }
@@ -468,21 +469,23 @@ proptest! {
     ) {
         let catalog = proptest_catalog();
         let pad_tid = pad_id(&catalog);
-        let dialect = PostgreSqlDialect {};
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog, dialect);
+
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(catalog);
 
         // Every subscription targets `items`, none target `_items_pad`.
         for (i, pred) in predicates.iter().enumerate() {
             let sql = format!("SELECT * FROM items WHERE {}", pred.to_sql());
-            let _ = engine.register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+            let _ = engine.register(SubscriptionRequest::<DefaultIds, Pg18>::new(
                 (i as u64) + 1,
                 sql,
             ));
         }
 
         for id in &ids {
-            let event = TestEvent::<Postgres>::insert(pad_tid, vec![Value::Int(*id)])
+            let event = TestEvent::<Pg18>::insert(pad_tid, vec![Value::Int(*id)])
+
+
                 .with_pk_columns([0u16]);
 
             let notifs = engine.consumers(&event).expect("cataloged table never errors");

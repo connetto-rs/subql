@@ -11,6 +11,7 @@
 //! for two values, as wal2json's `null` for `NULL` and for a float `NaN`,
 //! the decoder may refuse as well. Answering anything else is the bug.
 //!
+
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -23,23 +24,33 @@ use sql_traits::structs::ParserDB;
 use sql_values::postgres::{PgDate, PgJsonb, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
 use uuid::Uuid;
 
-use crate::backend::{CdcEvent, Postgres, RowKind, Value};
+use crate::backend::{CdcEvent, Pg18, PgVersion, Postgres, RowKind, Value};
 use crate::{ColumnId, PgCommitPosition, PgLsn, PgXid};
 
 /// What a decoder may answer for one cell.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Expect<B: crate::backend::Backend<Float = f64>> {
+#[derive(Clone, PartialEq)]
+pub enum Expect<V: PgVersion + 'static> {
     /// The value, and nothing else.
-    Exact(Value<B>),
+    Exact(Value<Postgres<V>>),
     /// The value, or a refusal (`Value::Missing` or an error).
-    Refusable(Value<B>),
+    Refusable(Value<Postgres<V>>),
     /// Only a refusal, since subql has no value for the cell.
     Refused,
 }
 
-impl<B: crate::backend::Backend<Float = f64>> Expect<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for Expect<V> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Exact(value) => formatter.debug_tuple("Exact").field(value).finish(),
+            Self::Refusable(value) => formatter.debug_tuple("Refusable").field(value).finish(),
+            Self::Refused => formatter.write_str("Refused"),
+        }
+    }
+}
+
+impl<V: PgVersion + 'static> Expect<V> {
     /// Whether `got` is an answer this cell allows.
-    fn allows(&self, got: &Result<Value<B>, crate::ValueError>) -> bool {
+    fn allows(&self, got: &Result<Value<Postgres<V>>, crate::ValueError>) -> bool {
         let refused = matches!(got, Ok(Value::Missing) | Err(_));
         match (self, got) {
             (Self::Exact(want), Ok(got)) => same(want, got),
@@ -61,7 +72,7 @@ impl<B: crate::backend::Backend<Float = f64>> Expect<B> {
 
 /// Values as a decoder should answer them, with floats compared by value and
 /// every `NaN` alike.
-fn same<B: crate::backend::Backend<Float = f64>>(want: &Value<B>, got: &Value<B>) -> bool {
+fn same<V: PgVersion + 'static>(want: &Value<Postgres<V>>, got: &Value<Postgres<V>>) -> bool {
     match (want, got) {
         // A JSON number token `-0` is an integer zero to `serde_json`, so
         // wal2json's `-0` reads back unsigned, and SQL compares the two
@@ -186,7 +197,7 @@ impl PgColumn {
 pub struct PgCell {
     pub column: PgColumn,
     pub text: Option<String>,
-    pub expect: Expect<Postgres>,
+    pub expect: Expect<Pg18>,
 }
 
 impl PgCell {
@@ -223,7 +234,7 @@ impl PgCell {
     /// What a decoder of wal2json may answer, which is a refusal as well
     /// when wal2json writes `null` for a value that need not be `NULL`.
     #[must_use]
-    pub fn wal2json_expect(&self) -> Expect<Postgres> {
+    pub fn wal2json_expect(&self) -> Expect<Pg18> {
         if self.column.numeric()
             && !matches!(
                 self.column,
@@ -263,7 +274,7 @@ impl PgCell {
 fn pg_scalar(
     column: PgColumn,
     u: &mut Unstructured<'_>,
-) -> arbitrary::Result<(String, Expect<Postgres>)> {
+) -> arbitrary::Result<(String, Expect<Pg18>)> {
     Ok(match column {
         PgColumn::Bool => {
             let b = bool::arbitrary(u)?;
@@ -346,7 +357,7 @@ fn pg_scalar(
 fn pg_temporal_or_document(
     column: PgColumn,
     u: &mut Unstructured<'_>,
-) -> arbitrary::Result<(String, Expect<Postgres>)> {
+) -> arbitrary::Result<(String, Expect<Pg18>)> {
     Ok(match column {
         PgColumn::Timestamp => {
             let at = pg_datetime(u)?;
@@ -410,7 +421,7 @@ fn pg_temporal_or_document(
     })
 }
 
-fn int_cell(value: i64) -> (String, Expect<Postgres>) {
+fn int_cell(value: i64) -> (String, Expect<Pg18>) {
     (value.to_string(), Expect::Exact(Value::Int(value)))
 }
 
@@ -420,7 +431,7 @@ fn decimal_cell(
     u: &mut Unstructured<'_>,
     int_digits: usize,
     scale: usize,
-) -> arbitrary::Result<(String, Expect<Postgres>)> {
+) -> arbitrary::Result<(String, Expect<Pg18>)> {
     let (text, value) = decimal_text(u, int_digits, scale)?;
     Ok((text, Expect::Exact(Value::Decimal(value))))
 }
@@ -780,7 +791,7 @@ impl core::ops::AddAssign for DecoderCoverage {
 }
 
 /// Whether `expect` demands a value other than `NULL`.
-const fn demands_value<B: crate::backend::Backend<Float = f64>>(expect: &Expect<B>) -> bool {
+const fn demands_value<V: PgVersion + 'static>(expect: &Expect<V>) -> bool {
     matches!(expect, Expect::Exact(value) if !matches!(value, Value::Null))
 }
 
@@ -853,11 +864,11 @@ fn ddl<'a>(types: impl Iterator<Item = &'a str>) -> String {
 }
 
 /// Require each decoded cell to be one its expectation allows.
-fn require<B: crate::backend::Backend<Float = f64> + core::fmt::Debug>(
+fn require<V: PgVersion + 'static>(
     source: &str,
-    event: &impl CdcEvent<Backend = B>,
+    event: &impl CdcEvent<Version = V>,
     db: &ParserDB,
-    cells: &[(&str, &str, &Expect<B>)],
+    cells: &[(&str, &str, &Expect<V>)],
 ) {
     for (i, (ty, spelled, expect)) in cells.iter().enumerate() {
         let column = ColumnId::try_from(i + 1).expect("at most eight columns");
@@ -879,9 +890,8 @@ fn check_postgres(source: Source, cells: &[PgCell]) {
         .iter()
         .map(|cell| format!("{:?}", cell.text))
         .collect();
-    let wal2json_expects: Vec<Expect<Postgres>> =
-        cells.iter().map(PgCell::wal2json_expect).collect();
-    let expectations: Vec<(&str, &str, &Expect<Postgres>)> = cells
+    let wal2json_expects: Vec<Expect<Pg18>> = cells.iter().map(PgCell::wal2json_expect).collect();
+    let expectations: Vec<(&str, &str, &Expect<Pg18>)> = cells
         .iter()
         .zip(&spelled)
         .zip(&wal2json_expects)

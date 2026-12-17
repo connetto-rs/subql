@@ -3,7 +3,8 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, MergeJobId, MergeReport, SubscriptionEngine, SubscriptionRequest,
@@ -14,7 +15,7 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status 
 
 use crate::common::store::TempStore;
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn catalog() -> ParserDB {
     ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")

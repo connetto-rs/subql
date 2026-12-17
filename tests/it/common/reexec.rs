@@ -1,8 +1,8 @@
 //! Registration scaffold shared by the Docker-backed re-execution suites.
 
 use sql_traits::structs::ParserDB;
-use subql::backend::CdcEvent;
-use subql::compiler::SqlLiteralParse;
+use subql::backend::Postgres;
+use subql::backend::{CdcEvent, PgVersion};
 use subql::reexec::{AutoResolvingEngine, ResolverMode};
 use subql::{DefaultIds, Registered, SubscriptionId, SubscriptionRequest, Tier};
 
@@ -18,8 +18,8 @@ pub fn register_captured<E, M>(
 ) -> SubscriptionId
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse + core::fmt::Debug,
-    M: ResolverMode<E::Backend, AuthContext = ()>,
+
+    M: ResolverMode<E::Version, AuthContext = ()>,
 {
     match engine
         .register(SubscriptionRequest::new(consumer, sql), ())
@@ -37,18 +37,19 @@ where
 /// Require each scalar read in `cases` to answer, through `scalar`, the value
 /// `page` reads for the same cell, which the row path decodes from the type
 /// the database reports for the column.
-pub fn assert_scalars_match_rows<B, Error>(
+pub fn assert_scalars_match_rows<V, Error>(
     cases: &[(&str, subql::backend::ScalarFamily)],
     mut scalar: impl FnMut(
-        &subql::reexec::ReadQuery<'_, B>,
+        &subql::reexec::ReadQuery<'_, V>,
         subql::backend::ScalarFamily,
-    ) -> Result<subql::backend::Value<B>, Error>,
+    ) -> Result<subql::backend::Value<Postgres<V>>, Error>,
     mut page: impl FnMut(
-        &subql::reexec::ReadQuery<'_, B>,
-    ) -> Result<Vec<Vec<subql::backend::Value<B>>>, Error>,
+        &subql::reexec::ReadQuery<'_, V>,
+    ) -> Result<Vec<Vec<subql::backend::Value<Postgres<V>>>>, Error>,
 ) where
-    B: subql::backend::Backend,
-    subql::backend::Value<B>: PartialEq + core::fmt::Debug,
+    V: PgVersion + 'static,
+    subql::backend::Value<Postgres<V>>: PartialEq + core::fmt::Debug,
+
     Error: core::fmt::Debug,
 {
     let mismatches: Vec<String> = cases

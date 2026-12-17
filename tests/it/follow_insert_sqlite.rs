@@ -5,12 +5,12 @@ use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Value};
 use subql::diesel_api::FollowInsertError;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RegisterError, SubscriptionEngine};
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 diesel::table! {
     users (id) {
@@ -28,10 +28,7 @@ fn database(ddl: &str) -> SqliteConnection {
 
 /// An engine over a catalog declaring `ddl`.
 fn engine(ddl: &str) -> Engine {
-    Engine::new(
-        ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("catalog"),
-        PostgreSqlDialect {},
-    )
+    Engine::new(ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("catalog"))
 }
 
 #[test]

@@ -15,6 +15,7 @@ use sqlparser::ast::{Expr, Ident};
 
 use super::judging::JudgeError;
 use super::served::{ServedIds, ServedTable};
+
 use crate::backend::Postgres;
 use crate::{catalog_helpers, ColumnId, TableId};
 
@@ -275,7 +276,7 @@ mod tests {
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::Reach;
-    use crate::backend::{Postgres, Value};
+    use crate::backend::{Pg18, Postgres, Value};
     use crate::rlsish::Request;
     use crate::testing::TestEvent;
     use crate::visibility::judging::JudgeError;
@@ -443,7 +444,7 @@ mod tests {
         let database = Arc::new(ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap());
         let policy: LocalPolicy<ParserDB, Request> =
             LocalPolicy::new(Arc::clone(&database), deployment()).unwrap();
-        let event = TestEvent::<Postgres>::insert(table(&database, "members"), cells);
+        let event = TestEvent::<Pg18>::insert(table(&database, "members"), cells);
         let row = EventRow::current(&event, &*database).unwrap();
         let mut concerned = vec![false; watchers.len()];
         policy
@@ -499,7 +500,7 @@ mod tests {
         let database = Arc::new(ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap());
         let policy: LocalPolicy<ParserDB, Request> =
             LocalPolicy::new(Arc::clone(&database), deployment()).unwrap();
-        let event = TestEvent::<Postgres>::insert(
+        let event = TestEvent::<Pg18>::insert(
             table(&database, "notes"),
             vec![Value::Int(1), Value::String("hello".into())],
         );

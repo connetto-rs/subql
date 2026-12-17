@@ -1,5 +1,6 @@
 //! Generated filters over PostgreSQL's date, time and interval arithmetic.
 //!
+
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -12,7 +13,7 @@ use sql_values::postgres::{parse_date, parse_time, parse_timestamp, parse_timest
 use super::predicate_grammar::{
     float_literal, int_literal, maybe, pick, served_verdict, Engine, Op, COMPARISONS,
 };
-use crate::backend::{Interval, Postgres, Value};
+use crate::backend::{Interval, Pg18, Postgres, Value};
 
 /// The table every case reads.
 pub const DDL: &str = "CREATE TABLE tt (id INT PRIMARY KEY, ts TIMESTAMP, tz TIMESTAMPTZ, \
@@ -477,7 +478,7 @@ pub fn catalog() -> ParserDB {
 /// parses it once and clones it.
 #[must_use]
 pub fn subql_selects(case: &Case, database: ParserDB) -> Option<bool> {
-    served_verdict::<Postgres>(
+    served_verdict::<Pg18>(
         database,
         "tt",
         &case.filter.render(),

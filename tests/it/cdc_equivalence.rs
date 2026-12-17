@@ -19,7 +19,7 @@ use std::time::Duration;
 use diesel::{sql_query, RunQueryDsl};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{CdcEvent, RowKind, Value};
+use subql::backend::{CdcEvent, Pg18, RowKind, Value};
 use subql::{
     CdcSource, ColumnId, EventKind, PgCommit, PgStreamingCdcSource, PgStreamingConfig,
     PollingPgCdcConfig, PollingPgCdcSource, SourceItem, TableId,
@@ -59,7 +59,7 @@ enum CanonicalCell {
     FloatBits(u64),
 }
 
-fn canonicalize_cell<E: CdcEvent<Backend = subql::backend::Postgres>>(
+fn canonicalize_cell<E: CdcEvent<Version = Pg18>>(
     ev: &E,
     db: &ParserDB,
     row: RowKind,
@@ -79,7 +79,7 @@ fn canonicalize_cell<E: CdcEvent<Backend = subql::backend::Postgres>>(
         _ => CanonicalCell::Missing,
     }
 }
-fn row_present<E: CdcEvent<Backend = subql::backend::Postgres>>(
+fn row_present<E: CdcEvent<Version = Pg18>>(
     ev: &E,
     db: &ParserDB,
     row: RowKind,
@@ -96,10 +96,7 @@ fn row_present<E: CdcEvent<Backend = subql::backend::Postgres>>(
     }
 }
 
-fn canonicalize<E: CdcEvent<Backend = subql::backend::Postgres>>(
-    ev: &E,
-    db: &ParserDB,
-) -> CanonicalEvent {
+fn canonicalize<E: CdcEvent<Version = Pg18>>(ev: &E, db: &ParserDB) -> CanonicalEvent {
     let all_cols: Vec<ColumnId> = (0..=1).collect();
     let pk_columns: Vec<ColumnId> = ev.pk_columns(db);
     let pk_ints: Vec<Option<i64>> = pk_columns

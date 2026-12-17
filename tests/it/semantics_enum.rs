@@ -9,7 +9,7 @@
 //! exist`.
 #![allow(clippy::unwrap_used)]
 
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 
 use crate::common::semantics::{notifies, served};
 
@@ -28,7 +28,7 @@ fn member(role: &str, previous: &str) -> Vec<Value<Postgres>> {
 }
 
 fn matches(predicate: &str, role: &str) -> bool {
-    notifies::<Postgres>(
+    notifies::<Pg18>(
         DDL,
         "team_members",
         &format!("SELECT * FROM team_members WHERE {predicate}"),
@@ -50,13 +50,13 @@ fn ordering_follows_the_declared_label_order() {
     assert!(!matches("role > 'member'", "member"));
     assert!(matches("role < 'admin'", "member"));
     assert!(matches("role BETWEEN 'member' AND 'admin'", "admin"));
-    assert!(notifies::<Postgres>(
+    assert!(notifies::<Pg18>(
         DDL,
         "team_members",
         "SELECT * FROM team_members WHERE role > previous",
         member("admin", "member"),
     ));
-    assert!(!notifies::<Postgres>(
+    assert!(!notifies::<Pg18>(
         DDL,
         "team_members",
         "SELECT * FROM team_members WHERE role < previous",
@@ -78,7 +78,7 @@ fn statements_the_engine_refuses_are_not_served() {
         "role = other",
     ] {
         assert!(
-            !served::<Postgres>(
+            !served::<Pg18>(
                 DDL,
                 &format!("SELECT * FROM team_members WHERE {predicate}")
             ),

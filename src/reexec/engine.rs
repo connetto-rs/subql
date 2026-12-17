@@ -3,7 +3,8 @@
 //! The registry stores [`ReExecEntry`] internally. Public output structs carry
 //! scalar changes, row pages, keyed row changes and required database reads.
 
-use crate::backend::{Backend, Value};
+use crate::backend::Value;
+use crate::backend::{Pg18, PgVersion, Postgres};
 use crate::{ConsumerNotifications, IdTypes, SubscriptionId, TableId};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -11,7 +12,11 @@ use alloc::vec::Vec;
 /// A captured re-execution query: the table it reads (for cleanup
 /// routing), who owns it, and the maintenance state machine that tracks
 /// its value.
-pub struct ReExecEntry<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCheckpoint> {
+pub struct ReExecEntry<
+    I: IdTypes,
+    V: PgVersion + 'static,
+    C: crate::Checkpoint = crate::NoCheckpoint,
+> {
     /// Consumer that registered the query.
     pub consumer_id: I::ConsumerId,
     /// Session owning the query, if session-scoped (for cleanup).
@@ -22,12 +27,12 @@ pub struct ReExecEntry<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoC
     /// walks all of them so a multi-table capture leaves no stale routing.
     pub tables: Vec<TableId>,
     /// In-process maintenance state machine.
-    pub runtime: super::maintain::QueryRuntime<B, C>,
+    pub runtime: super::maintain::QueryRuntime<V, C>,
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     /// Original query used for replanning and persistence.
-    pub source_query: crate::reexec::BoundQuery<B>,
+    pub source_query: crate::reexec::BoundQuery<V>,
     /// Executable query for the current fixed read tier.
-    pub read_query: crate::reexec::BoundQuery<B>,
+    pub read_query: crate::reexec::BoundQuery<V>,
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     /// Which read serves it, as saved.
     pub tier: crate::ReadTier,
@@ -43,37 +48,49 @@ pub struct ReExecEntry<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoC
 /// value from the event (no DB round-trip needed). Carries the originating
 /// event's [`Checkpoint`](crate::Checkpoint) when known.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ScalarUpdate<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCheckpoint> {
+pub struct ScalarUpdate<
+    I: IdTypes,
+    V: PgVersion + 'static,
+    C: crate::Checkpoint = crate::NoCheckpoint,
+> {
     /// The captured query whose value changed.
     pub subscription_id: SubscriptionId,
     /// Consumer that registered the query.
     pub consumer_id: I::ConsumerId,
     /// The new scalar value (`Value::Null` if the aggregate is now empty).
-    pub value: Value<B>,
+    pub value: Value<Postgres<V>>,
     /// Position of the event that produced this update, when known.
     pub checkpoint: Option<C>,
 }
 
 /// What installing a scalar read produced.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ScalarInstalled<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCheckpoint> {
+pub enum ScalarInstalled<
+    I: IdTypes,
+    V: PgVersion + 'static,
+    C: crate::Checkpoint = crate::NoCheckpoint,
+> {
     /// The value to deliver, the read's answer with every change it missed
     /// applied on top.
-    Value(ScalarUpdate<I, B, C>),
+    Value(ScalarUpdate<I, V, C>),
     /// A change the read missed removed its answer, so only another read can
     /// say what the value is.
-    ReadAgain(ReExecutionTrigger<I, C, B>),
+    ReadAgain(ReExecutionTrigger<I, C, V>),
 }
 
 /// What installing a term seed reread produced.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TermSeedInstalled<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCheckpoint> {
+pub struct TermSeedInstalled<
+    I: IdTypes,
+    V: PgVersion + 'static,
+    C: crate::Checkpoint = crate::NoCheckpoint,
+> {
     /// Every value row the subscriber's set gained or lost, per subscription
     /// sharing its set.
-    pub narrowings: Vec<crate::TermNarrowing<B>>,
+    pub narrowings: Vec<crate::TermNarrowing<V>>,
     /// Another reread, when a membership change the read missed leaves the
     /// set still awaiting one.
-    pub read_again: Option<ReExecutionTrigger<I, C, B>>,
+    pub read_again: Option<ReExecutionTrigger<I, C, V>>,
 }
 
 /// One page of a re-read captured query, delivered to its consumer.
@@ -84,7 +101,11 @@ pub struct TermSeedInstalled<I: IdTypes, B: Backend, C: crate::Checkpoint = crat
 /// which together are what let a consumer replace what it had without ever
 /// showing a half-replaced answer.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RowsUpdate<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCheckpoint> {
+pub struct RowsUpdate<
+    I: IdTypes,
+    V: PgVersion + 'static,
+    C: crate::Checkpoint = crate::NoCheckpoint,
+> {
     /// The captured query these rows answer.
     pub subscription_id: SubscriptionId,
     /// Consumer that registered the query.
@@ -100,7 +121,7 @@ pub struct RowsUpdate<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCh
     /// Column names as the database reported them, in projection order.
     pub columns: Vec<String>,
     /// This page's rows, in `columns` order.
-    pub rows: Vec<Vec<Value<B>>>,
+    pub rows: Vec<Vec<Value<Postgres<V>>>>,
     /// Whether further pages of this same re-read follow.
     pub more: bool,
     /// Position of the event that triggered the re-read, when known.
@@ -114,27 +135,28 @@ pub struct RowsUpdate<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCh
 /// means the row is no longer in the answer, and applying a removal for a row
 /// the caller never held is harmless, which is what lets this carry no state.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RowDelta<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCheckpoint> {
+pub struct RowDelta<I: IdTypes, V: PgVersion + 'static, C: crate::Checkpoint = crate::NoCheckpoint>
+{
     /// The captured query this row belongs to.
     pub subscription_id: SubscriptionId,
     /// Consumer that registered the query.
     pub consumer_id: I::ConsumerId,
     /// Primary key values identifying the row, in key-column order.
-    pub key: Vec<Value<B>>,
+    pub key: Vec<Value<Postgres<V>>>,
     /// Column names for [`Self::row`], in projection order, shared across
     /// every delta of one read so the schema is allocated once per read.
     /// Empty when the row left the answer, since no row came back to
     /// describe.
     pub columns: alloc::sync::Arc<[String]>,
     /// The row as it now is, or `None` when it is no longer in the answer.
-    pub row: Option<Vec<Value<B>>>,
+    pub row: Option<Vec<Value<Postgres<V>>>>,
     /// Position of the event that produced this, when known.
     pub checkpoint: Option<C>,
 }
 
 /// Database read named by one re-execution trigger.
 #[derive(Debug, PartialEq)]
-pub enum ReExecutionRead<B: Backend = crate::backend::Postgres> {
+pub enum ReExecutionRead<V: PgVersion + 'static = Pg18> {
     /// Use the fixed read declared by the registration tier.
     Subscription,
     /// Re-read one displaced grouped extreme.
@@ -142,7 +164,7 @@ pub enum ReExecutionRead<B: Backend = crate::backend::Postgres> {
         /// Opaque group key used for installation and coalescing.
         group: Vec<u8>,
         /// Bound two-column query constrained to this group.
-        query: crate::reexec::BoundQuery<B>,
+        query: crate::reexec::BoundQuery<V>,
         /// Decode hints for the extreme and source-row count.
         column_kinds: [crate::backend::ScalarFamily; 2],
     },
@@ -157,13 +179,13 @@ pub enum ReExecutionRead<B: Backend = crate::backend::Postgres> {
         /// The term's position in its filter.
         slot: u16,
         /// The term's seed read, whose rows pair a value with its subscriber.
-        query: crate::reexec::BoundQuery<B>,
+        query: crate::reexec::BoundQuery<V>,
     },
 }
 
-// Manual rather than derived: the derive would demand `B: Clone` although
+// Manual rather than derived: the derive would demand `V: Clone` although
 // every stored field clones without it.
-impl<B: Backend> Clone for ReExecutionRead<B> {
+impl<V: PgVersion + 'static> Clone for ReExecutionRead<V> {
     fn clone(&self) -> Self {
         match self {
             Self::Subscription => Self::Subscription,
@@ -195,7 +217,7 @@ pub enum ReadSlot {
     Term(u16),
 }
 
-impl<B: Backend> ReExecutionRead<B> {
+impl<V: PgVersion + 'static> ReExecutionRead<V> {
     pub(crate) fn slot(&self) -> ReadSlot {
         match self {
             Self::Subscription => ReadSlot::Value,
@@ -221,7 +243,7 @@ impl<B: Backend> ReExecutionRead<B> {
 
     /// Orders reads as [`ReadSlot`] does, without building one.
     pub(crate) fn slot_order(&self, other: &Self) -> core::cmp::Ordering {
-        const fn rank<B: Backend>(read: &ReExecutionRead<B>) -> u8 {
+        const fn rank<V: PgVersion + 'static>(read: &ReExecutionRead<V>) -> u8 {
             match read {
                 ReExecutionRead::Subscription => 0,
                 ReExecutionRead::GroupedScalar { .. } => 1,
@@ -255,21 +277,23 @@ impl<B: Backend> ReExecutionRead<B> {
 pub struct ReExecutionTrigger<
     I: IdTypes,
     C: crate::Checkpoint = crate::NoCheckpoint,
-    B: Backend = crate::backend::Postgres,
+    V: PgVersion + 'static = Pg18,
 > {
     /// The captured query needing re-execution.
     pub subscription_id: SubscriptionId,
     /// Consumer that registered the query.
     pub consumer_id: I::ConsumerId,
     /// Fixed subscription read or one group-scoped read.
-    pub read: ReExecutionRead<B>,
+    pub read: ReExecutionRead<V>,
     /// Position of the event that triggered this re-execution, when known.
     pub checkpoint: Option<C>,
 }
 
 // Manual rather than derived: the derive would demand `I: Clone` although
 // only `I::ConsumerId` (always `Copy` per `Id`) is stored.
-impl<I: IdTypes, C: crate::Checkpoint, B: Backend> Clone for ReExecutionTrigger<I, C, B> {
+impl<I: IdTypes, C: crate::Checkpoint, V: PgVersion + 'static> Clone
+    for ReExecutionTrigger<I, C, V>
+{
     fn clone(&self) -> Self {
         Self {
             subscription_id: self.subscription_id,
@@ -294,22 +318,26 @@ impl<I: IdTypes, C: crate::Checkpoint, B: Backend> Clone for ReExecutionTrigger<
 /// - [`transitions`](Self::transitions): identity-preserving tier changes.
 /// - [`stopped`](Self::stopped), subscriptions the engine stopped because
 ///   their maintenance failed the event, with the error that stopped each.
-pub struct ReExecNotifications<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCheckpoint> {
+pub struct ReExecNotifications<
+    I: IdTypes,
+    V: PgVersion + 'static,
+    C: crate::Checkpoint = crate::NoCheckpoint,
+> {
     /// View-relative notifications from the core engine.
-    pub engine: ConsumerNotifications<I, C, B>,
+    pub engine: ConsumerNotifications<I, C, V>,
     /// Grouped aggregate rows written or removed.
-    pub aggregate_updates: Vec<crate::AggregateValueUpdate<I, B>>,
+    pub aggregate_updates: Vec<crate::AggregateValueUpdate<I, V>>,
     /// Scalar values that changed in-process (no DB round-trip).
-    pub scalar_updates: Vec<ScalarUpdate<I, B, C>>,
+    pub scalar_updates: Vec<ScalarUpdate<I, V, C>>,
     /// Pages of re-read captured queries, in delivery order.
-    pub rows_updates: Vec<RowsUpdate<I, B, C>>,
+    pub rows_updates: Vec<RowsUpdate<I, V, C>>,
     /// Per-row changes from keyed captures, in delivery order.
-    pub row_deltas: Vec<RowDelta<I, B, C>>,
+    pub row_deltas: Vec<RowDelta<I, V, C>>,
     /// Queries whose maintenance could not resolve in-process. The
     /// materializer must re-execute and call [`Install::install`](crate::Install::install).
-    pub triggers: Vec<ReExecutionTrigger<I, C, B>>,
+    pub triggers: Vec<ReExecutionTrigger<I, C, V>>,
     /// Subscriptions that changed maintenance tier.
-    pub transitions: Vec<crate::MaintenanceTransition<B>>,
+    pub transitions: Vec<crate::MaintenanceTransition<V>>,
     /// Subscriptions the engine stopped because their maintenance failed
     /// the event deterministically, each with the error that stopped it.
     /// A stopped subscription receives no further events and holds no
@@ -327,15 +355,19 @@ pub struct ReExecNotifications<I: IdTypes, B: Backend, C: crate::Checkpoint = cr
 /// [`apply_leaving_reads_queued`](crate::reexec::AutoResolvingEngine::apply_leaving_reads_queued),
 /// or claiming what an abandoned drain parked with
 /// [`take_undelivered`](crate::reexec::AutoResolvingEngine::take_undelivered).
-pub struct Dispatched<I: IdTypes, B: Backend, C: crate::Checkpoint = crate::NoCheckpoint> {
+pub struct Dispatched<
+    I: IdTypes,
+    V: PgVersion + 'static,
+    C: crate::Checkpoint = crate::NoCheckpoint,
+> {
     /// View-relative notifications from the core engine.
-    pub engine: ConsumerNotifications<I, C, B>,
+    pub engine: ConsumerNotifications<I, C, V>,
     /// Grouped aggregate rows written or removed in process.
-    pub aggregate_updates: Vec<crate::AggregateValueUpdate<I, B>>,
+    pub aggregate_updates: Vec<crate::AggregateValueUpdate<I, V>>,
     /// Scalar values that changed in process, with no database round trip.
-    pub scalar_updates: Vec<ScalarUpdate<I, B, C>>,
+    pub scalar_updates: Vec<ScalarUpdate<I, V, C>>,
     /// Subscriptions that changed maintenance tier.
-    pub transitions: Vec<crate::MaintenanceTransition<B>>,
+    pub transitions: Vec<crate::MaintenanceTransition<V>>,
     /// Subscriptions the engine stopped because their maintenance failed
     /// the event deterministically, each with the error that stopped it.
     /// A stopped subscription receives no further events and holds no
@@ -377,25 +409,25 @@ pub struct StoppedRead<I: IdTypes, Error> {
 #[derive(Debug, Clone)]
 pub enum ReadDelivery<
     I: IdTypes,
-    B: Backend,
+    V: PgVersion + 'static,
     C: crate::Checkpoint = crate::NoCheckpoint,
     Error = core::convert::Infallible,
 > {
     /// A scalar captured query's re-read value.
-    Scalar(ScalarUpdate<I, B, C>),
+    Scalar(ScalarUpdate<I, V, C>),
     /// A grouped aggregate row written or removed by a grouped read.
-    Aggregate(crate::AggregateValueUpdate<I, B>),
+    Aggregate(crate::AggregateValueUpdate<I, V>),
     /// One page of a whole re-read answer.
-    Rows(RowsUpdate<I, B, C>),
+    Rows(RowsUpdate<I, V, C>),
     /// One row of a keyed capture entering, changing, or leaving.
-    Delta(RowDelta<I, B, C>),
+    Delta(RowDelta<I, V, C>),
     /// A subscription changed maintenance tier during resolution.
-    Transition(crate::MaintenanceTransition<B>),
+    Transition(crate::MaintenanceTransition<V>),
     /// A subscription ended by a permanent read failure.
     Stopped(StoppedRead<I, Error>),
     /// A value row a term seed reread added to or removed from a
     /// subscription's set.
-    Narrowing(crate::TermNarrowing<B>),
+    Narrowing(crate::TermNarrowing<V>),
 }
 
 /// Every delivery of one `resolve` drain, buffered by channel.
@@ -408,28 +440,28 @@ pub enum ReadDelivery<
 #[derive(Debug, Clone)]
 pub struct ResolvedReads<
     I: IdTypes,
-    B: Backend,
+    V: PgVersion + 'static,
     C: crate::Checkpoint = crate::NoCheckpoint,
     Error = core::convert::Infallible,
 > {
     /// Scalar re-read values, in delivery order.
-    pub scalar_updates: Vec<ScalarUpdate<I, B, C>>,
+    pub scalar_updates: Vec<ScalarUpdate<I, V, C>>,
     /// Grouped aggregate rows written or removed, in delivery order.
-    pub aggregate_updates: Vec<crate::AggregateValueUpdate<I, B>>,
+    pub aggregate_updates: Vec<crate::AggregateValueUpdate<I, V>>,
     /// Pages of whole re-read answers, in delivery order.
-    pub rows_updates: Vec<RowsUpdate<I, B, C>>,
+    pub rows_updates: Vec<RowsUpdate<I, V, C>>,
     /// Per-row keyed changes, in delivery order.
-    pub row_deltas: Vec<RowDelta<I, B, C>>,
+    pub row_deltas: Vec<RowDelta<I, V, C>>,
     /// Tier changes produced during resolution.
-    pub transitions: Vec<crate::MaintenanceTransition<B>>,
+    pub transitions: Vec<crate::MaintenanceTransition<V>>,
     /// Subscriptions ended by permanent read failures.
     pub stopped: Vec<StoppedRead<I, Error>>,
     /// Term set changes from seed rereads, in delivery order.
-    pub narrowings: Vec<crate::TermNarrowing<B>>,
+    pub narrowings: Vec<crate::TermNarrowing<V>>,
 }
 
-impl<I: IdTypes, B: Backend, C: crate::Checkpoint, Error> Default
-    for ResolvedReads<I, B, C, Error>
+impl<I: IdTypes, V: PgVersion + 'static, C: crate::Checkpoint, Error> Default
+    for ResolvedReads<I, V, C, Error>
 {
     fn default() -> Self {
         Self {
@@ -444,9 +476,11 @@ impl<I: IdTypes, B: Backend, C: crate::Checkpoint, Error> Default
     }
 }
 
-impl<I: IdTypes, B: Backend, C: crate::Checkpoint, Error> ResolvedReads<I, B, C, Error> {
+impl<I: IdTypes, V: PgVersion + 'static, C: crate::Checkpoint, Error>
+    ResolvedReads<I, V, C, Error>
+{
     /// File one delivery under its channel.
-    pub fn push(&mut self, delivery: ReadDelivery<I, B, C, Error>) {
+    pub fn push(&mut self, delivery: ReadDelivery<I, V, C, Error>) {
         match delivery {
             ReadDelivery::Scalar(update) => self.scalar_updates.push(update),
             ReadDelivery::Aggregate(update) => self.aggregate_updates.push(update),

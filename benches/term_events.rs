@@ -8,9 +8,9 @@
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+
 use std::hint::black_box;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::{deployment, TestEvent};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
@@ -25,13 +25,13 @@ const TERM: &str = "SELECT * FROM docs WHERE project_id IN \
 const GRANTS: i64 = 5;
 const SIZES: [u64; 3] = [500, 1_000, 2_000];
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId) {
     let database = deployment::db(DDL);
     let members = catalog_helpers::table_id::<Postgres, _>(&database, "project_members")
         .expect("project_members is in the catalog");
-    let engine = SubscriptionEngine::new(database, PostgreSqlDialect {})
+    let engine = SubscriptionEngine::new(database)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, members)
 }

@@ -4,7 +4,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::compiler::vm::refusal::ArithmeticOp;
 use subql::testing::TestEvent;
 use subql::{
@@ -15,13 +15,13 @@ use subql::{
 
 const DDL: &str =
     "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b INT); CREATE TABLE s (id INT PRIMARY KEY);";
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 type Match = ConsumerMatch<DefaultIds, NoCheckpoint>;
 
 fn build(specs: &[(u64, &str)]) -> (Engine, TableId) {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").unwrap();
-    let mut engine = Engine::new(db, PostgreSqlDialect {});
+    let mut engine = Engine::new(db);
     for &(consumer, sql) in specs {
         engine.register_select(consumer, sql).unwrap();
     }
@@ -43,7 +43,7 @@ fn sorted(list: &[u64]) -> Vec<u64> {
 }
 
 // Query first so live dispatch still observes any state a replay must leave untouched.
-fn parity(engine: &mut Engine, event: &TestEvent<Postgres>, consumer: u64) -> Match {
+fn parity(engine: &mut Engine, event: &TestEvent<Pg18>, consumer: u64) -> Match {
     let selected = engine.matches_consumer(event, consumer).unwrap();
     let rows = engine.match_rows(event).unwrap();
     let whole = engine.consumers(event).unwrap();
@@ -398,7 +398,7 @@ fn positioned_events_keep_the_checkpoint_for_matched_and_absent_consumers() {
     )
     .unwrap();
     let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+        SubscriptionEngine::new(db);
     engine
         .register_select(1, "SELECT * FROM items WHERE id > 0")
         .unwrap();
@@ -419,6 +419,7 @@ fn positioned_events_keep_the_checkpoint_for_matched_and_absent_consumers() {
 #[cfg(feature = "membership-term")]
 mod membership {
     use super::*;
+    use subql::backend::Postgres;
     use subql::testing::deployment;
     const DDL: &str = "CREATE TABLE projects(id INTEGER PRIMARY KEY); CREATE TABLE project_members(project_id INTEGER REFERENCES projects(id), user_id TEXT, PRIMARY KEY(project_id, user_id)); CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER, qty BIGINT);";
     const TERM: &str = "SELECT * FROM docs WHERE project_id IN (SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true))";
@@ -427,8 +428,7 @@ mod membership {
         let db = deployment::db(DDL);
         let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
         let membership = catalog_helpers::table_id::<Postgres, _>(&db, "project_members").unwrap();
-        let mut engine =
-            Engine::new(db, PostgreSqlDialect {}).with_deployment(deployment::callers());
+        let mut engine = Engine::new(db).with_deployment(deployment::callers());
         let mut ids = Vec::new();
         for (consumer, user, project) in [(1, "alice", 7), (2, "bob", 9)] {
             ids.push(
@@ -560,6 +560,7 @@ mod membership {
 #[cfg(feature = "membership-term")]
 mod read_rule {
     use super::*;
+    use subql::backend::{Pg18, Postgres};
     use subql::testing::deployment;
 
     const OWNER_DDL: &str =
@@ -579,11 +580,11 @@ mod read_rule {
 
     fn folding(ddl: &str) -> Engine {
         let db = deployment::db(ddl);
-        Engine::new(db, PostgreSqlDialect {})
+        Engine::new(db)
             .with_deployment(deployment::with_settings([deployment::set("app.subjects")]))
     }
 
-    fn register_folded(engine: &mut Engine, request: SubscriptionRequest<DefaultIds, Postgres>) {
+    fn register_folded(engine: &mut Engine, request: SubscriptionRequest<DefaultIds, Pg18>) {
         let registered = engine.register(request).unwrap();
         assert!(registered.served().unwrap().read_rule_folded);
     }
@@ -655,6 +656,7 @@ mod read_rule {
         let docs = catalog_helpers::table_id::<Postgres, _>(engine.database(), "docs").unwrap();
         let members =
             catalog_helpers::table_id::<Postgres, _>(engine.database(), "team_members").unwrap();
+
         register_folded(
             &mut engine,
             SubscriptionRequest::new(1, "SELECT * FROM docs")

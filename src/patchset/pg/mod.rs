@@ -82,7 +82,7 @@ use sql_traits::prelude::{
 use sql_values::postgres::parse_interval;
 use sqlite_diff_rs::{Adapter, Binder, DefaultBinder, Value};
 
-use crate::backend::ScalarFamily;
+use crate::backend::{Pg18, Postgres, ScalarFamily};
 use crate::patchset::columns::{
     bind_error, minor_units, shape_of, unknown_column_error, ColumnIndex,
 };
@@ -114,7 +114,7 @@ impl<'db, DB: DatabaseLike> PgAdapter<'db, DB> {
     pub fn new(catalog: &'db DB) -> Result<Self, crate::CatalogError> {
         Ok(Self {
             catalog,
-            columns: ColumnIndex::new::<crate::backend::Postgres>(catalog)?,
+            columns: ColumnIndex::new::<Pg18>(catalog)?,
         })
     }
 
@@ -126,7 +126,7 @@ impl<'db, DB: DatabaseLike> PgAdapter<'db, DB> {
     /// families Postgres will not assignment-cast from a text bind, or
     /// `None` for a declared type that maps to no supported scalar.
     fn scalar_family_of(&self, column: &DB::Column) -> Option<ScalarFamily> {
-        crate::catalog_helpers::classify_scalar_kind::<crate::backend::Postgres>(
+        crate::catalog_helpers::classify_scalar_kind::<Postgres>(
             &column.data_type(self.catalog).name(self.catalog),
         )
         .and_then(|kind| kind.family())

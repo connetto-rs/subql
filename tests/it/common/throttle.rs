@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{AsyncConnector, AsyncMode, AutoResolvingEngine, RowPage, Snapshot};
 use subql::testing::TestEvent;
 use subql::{
@@ -33,7 +33,7 @@ use subql::{
 };
 
 pub type Engine = AutoResolvingEngine<
-    TestEvent<Postgres>,
+    TestEvent<Pg18>,
     DefaultIds,
     ParserDB,
     AsyncMode<ConcurrencyProbingConnector>,
@@ -84,7 +84,7 @@ impl AsyncConnector for ConcurrencyProbingConnector {
     type AuthContext = ();
     type Error = ProbeError;
     type Checkpoint = NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -92,7 +92,7 @@ impl AsyncConnector for ConcurrencyProbingConnector {
 
     fn execute_scalar(
         &self,
-        _query: &subql::reexec::ReadQuery<'_, Postgres>,
+        _query: &subql::reexec::ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> impl Future<
@@ -124,10 +124,10 @@ impl AsyncConnector for ConcurrencyProbingConnector {
 
     fn read_page(
         &self,
-        _query: &subql::reexec::ReadQuery<'_, Postgres>,
+        _query: &subql::reexec::ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> impl Future<Output = Result<Snapshot<RowPage<Postgres>, Self::Checkpoint>, Self::Error>> + Send
+    ) -> impl Future<Output = Result<Snapshot<RowPage<Pg18>, Self::Checkpoint>, Self::Error>> + Send
     {
         async move { Err(ProbeError("read_page is not exercised by this test")) }
     }
@@ -142,8 +142,7 @@ fn catalog() -> ParserDB {
 }
 
 fn orders_id(database: &ParserDB) -> TableId {
-    catalog_helpers::table_id::<subql::backend::Postgres, _>(database, "orders")
-        .expect("orders table")
+    catalog_helpers::table_id::<Postgres, _>(database, "orders").expect("orders table")
 }
 
 fn row(id: i64, price: f64, quantity: i64) -> Vec<Value<Postgres>> {
@@ -155,8 +154,8 @@ fn row(id: i64, price: f64, quantity: i64) -> Vec<Value<Postgres>> {
     ]
 }
 
-pub fn delete_event(tid: TableId, id: i64, price: f64, quantity: i64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::delete(tid, row(id, price, quantity)).with_pk_columns([0u16])
+pub fn delete_event(tid: TableId, id: i64, price: f64, quantity: i64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::delete(tid, row(id, price, quantity)).with_pk_columns([0u16])
 }
 
 /// The six captured aggregates, each installed with the value the test's
@@ -182,17 +181,14 @@ pub fn engine_with_first_n_queries(n: usize, cap: usize, delay: Duration) -> (En
     let connector = ConcurrencyProbingConnector::new(seeded_values, delay);
     let database = catalog();
     let tid = orders_id(&database);
-    let inner = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-        database,
-        PostgreSqlDialect {},
-    );
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(database);
     let mut engine = AutoResolvingEngine::new(inner, AsyncMode::new(connector))
         .with_max_concurrent_reexecutions(cap);
 
     for (i, (sql, install_value)) in QUERIES.iter().take(n).enumerate() {
         let registered = engine
             .register(
-                SubscriptionRequest::<DefaultIds, Postgres>::new(i as u64 + 1, *sql),
+                SubscriptionRequest::<DefaultIds, Pg18>::new(i as u64 + 1, *sql),
                 (),
             )
             .unwrap();

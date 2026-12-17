@@ -1,6 +1,7 @@
 //! The mock connector and engine builder every topic below drives.
 
 use super::*;
+use crate::backend::{Pg18, Postgres};
 
 /// Records every call and serves a programmed value queue. Errors are
 /// modeled by leaving the queue empty when `panic_on_empty` is false.
@@ -8,17 +9,15 @@ pub(super) struct MockConnector {
     pub(super) values: RefCell<alloc::vec::Vec<Value<Postgres>>>,
     pub(super) permanent_query: RefCell<Option<String>>,
     pub(super) calls: RefCell<alloc::vec::Vec<(String, ScalarFamily)>>,
-    pub(super) scalar_queries:
-        RefCell<alloc::vec::Vec<crate::reexec::ReadQuery<'static, Postgres>>>,
-    pub(super) page_queries: RefCell<alloc::vec::Vec<crate::reexec::ReadQuery<'static, Postgres>>>,
-    pub(super) cursor_queries:
-        RefCell<alloc::vec::Vec<crate::reexec::ReadQuery<'static, Postgres>>>,
+    pub(super) scalar_queries: RefCell<alloc::vec::Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
+    pub(super) page_queries: RefCell<alloc::vec::Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
+    pub(super) cursor_queries: RefCell<alloc::vec::Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
     /// Pages a whole re-read serves, front first. Empty means the mock
     /// holds no cursors and `open_cursor` refuses.
-    pub(super) cursor_pages: RefCell<alloc::vec::Vec<crate::reexec::RowPage<Postgres>>>,
+    pub(super) cursor_pages: RefCell<alloc::vec::Vec<crate::reexec::RowPage<Pg18>>>,
     /// Pages `read_page` serves, popped from the back like `values`.
     /// Empty keeps the historic refusal, which the scalar tests rely on.
-    pub(super) pages: RefCell<alloc::vec::Vec<crate::reexec::RowPage<Postgres>>>,
+    pub(super) pages: RefCell<alloc::vec::Vec<crate::reexec::RowPage<Pg18>>>,
     /// Which `fetch_cursor` call fails, zero-based, if any. The async
     /// mock suspends at a fetch to model an abandoned read; the sync
     /// path has no suspension, so a read is left part way by a fetch
@@ -49,7 +48,7 @@ impl MockConnector {
     pub(super) fn call_count(&self) -> usize {
         self.calls.borrow().len()
     }
-    pub(super) fn push_page(&self, page: crate::reexec::RowPage<Postgres>) {
+    pub(super) fn push_page(&self, page: crate::reexec::RowPage<Pg18>) {
         self.pages.borrow_mut().push(page);
     }
 }
@@ -68,7 +67,7 @@ impl Connector for MockConnector {
     type AuthContext = ();
     type Error = MockError;
     type Checkpoint = crate::NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, error: &Self::Error) -> crate::reexec::FailureClass {
         match error {
@@ -79,7 +78,7 @@ impl Connector for MockConnector {
 
     fn execute_scalar(
         &self,
-        query: &crate::reexec::ReadQuery<'_, Postgres>,
+        query: &crate::reexec::ReadQuery<'_, Pg18>,
         column_kind: ScalarFamily,
         _auth: &(),
     ) -> Result<
@@ -108,12 +107,12 @@ impl Connector for MockConnector {
 
     fn read_page(
         &self,
-        query: &crate::reexec::ReadQuery<'_, Postgres>,
+        query: &crate::reexec::ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
     ) -> Result<
         crate::reexec::connector::Snapshot<
-            crate::reexec::connector::RowPage<Postgres>,
+            crate::reexec::connector::RowPage<Pg18>,
             Self::Checkpoint,
         >,
         Self::Error,
@@ -135,7 +134,7 @@ impl Connector for MockConnector {
 
     fn open_cursor(
         &self,
-        query: &crate::reexec::ReadQuery<'_, Postgres>,
+        query: &crate::reexec::ReadQuery<'_, Pg18>,
         _auth: &(),
     ) -> Result<crate::reexec::CursorId, crate::reexec::CursorError<Self::Error>> {
         self.cursor_queries
@@ -154,7 +153,7 @@ impl Connector for MockConnector {
         _max_bytes: usize,
     ) -> Result<
         crate::reexec::connector::Snapshot<
-            crate::reexec::connector::RowPage<Postgres>,
+            crate::reexec::connector::RowPage<Pg18>,
             Self::Checkpoint,
         >,
         crate::reexec::CursorError<Self::Error>,
@@ -183,14 +182,12 @@ impl Connector for MockConnector {
     }
 }
 
-pub(super) struct DisagreeingRegistrationRequest(
-    pub(super) SubscriptionRequest<DefaultIds, Postgres>,
-);
+pub(super) struct DisagreeingRegistrationRequest(pub(super) SubscriptionRequest<DefaultIds, Pg18>);
 
-impl crate::RegistrationRequest<DefaultIds, Postgres> for DisagreeingRegistrationRequest {
+impl crate::RegistrationRequest<DefaultIds, Pg18> for DisagreeingRegistrationRequest {
     const DATABASE_READS_PER_CONSUMER: bool = false;
 
-    fn into_request(self) -> SubscriptionRequest<DefaultIds, Postgres> {
+    fn into_request(self) -> SubscriptionRequest<DefaultIds, Pg18> {
         self.0
     }
 }
@@ -198,17 +195,13 @@ impl crate::RegistrationRequest<DefaultIds, Postgres> for DisagreeingRegistratio
 pub(super) fn engine_with_values(
     values: alloc::vec::Vec<Value<Postgres>>,
 ) -> (
-    AutoResolvingEngine<TestEvent<Postgres>, DefaultIds, ParserDB, SyncMode<MockConnector>>,
+    AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, SyncMode<MockConnector>>,
     TableId,
 ) {
     let database = catalog();
-    let orders_id =
-        crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&database, "orders")
-            .expect("orders table exists");
-    let inner = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-        database,
-        PostgreSqlDialect {},
-    );
+    let orders_id = crate::catalog_helpers::table_id::<Postgres, _>(&database, "orders")
+        .expect("orders table exists");
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(database);
     (
         AutoResolvingEngine::new(inner, SyncMode(MockConnector::new(values))),
         orders_id,

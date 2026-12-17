@@ -26,7 +26,7 @@ use sqlite_diff_rs::{
 };
 
 use super::{pgbinary_adapter, pgoutput_adapter, scalar_kind_to_wire_type, StorageType};
-use crate::backend::{Interval, Postgres, ScalarFamily, Value};
+use crate::backend::{Interval, PgVersion, Postgres, ScalarFamily, Value};
 use crate::{AggValue, NumericValue};
 
 /// Why a value has no storage form under the type it was asked in.
@@ -86,7 +86,7 @@ impl StorageEncoder {
     /// A `json` value is printed from the parsed document, so it holds the
     /// same content as the row's text but not that text's spacing or key
     /// order.
-    pub fn value<V: postgres_jsonb_canonical::PgVersion + 'static>(
+    pub fn value<V: PgVersion + 'static>(
         &self,
         value: &Value<Postgres<V>>,
         storage_type: Option<StorageType>,
@@ -412,7 +412,7 @@ mod tests {
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::{StorageEncoder, StorageError};
-    use crate::backend::{Postgres, ScalarFamily, Value};
+    use crate::backend::{Pg18, Postgres, ScalarFamily, Value};
     use crate::emit::{pgoutput_patchset, StorageClass, StorageLayout, StorageType};
     use crate::{catalog_helpers, AggValue, NumericValue};
 
@@ -511,7 +511,7 @@ mod tests {
     fn layout(database: &ParserDB, sql: &str) -> StorageLayout {
         let statement =
             crate::compiler::sql_shape::parse_single_statement(sql, &PostgreSqlDialect {}).unwrap();
-        crate::compiler::storage_layout::storage_layout::<Postgres, _>(&statement, database, true)
+        crate::compiler::storage_layout::storage_layout::<Pg18, _>(&statement, database, true)
             .unwrap()
     }
 

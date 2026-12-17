@@ -25,11 +25,12 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::common;
+use subql::backend::Pg18;
 
 use diesel::{sql_query, Connection, PgConnection, QueryableByName, RunQueryDsl, SqliteConnection};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
 use subql::drift::NoRefusals;
 use subql::emit::wal2json_changeset_builder;
 use subql::patchset::SqliteAdapter;
@@ -125,11 +126,9 @@ fn changeset_emit_propagates_pk_change_to_replica() {
     // The replica uses the PostgreSQL catalog.
     let mut sqlite = SqliteConnection::establish(":memory:").unwrap();
     sql_query(SQLITE_DDL).execute(&mut sqlite).unwrap();
-    let sqlite_engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(
-            ParserDB::parse(&PostgreSqlDialect {}, SUBQL_PG_DDL).unwrap(),
-            PostgreSqlDialect {},
-        );
+    let sqlite_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, SUBQL_PG_DDL).unwrap());
+
     let sqlite_adapter = SqliteAdapter::new(sqlite_engine.database()).expect("the catalog indexes");
 
     // Seed phase: source inserts emitted as a changeset

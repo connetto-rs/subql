@@ -2,7 +2,7 @@
 //! serve itself, rather than refusing it.
 #![allow(clippy::unwrap_used)]
 
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{SubscriptionRequest, Tier};
 
@@ -15,7 +15,7 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status 
 /// its own evaluator cannot decide.
 #[test]
 fn a_bare_registry_plans_the_read_it_cannot_serve() {
-    let (mut engine, table) = postgres_engine::<TestEvent<Postgres>>(DDL);
+    let (mut engine, table) = postgres_engine::<TestEvent<Pg18>>(DDL);
 
     let extreme = engine
         .register(SubscriptionRequest::new(
@@ -66,7 +66,8 @@ fn a_bare_registry_plans_the_read_it_cannot_serve() {
 /// A query nothing can plan is still refused, and says why.
 #[test]
 fn a_statement_no_tier_can_serve_is_still_refused() {
-    let (mut engine, _) = postgres_engine::<TestEvent<Postgres>>(DDL);
+    let (mut engine, _) = postgres_engine::<TestEvent<Pg18>>(DDL);
+
     let refusal = engine
         .register(SubscriptionRequest::new(1u64, "DELETE FROM orders"))
         .expect_err("only a SELECT can be maintained or re-read");

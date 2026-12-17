@@ -4,7 +4,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, AggregateSeedInstall, AggregateValueChange, DefaultIds, Install,
@@ -15,7 +15,7 @@ use crate::common::postgres_engine;
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT, status TEXT);";
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 fn register(engine: &mut Engine) -> u64 {
@@ -370,7 +370,8 @@ fn an_unencodable_runtime_group_demotes_without_folding() {
     )
     .unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&catalog, "readings").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+
+    let mut engine: Engine = SubscriptionEngine::new(catalog);
     let subscription = engine
         .register(SubscriptionRequest::new(
             7u64,

@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     DefaultIds, Install, MaintenanceStopReason, SubscriptionEngine, SubscriptionRequest, Tier,
@@ -19,12 +19,9 @@ fn row(id: i64, status: &str) -> Vec<Value<Postgres>> {
 #[test]
 fn a_change_with_no_readable_key_transitions_to_whole_rows() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("catalog");
-    let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
-        .expect("orders");
-    let mut registry = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-        catalog,
-        PostgreSqlDialect {},
-    );
+    let table =
+        subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders");
+    let mut registry = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog);
     let bound_sql = "SELECT * FROM orders WHERE lower(status) = $1";
     let registered = registry
         .register(
@@ -33,7 +30,7 @@ fn a_change_with_no_readable_key_transitions_to_whole_rows() {
         .expect("keyed read registers");
     assert!(matches!(registered.tier, Tier::KeyedRows { .. }));
 
-    let event = TestEvent::<Postgres>::update(table, row(1, "paid"), row(1, "paid"));
+    let event = TestEvent::<Pg18>::update(table, row(1, "paid"), row(1, "paid"));
     let output = registry.dispatch(&event).expect("transition succeeds");
 
     assert_eq!(output.transitions().len(), 1);
@@ -60,7 +57,7 @@ fn a_change_with_no_readable_key_transitions_to_whole_rows() {
     let installed = Install::install(
         &mut registry,
         registered.subscription_id,
-        WholeRowsInstall::<Postgres, subql::NoCheckpoint> {
+        WholeRowsInstall::<Pg18, subql::NoCheckpoint> {
             generation: 1,
             pages: Vec::new(),
         },
@@ -73,14 +70,11 @@ fn a_change_with_no_readable_key_transitions_to_whole_rows() {
 fn a_column_subset_under_an_evaluable_filter_reads_nothing() {
     const WIDE: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT, note TEXT)";
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, WIDE).expect("catalog");
-    let table = subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
-        .expect("orders");
-    let mut engine = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-        catalog,
-        PostgreSqlDialect {},
-    );
+    let table =
+        subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders");
+    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog);
     let registered = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             1u64,
             "SELECT id, status FROM orders WHERE status = 'paid'",
         ))
@@ -98,9 +92,7 @@ fn a_column_subset_under_an_evaluable_filter_reads_nothing() {
         ]
     };
     let applied = engine
-        .dispatch(
-            &TestEvent::<Postgres>::update(table, cells("a"), cells("b")).with_pk_columns([0u16]),
-        )
+        .dispatch(&TestEvent::<Pg18>::update(table, cells("a"), cells("b")).with_pk_columns([0u16]))
         .expect("apply");
     assert_eq!(applied.notifications().updated(), &[] as &[u64]);
     assert!(applied.triggers().is_empty());
