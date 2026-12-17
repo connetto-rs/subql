@@ -8,6 +8,7 @@ use sqlite_diff_rs::{
     DiffOps, Insert, PatchDelete, PatchSet, PatchsetFormat, SimpleTable, Update, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
+use subql::backend::Pg18;
 use subql::drift::NoRefusals;
 use subql::patchset::SqliteAdapter;
 use subql::testing::TestEvent;
@@ -37,8 +38,8 @@ fn apply_patchset_sqlite_roundtrip_insert_update_delete() {
     sql_query(DDL).execute(&mut conn).expect("create table");
 
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).expect("parse subql DDL");
-    let engine: SubscriptionEngine<TestEvent<subql::backend::Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+    let engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(catalog);
     let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
 
     let things = SimpleTable::new(
@@ -182,8 +183,9 @@ fn apply_patchset_sqlite_binds_real_and_null_cells() {
         .expect("create table");
 
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, READINGS_DDL).expect("parse subql DDL");
-    let engine: SubscriptionEngine<TestEvent<subql::backend::Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+    let engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(catalog);
+
     let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
 
     let readings = SimpleTable::new("readings", &[("id", ""), ("score", ""), ("note", "")], &[0]);

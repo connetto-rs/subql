@@ -1,6 +1,8 @@
 //! Failure classification for PostgreSQL and SQLite storage drivers.
 
 use super::FailureClass;
+#[cfg(doc)]
+use crate::backend::Postgres;
 use diesel::result::{DatabaseErrorInformation, DatabaseErrorKind, Error};
 
 /// Classifies a failed diesel read by the codes of the database the
@@ -8,7 +10,7 @@ use diesel::result::{DatabaseErrorInformation, DatabaseErrorKind, Error};
 ///
 /// diesel's backend types implement it, because the codes come from the
 /// connection, so a `SqliteConnection` read through
-/// [`crate::backend::Postgres`] reports SQLite result codes.
+/// [`Postgres`] reports SQLite result codes.
 pub trait DieselFailureClass: diesel::backend::Backend {
     /// Classify a database error by the code the server or the driver
     /// reported.

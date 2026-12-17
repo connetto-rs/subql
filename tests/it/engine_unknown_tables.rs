@@ -4,7 +4,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{CdcEvent, Postgres, Value};
+use subql::backend::{CdcEvent, Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, DispatchError, SubscriptionEngine, SubscriptionRequest, TableId,
@@ -15,7 +15,7 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status 
 
 use crate::common::store::TempStore;
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn catalog() -> ParserDB {
     ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
@@ -25,7 +25,7 @@ fn table(name: &str) -> TableId {
     catalog_helpers::table_id::<Postgres, _>(&catalog(), name).expect("the table is in the catalog")
 }
 
-fn invoice_row() -> TestEvent<Postgres> {
+fn invoice_row() -> TestEvent<Pg18> {
     TestEvent::insert(
         table("invoices"),
         vec![Value::Int(1), Value::String("open".into())],
@@ -41,7 +41,7 @@ fn invoice_row() -> TestEvent<Postgres> {
 /// cursor needs it whether or not anyone was interested.
 #[test]
 fn a_watched_nothing_answers_empty_with_its_checkpoint() {
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -68,7 +68,7 @@ fn a_watched_nothing_answers_empty_with_its_checkpoint() {
 /// change, and answering it with a quiet empty success hides both.
 #[test]
 fn a_table_outside_the_catalog_is_refused() {
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -102,7 +102,7 @@ fn a_table_outside_the_catalog_is_refused() {
 /// answers depending on it are the reason it is not.
 #[test]
 fn a_table_only_a_read_answer_depends_on_is_not_unknown() {
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     engine
         .register(SubscriptionRequest::new(
             1u64,

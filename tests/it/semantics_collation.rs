@@ -2,7 +2,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::{catalog_helpers, NotServed};
 
 const PG_DDL: &str = "CREATE TABLE people (id INT PRIMARY KEY, name TEXT)";
@@ -14,7 +14,7 @@ const PG_C_DDL: &str = "CREATE TABLE people (id INT PRIMARY KEY, name TEXT COLLA
 #[test]
 fn deterministic_pg_text_equality_stays_byte_exact() {
     assert!(
-        crate::common::semantics::notifies::<Postgres>(
+        crate::common::semantics::notifies::<Pg18>(
             PG_DDL,
             "people",
             "SELECT * FROM people WHERE name = 'alice'",
@@ -23,7 +23,7 @@ fn deterministic_pg_text_equality_stays_byte_exact() {
         "equal bytes are equal"
     );
     assert!(
-        !crate::common::semantics::notifies::<Postgres>(
+        !crate::common::semantics::notifies::<Pg18>(
             PG_DDL,
             "people",
             "SELECT * FROM people WHERE name = 'ALICE'",
@@ -32,7 +32,7 @@ fn deterministic_pg_text_equality_stays_byte_exact() {
         "a deterministic collation does not fold case"
     );
     assert!(
-        !crate::common::semantics::notifies::<Postgres>(
+        !crate::common::semantics::notifies::<Pg18>(
             PG_DDL,
             "people",
             "SELECT * FROM people WHERE name = 'e\u{301}'",
@@ -47,17 +47,15 @@ fn deterministic_pg_text_equality_stays_byte_exact() {
 /// typed cause.
 #[test]
 fn locale_ordering_is_classified_not_served() {
-    let registered = crate::common::semantics::register::<Postgres>(
-        PG_DDL,
-        "SELECT * FROM people WHERE name < 'B'",
-    );
+    let registered =
+        crate::common::semantics::register::<Pg18>(PG_DDL, "SELECT * FROM people WHERE name < 'B'");
     assert!(
         registered.served().is_none(),
         "byte ordering answers 'a' < 'B' false where the server answers true"
     );
     let column = catalog_helpers::column_id::<Postgres, _>(
         &ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses"),
-        catalog_helpers::table_id::<subql::backend::Postgres, _>(
+        catalog_helpers::table_id::<Postgres, _>(
             &ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses"),
             "people",
         )
@@ -79,7 +77,7 @@ fn locale_ordering_is_classified_not_served() {
 /// such a column stays in process and answers what the server answers.
 #[test]
 fn c_collation_ordering_is_served() {
-    let registered = crate::common::semantics::register::<Postgres>(
+    let registered = crate::common::semantics::register::<Pg18>(
         PG_C_DDL,
         "SELECT * FROM people WHERE name < 'B'",
     );
@@ -88,7 +86,7 @@ fn c_collation_ordering_is_served() {
         "byte ordering reproduces the C collation exactly"
     );
     assert!(
-        !crate::common::semantics::notifies::<Postgres>(
+        !crate::common::semantics::notifies::<Pg18>(
             PG_C_DDL,
             "people",
             "SELECT * FROM people WHERE name < 'B'",
@@ -97,7 +95,7 @@ fn c_collation_ordering_is_served() {
         "under C, lowercase a is above uppercase B, measured as f"
     );
     assert!(
-        crate::common::semantics::notifies::<Postgres>(
+        crate::common::semantics::notifies::<Pg18>(
             PG_C_DDL,
             "people",
             "SELECT * FROM people WHERE name < 'B'",
@@ -114,10 +112,8 @@ fn nondeterministic_pg_equality_is_classified() {
     let ddl = "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', \
                deterministic = false); \
                CREATE TABLE people (id INT PRIMARY KEY, name TEXT COLLATE ci)";
-    let registered = crate::common::semantics::register::<Postgres>(
-        ddl,
-        "SELECT * FROM people WHERE name = 'A'",
-    );
+    let registered =
+        crate::common::semantics::register::<Pg18>(ddl, "SELECT * FROM people WHERE name = 'A'");
     assert!(
         registered.served().is_none(),
         "the server answers 'a' = 'A' true here, which bytes cannot"

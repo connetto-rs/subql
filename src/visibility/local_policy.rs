@@ -8,7 +8,7 @@ use sql_traits::structs::Deployment;
 
 use super::judging::{JudgeError, Rules, WriteJudgement};
 use super::{PolicyReach, Reader, RowView, RowWrite, Verdict, VisibilityPolicy};
-use crate::backend::{Pg18, PgVersion, Postgres};
+use crate::backend::{Pg18, PgVersion};
 use crate::{ColumnId, TableId};
 
 /// Judges PostgreSQL row-level security from the changed row and each
@@ -31,7 +31,7 @@ use crate::{ColumnId, TableId};
 ///
 /// use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
 /// use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
-/// use subql::backend::{Postgres, Value};
+/// use subql::backend::{Pg18, Postgres, Value};
 /// use subql::rlsish::Request;
 /// use subql::testing::TestEvent;
 /// use subql::visibility::{EventRow, LocalPolicy, Verdict, VisibilityPolicy};
@@ -54,7 +54,7 @@ use crate::{ColumnId, TableId};
 ///     LocalPolicy::new(Arc::clone(&database), deployment).expect("the policies walk");
 ///
 /// let docs = catalog_helpers::table_id::<Postgres, _>(&*database, "docs").expect("docs exists");
-/// let event = TestEvent::<Postgres>::insert(docs, vec![Value::Int(1), Value::String("alice".into())]);
+/// let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(1), Value::String("alice".into())]);
 /// let row = EventRow::current(&event, &*database).expect("an insert carries a post-image");
 ///
 /// let reading_as = |user: &str| Request {
@@ -128,7 +128,7 @@ where
 {
     type Watcher = W;
     type Error = JudgeError;
-    type Backend = Postgres<V>;
+    type Version = V;
 
     fn may_see<R>(
         &self,
@@ -137,7 +137,7 @@ where
         verdicts: &mut [Verdict],
     ) -> impl Future<Output = Result<(), JudgeError>> + Send
     where
-        R: RowView<Backend = Postgres<V>> + Sync + ?Sized,
+        R: RowView<Version = V> + Sync + ?Sized,
     {
         core::future::ready(self.rules.see(row, watchers, verdicts).map(drop))
     }
@@ -148,7 +148,7 @@ where
         watcher: &W,
     ) -> impl Future<Output = Result<Verdict, JudgeError>> + Send
     where
-        R: RowView<Backend = Postgres<V>> + Sync + ?Sized,
+        R: RowView<Version = V> + Sync + ?Sized,
     {
         core::future::ready(
             self.rules
@@ -184,7 +184,7 @@ where
         concerned: &mut [bool],
     ) -> Result<(), JudgeError>
     where
-        R: RowView<Backend = Postgres<V>> + ?Sized,
+        R: RowView<Version = V> + ?Sized,
     {
         self.rules
             .concerned(previous, resulting, reached, watchers, concerned)

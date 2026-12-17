@@ -1,7 +1,8 @@
 //! Updates with missing old cells preserve unanswered and unchanged-column semantics.
+
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, ConsumerNotifications, DefaultIds, SubscriptionEngine, SubscriptionRequest,
@@ -19,11 +20,11 @@ fn update(
     old: Vec<Value<Postgres>>,
     new: Vec<Value<Postgres>>,
     changed: &[u16],
-) -> ConsumerNotifications<DefaultIds, subql::NoCheckpoint, Postgres> {
+) -> ConsumerNotifications<DefaultIds, subql::NoCheckpoint, Pg18> {
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").expect("t resolves");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -44,7 +45,7 @@ fn update(
 }
 
 fn unanswered(
-    notifications: &ConsumerNotifications<DefaultIds, subql::NoCheckpoint, Postgres>,
+    notifications: &ConsumerNotifications<DefaultIds, subql::NoCheckpoint, Pg18>,
 ) -> Vec<u64> {
     notifications
         .unanswered()

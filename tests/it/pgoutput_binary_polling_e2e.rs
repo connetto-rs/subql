@@ -79,7 +79,7 @@ const STATEMENTS: &[&str] = &[
 type Engine = SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB>;
 
 fn engine(catalog: &ParserDB) -> Engine {
-    let mut engine = Engine::new(catalog.clone(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog.clone());
     for (consumer, filter) in (1u64..).zip(FILTERS) {
         engine
             .register(SubscriptionRequest::new(consumer, *filter))

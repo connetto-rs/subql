@@ -18,11 +18,11 @@
 use sql_traits::structs::ParserDB;
 use sql_values::postgres::{PgDate, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
-type PgEngine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 const PG_DDL: &str = "CREATE TABLE cells (id INT PRIMARY KEY, flag BOOL, tally BIGINT, \
                       ratio DOUBLE PRECISION, label TEXT, payload BYTEA, key UUID, \
@@ -49,18 +49,18 @@ fn pg_engine() -> (PgEngine, TableId) {
     let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("parse DDL");
     let table_id =
         catalog_helpers::table_id::<Postgres, _>(&db, "cells").expect("table cells exists");
-    (SubscriptionEngine::new(db, PostgreSqlDialect {}), table_id)
+    (SubscriptionEngine::new(db), table_id)
 }
 
 /// A row satisfying every filter above, or, with `shift` set, one whose every
 /// filtered cell differs.
-fn cells_row(table_id: TableId, id: i64, shift: bool) -> TestEvent<Postgres> {
+fn cells_row(table_id: TableId, id: i64, shift: bool) -> TestEvent<Pg18> {
     let doc = if shift {
         serde_json::json!({"k": 2})
     } else {
         serde_json::from_str(r#"{"k":1.00}"#).unwrap()
     };
-    TestEvent::<Postgres>::insert(
+    TestEvent::<Pg18>::insert(
         table_id,
         vec![
             Value::Int(id),
@@ -109,7 +109,7 @@ fn cells_row(table_id: TableId, id: i64, shift: bool) -> TestEvent<Postgres> {
     .with_pk_columns([0u16])
 }
 
-fn matched(engine: &mut PgEngine, event: &TestEvent<Postgres>) -> Vec<u64> {
+fn matched(engine: &mut PgEngine, event: &TestEvent<Pg18>) -> Vec<u64> {
     let mut ids = engine
         .consumers(event)
         .expect("dispatch")

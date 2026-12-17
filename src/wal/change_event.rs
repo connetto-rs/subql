@@ -36,7 +36,7 @@ use super::resolve_table;
 use super::transaction_order::{TransactionOrder, TransactionOrderError};
 #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
 use super::PgSourceItem;
-use crate::backend::{ArrayCell, Postgres, RowKind, Value};
+use crate::backend::{ArrayCell, Pg18, Postgres, RowKind, Value};
 use crate::catalog_helpers;
 use crate::types::{ColumnId, EventKind, TableId};
 use crate::wal::wire_event::{wire_cdc_event, WireEvent};
@@ -128,7 +128,7 @@ impl PgChangeEvent {
         col: ColumnId,
         element: crate::backend::ScalarKindOf<Postgres>,
         bytes: &[u8],
-    ) -> Result<ArrayCell<Postgres>, crate::ValueError> {
+    ) -> Result<ArrayCell<Pg18>, crate::ValueError> {
         let elements = binary_array_elements(col, bytes)?;
         let plan = self
             .format
@@ -646,12 +646,12 @@ fn event_table_id<DB: DatabaseLike>(event: &ChangeEvent, db: &DB) -> Option<Tabl
         EventType::Insert { schema, table, .. }
         | EventType::Update { schema, table, .. }
         | EventType::Delete { schema, table, .. } => {
-            resolve_table::<crate::backend::Postgres, DB>(schema, table, db).ok()
+            resolve_table::<Pg18, DB>(schema, table, db).ok()
         }
         EventType::Truncate { tables, .. } => {
             let full = tables.first()?.as_ref();
             let (schema, table) = full.rsplit_once('.').unwrap_or(("", full));
-            resolve_table::<crate::backend::Postgres, DB>(schema, table, db).ok()
+            resolve_table::<Pg18, DB>(schema, table, db).ok()
         }
         _ => None,
     }
@@ -701,10 +701,10 @@ fn is_padding(event: &ChangeEvent, row: RowKind, name: &str) -> bool {
     }
 }
 
-wire_cdc_event!(PgChangeEvent, Postgres, PgCommitPosition);
+wire_cdc_event!(PgChangeEvent, Pg18, PgCommitPosition);
 
 impl WireEvent for PgChangeEvent {
-    type Backend = Postgres;
+    type Version = Pg18;
     type Checkpoint = PgCommitPosition;
 
     fn wire_kind(&self) -> EventKind {
@@ -768,7 +768,7 @@ impl WireEvent for PgChangeEvent {
         let Some(image) = image_for(&self.change, row) else {
             return Ok(Value::Missing);
         };
-        let Some(name) = catalog_helpers::column_name::<Postgres, DB>(db, table_id, col) else {
+        let Some(name) = catalog_helpers::column_name::<Pg18, DB>(db, table_id, col) else {
             return Ok(Value::Missing);
         };
         match image.get(&name) {
@@ -835,14 +835,14 @@ impl WireEvent for PgChangeEvent {
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<ArrayCell<Postgres>, crate::ValueError> {
+    ) -> Result<ArrayCell<Pg18>, crate::ValueError> {
         if row == RowKind::Pk && !WireEvent::wire_pk_columns(self, db, table_id).contains(&col) {
             return Ok(ArrayCell::Missing);
         }
         let Some(image) = image_for(&self.change, row) else {
             return Ok(ArrayCell::Missing);
         };
-        let Some(name) = catalog_helpers::column_name::<Postgres, DB>(db, table_id, col) else {
+        let Some(name) = catalog_helpers::column_name::<Pg18, DB>(db, table_id, col) else {
             return Ok(ArrayCell::Missing);
         };
         let Some(element) =
@@ -888,7 +888,7 @@ impl WireEvent for PgChangeEvent {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::backend::CdcEvent;
+    use crate::backend::{CdcEvent, Pg18};
     use crate::visibility::transition::{transitions, Transition, TransitionError, Transitions};
     use crate::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
     use crate::{PgLsn, PgXid};
@@ -1147,7 +1147,7 @@ mod tests {
     impl VisibilityPolicy for CustomerPolicy {
         type Watcher = i64;
         type Error = Infallible;
-        type Backend = Postgres;
+        type Version = Pg18;
 
         fn may_see<R>(
             &self,
@@ -1156,7 +1156,7 @@ mod tests {
             verdicts: &mut [Verdict],
         ) -> impl Future<Output = Result<(), Infallible>> + Send
         where
-            R: RowView<Backend = Postgres> + Sync + ?Sized,
+            R: RowView<Version = Pg18> + Sync + ?Sized,
         {
             let customer = row.value_at(1);
             for (watcher, verdict) in watchers.iter().zip(verdicts.iter_mut()) {
@@ -1173,7 +1173,7 @@ mod tests {
             _watcher: &i64,
         ) -> impl Future<Output = Result<Verdict, Infallible>> + Send
         where
-            R: RowView<Backend = Postgres> + Sync + ?Sized,
+            R: RowView<Version = Pg18> + Sync + ?Sized,
         {
             ready(Ok(Verdict::Deny))
         }

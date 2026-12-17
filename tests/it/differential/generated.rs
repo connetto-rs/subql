@@ -1,4 +1,5 @@
 use core::cell::{Cell, RefCell};
+use subql::backend::Pg18;
 
 use diesel::{QueryDsl as _, RunQueryDsl as _};
 use proptest::collection::vec;
@@ -45,7 +46,7 @@ macro_rules! engine_selects {
 /// Run the generated cases against one engine and report how many subql
 /// served and compared.
 macro_rules! generated_filters_agree {
-    ($connection:expr, $engine:expr, $backend:ty $(,)?) => {{
+    ($connection:expr, $engine:expr, $version:ty $(,)?) => {{
         let connection = &mut $connection;
         // DDL, which the typed DSL does not build.
         diesel::sql_query("DROP TABLE IF EXISTS t")
@@ -66,7 +67,7 @@ macro_rules! generated_filters_agree {
             let Ok(case) = Case::arbitrary(&mut arbitrary::Unstructured::new(&bytes)) else {
                 return Ok(());
             };
-            let Some(served) = subql_selects::<$backend>(&case, $engine, catalog.clone()) else {
+            let Some(served) = subql_selects::<$version>(&case, $engine, catalog.clone()) else {
                 return Ok(());
             };
             let Some(kept) = engine_selects!(*connection.borrow_mut(), case, $engine) else {
@@ -95,8 +96,7 @@ macro_rules! generated_filters_agree {
 fn generated_filters_agree_with_postgres() {
     let db = crate::common::pg_database();
     let mut connection = db.connect();
-    let compared =
-        generated_filters_agree!(connection, Engine::Postgres, subql::backend::Postgres,);
+    let compared = generated_filters_agree!(connection, Engine::Postgres, Pg18,);
     assert!(
         compared.saturating_mul(5) >= cases(),
         "{compared} of {} generated filters were served and compared",

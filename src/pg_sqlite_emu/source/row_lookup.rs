@@ -1,6 +1,7 @@
 //! Row lookup for the unchanged-column fallback in
 //! [`super::PgSqliteEmuSource`].
 
+use crate::backend::{Pg18, Postgres};
 use alloc::vec::Vec;
 
 use diesel::SqliteConnection;
@@ -79,7 +80,7 @@ pub(super) fn fetch_current_row(
         )));
     };
 
-    let row: crate::diesel_decode::DynamicRow<crate::backend::Postgres> = table
+    let row: crate::diesel_decode::DynamicRow<Pg18> = table
         .select(projection)
         .filter(predicate)
         .get_result(connection)?;
@@ -129,9 +130,7 @@ pub(super) fn key_predicate(
 /// [`crate::diesel_decode::RowFieldDecode`] for SQLite produces. Any other
 /// variant means the decode convention grew a shape this emulator has not been
 /// taught, so it refuses rather than guessing.
-fn wire_from_value(
-    value: &crate::backend::Value<crate::backend::Postgres>,
-) -> Option<WireValue<String, Vec<u8>>> {
+fn wire_from_value(value: &crate::backend::Value<Postgres>) -> Option<WireValue<String, Vec<u8>>> {
     use crate::backend::Value;
 
     match value {

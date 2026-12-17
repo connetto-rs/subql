@@ -11,8 +11,8 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::{deployment, TestEvent};
 use subql::{
     catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, TableId,
@@ -41,19 +41,19 @@ const CALLER: &str = "SELECT * FROM notes WHERE owner = current_setting('app.use
 const SET_CALLER: &str = "SELECT * FROM notes \
      WHERE owner = ANY(string_to_array(current_setting('app.subjects', true), ','))";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, TableId) {
     let db = deployment::db(DDL);
-    let notes = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "notes")
-        .expect("notes is in the catalog");
-    let engine = SubscriptionEngine::new(db, PostgreSqlDialect {})
+    let notes =
+        catalog_helpers::table_id::<Postgres, _>(&db, "notes").expect("notes is in the catalog");
+    let engine = SubscriptionEngine::new(db)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, notes)
 }
 
 /// One subscription for `consumer`, filtering for `user`.
-fn subscribe(consumer: u64, user: &str) -> SubscriptionRequest<DefaultIds, Postgres> {
+fn subscribe(consumer: u64, user: &str) -> SubscriptionRequest<DefaultIds, Pg18> {
     SubscriptionRequest::new(consumer, CALLER).subscriber(Value::String(user.into()))
 }
 
@@ -69,7 +69,7 @@ fn note(id: i64, owner: &str, project: i64) -> Vec<Value<Postgres>> {
 
 /// The refusal a filter carrying a term is met with, or a panic naming what
 /// happened instead.
-fn refusal(engine: &mut Engine, spec: SubscriptionRequest<DefaultIds, Postgres>) -> String {
+fn refusal(engine: &mut Engine, spec: SubscriptionRequest<DefaultIds, Pg18>) -> String {
     match engine.register(spec) {
         Err(RegisterError::MembershipTermRefused(reason)) => reason,
         other => panic!("expected a term refusal, got {other:?}"),
@@ -82,11 +82,8 @@ fn refusal(engine: &mut Engine, spec: SubscriptionRequest<DefaultIds, Postgres>)
 #[test]
 fn the_finding_reproduction_registers_and_filters() {
     let (mut engine, _) = engine();
-    let members = catalog_helpers::table_id::<subql::backend::Postgres, _>(
-        engine.database(),
-        "project_members",
-    )
-    .expect("in the catalog");
+    let members = catalog_helpers::table_id::<Postgres, _>(engine.database(), "project_members")
+        .expect("in the catalog");
     engine
         .register(
             SubscriptionRequest::new(
@@ -338,7 +335,7 @@ mod typed {
     use super::{engine, note};
     use diesel::prelude::*;
     use diesel::sql_types::{Bool, Text};
-    use subql::backend::{Postgres, Value};
+    use subql::backend::{Pg18, Value};
     use subql::diesel_api::render_typed;
     use subql::term::{TermCaller, TermDescription};
     use subql::testing::TestEvent;
@@ -371,7 +368,7 @@ mod typed {
             current_setting("app.subjects", true),
             ",",
         ))));
-        let (sql, binds) = render_typed::<Postgres, diesel::pg::Pg, _>(&query).unwrap();
+        let (sql, binds) = render_typed::<Pg18, diesel::pg::Pg, _>(&query).unwrap();
         assert!(
             sql.contains("= ANY(string_to_array(current_setting($1, $2), $3))"),
             "{sql}"
@@ -444,8 +441,8 @@ fn the_batch_path_seeds_the_identity_as_the_single_path_does() {
 
 mod refusals {
     use super::{engine, note, refusal, rows_of, subscribe, Engine, CALLER, DDL, SET_CALLER};
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::{Postgres, Value};
+
+    use subql::backend::{Pg18, Value};
     use subql::testing::{deployment, TestEvent};
     use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest, Tier, TierKind};
 
@@ -526,7 +523,7 @@ mod refusals {
              current_setting('app.subjects', true), ',')))",
         ] {
             let (mut engine, _) = engine();
-            let spec = SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql)
+            let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql)
                 .subscriber(Value::String("alice".into()))
                 .subjects([Value::String("alice".into())]);
             let registered = engine
@@ -567,7 +564,7 @@ mod refusals {
              current_setting('app.subjects', true), ','))) IS DISTINCT FROM true",
         ] {
             let (mut engine, _) = engine();
-            let spec = SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql)
+            let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql)
                 .subscriber(Value::String("alice".into()))
                 .subjects([Value::String("alice".into())]);
             let registered = engine
@@ -601,7 +598,7 @@ mod refusals {
             let (mut engine, _) = engine();
             let registered = engine
                 .register(
-                    SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql)
+                    SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql)
                         .subscriber(Value::String("alice".into())),
                 )
                 .expect("a shape the evaluator refuses is re-read, not turned away");
@@ -647,7 +644,7 @@ mod refusals {
     #[test]
     fn a_function_of_a_column_is_not_served_in_process() {
         let (mut engine, _) = engine();
-        let spec = SubscriptionRequest::<DefaultIds, Postgres>::new(
+        let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(
             1u64,
             "SELECT * FROM notes WHERE owner = lower(title)",
         );
@@ -664,7 +661,7 @@ mod refusals {
     #[test]
     fn a_caller_comparison_is_refused_without_a_deployment() {
         let db = deployment::db(DDL);
-        let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
+        let mut engine: Engine = SubscriptionEngine::new(db);
         let reason = refusal(&mut engine, subscribe(1, "alice"));
         assert!(
             reason.contains("with_deployment"),
@@ -678,7 +675,7 @@ mod refusals {
     #[test]
     fn an_aggregate_with_a_caller_comparison_is_refused() {
         let (mut engine, _) = engine();
-        let spec = SubscriptionRequest::<DefaultIds, Postgres>::new(
+        let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(
             1u64,
             "SELECT COUNT(*) FROM notes WHERE owner = current_setting('app.user_id', true)",
         )
@@ -693,7 +690,7 @@ mod refusals {
 
 mod describe_terms {
     use super::{engine, refusal, subscribe, CALLER};
-    use subql::backend::{Postgres, ScalarFamily, Value};
+    use subql::backend::{Pg18, ScalarFamily, Value};
     use subql::{DefaultIds, SubscriptionRequest};
 
     /// A caller comparison needs nothing seeded, but the subscriber has to be
@@ -776,7 +773,7 @@ mod describe_terms {
             "SELECT COUNT(*) FROM notes WHERE owner = current_setting('app.user_id', true)",
         ] {
             let (mut engine, _) = engine();
-            let spec = SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql)
+            let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql)
                 .subscriber(Value::String("alice".into()));
             let described = engine.describe_terms(&spec);
             let registered = engine.register(spec);
@@ -800,8 +797,8 @@ mod uuid_caller {
     use super::Engine;
     use sql_traits::structs::{SessionSetting, SetPacking, SettingValue};
     use sqlparser::ast::DataType;
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::{Postgres, ScalarFamily, Value};
+
+    use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
     use subql::term::{TermCaller, TermDescription};
     use subql::testing::{deployment, TestEvent};
     use subql::{
@@ -827,20 +824,18 @@ mod uuid_caller {
         let db = deployment::db(DDL);
         let notes = catalog_helpers::table_id::<Postgres, _>(&db, "notes")
             .expect("notes is in the catalog");
-        let engine = SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(
-            deployment::with_settings([
-                SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
-                    .expect("a caller setting"),
-                SessionSetting::value(
-                    "app.subjects",
-                    SettingValue::Set {
-                        element: DataType::Uuid,
-                        packing: SetPacking::Delimited(",".to_string()),
-                    },
-                )
-                .expect("a set setting"),
-            ]),
-        );
+        let engine = SubscriptionEngine::new(db).with_deployment(deployment::with_settings([
+            SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
+                .expect("a caller setting"),
+            SessionSetting::value(
+                "app.subjects",
+                SettingValue::Set {
+                    element: DataType::Uuid,
+                    packing: SetPacking::Delimited(",".to_string()),
+                },
+            )
+            .expect("a set setting"),
+        ]));
         (engine, notes)
     }
 
@@ -860,7 +855,7 @@ mod uuid_caller {
     /// The one caller comparison `sql` describes.
     fn described_caller(engine: &Engine, sql: &str) -> subql::term::CallerTermDescription {
         let described = engine
-            .describe_terms(&SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql))
+            .describe_terms(&SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql))
             .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
         match <[TermDescription; 1]>::try_from(described) {
             Ok([TermDescription::Caller(caller)]) => caller,
@@ -934,7 +929,7 @@ mod uuid_caller {
             let sql = format!("SELECT * FROM notes WHERE {subquery}");
             let (engine, _) = engine();
             let described = engine
-                .describe_terms(&SubscriptionRequest::<DefaultIds, Postgres>::new(
+                .describe_terms(&SubscriptionRequest::<DefaultIds, Pg18>::new(
                     1u64,
                     sql.as_str(),
                 ))
@@ -950,8 +945,8 @@ mod uuid_caller {
     fn a_caller_read_cast_to_another_type_is_refused() {
         let sql = "SELECT * FROM notes WHERE owner = current_setting('app.user_id', true)::text";
         let (mut engine, _) = engine();
-        let spec =
-            SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql).subscriber(uuid(ALICE));
+        let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql).subscriber(uuid(ALICE));
+
         let Err(RegisterError::MembershipTermRefused(described)) = engine.describe_terms(&spec)
         else {
             panic!("describe_terms must refuse the cast");

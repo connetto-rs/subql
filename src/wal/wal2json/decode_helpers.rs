@@ -3,7 +3,7 @@ use core::hash::{Hash, Hasher};
 use sql_traits::prelude::DatabaseLike;
 use wal2json_events::Column;
 
-use crate::backend::{ArrayCell, Postgres, ScalarFamily, Value};
+use crate::backend::{ArrayCell, Pg18, Postgres, ScalarFamily, Value};
 use crate::catalog_helpers;
 use crate::types::{ColumnId, TableId};
 use crate::wal::pg_array::text_array_cell;
@@ -98,7 +98,7 @@ pub fn decode_list<DB: DatabaseLike>(
     db: &DB,
     table_id: TableId,
     col: ColumnId,
-) -> Result<ArrayCell<Postgres>, crate::ValueError> {
+) -> Result<ArrayCell<Pg18>, crate::ValueError> {
     let Some(value) = value else {
         return Ok(ArrayCell::Missing);
     };

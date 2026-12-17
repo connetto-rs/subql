@@ -14,6 +14,7 @@
 //! tag becomes, and which tags have no variant and are refused.
 
 use crate::backend::Value;
+use crate::backend::{PgVersion, Postgres};
 use crate::RegisterError;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -276,7 +277,7 @@ pub(crate) fn diesel_numeric(
 /// `type_oid`, or diesel refuses to write it.
 #[cfg(feature = "pg-sqlite-emu")]
 pub fn pg_send(
-    value: &Value<crate::backend::Postgres>,
+    value: &Value<Postgres>,
     type_oid: u32,
 ) -> Result<alloc::vec::Vec<u8>, RegisterError> {
     use diesel::pg::data_types::{PgDate, PgTime, PgTimestamp};
@@ -373,11 +374,11 @@ pub fn pg_send(
 /// positionally needs no schema, no `table!`, and no column list. That is what
 /// lets a captured query of arbitrary shape be read at all.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DynamicRow<B: crate::backend::Backend> {
+pub struct DynamicRow<V: PgVersion + 'static> {
     /// Column names as the database reported them, in projection order.
     pub columns: alloc::vec::Vec<String>,
     /// Column values, in the same order as [`Self::columns`].
-    pub values: alloc::vec::Vec<Value<B>>,
+    pub values: alloc::vec::Vec<Value<Postgres<V>>>,
     /// The cells of a type no builtin decoder reads, each
     /// [`Value::Missing`] in [`Self::values`] until [`resolve_rows`]
     /// reads it.
@@ -416,8 +417,8 @@ pub enum FieldRead {
 /// # Errors
 /// [`diesel::result::Error::DeserializationError`] for a cell of any other
 /// type, which has no `Value` variant, or of a label that is not UTF-8.
-pub fn resolve_rows<B: SpellCanonical>(
-    rows: &mut [DynamicRow<B>],
+pub fn resolve_rows<V: PgVersion + 'static>(
+    rows: &mut [DynamicRow<V>],
     enumerated: &[u32],
 ) -> diesel::QueryResult<()> {
     for row in rows {
@@ -430,7 +431,7 @@ pub fn resolve_rows<B: SpellCanonical>(
 
 /// The type OIDs of the unresolved cells of `rows`, each once.
 #[must_use]
-pub fn unresolved_oids<B: crate::backend::Backend>(rows: &[DynamicRow<B>]) -> alloc::vec::Vec<u32> {
+pub fn unresolved_oids<V: PgVersion + 'static>(rows: &[DynamicRow<V>]) -> alloc::vec::Vec<u32> {
     let oids: alloc::collections::BTreeSet<u32> = rows
         .iter()
         .flat_map(|row| row.unresolved.iter().map(|cell| cell.type_oid))
@@ -475,7 +476,7 @@ pub fn enumerated_types_query(
         .into_boxed()
 }
 
-impl<B: SpellCanonical> DynamicRow<B> {
+impl<V: PgVersion + 'static> DynamicRow<V> {
     fn resolve(&mut self, enumerated: &[u32]) -> Result<(), RegisterError> {
         for cell in core::mem::take(&mut self.unresolved) {
             if !enumerated.contains(&cell.type_oid) {
@@ -492,17 +493,17 @@ impl<B: SpellCanonical> DynamicRow<B> {
                 ))
             })?;
             if let Some(value) = self.values.get_mut(cell.index) {
-                *value = B::value_from_canonical(Canonical::Text(label));
+                *value = crate::diesel_decode::value_from_canonical::<V>(Canonical::Text(label));
             }
         }
         Ok(())
     }
 }
 
-impl<DB, B> diesel::deserialize::QueryableByName<DB> for DynamicRow<B>
+impl<DB, V> diesel::deserialize::QueryableByName<DB> for DynamicRow<V>
 where
     DB: RowFieldDecode,
-    B: SpellCanonical,
+    V: PgVersion + 'static,
 {
     fn build<'a>(row: &impl diesel::row::NamedRow<'a, DB>) -> diesel::deserialize::Result<Self> {
         use diesel::row::{Field, Row};
@@ -526,7 +527,9 @@ where
                 ))
             })?;
             match read {
-                FieldRead::Read(canonical) => values.push(B::value_from_canonical(canonical)),
+                FieldRead::Read(canonical) => {
+                    values.push(crate::diesel_decode::value_from_canonical::<V>(canonical));
+                }
                 FieldRead::Unresolved { type_oid, bytes } => {
                     unresolved.push(UnresolvedCell {
                         index,
@@ -558,7 +561,7 @@ where
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::backend::Postgres;
+    use crate::backend::{Pg18, PgVersion};
 
     #[test]
     fn decode_scalars() {
@@ -590,8 +593,11 @@ mod tests {
     /// PostgreSQL row reaches.
     #[test]
     fn a_decimal_past_the_numeric_range_reads_as_not_carried() {
-        let read =
-            |text: &str| Postgres::value_from_canonical(Canonical::Decimal(text.parse().unwrap()));
+        let read = |text: &str| {
+            crate::diesel_decode::value_from_canonical::<Pg18>(Canonical::Decimal(
+                text.parse().unwrap(),
+            ))
+        };
         assert_eq!(
             read("12.50"),
             Value::Decimal(sql_values::postgres::PgNumeric::parse("12.50").unwrap())
@@ -667,7 +673,7 @@ mod tests {
         let canonical = pg_canonical(Some(&bytes), oid::INTERVAL).unwrap();
         assert_eq!(canonical, Canonical::Interval(interval));
         assert_eq!(
-            Postgres::value_from_canonical(canonical),
+            crate::diesel_decode::value_from_canonical::<Pg18>(canonical),
             Value::Interval(interval)
         );
         assert!(pg_canonical(Some(&bytes[..4]), oid::INTERVAL).is_err());
@@ -828,7 +834,7 @@ mod tests {
         }
     }
 
-    fn unresolved_row<B: crate::backend::Backend>(bytes: &[u8]) -> DynamicRow<B> {
+    fn unresolved_row<V: PgVersion + 'static>(bytes: &[u8]) -> DynamicRow<V> {
         DynamicRow {
             columns: alloc::vec!["role".into()],
             values: alloc::vec![Value::Missing],
@@ -844,12 +850,12 @@ mod tests {
     /// is not UTF-8 is refused naming its type.
     #[test]
     fn an_enumerated_cell_reads_as_its_label() {
-        let mut rows = [unresolved_row::<crate::backend::Postgres>(b"admin")];
+        let mut rows = [unresolved_row::<Pg18>(b"admin")];
         resolve_rows(&mut rows, &[70_000]).unwrap();
         assert_eq!(rows[0].values, [Value::String("admin".into())]);
         assert_eq!(rows[0].unresolved, []);
 
-        let mut rows = [unresolved_row::<crate::backend::Postgres>(&[0xff, 0xfe])];
+        let mut rows = [unresolved_row::<Pg18>(&[0xff, 0xfe])];
         let refusal = resolve_rows(&mut rows, &[70_000]).unwrap_err().to_string();
         assert!(refusal.contains("OID 70000 is not UTF-8"), "got {refusal}");
     }
@@ -867,7 +873,7 @@ mod tests {
             alloc::vec![70_000],
         )
         .unwrap();
-        let mut rows = [unresolved_row::<Postgres>(b"admin")];
+        let mut rows = [unresolved_row::<Pg18>(b"admin")];
         let refusal = resolve_rows(&mut rows, &enumerated)
             .unwrap_err()
             .to_string();
@@ -931,11 +937,7 @@ pub(crate) mod pg_chrono {
     }
 }
 
-/// A field's value in its canonical Rust spelling, before any backend spells it.
-///
-/// Reading a raw field is the connection's job and produces one of these,
-/// turning it into a [`Value<B>`] is `B`'s job. Keeping those apart is what lets
-/// a connector declare a backend that differs from its connection's.
+/// A field's canonical Rust value before PostgreSQL conversion.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[non_exhaustive]
@@ -1013,43 +1015,27 @@ pub trait RowFieldDecode: Backend {
     }
 }
 
-/// Spell a [`Canonical`] as this backend's own [`Value`].
-pub trait SpellCanonical: crate::backend::Backend + Sized {
-    /// Turn a canonical field value into this backend's `Value`.
-    fn value_from_canonical(value: Canonical) -> Value<Self>;
-}
-
-mod postgres_spelling {
+/// Convert a canonical field to its PostgreSQL value.
+pub(crate) fn value_from_canonical<V: PgVersion + 'static>(value: Canonical) -> Value<Postgres<V>> {
     use alloc::string::ToString;
-
     use sql_values::postgres::{PgJsonb, PgUuid};
-
-    use super::{Canonical, SpellCanonical};
-    use crate::backend::{Postgres, Value};
-
-    impl SpellCanonical for Postgres {
-        fn value_from_canonical(value: Canonical) -> Value<Self> {
-            match value {
-                Canonical::Bool(b) => Value::Bool(b),
-                Canonical::Uuid(u) => Value::Uuid(PgUuid::from(u.into_bytes())),
-                Canonical::Null => Value::Null,
-                Canonical::Int(i) => Value::Int(i),
-                Canonical::Float(f) => Value::Float(f),
-                Canonical::Text(s) => Value::String(s),
-                Canonical::Bytes(b) => Value::Bytes(b),
-                Canonical::Timestamp(t) => Value::Timestamp(t),
-                Canonical::TimestampTz(t) => Value::TimestampTz(t),
-                Canonical::Date(d) => Value::Date(d),
-                Canonical::Time(t) => Value::Time(t),
-                Canonical::Decimal(d) => crate::backend::ScalarDecimal::from_big_decimal(d)
-                    .map_or(Value::Missing, Value::Decimal),
-                Canonical::Json(j) => Value::Json(j),
-                Canonical::Jsonb(j) => {
-                    PgJsonb::parse(&j.to_string()).map_or(Value::Missing, Value::Jsonb)
-                }
-                Canonical::Interval(i) => Value::Interval(i),
-            }
-        }
+    match value {
+        Canonical::Bool(b) => Value::Bool(b),
+        Canonical::Uuid(u) => Value::Uuid(PgUuid::from(u.into_bytes())),
+        Canonical::Null => Value::Null,
+        Canonical::Int(i) => Value::Int(i),
+        Canonical::Float(f) => Value::Float(f),
+        Canonical::Text(s) => Value::String(s),
+        Canonical::Bytes(b) => Value::Bytes(b),
+        Canonical::Timestamp(t) => Value::Timestamp(t),
+        Canonical::TimestampTz(t) => Value::TimestampTz(t),
+        Canonical::Date(d) => Value::Date(d),
+        Canonical::Time(t) => Value::Time(t),
+        Canonical::Decimal(d) => crate::backend::ScalarDecimal::from_big_decimal(d)
+            .map_or(Value::Missing, Value::Decimal),
+        Canonical::Json(j) => Value::Json(j),
+        Canonical::Jsonb(j) => PgJsonb::parse(&j.to_string()).map_or(Value::Missing, Value::Jsonb),
+        Canonical::Interval(interval) => Value::Interval(interval),
     }
 }
 

@@ -19,7 +19,8 @@ use crate::common;
 use diesel::prelude::*;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Value};
+
 use subql::testing::TestEvent;
 use subql::{DefaultIds, SubscriptionEngine};
 
@@ -55,10 +56,7 @@ fn register_follow_insert_decodes_minted_pk() {
         "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);",
     )
     .expect("catalog");
-    let mut engine = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, _>::new(
-        catalog,
-        PostgreSqlDialect {},
-    );
+    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, _>::new(catalog);
 
     // Execute `INSERT INTO users (name) VALUES ('ann') RETURNING id` on real PG.
     // The DB mints id=1; subql reads the RETURNING row, decodes the minted key,
@@ -107,10 +105,7 @@ fn register_follow_insert_follows_a_quoted_mixed_case_table() {
         r#"CREATE TABLE "Users" (id INT PRIMARY KEY, name TEXT);"#,
     )
     .expect("catalog");
-    let mut engine = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, _>::new(
-        catalog,
-        PostgreSqlDialect {},
-    );
+    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, _>::new(catalog);
 
     let ann = engine
         .register_follow_insert(

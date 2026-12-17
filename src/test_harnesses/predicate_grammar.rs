@@ -11,6 +11,7 @@
 //! belongs or two kinds side by side, because a shape nobody wrote down is
 //! what this is for.
 
+use crate::backend::{PgVersion, Postgres};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -21,8 +22,7 @@ use sql_traits::structs::ParserDB;
 use sql_traits::traits::ParserDialect;
 use sqlparser::dialect::PostgreSqlDialect;
 
-use crate::backend::{Backend, Value};
-use crate::compiler::SqlLiteralParse;
+use crate::backend::Value;
 use crate::testing::TestEvent;
 use crate::{catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
 
@@ -93,29 +93,27 @@ impl Row {
 
     /// The row as a change event carries it, in column order, with `id = 1`.
     #[must_use]
-    pub fn cells<B>(&self) -> Vec<Value<B>>
+    pub fn cells<V>(&self) -> Vec<Value<Postgres<V>>>
     where
-        B: Backend<Int = i64, Float = f64, String = String>,
-        B::Bool: From<bool>,
+        V: PgVersion + 'static,
     {
         self.cells_at(1)
     }
 
     /// The row as a change event carries it, in column order, under key `id`.
     #[must_use]
-    pub fn cells_at<B>(&self, id: i32) -> Vec<Value<B>>
+    pub fn cells_at<V>(&self, id: i32) -> Vec<Value<Postgres<V>>>
     where
-        B: Backend<Int = i64, Float = f64, String = String>,
-        B::Bool: From<bool>,
+        V: PgVersion + 'static,
     {
-        let or_null = |value: Option<Value<B>>| value.unwrap_or(Value::Null);
+        let or_null = |value: Option<Value<Postgres<V>>>| value.unwrap_or(Value::Null);
         alloc::vec![
             Value::Int(i64::from(id)),
             or_null(self.a.map(Value::Int)),
             or_null(self.b.map(Value::Int)),
             or_null(self.r.map(Value::Float)),
             or_null(self.s.map(|text| Value::String(text.into()))),
-            or_null(self.f.map(|flag| Value::Bool(flag.into()))),
+            or_null(self.f.map(Value::Bool)),
         ]
     }
 }
@@ -785,17 +783,15 @@ impl Row {
 /// `database` is [`catalog`] for `engine`, taken by value so a caller judging
 /// many cases parses it once and clones it.
 #[must_use]
-pub fn subql_selects<B>(case: &Case, engine: Engine, database: ParserDB) -> Option<bool>
+pub fn subql_selects<V>(case: &Case, engine: Engine, database: ParserDB) -> Option<bool>
 where
-    B: Backend<Int = i64, Float = f64, String = String> + SqlLiteralParse + 'static,
-    B::Bool: From<bool>,
-    B::Dialect: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    served_verdict::<B>(
+    served_verdict::<V>(
         database,
         "t",
         &case.filter.render(engine),
-        case.row.cells::<B>(),
+        case.row.cells::<V>(),
         || case.reproduction(engine),
     )
 }
@@ -807,21 +803,21 @@ where
 ///
 /// When dispatch fails on a served filter, with `reproduction` in the
 /// message.
-pub(super) fn served_verdict<B>(
+pub(super) fn served_verdict<V>(
     database: ParserDB,
     table: &str,
     filter: &str,
-    cells: Vec<Value<B>>,
+    cells: Vec<Value<Postgres<V>>>,
     reproduction: impl FnOnce() -> String,
 ) -> Option<bool>
 where
-    B: Backend + SqlLiteralParse + 'static,
-    B::Dialect: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let table_id = catalog_helpers::table_id::<B, _>(&database, table)
+    let table_id = catalog_helpers::table_id::<Postgres<V>, _>(&database, table)
         .expect("the case catalog names the case table");
-    let mut subql: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, B::Dialect::default());
+    let mut subql: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
+
     let registered = match subql.register(SubscriptionRequest::new(
         1u64,
         format!("SELECT * FROM {table} WHERE {filter}"),

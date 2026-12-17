@@ -7,12 +7,12 @@ use sqlparser::ast::Expr;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser_canonicalize::Canonicalizer;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Value};
 use subql::compiler::MAX_TERMS_PER_FILTER;
 use subql::testing::{deployment, TestEvent};
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 const TABLE: &str = "CREATE TABLE docs(id INTEGER PRIMARY KEY, owner TEXT, score INTEGER,
     project1 INTEGER, project2 INTEGER, project3 INTEGER, project4 INTEGER);";
@@ -29,7 +29,7 @@ struct Case {
 
 /// Build an empty engine outside the timed registration.
 fn engine(schema: &str) -> Engine {
-    SubscriptionEngine::new(deployment::db(schema), PostgreSqlDialect {})
+    SubscriptionEngine::new(deployment::db(schema))
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]))
 }
 
@@ -79,7 +79,7 @@ fn cases() -> Vec<Case> {
 }
 
 /// Prepare caller bindings outside the timed registration.
-fn request(case: &Case) -> SubscriptionRequest<DefaultIds, Postgres> {
+fn request(case: &Case) -> SubscriptionRequest<DefaultIds, Pg18> {
     let mut request =
         SubscriptionRequest::new(1u64, format!("SELECT * FROM docs WHERE {}", case.predicate));
     if case.read_rule {

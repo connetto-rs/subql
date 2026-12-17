@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::pg_type::text_to_pg_value_by_kind;
-use crate::backend::{decode_cell, ArrayCell, Postgres, ScalarKindOf, Value};
+use crate::backend::{decode_cell, ArrayCell, Pg18, Postgres, ScalarKindOf, Value};
 use crate::types::ColumnId;
 use crate::ValueError;
 
@@ -25,7 +25,7 @@ pub fn text_array_cell(
     column: ColumnId,
     element: ScalarKindOf<Postgres>,
     text: &str,
-) -> Result<ArrayCell<Postgres>, ValueError> {
+) -> Result<ArrayCell<Pg18>, ValueError> {
     let mut values = Vec::new();
     text_array_elements(column, text, |item| {
         values.push(match item {

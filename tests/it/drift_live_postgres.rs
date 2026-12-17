@@ -7,13 +7,14 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fmt::Write as _;
+use subql::backend::{Pg18, Postgres};
 
 use diesel::connection::SimpleConnection;
 use pg_diesel::database::PgDatabaseBuildError;
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::{ParserDB, TargetName};
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
 use subql::drift::{
     judge, Incompatibility, InlineLiveReader, LiveCatalog, LiveShapeReader, PgLiveCatalog,
     PgShapeError, PublishedChange, ReplicaIdentity, TableRules, TableShape, Verdict,
@@ -43,7 +44,7 @@ fn reader(database: &PgDatabase, setup: &str) -> InlineLiveReader<PgLiveCatalog>
 fn catalog_shape(ddl: &str) -> TableShape {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
     let table = catalog.tables().next().unwrap();
-    TableShape::from_table::<Postgres, _>(table, &catalog).unwrap()
+    TableShape::from_table::<Pg18, _>(table, &catalog).unwrap()
 }
 
 /// The live shape of the table `name` names.
@@ -541,8 +542,9 @@ fn an_engine_following_a_live_database_reads_its_row_security_and_tables() {
     let served = ParserDB::parse(&PostgreSqlDialect {}, SERVED_SECURED).unwrap();
     let docs = catalog_helpers::table_id::<Postgres, _>(&served, "docs").unwrap();
     let notes = catalog_helpers::table_id::<Postgres, _>(&served, "notes").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(served, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(served);
+
     let count = || SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM docs");
     assert!(
         matches!(

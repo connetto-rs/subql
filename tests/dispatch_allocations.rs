@@ -5,9 +5,9 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+
 use std::sync::Mutex;
-use subql::backend::{CdcEvent, Postgres};
+use subql::backend::{CdcEvent, Pg18};
 use subql::testing::dispatch_fixtures::{bench_catalog_folded, make_test_event_folded, mix_seed};
 use subql::wal::{Wal2JsonV2Event, Wal2JsonV2Reader};
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
@@ -22,13 +22,13 @@ const EVENTS: u64 = 64;
 
 /// Heap blocks one dispatch allocates, averaged over a warmed event corpus,
 /// with `subscriptions` registrations of `sql` on the `orders` table.
-fn blocks_per_event<E: CdcEvent<Backend = Postgres>>(
+fn blocks_per_event<E: CdcEvent<Version = Pg18>>(
     subscriptions: u64,
     sql: &impl Fn(u64) -> String,
     event: &impl Fn(u64) -> E,
 ) -> u64 {
     let mut engine: SubscriptionEngine<E, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(bench_catalog_folded(), PostgreSqlDialect {});
+        SubscriptionEngine::new(bench_catalog_folded());
     for i in 0..subscriptions {
         engine
             .register(SubscriptionRequest::new(i % 100, sql(i)))
@@ -47,8 +47,9 @@ fn blocks_per_event<E: CdcEvent<Backend = Postgres>>(
 
 /// Asserts that ten times the fallback subscriptions, nearly all of them
 /// evaluated, does not multiply the allocations of one dispatch.
-fn assert_flat_in_subscriptions<E: CdcEvent<Backend = Postgres>>(
+fn assert_flat_in_subscriptions<E: CdcEvent<Version = Pg18>>(
     sql: impl Fn(u64) -> String,
+
     event: impl Fn(u64) -> E,
 ) {
     let _serial = PROFILER
@@ -115,7 +116,7 @@ fn a_consumer_match_allocates_no_transition_output_for_shared_predicates() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _profiler = dhat::Profiler::builder().testing().build();
     let mut engine: SubscriptionEngine<_, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(bench_catalog_folded(), PostgreSqlDialect {});
+        SubscriptionEngine::new(bench_catalog_folded());
     for consumer in 0..1_000u64 {
         engine
             .register(SubscriptionRequest::new(consumer, "SELECT * FROM orders"))

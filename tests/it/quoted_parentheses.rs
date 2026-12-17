@@ -5,7 +5,8 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest, Tier};
 
@@ -13,8 +14,8 @@ const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, status TEXT, \"a(b\" TEXT
 
 fn served_on_postgres(sql: &str) {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the fixture DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     match engine.register(SubscriptionRequest::new(1u64, sql)) {
         Ok(Registered {
             tier: Tier::InProcess(_),
@@ -61,8 +62,8 @@ fn a_long_run_of_operator_characters_inside_a_literal_is_served() {
 fn a_parenthesis_closed_only_inside_a_comment_is_refused() {
     let sql = "SELECT * FROM t WHERE (status = 'x' -- )";
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the fixture DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     match engine.register(SubscriptionRequest::new(1u64, sql)) {
         Err(RegisterError::UnsupportedSql(message)) => {
             assert!(message.contains("Unbalanced"), "{message}");

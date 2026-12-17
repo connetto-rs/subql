@@ -5,7 +5,7 @@ use super::{
     indexes::{HybridIndexes, IndexableCell},
     predicate::{Predicate, PredicateStore, SubscriptionBinding},
 };
-use crate::backend::Backend;
+use crate::backend::PgVersion;
 use crate::term::TermKey;
 use crate::{ColumnId, EventKind, IdTypes, SubscriptionId, SubscriptionScope, TableId};
 use alloc::sync::Arc;
@@ -75,13 +75,13 @@ impl ColumnProbe {
 ///
 /// Used for lock-free reads during dispatch.
 #[derive(Clone)]
-pub struct TablePartitionSnapshot<I: IdTypes, B: Backend> {
+pub struct TablePartitionSnapshot<I: IdTypes, V: PgVersion + 'static> {
     pub table_id: TableId,
     pub indexes: HybridIndexes,
-    pub predicates: Arc<PredicateStore<I, B>>,
+    pub predicates: Arc<PredicateStore<I, V>>,
 }
 
-impl<I: IdTypes, B: Backend> TablePartitionSnapshot<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> TablePartitionSnapshot<I, V> {
     /// Candidate predicates for one row image, with no false negatives.
     ///
     /// An UPDATE has two images, so it selects through
@@ -137,23 +137,23 @@ pub struct BindingRemoval<I: IdTypes> {
 /// Uses ArcSwap for lock-free snapshot reads during event dispatch.
 /// The `mutable_predicates` field uses copy-on-write via `Arc::make_mut`,
 /// so snapshots share the store until a mutation occurs.
-pub struct TablePartition<I: IdTypes, B: Backend> {
+pub struct TablePartition<I: IdTypes, V: PgVersion + 'static> {
     table_id: TableId,
-    snapshot: ArcSwap<TablePartitionSnapshot<I, B>>,
+    snapshot: ArcSwap<TablePartitionSnapshot<I, V>>,
     /// COW predicate store: `Arc::clone` for cheap snapshots, `Arc::make_mut` for mutations.
-    mutable_predicates: Arc<PredicateStore<I, B>>,
+    mutable_predicates: Arc<PredicateStore<I, V>>,
     /// Snapshots published so far, so tests can assert that related mutations
     /// publish once.
     #[cfg(test)]
     publications: core::sync::atomic::AtomicU64,
 }
 
-impl<I: IdTypes, B: Backend> TablePartition<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> TablePartition<I, V> {
     /// Create new table partition
     #[must_use]
     pub fn new(table_id: TableId) -> Self {
-        let predicates = Arc::new(PredicateStore::<I, B>::new());
-        let snapshot = TablePartitionSnapshot::<I, B> {
+        let predicates = Arc::new(PredicateStore::<I, V>::new());
+        let snapshot = TablePartitionSnapshot::<I, V> {
             table_id,
             indexes: HybridIndexes::new(),
             predicates: Arc::clone(&predicates),
@@ -177,7 +177,7 @@ impl<I: IdTypes, B: Backend> TablePartition<I, B> {
 
     /// Load current snapshot (lock-free)
     #[must_use]
-    pub fn load_snapshot(&self) -> Arc<TablePartitionSnapshot<I, B>> {
+    pub fn load_snapshot(&self) -> Arc<TablePartitionSnapshot<I, V>> {
         self.snapshot.load_full()
     }
 
@@ -187,7 +187,7 @@ impl<I: IdTypes, B: Backend> TablePartition<I, B> {
     /// cloned at most once however many operations run, the indexes are
     /// settled once, and the snapshot is published once at the end, or not at
     /// all when nothing changed.
-    pub fn mutate<R>(&mut self, f: impl FnOnce(&mut PartitionTxn<'_, I, B>) -> R) -> R {
+    pub fn mutate<R>(&mut self, f: impl FnOnce(&mut PartitionTxn<'_, I, V>) -> R) -> R {
         let mut txn = PartitionTxn {
             partition: self,
             indexes: None,
@@ -259,8 +259,8 @@ impl<I: IdTypes, B: Backend> TablePartition<I, B> {
 /// Reads through [`Self::store`] observe the operations already applied in
 /// this transaction, exactly as they observed the intermediate snapshots when
 /// each operation published its own.
-pub struct PartitionTxn<'a, I: IdTypes, B: Backend> {
-    partition: &'a mut TablePartition<I, B>,
+pub struct PartitionTxn<'a, I: IdTypes, V: PgVersion + 'static> {
+    partition: &'a mut TablePartition<I, V>,
     /// Indexes patched incrementally, cloned from the current snapshot at the
     /// first predicate add. `None` until then, and discarded when a removal
     /// forces a full rebuild.
@@ -271,16 +271,16 @@ pub struct PartitionTxn<'a, I: IdTypes, B: Backend> {
     dirty: bool,
 }
 
-impl<I: IdTypes, B: Backend> PartitionTxn<'_, I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> PartitionTxn<'_, I, V> {
     /// The store as this transaction has left it so far.
     #[must_use]
-    pub fn store(&self) -> &PredicateStore<I, B> {
+    pub fn store(&self) -> &PredicateStore<I, V> {
         &self.partition.mutable_predicates
     }
 
     /// Clone-on-write handle. The deep clone happens on the first call only:
     /// after it, the published snapshot no longer shares the `Arc`.
-    fn store_mut(&mut self) -> &mut PredicateStore<I, B> {
+    fn store_mut(&mut self) -> &mut PredicateStore<I, V> {
         Arc::make_mut(&mut self.partition.mutable_predicates)
     }
 
@@ -289,7 +289,7 @@ impl<I: IdTypes, B: Backend> PartitionTxn<'_, I, B> {
     ///
     /// The stored atoms are the only index source, so the incremental patch
     /// here and the full rebuild after a removal can never diverge.
-    pub fn add_predicate(&mut self, predicate: Predicate<B>) -> PredicateId {
+    pub fn add_predicate(&mut self, predicate: Predicate<V>) -> PredicateId {
         let atoms = Arc::clone(&predicate.index_atoms);
         let deps = Arc::clone(&predicate.dependency_columns);
         let projection = predicate.projection.clone();
@@ -324,7 +324,7 @@ impl<I: IdTypes, B: Backend> PartitionTxn<'_, I, B> {
         &mut self,
         pred_id: PredicateId,
         ordinal: ConsumerOrdinal,
-        seeds: &[crate::term::TermSeed<B>],
+        seeds: &[crate::term::TermSeed<V>],
     ) {
         if seeds.is_empty() {
             return;
@@ -349,8 +349,8 @@ impl<I: IdTypes, B: Backend> PartitionTxn<'_, I, B> {
         &mut self,
         pred_id: PredicateId,
         slot: u16,
-        values: crate::term::TermRow<B>,
-        subject: &TermKey<B>,
+        values: crate::term::TermRow<V>,
+        subject: &TermKey<V>,
         ordinals: &RoaringBitmap,
         widen: bool,
     ) -> RoaringBitmap {
@@ -396,9 +396,9 @@ impl<I: IdTypes, B: Backend> PartitionTxn<'_, I, B> {
         pred_id: PredicateId,
         slot: u16,
         ordinal: ConsumerOrdinal,
-        rows: &[(TermKey<B>, crate::term::TermRow<B>)],
+        rows: &[(TermKey<V>, crate::term::TermRow<V>)],
         settled: bool,
-    ) -> Result<crate::term::TermRestated<B>, TermKey<B>> {
+    ) -> Result<crate::term::TermRestated<V>, TermKey<V>> {
         let Some(members) = self.store_mut().term_members_mut(pred_id, slot) else {
             return Ok((Vec::new(), Vec::new()));
         };
@@ -416,7 +416,7 @@ impl<I: IdTypes, B: Backend> PartitionTxn<'_, I, B> {
         &mut self,
         pred_id: PredicateId,
         slot: u16,
-    ) -> Vec<(crate::term::TermRow<B>, RoaringBitmap)> {
+    ) -> Vec<(crate::term::TermRow<V>, RoaringBitmap)> {
         if !self.store().term_members.contains_key(&(pred_id, slot)) {
             return Vec::new();
         }
@@ -508,7 +508,7 @@ mod tests {
     use super::super::ids::ConsumerOrdinal;
     use super::super::indexes::{IndexableAtom, NullKind};
     use super::*;
-    use crate::backend::{Postgres, Value};
+    use crate::backend::{Pg18, Postgres, Value};
     use crate::{
         compiler::{BytecodeProgram, Instruction, PrefilterPlan},
         DefaultIds, SubscriptionScope,
@@ -517,8 +517,8 @@ mod tests {
     /// Test spelling that states the atoms in one place: they are written
     /// into the predicate, which is the index's single source.
     fn add_predicate(
-        partition: &mut TablePartition<DefaultIds, Postgres>,
-        mut pred: Predicate<Postgres>,
+        partition: &mut TablePartition<DefaultIds, Pg18>,
+        mut pred: Predicate<Pg18>,
         atoms: &[IndexableAtom],
     ) -> PredicateId {
         pred.index_atoms = Arc::from(atoms);
@@ -526,7 +526,7 @@ mod tests {
     }
 
     fn add_binding(
-        partition: &mut TablePartition<DefaultIds, Postgres>,
+        partition: &mut TablePartition<DefaultIds, Pg18>,
         binding: SubscriptionBinding<DefaultIds>,
         pred_id: PredicateId,
     ) {
@@ -535,7 +535,7 @@ mod tests {
 
     /// Whether removing the binding removed its predicate too.
     fn remove_binding(
-        partition: &mut TablePartition<DefaultIds, Postgres>,
+        partition: &mut TablePartition<DefaultIds, Pg18>,
         sub_id: SubscriptionId,
     ) -> bool {
         partition
@@ -543,11 +543,11 @@ mod tests {
             .is_some_and(|removal| removal.predicate_removed)
     }
 
-    fn make_predicate(id: usize, hash: u128) -> Predicate<Postgres> {
+    fn make_predicate(id: usize, hash: u128) -> Predicate<Pg18> {
         make_predicate_on_col(id, hash, 1)
     }
 
-    fn make_predicate_on_col(id: usize, hash: u128, col: ColumnId) -> Predicate<Postgres> {
+    fn make_predicate_on_col(id: usize, hash: u128, col: ColumnId) -> Predicate<Pg18> {
         use crate::compiler::sql_shape::QueryProjection;
         Predicate {
             id: PredicateId::from_slab_index(id),
@@ -566,7 +566,7 @@ mod tests {
     /// `SUM(col)` over a WHERE clause reading `col`. Aggregates are the
     /// projection whose candidate set the changed-column prune narrows: their
     /// value moves only when a column they read moves.
-    fn make_agg_predicate_on_col(id: usize, hash: u128, col: ColumnId) -> Predicate<Postgres> {
+    fn make_agg_predicate_on_col(id: usize, hash: u128, col: ColumnId) -> Predicate<Pg18> {
         use crate::compiler::sql_shape::{AggSpec, QueryProjection};
         Predicate {
             projection: QueryProjection::Aggregate(AggSpec::Sum { column: col }),
@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn test_partition_creation() {
-        let partition = TablePartition::<DefaultIds, Postgres>::new(42);
+        let partition = TablePartition::<DefaultIds, Pg18>::new(42);
         assert_eq!(partition.table_id(), 42);
 
         let snapshot = partition.load_snapshot();
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn test_add_predicate() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         let pred = make_predicate(0, 0x1234);
         let atoms = &[IndexableAtom::Equality {
@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn test_select_candidates_fallback() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         let pred = make_predicate(0, 0x1234);
         add_predicate(&mut partition, pred, &[IndexableAtom::Fallback]);
@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn test_lock_free_snapshot() {
-        let partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // Load snapshot multiple times
         let snap1 = partition.load_snapshot();
@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn test_remove_binding_refcount_no_predicate_remove() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // Add predicate
         let pred = make_predicate(0, 0x1234);
@@ -679,7 +679,7 @@ mod tests {
 
     #[test]
     fn test_remove_binding_nonexistent() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // Try to remove non-existent binding
         let removed = remove_binding(&mut partition, 999);
@@ -688,7 +688,7 @@ mod tests {
 
     #[test]
     fn test_select_candidates_with_equality_index() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // Add predicate with equality index
         let pred = make_predicate(0, 0x1234);
@@ -711,7 +711,7 @@ mod tests {
 
     #[test]
     fn test_select_candidates_with_null_checks() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // Add predicate with IS NULL check
         let pred1 = make_predicate(0, 0x1234);
@@ -748,7 +748,7 @@ mod tests {
     /// one is gone from the index.
     #[test]
     fn test_removal_rebuilds_indexes_from_remaining_predicates() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         let kept = make_predicate(0, 0x1234);
         let kept_id = add_predicate(
@@ -802,7 +802,7 @@ mod tests {
     /// a transaction that changes nothing publishes none.
     #[test]
     fn a_transaction_publishes_once_and_a_noop_not_at_all() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         partition.mutate(|txn| {
             let pred_id = txn.add_predicate(make_predicate(0, 0x1234));
@@ -872,7 +872,7 @@ mod tests {
     /// suite nor the publication counter would notice.
     #[test]
     fn a_mutation_deepens_only_the_index_it_touches() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
         let alice = TermKey::String("alice".into());
         let row = alloc::vec![TermKey::Int(7)];
         let (moved, untouched) = partition.mutate(|txn| {
@@ -1012,8 +1012,8 @@ mod tests {
     /// would notice. This compares the patch against the rebuild it replaced.
     #[test]
     fn dropping_a_predicate_patches_the_index_the_rebuild_would_have_built() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
-        let shapes: Vec<(Predicate<Postgres>, Vec<IndexableAtom>)> = alloc::vec![
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
+        let shapes: Vec<(Predicate<Pg18>, Vec<IndexableAtom>)> = alloc::vec![
             (
                 make_predicate_on_col(0, 0x1001, 1),
                 alloc::vec![IndexableAtom::Equality {
@@ -1090,8 +1090,8 @@ mod tests {
     /// The dead predicate filtered column 0 for a consumer on a session, the
     /// live one filters column 1 for another consumer, so every index keyed by
     /// id would answer differently if anything survived the removal.
-    fn partition_with_a_recycled_id() -> (TablePartition<DefaultIds, Postgres>, PredicateId) {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+    fn partition_with_a_recycled_id() -> (TablePartition<DefaultIds, Pg18>, PredicateId) {
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
         let dead = add_predicate(
             &mut partition,
             make_predicate_on_col(0, 0xDEAD, 0),
@@ -1213,7 +1213,7 @@ mod tests {
     /// count back inside and every registration copies them again.
     #[test]
     fn taking_a_reference_leaves_the_predicates_where_they_were() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
         let pred_id = partition.mutate(|txn| txn.add_predicate(make_predicate(0, 0x3333)));
         let published = partition.load_snapshot();
 
@@ -1250,7 +1250,7 @@ mod tests {
     fn test_select_candidates_null_cell_matches_is_null_index() {
         use super::super::indexes::{IndexableAtom, NullKind};
 
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // Add predicate with IS NULL index on column 1
         let pred = make_predicate(0, 0x9999);
@@ -1279,7 +1279,7 @@ mod tests {
 
     #[test]
     fn test_update_no_dependency_overlap_prunes_aggregate() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // Aggregate reading column 1 only.
         let pred = make_agg_predicate_on_col(0, 0xAAAA, 1);
@@ -1303,7 +1303,7 @@ mod tests {
 
     #[test]
     fn test_update_selects_predicate_reading_no_column() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // A predicate reading no column at all is still an UPDATE candidate.
         let mut pred = make_predicate(0, 0xD00D);
@@ -1317,7 +1317,7 @@ mod tests {
 
     #[test]
     fn test_update_dependency_overlap_keeps_aggregate_candidates() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         let changed = make_agg_predicate_on_col(0, 0xBBBB, 0);
         let changed_id = add_predicate(
@@ -1350,7 +1350,7 @@ mod tests {
 
     #[test]
     fn test_equality_index_on_insert_and_delete() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // Equality predicate on col 0 == 42
         let pred = make_predicate_on_col(0, 0xAAAA, 0);
@@ -1390,7 +1390,7 @@ mod tests {
 
     #[test]
     fn test_range_index_on_insert_and_delete() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // Range predicate: col 0 > 10  (lower bound is inclusive 11)
         let pred = make_predicate_on_col(0, 0xBBBB, 0);
@@ -1430,7 +1430,7 @@ mod tests {
 
     #[test]
     fn test_null_index_on_insert_and_delete() {
-        let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+        let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
 
         // IS NULL predicate on col 0
         let pred = make_predicate_on_col(0, 0xCCCC, 0);
@@ -1495,7 +1495,7 @@ mod tests {
         ];
 
         for (label, atom) in atoms {
-            let mut partition = TablePartition::<DefaultIds, Postgres>::new(1);
+            let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
             let pred_id = add_predicate(&mut partition, make_predicate(0, 0x0A11), &[atom]);
 
             assert!(

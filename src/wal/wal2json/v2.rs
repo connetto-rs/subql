@@ -4,7 +4,7 @@ use hashbrown::HashMap;
 use sql_traits::prelude::DatabaseLike;
 use wal2json_events::{Action, Column, MessageV2, RowV2, TransactionBoundary};
 
-use crate::backend::{ArrayCell, Postgres, RowKind, Value};
+use crate::backend::{ArrayCell, Pg18, Postgres, RowKind, Value};
 use crate::catalog_helpers;
 use crate::types::{ColumnId, EventKind, TableId};
 use crate::wal::transaction_order::{TransactionOrder, TransactionOrderError};
@@ -213,13 +213,13 @@ fn v2_index(columns: &[Column]) -> HashMap<IndexedName<'_>, &Column> {
 fn v2_table_id<DB: DatabaseLike>(msg: &MessageV2, db: &DB) -> Option<TableId> {
     let schema = msg.schema().unwrap_or("");
     let table = msg.table()?;
-    resolve_table::<crate::backend::Postgres, DB>(schema, table, db).ok()
+    resolve_table::<Pg18, DB>(schema, table, db).ok()
 }
 
-wire_cdc_event!(Wal2JsonV2Event, Postgres, PgCommitPosition);
+wire_cdc_event!(Wal2JsonV2Event, Pg18, PgCommitPosition);
 
 impl WireEvent for Wal2JsonV2Event {
-    type Backend = Postgres;
+    type Version = Pg18;
     type Checkpoint = PgCommitPosition;
 
     fn wire_kind(&self) -> EventKind {
@@ -289,7 +289,7 @@ impl WireEvent for Wal2JsonV2Event {
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<ArrayCell<Postgres>, crate::ValueError> {
+    ) -> Result<ArrayCell<Pg18>, crate::ValueError> {
         decode_list(v2_cell(self, db, table_id, row, col), db, table_id, col)
     }
 }
@@ -310,6 +310,6 @@ fn v2_cell<'a, DB: DatabaseLike>(
         return None;
     }
     let columns = v2_image(&event.message, row)?;
-    let name = catalog_helpers::column_name::<Postgres, DB>(db, table_id, col)?;
+    let name = catalog_helpers::column_name::<Pg18, DB>(db, table_id, col)?;
     column_value(columns, &name)
 }

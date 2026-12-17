@@ -6,6 +6,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::{Pg18, Postgres};
 
 /// `id / quantity` divides by zero when `quantity` is 0, which PostgreSQL
 /// refuses.
@@ -22,7 +23,7 @@ fn row(id: i64, price: f64, quantity: i64) -> Vec<Value<Postgres>> {
 
 fn grouped_minimum(
     engine: &mut AutoResolvingEngine<
-        TestEvent<Postgres>,
+        TestEvent<Pg18>,
         DefaultIds,
         ParserDB,
         SyncMode<MockConnector>,
@@ -59,7 +60,7 @@ fn a_refused_row_arriving_reads_its_group() {
     grouped_minimum(&mut engine);
     engine
         .apply_leaving_reads_queued(
-            &TestEvent::<Postgres>::insert(table, row(3, 1.0, 0)).with_pk_columns([0u16]),
+            &TestEvent::<Pg18>::insert(table, row(3, 1.0, 0)).with_pk_columns([0u16]),
         )
         .expect("the insert dispatches");
     assert_eq!(engine.pending_read_count(), 1, "the group is read");
@@ -71,7 +72,7 @@ fn a_refused_row_leaving_reads_its_group() {
     grouped_minimum(&mut engine);
     engine
         .apply_leaving_reads_queued(
-            &TestEvent::<Postgres>::delete(table, row(1, 5.0, 0)).with_pk_columns([0u16]),
+            &TestEvent::<Pg18>::delete(table, row(1, 5.0, 0)).with_pk_columns([0u16]),
         )
         .expect("the delete dispatches");
     assert_eq!(engine.pending_read_count(), 1, "the group is read");
@@ -88,7 +89,7 @@ fn a_refused_row_arriving_reads_the_minimum() {
     );
     engine
         .apply_leaving_reads_queued(
-            &TestEvent::<Postgres>::insert(table, row(3, 1.0, 0)).with_pk_columns([0u16]),
+            &TestEvent::<Pg18>::insert(table, row(3, 1.0, 0)).with_pk_columns([0u16]),
         )
         .expect("the insert dispatches");
     assert_eq!(engine.pending_read_count(), 1, "the minimum is read");
@@ -105,7 +106,7 @@ fn a_refused_row_leaving_reads_the_minimum() {
     );
     engine
         .apply_leaving_reads_queued(
-            &TestEvent::<Postgres>::delete(table, row(1, 5.0, 0)).with_pk_columns([0u16]),
+            &TestEvent::<Pg18>::delete(table, row(1, 5.0, 0)).with_pk_columns([0u16]),
         )
         .expect("the delete dispatches");
     assert_eq!(engine.pending_read_count(), 1, "the minimum is read");
@@ -125,12 +126,12 @@ fn a_row_the_filter_excludes_reads_nothing() {
     );
     engine
         .apply_leaving_reads_queued(
-            &TestEvent::<Postgres>::insert(table, row(3, 1.0, -1)).with_pk_columns([0u16]),
+            &TestEvent::<Pg18>::insert(table, row(3, 1.0, -1)).with_pk_columns([0u16]),
         )
         .expect("the insert dispatches");
     engine
         .apply_leaving_reads_queued(
-            &TestEvent::<Postgres>::delete(table, row(1, 5.0, -1)).with_pk_columns([0u16]),
+            &TestEvent::<Pg18>::delete(table, row(1, 5.0, -1)).with_pk_columns([0u16]),
         )
         .expect("the delete dispatches");
     assert_eq!(engine.pending_read_count(), 0);

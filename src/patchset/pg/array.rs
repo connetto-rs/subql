@@ -33,8 +33,8 @@ use sqlite_diff_rs::Binder;
 
 use super::bind_as;
 use crate::backend::{
-    at_float4, decode_cell, ArrayCell, DeclaredType, FloatWidth, Interval, Postgres, ScalarFamily,
-    ScalarKindOf, Value,
+    at_float4, decode_cell, ArrayCell, DeclaredType, FloatWidth, Interval, Pg18, Postgres,
+    ScalarFamily, ScalarKindOf, Value,
 };
 use crate::types::ColumnId;
 use crate::ValueError;
@@ -205,7 +205,7 @@ pub fn replica_array_cell(
     column: ColumnId,
     element: ScalarKindOf<Postgres>,
     text: &str,
-) -> Result<ArrayCell<Postgres>, ValueError> {
+) -> Result<ArrayCell<Pg18>, ValueError> {
     let array = PgArray::parse(text).ok_or(ValueError::Array { column })?;
     array
         .elements

@@ -5,7 +5,9 @@
 //! only runs for rejected queries and produces a [`QueryPlan`] describing how
 //! the re-execution layer should maintain it.
 
-use crate::backend::{Backend, ScalarFamily, Value};
+use crate::backend::Backend;
+use crate::backend::{PgVersion, Postgres};
+use crate::backend::{ScalarFamily, Value};
 use crate::compiler::literals::SqlLiteralParse;
 use crate::compiler::parser;
 use crate::compiler::sql_shape::{
@@ -21,7 +23,6 @@ use sqlparser::ast::{
     BinaryOperator, Expr, Ident, InTarget, ObjectName, OrderBy, Select, SelectItem, SetExpr,
     Statement, TableFactor,
 };
-use sqlparser::dialect::Dialect;
 
 /// Column alias the re-execution query projects its scalar result under, so the
 /// executor can load it back by a stable name.
@@ -33,22 +34,22 @@ const REEXEC_VALUE_ALIAS: &str = "v";
 /// accepting the query, so it never appears here. A future `Total` variant
 /// (JOIN/HAVING/multi-table re-run on any relevant event) plugs in alongside
 /// `Partial` once the row-set executor exists.
-pub enum QueryPlan<B: Backend> {
+pub enum QueryPlan<V: PgVersion + 'static> {
     /// A single-table scalar `MIN` / `MAX`, maintained incrementally
     /// with a database re-query only on extreme removal.
-    Partial(MinMaxPlan<B>),
+    Partial(MinMaxPlan<V>),
     /// Grouped extrema maintained in memory with reads scoped to one group.
-    GroupedPartial(alloc::boxed::Box<GroupedMinMaxPlan<B>>),
+    GroupedPartial(alloc::boxed::Box<GroupedMinMaxPlan<V>>),
     /// A query nothing in process can maintain, re-read in full whenever a
     /// table it reads changes.
-    Total(TotalPlan<B>),
+    Total(TotalPlan<V>),
     /// A filter over one table, maintained by asking the database only about
     /// the rows that changed.
     Keyed(alloc::boxed::Box<KeyedPlan>),
 }
 
 /// Plan for a query served by re-reading it whole.
-pub struct TotalPlan<B: Backend> {
+pub struct TotalPlan<V: PgVersion + 'static> {
     /// Tables whose changes mean the answer may have moved.
     pub tables: Vec<TableId>,
     /// Every column of every one of those tables: a computed projection can
@@ -56,11 +57,11 @@ pub struct TotalPlan<B: Backend> {
     pub dependency_columns: Vec<ColumnId>,
     /// The executable query re-read, a lone wildcard projection over one
     /// table already named as the catalog's columns.
-    pub read_query: crate::reexec::BoundQuery<B>,
+    pub read_query: crate::reexec::BoundQuery<V>,
 }
 
 /// Plan for an incrementally-maintained single-table scalar `MIN`/`MAX`.
-pub struct MinMaxPlan<B: Backend> {
+pub struct MinMaxPlan<V: PgVersion + 'static> {
     /// Table the aggregate reads from.
     pub table_id: TableId,
     /// `MIN` or `MAX`.
@@ -78,17 +79,17 @@ pub struct MinMaxPlan<B: Backend> {
     pub dependency_columns: Vec<ColumnId>,
     /// The compiled WHERE clause, so maintenance can test row membership
     /// in-process via the VM (always-true when the query has no WHERE).
-    pub where_program: Arc<BytecodeProgram<B>>,
+    pub where_program: Arc<BytecodeProgram<Postgres<V>>>,
     /// SQL the Subscription Materializer runs after a
     /// [`ReExecutionTrigger`](super::ReExecutionTrigger), with its
     /// projection aliased. Returned to the materializer at registration
     /// via [`Tier::Scalar`](crate::Tier::Scalar). Subql
     /// itself never executes it.
-    pub read_query: crate::reexec::BoundQuery<B>,
+    pub read_query: crate::reexec::BoundQuery<V>,
 }
 
 /// Plan for grouped `MIN` or `MAX`.
-pub struct GroupedMinMaxPlan<B: Backend> {
+pub struct GroupedMinMaxPlan<V: PgVersion + 'static> {
     pub table_id: TableId,
     pub kind: ScalarAggKind,
     pub agg_column: ColumnId,
@@ -96,26 +97,26 @@ pub struct GroupedMinMaxPlan<B: Backend> {
     pub group_columns: Vec<ColumnId>,
     pub group_idents: Vec<Ident>,
     pub dependency_columns: Vec<ColumnId>,
-    pub where_program: Arc<BytecodeProgram<B>>,
+    pub where_program: Arc<BytecodeProgram<Postgres<V>>>,
     pub statement: Statement,
     pub read_projection: Vec<SelectItem>,
-    pub bootstrap: crate::AggregateBootstrap<B>,
-    pub having: Option<GroupedHavingCheck<B>>,
+    pub bootstrap: crate::AggregateBootstrap<V>,
+    pub having: Option<GroupedHavingCheck<V>>,
     pub bind_placeholder: crate::compiler::BindPlaceholder,
     pub positional_scope_bind_index: usize,
-    pub source_query: crate::reexec::BoundQuery<B>,
-    pub group_key_encoder: crate::backend::GroupKeyEncoder<B>,
+    pub source_query: crate::reexec::BoundQuery<V>,
+    pub group_key_encoder: crate::backend::GroupKeyEncoder<Postgres<V>>,
 }
 
 /// A grouped extreme's `HAVING` comparison, its threshold parsed at plan
 /// time so each event evaluates without touching SQL text.
 #[derive(serde::Serialize)]
 #[serde(bound = "")]
-pub enum GroupedHavingCheck<B: Backend> {
+pub enum GroupedHavingCheck<V: PgVersion + 'static> {
     /// Compare the group's current extreme against a constant.
     Extreme {
         op: crate::HavingOp,
-        threshold: Value<B>,
+        threshold: Value<Postgres<V>>,
     },
     /// Compare the group's source-row count against a constant.
     RowCount { op: crate::HavingOp, threshold: i64 },
@@ -127,13 +128,12 @@ pub enum GroupedHavingCheck<B: Backend> {
 /// Returns `Err(UnsupportedSql)` for anything else (the caller surfaces the
 /// engine's original rejection message instead of this one). This is where the
 /// future `Total` plan will be built for JOIN/HAVING/multi-table queries.
-pub fn build_plan<B, DB>(
-    query: &crate::reexec::BoundQuery<B>,
-    dialect: &B::Dialect,
+pub fn build_plan<V, DB>(
+    query: &crate::reexec::BoundQuery<V>,
     database: &DB,
-) -> Result<QueryPlan<B>, RegisterError>
+) -> Result<QueryPlan<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
     // Cheapest first. The scalar plan is the narrowest, then a filter over one
@@ -141,19 +141,19 @@ where
     // re-read for everything else. An intermediate tier's error only means the
     // query belongs to the next tier, so it surfaces only when every tier
     // refused, where each tier's own reason is the whole diagnosis.
-    let grouped = match grouped_scalar_plan::<B, DB>(query, dialect, database) {
+    let grouped = match grouped_scalar_plan::<V, DB>(query, database) {
         Ok(plan) => return Ok(plan),
         Err(error) => error,
     };
-    let scalar = match scalar_plan::<B, DB>(query, dialect, database) {
+    let scalar = match scalar_plan::<V, DB>(query, database) {
         Ok(plan) => return Ok(plan),
         Err(error) => error,
     };
-    let keyed = match keyed_plan::<B, DB>(query.sql(), dialect, database) {
+    let keyed = match keyed_plan::<V, DB>(query.sql(), database) {
         Ok(plan) => return Ok(plan),
         Err(error) => error,
     };
-    total_plan::<B, DB>(query, dialect, database).map_err(|total| {
+    total_plan::<V, DB>(query, database).map_err(|total| {
         RegisterError::UnsupportedSql(alloc::format!(
             "no read tier serves this statement: grouped extreme said \
              \"{grouped}\", scalar said \"{scalar}\", keyed said \"{keyed}\", \
@@ -166,16 +166,15 @@ where
 ///
 /// Aggregate transitions call this instead of [`build_plan`], whose cheapest
 /// first ordering would select the in-process aggregate tier again.
-pub fn build_whole_rows_plan<B, DB>(
-    query: &crate::reexec::BoundQuery<B>,
-    dialect: &B::Dialect,
+pub fn build_whole_rows_plan<V, DB>(
+    query: &crate::reexec::BoundQuery<V>,
     database: &DB,
-) -> Result<TotalPlan<B>, RegisterError>
+) -> Result<TotalPlan<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    match total_plan::<B, DB>(query, dialect, database)? {
+    match total_plan::<V, DB>(query, database)? {
         QueryPlan::Total(plan) => Ok(plan),
         QueryPlan::Partial(_) | QueryPlan::GroupedPartial(_) | QueryPlan::Keyed(_) => {
             unreachable!("total_plan returns Total")
@@ -189,19 +188,20 @@ where
 /// Deliberately weaker than [`scalar_plan`]: it neither compiles the WHERE
 /// clause nor constrains the statement's shape, because the shapes this serves
 /// are exactly the ones those checks refuse.
-fn total_plan<B, DB>(
-    query: &crate::reexec::BoundQuery<B>,
-    dialect: &B::Dialect,
+fn total_plan<V, DB>(
+    query: &crate::reexec::BoundQuery<V>,
     database: &DB,
-) -> Result<QueryPlan<B>, RegisterError>
+) -> Result<QueryPlan<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
     use core::ops::ControlFlow;
 
-    let mut statement =
-        crate::compiler::sql_shape::parse_single_statement(query.sql(), dialect as &dyn Dialect)?;
+    let mut statement = crate::compiler::sql_shape::parse_single_statement(
+        query.sql(),
+        &sqlparser::dialect::PostgreSqlDialect {},
+    )?;
     if !matches!(statement, Statement::Query(_)) {
         return Err(RegisterError::UnsupportedSql(
             "only a SELECT can be captured for re-execution".to_string(),
@@ -224,7 +224,7 @@ where
         if resolved.iter().any(|(seen, _)| *seen == name) {
             continue;
         }
-        let id = crate::table_resolution::SqlTableName::new(&name)?.resolve::<B, DB>(database)?;
+        let id = crate::table_resolution::SqlTableName::new(&name)?.resolve::<V, DB>(database)?;
         if !resolved.iter().any(|(_, table)| *table == id) {
             resolved.push((name, id));
         }
@@ -265,7 +265,7 @@ where
             None
         };
         match table {
-            Some(table) => expand_wildcard_projection::<B, DB>(select, dialect, database, table)?,
+            Some(table) => expand_wildcard_projection::<V, DB>(select, database, table)?,
             None => false,
         }
     } else {
@@ -282,19 +282,17 @@ where
     }))
 }
 
-fn grouped_scalar_plan<B, DB>(
-    query: &crate::reexec::BoundQuery<B>,
-    dialect: &B::Dialect,
+fn grouped_scalar_plan<V, DB>(
+    query: &crate::reexec::BoundQuery<V>,
     database: &DB,
-) -> Result<QueryPlan<B>, RegisterError>
+) -> Result<QueryPlan<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    let parsed =
-        parser::parse_table_and_where_deps::<B, DB>(query.sql(), dialect, database, query.binds())?;
+    let parsed = parser::parse_table_and_where_deps::<V, DB>(query.sql(), database, query.binds())?;
     let projection =
-        extract_grouped_extreme::<B, DB>(&parsed.statement, parsed.table_id, database)?
+        extract_grouped_extreme::<V, DB>(&parsed.statement, parsed.table_id, database)?
             .ok_or_else(|| {
                 RegisterError::UnsupportedSql(
                     "query is not a grouped single-table MIN/MAX".to_string(),
@@ -307,12 +305,16 @@ where
                     "the grouped extreme column has no supported decode kind".to_string(),
                 )
             })?;
-    let having = planned_having::<B>(projection.having.as_ref(), agg_kind)?;
+    let having = planned_having::<V>(projection.having.as_ref(), agg_kind)?;
     let group_key_columns = projection
         .groups
         .iter()
         .map(|column| {
-            crate::catalog_helpers::column_comparison::<B, _>(database, parsed.table_id, *column)
+            crate::catalog_helpers::column_comparison::<Postgres<V>, _>(
+                database,
+                parsed.table_id,
+                *column,
+            )
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| {
@@ -320,25 +322,28 @@ where
                 "a grouped extreme column has incomplete key metadata".to_string(),
             )
         })?;
-    let group_key_encoder = B::group_key_encoder(group_key_columns).ok_or_else(|| {
-        RegisterError::UnsupportedSql("a grouped extreme column has no canonical key".to_string())
-    })?;
+    let group_key_encoder =
+        Postgres::<V>::group_key_encoder(group_key_columns).ok_or_else(|| {
+            RegisterError::UnsupportedSql(
+                "a grouped extreme column has no canonical key".to_string(),
+            )
+        })?;
     let (group_kinds, group_idents) =
-        grouped_column_metadata::<B, DB>(&projection.groups, parsed.table_id, dialect, database)?;
+        grouped_column_metadata::<V, DB>(&projection.groups, parsed.table_id, database)?;
     let agg_name =
-        crate::catalog_helpers::column_name::<B, DB>(database, parsed.table_id, projection.column)
+        crate::catalog_helpers::column_name::<V, DB>(database, parsed.table_id, projection.column)
             .ok_or_else(|| RegisterError::UnknownColumn {
                 table_id: parsed.table_id,
                 column: alloc::format!("column {}", projection.column),
             })?;
-    let agg_ident = crate::compiler::quoted_ident(dialect as &dyn Dialect, &agg_name);
-    let bootstrap_query = render_grouped_scalar_bootstrap_query::<B>(
+    let agg_ident =
+        crate::compiler::quoted_ident(&sqlparser::dialect::PostgreSqlDialect {}, &agg_name);
+    let bootstrap_query = render_grouped_scalar_bootstrap_query::<V>(
         &parsed.statement,
         &group_idents,
         &agg_ident,
         projection.kind,
         query.binds(),
-        dialect,
     )?;
     let mut bootstrap_kinds = group_kinds;
     bootstrap_kinds.extend([agg_kind, crate::backend::ScalarFamily::Int]);
@@ -347,8 +352,7 @@ where
         kinds: bootstrap_kinds,
         group_columns: group_idents.len(),
     };
-    let read_projection =
-        grouped_scalar_read_projection::<B>(projection.kind, &agg_ident, dialect)?;
+    let read_projection = grouped_scalar_read_projection(projection.kind, &agg_ident)?;
     let positional_scope_bind_index = crate::compiler::sql_shape::select_of(&parsed.statement)
         .and_then(|select| select.selection.as_ref())
         .map_or(0, crate::compiler::sql_shape::count_placeholders_in_expr);
@@ -377,7 +381,9 @@ where
             statement: parsed.statement,
             bootstrap,
             having,
-            bind_placeholder: crate::compiler::bind_placeholder(dialect),
+            bind_placeholder: crate::compiler::bind_placeholder(
+                &sqlparser::dialect::PostgreSqlDialect {},
+            ),
             positional_scope_bind_index,
             source_query: query.clone(),
             group_key_encoder,
@@ -385,14 +391,13 @@ where
     )))
 }
 
-fn grouped_column_metadata<B, DB>(
+fn grouped_column_metadata<V, DB>(
     columns: &[crate::ColumnId],
     table_id: crate::TableId,
-    dialect: &B::Dialect,
     database: &DB,
 ) -> Result<(Vec<crate::backend::ScalarFamily>, Vec<Ident>), RegisterError>
 where
-    B: Backend,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
     let mut kinds = Vec::with_capacity(columns.len());
@@ -404,14 +409,14 @@ where
                     "a grouped extreme column has no supported decode kind".to_string(),
                 )
             })?;
-        let name = crate::catalog_helpers::column_name::<B, DB>(database, table_id, *column)
+        let name = crate::catalog_helpers::column_name::<V, DB>(database, table_id, *column)
             .ok_or_else(|| RegisterError::UnknownColumn {
                 table_id,
                 column: alloc::format!("column {column}"),
             })?;
         kinds.push(kind);
         idents.push(crate::compiler::quoted_ident(
-            dialect as &dyn Dialect,
+            &sqlparser::dialect::PostgreSqlDialect {},
             &name,
         ));
     }
@@ -420,17 +425,17 @@ where
 
 /// Parse an extreme's `HAVING` threshold: to the extreme column's kind for a
 /// value comparison, to a plain integer for a row count.
-fn planned_having<B: Backend + SqlLiteralParse>(
+fn planned_having<V: PgVersion + 'static>(
     having: Option<&crate::compiler::sql_shape::ExtremeHaving>,
     agg_kind: crate::backend::ScalarFamily,
-) -> Result<Option<GroupedHavingCheck<B>>, RegisterError> {
+) -> Result<Option<GroupedHavingCheck<V>>, RegisterError> {
     let Some(having) = having else {
         return Ok(None);
     };
     Ok(Some(match having.subject {
         crate::compiler::sql_shape::ExtremeHavingSubject::Extreme => GroupedHavingCheck::Extreme {
             op: having.op,
-            threshold: B::parse_literal(
+            threshold: Postgres::<V>::parse_literal(
                 &having.literal,
                 crate::backend::ValueKind::from(agg_kind),
             )?,
@@ -453,14 +458,13 @@ fn planned_having<B: Backend + SqlLiteralParse>(
     }))
 }
 
-fn render_grouped_scalar_bootstrap_query<B: Backend>(
+fn render_grouped_scalar_bootstrap_query<V: PgVersion + 'static>(
     statement: &Statement,
     group_idents: &[Ident],
     agg_ident: &Ident,
     kind: ScalarAggKind,
-    binds: &[Value<B>],
-    dialect: &B::Dialect,
-) -> Result<crate::reexec::BoundQuery<B>, RegisterError> {
+    binds: &[Value<Postgres<V>>],
+) -> Result<crate::reexec::BoundQuery<V>, RegisterError> {
     use core::fmt::Write as _;
     let function = match kind {
         ScalarAggKind::Min => "MIN",
@@ -477,7 +481,7 @@ fn render_grouped_scalar_bootstrap_query<B: Backend>(
     let _ = write!(selected, "{function}({agg_ident}) AS c0, COUNT(*) AS c1");
     let template = crate::compiler::sql_shape::parse_single_statement(
         &alloc::format!("SELECT {selected}"),
-        dialect,
+        &sqlparser::dialect::PostgreSqlDialect {},
     )?;
     let Statement::Query(template_query) = template else {
         unreachable!("the projection template is a SELECT")
@@ -499,10 +503,9 @@ fn render_grouped_scalar_bootstrap_query<B: Backend>(
     ))
 }
 
-fn grouped_scalar_read_projection<B: Backend>(
+fn grouped_scalar_read_projection(
     kind: ScalarAggKind,
     agg_ident: &Ident,
-    dialect: &B::Dialect,
 ) -> Result<Vec<SelectItem>, RegisterError> {
     let function = match kind {
         ScalarAggKind::Min => "MIN",
@@ -510,7 +513,7 @@ fn grouped_scalar_read_projection<B: Backend>(
     };
     let template = crate::compiler::sql_shape::parse_single_statement(
         &alloc::format!("SELECT {function}({agg_ident}) AS {REEXEC_VALUE_ALIAS}, COUNT(*) AS c1"),
-        dialect,
+        &sqlparser::dialect::PostgreSqlDialect {},
     )?;
     let Statement::Query(query) = template else {
         unreachable!("the projection template is a SELECT")
@@ -522,10 +525,10 @@ fn grouped_scalar_read_projection<B: Backend>(
 }
 
 /// Render the extreme and source-row count for one group.
-pub fn render_grouped_scalar_read<B: Backend>(
-    plan: &GroupedMinMaxPlan<B>,
-    group_values: &[Value<B>],
-) -> Result<crate::reexec::BoundQuery<B>, RegisterError> {
+pub fn render_grouped_scalar_read<V: PgVersion + 'static>(
+    plan: &GroupedMinMaxPlan<V>,
+    group_values: &[Value<Postgres<V>>],
+) -> Result<crate::reexec::BoundQuery<V>, RegisterError> {
     use sqlparser::ast::{BinaryOperator, Expr, GroupByExpr, IsNullSyntax, Value as SqlValue};
 
     if group_values.len() != plan.group_idents.len() {
@@ -605,17 +608,15 @@ pub fn render_grouped_scalar_read<B: Backend>(
     Ok(crate::reexec::BoundQuery::new(statement.to_string(), binds))
 }
 
-fn scalar_plan<B, DB>(
-    query: &crate::reexec::BoundQuery<B>,
-    dialect: &B::Dialect,
+fn scalar_plan<V, DB>(
+    query: &crate::reexec::BoundQuery<V>,
     database: &DB,
-) -> Result<QueryPlan<B>, RegisterError>
+) -> Result<QueryPlan<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    let parsed =
-        parser::parse_table_and_where_deps::<B, DB>(query.sql(), dialect, database, query.binds())?;
+    let parsed = parser::parse_table_and_where_deps::<V, DB>(query.sql(), database, query.binds())?;
     // The shared parse admits `HAVING` because the grouped plan serves it.
     // A scalar read takes one value and cannot honour the clause, so a
     // statement carrying one falls through to the whole re-read, which
@@ -629,7 +630,7 @@ where
     }
 
     let Some((kind, agg_column)) =
-        extract_scalar_aggregate::<B, DB>(&parsed.statement, parsed.table_id, database)?
+        extract_scalar_aggregate::<V, DB>(&parsed.statement, parsed.table_id, database)?
     else {
         return Err(RegisterError::UnsupportedSql(
             "query is not a single-table scalar MIN/MAX; cannot re-execute".to_string(),
@@ -740,23 +741,21 @@ pub struct KeyedPlan {
 /// The filter is deliberately unconstrained: a filter the in-process language
 /// cannot compile is the reason the query is here, and the database evaluates
 /// it either way.
-fn keyed_plan<B, DB>(
-    sql: &str,
-    dialect: &B::Dialect,
-    database: &DB,
-) -> Result<QueryPlan<B>, RegisterError>
+fn keyed_plan<V, DB>(sql: &str, database: &DB) -> Result<QueryPlan<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    let mut statement =
-        crate::compiler::sql_shape::parse_single_statement(sql, dialect as &dyn Dialect)?;
+    let mut statement = crate::compiler::sql_shape::parse_single_statement(
+        sql,
+        &sqlparser::dialect::PostgreSqlDialect {},
+    )?;
     // Succeeds only for a clause-free single-table SELECT, which is exactly the
     // shape whose rows can be asked about individually.
     let (select, table_name, order_by) =
         crate::compiler::sql_shape::extract_ungrouped_select_and_table(&mut statement)?;
     let name = crate::table_resolution::SqlTableName::new(&table_name)?;
-    let table = name.resolve::<B, DB>(database)?;
+    let table = name.resolve::<V, DB>(database)?;
 
     let key_columns = crate::catalog_helpers::primary_key_columns(database, table)?;
     if key_columns.is_empty() {
@@ -765,7 +764,7 @@ where
         ));
     }
     let Some(key_positions) =
-        key_projection_positions::<B, _>(select, table, &key_columns, database)
+        key_projection_positions::<V, _>(select, table, &key_columns, database)
     else {
         return Err(RegisterError::UnsupportedSql(
             "a keyed read needs the projection to carry the primary key, since that key is \
@@ -799,10 +798,10 @@ where
 
     let mut key_idents = Vec::with_capacity(key_columns.len());
     for column in &key_columns {
-        let name = crate::catalog_helpers::column_name::<B, DB>(database, table, *column)
+        let name = crate::catalog_helpers::column_name::<V, DB>(database, table, *column)
             .ok_or_else(|| RegisterError::UnknownTable(name.written()))?;
         key_idents.push(crate::compiler::quoted_ident(
-            dialect as &dyn Dialect,
+            &sqlparser::dialect::PostgreSqlDialect {},
             &name,
         ));
     }
@@ -813,7 +812,7 @@ where
         .collect();
 
     // The rewrite keeps key positions valid, so its result goes unused.
-    expand_wildcard_projection::<B, DB>(select, dialect, database, table)?;
+    expand_wildcard_projection::<V, DB>(select, database, table)?;
 
     Ok(QueryPlan::Keyed(alloc::boxed::Box::new(KeyedPlan {
         table,
@@ -901,14 +900,13 @@ fn statement_reads_more_than(
 /// # Errors
 ///
 /// When the catalog cannot supply the table's columns.
-fn expand_wildcard_projection<B, DB>(
+fn expand_wildcard_projection<V, DB>(
     select: &mut Select,
-    dialect: &B::Dialect,
     database: &DB,
     table: TableId,
 ) -> Result<bool, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
     if select.from.len() != 1 || !select.from[0].joins.is_empty() || select.projection.len() != 1 {
@@ -916,7 +914,7 @@ where
     }
     let item = &select.projection[0];
     if !matches!(item, SelectItem::Wildcard(_))
-        && !crate::compiler::sql_shape::wildcard_of_read_table::<B, DB>(
+        && !crate::compiler::sql_shape::wildcard_of_read_table::<V, DB>(
             item, select, table, database,
         )
     {
@@ -926,8 +924,8 @@ where
     for column in crate::catalog_helpers::table_columns(database, table)? {
         columns.push(SelectItem::UnnamedExpr(Expr::Identifier(
             crate::compiler::quoted_ident(
-                dialect as &dyn Dialect,
-                &crate::catalog_helpers::stored_column_name::<B, _>(column),
+                &sqlparser::dialect::PostgreSqlDialect {},
+                &crate::catalog_helpers::stored_column_name::<V, _>(column),
             ),
         )));
     }
@@ -941,7 +939,7 @@ where
 /// column's table ordinal is the wrong answer for a non-wildcard projection,
 /// and comparing names under anything looser than the engine's rule can put
 /// a different column's value in the key slot.
-fn key_projection_positions<B: Backend, DB: DatabaseLike>(
+fn key_projection_positions<V: PgVersion + 'static, DB: DatabaseLike>(
     select: &Select,
     table: TableId,
     key_columns: &[ColumnId],
@@ -951,7 +949,7 @@ fn key_projection_positions<B: Backend, DB: DatabaseLike>(
     // columns in the table's own order, so a key column's ordinal is its position.
     if select.projection.iter().any(|item| {
         matches!(item, SelectItem::Wildcard(_))
-            || crate::compiler::sql_shape::wildcard_of_read_table::<B, DB>(
+            || crate::compiler::sql_shape::wildcard_of_read_table::<V, DB>(
                 item, select, table, database,
             )
     }) {
@@ -979,7 +977,7 @@ fn key_projection_positions<B: Backend, DB: DatabaseLike>(
             _ => None,
         });
     }
-    let case = B::COLUMN_NAME_CASE;
+    let case = Postgres::<V>::COLUMN_NAME_CASE;
     let table_like = database.table_by_id(usize::try_from(table).ok()?)?;
     key_columns
         .iter()
@@ -1054,9 +1052,9 @@ impl ScopedRead {
     /// [`RegisterError::UnsupportedSql`] when a changed row carries a key of
     /// the wrong width, and whatever [`parser::value_to_sql_value`] refuses for
     /// a value with no literal spelling.
-    pub fn render<B: Backend>(
+    pub fn render<V: PgVersion + 'static>(
         &mut self,
-        keys: &[Vec<Value<B>>],
+        keys: &[Vec<Value<Postgres<V>>>],
     ) -> Result<Option<String>, RegisterError> {
         if keys.is_empty() {
             return Ok(None);
@@ -1066,7 +1064,10 @@ impl ScopedRead {
         Ok(Some(alloc::format!("{}", self.statement)))
     }
 
-    fn key_list_for<B: Backend>(&self, keys: &[Vec<Value<B>>]) -> Result<Vec<Expr>, RegisterError> {
+    fn key_list_for<V: PgVersion + 'static>(
+        &self,
+        keys: &[Vec<Value<Postgres<V>>>],
+    ) -> Result<Vec<Expr>, RegisterError> {
         let mut list = Vec::with_capacity(keys.len());
         for key in keys {
             if key.len() != self.key_columns {
@@ -1162,7 +1163,8 @@ fn key_predicate(plan: &KeyedPlan) -> Expr {
 #[allow(clippy::unwrap_used)]
 mod scoped_read_tests {
     use super::{KeyedPlan, ScopedRead};
-    use crate::backend::{Postgres, Value};
+    use crate::backend::Value;
+    use crate::backend::{Pg18, Postgres};
 
     /// A plan over `sql` whose key columns are `columns`, rendered unquoted.
     fn plan_keyed(sql: &str, columns: &[&str]) -> KeyedPlan {
@@ -1185,10 +1187,7 @@ mod scoped_read_tests {
 
     /// One render of `plan` over `keys`.
     fn render(plan: &KeyedPlan, keys: &[alloc::vec::Vec<Value<Postgres>>]) -> Option<String> {
-        ScopedRead::new(plan)
-            .unwrap()
-            .render::<Postgres>(keys)
-            .unwrap()
+        ScopedRead::new(plan).unwrap().render::<Pg18>(keys).unwrap()
     }
 
     /// The caller's filter survives whole and the key restriction is added, so
@@ -1287,7 +1286,7 @@ mod scoped_read_tests {
         let plan = plan_keyed("SELECT * FROM t", &["id"]);
         assert!(ScopedRead::new(&plan)
             .unwrap()
-            .render::<Postgres>(&alloc::vec![alloc::vec![Value::Missing]])
+            .render::<Pg18>(&alloc::vec![alloc::vec![Value::Missing]])
             .is_err());
     }
 
@@ -1298,7 +1297,7 @@ mod scoped_read_tests {
         let plan = plan_keyed("SELECT * FROM t", &["country", "code"]);
         assert!(ScopedRead::new(&plan)
             .unwrap()
-            .render::<Postgres>(&alloc::vec![alloc::vec![Value::Int(1)]])
+            .render::<Pg18>(&alloc::vec![alloc::vec![Value::Int(1)]])
             .is_err());
     }
 
@@ -1310,11 +1309,11 @@ mod scoped_read_tests {
         let mut scoped = ScopedRead::new(&plan).unwrap();
 
         let first = scoped
-            .render::<Postgres>(&alloc::vec![alloc::vec![Value::Int(7)]])
+            .render::<Pg18>(&alloc::vec![alloc::vec![Value::Int(7)]])
             .unwrap()
             .unwrap();
         let second = scoped
-            .render::<Postgres>(&alloc::vec![alloc::vec![Value::Int(9)]])
+            .render::<Pg18>(&alloc::vec![alloc::vec![Value::Int(9)]])
             .unwrap()
             .unwrap();
 
@@ -1326,7 +1325,7 @@ mod scoped_read_tests {
 #[cfg(test)]
 mod key_projection_tests {
     use super::key_projection_positions;
-    use crate::backend::Postgres;
+    use crate::backend::{Pg18, Postgres};
     use sql_traits::structs::ParserDB;
 
     fn statement(
@@ -1346,7 +1345,7 @@ mod key_projection_tests {
         let table = crate::catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t exists");
         let positions = |sql: &str| {
             let stmt = statement(&sqlparser::dialect::PostgreSqlDialect {}, sql);
-            key_projection_positions::<Postgres, _>(
+            key_projection_positions::<Pg18, _>(
                 crate::compiler::sql_shape::select_of(&stmt).expect("a plain select"),
                 table,
                 &[0],
@@ -1370,7 +1369,7 @@ mod key_projection_tests {
         let table = crate::catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t exists");
         let positions = |sql: &str, keys: &[u16]| {
             let stmt = statement(&sqlparser::dialect::PostgreSqlDialect {}, sql);
-            key_projection_positions::<Postgres, _>(
+            key_projection_positions::<Pg18, _>(
                 crate::compiler::sql_shape::select_of(&stmt).expect("a plain select"),
                 table,
                 keys,
@@ -1387,7 +1386,7 @@ mod key_projection_tests {
 #[cfg(test)]
 mod quoted_table_tests {
     use super::{build_plan, QueryPlan};
-    use crate::backend::Postgres;
+    use crate::backend::{Pg18, Postgres};
     use crate::reexec::BoundQuery;
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
@@ -1396,10 +1395,9 @@ mod quoted_table_tests {
     const TWINS: &str = r#"CREATE TABLE reports (id INT PRIMARY KEY, title TEXT);
         CREATE TABLE "Reports" (id INT PRIMARY KEY, title TEXT);"#;
 
-    fn plan(sql: &str, database: &ParserDB) -> QueryPlan<Postgres> {
-        build_plan::<Postgres, _>(
+    fn plan(sql: &str, database: &ParserDB) -> QueryPlan<Pg18> {
+        build_plan::<Pg18, _>(
             &BoundQuery::new(sql.into(), alloc::vec::Vec::new()),
-            &PostgreSqlDialect {},
             database,
         )
         .expect("a read tier serves the statement")

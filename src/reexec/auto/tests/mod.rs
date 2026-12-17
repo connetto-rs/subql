@@ -3,13 +3,11 @@
 
 use super::super::test_fixtures::{catalog, delete_event, insert_event, row, update_status_only};
 use super::*;
-use crate::backend::Postgres;
 use crate::testing::TestEvent;
 use crate::TableId;
 use crate::{DefaultIds, SubscriptionEngine};
 use core::cell::RefCell;
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 
 mod aggregates;
 mod binds;

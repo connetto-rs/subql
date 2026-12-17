@@ -4,6 +4,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::Pg18;
 
 #[test]
 fn ungrouped_aggregate_folds_through_the_wrapper() {
@@ -121,7 +122,7 @@ fn ungrouped_aggregate_demotion_resolves_through_the_wrapper() {
         },
     )
     .unwrap();
-    let missing_old = TestEvent::<Postgres>::update(tid, alloc::vec![], row(1, 5.0))
+    let missing_old = TestEvent::<Pg18>::update(tid, alloc::vec![], row(1, 5.0))
         .with_pk_columns([0u16])
         .with_changed_columns([3u16]);
     // The mock connector holds no cursor, so the demoted whole re-read ends
@@ -194,11 +195,8 @@ fn a_seed_that_demotes_at_install_serves_the_whole_read() {
     // Otherwise the context stays a still-folding aggregate and snapshot
     // answers None instead of serving the whole read the demotion asked
     // for.
-    let inner = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-        catalog(),
-        PostgreSqlDialect {},
-    )
-    .with_max_groups_per_aggregate(1);
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog())
+        .with_max_groups_per_aggregate(1);
     let mut e = AutoResolvingEngine::new(inner, SyncMode(MockConnector::new(alloc::vec![])));
     let grouped = match e
         .register(

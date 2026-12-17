@@ -31,7 +31,8 @@
 //! [`Connector::failure_class`] decides whether a failed read is retried or
 //! its subscription ends with a stopped delivery.
 
-use crate::backend::{Backend, ScalarFamily, Value};
+use crate::backend::{PgVersion, Postgres};
+use crate::backend::{ScalarFamily, Value};
 use crate::{Checkpoint, DispatchError};
 use thiserror::Error;
 
@@ -61,7 +62,7 @@ mod pg_r2d2_diesel_connector;
 #[cfg(feature = "executor-diesel")]
 pub use diesel_backend::decoded_group_values;
 #[cfg(feature = "executor-diesel")]
-pub use diesel_backend::{DieselBackend, ScalarSqlBackend};
+pub use diesel_backend::ScalarSqlBackend;
 #[cfg(feature = "executor-diesel")]
 pub use diesel_connector::DieselConnector;
 #[cfg(feature = "executor-diesel-async-postgres")]
@@ -83,21 +84,21 @@ pub(super) use diesel_backend::boxed_postgres_read_query_owned;
 /// Owned SQL and typed binds shared across runtime state.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(bound = "", transparent)]
-pub struct BoundQuery<B: Backend> {
-    inner: alloc::sync::Arc<BoundQueryInner<B>>,
+pub struct BoundQuery<V: PgVersion + 'static> {
+    inner: alloc::sync::Arc<BoundQueryInner<V>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(bound = "")]
-struct BoundQueryInner<B: Backend> {
+struct BoundQueryInner<V: PgVersion + 'static> {
     sql: alloc::string::String,
-    binds: alloc::vec::Vec<Value<B>>,
+    binds: alloc::vec::Vec<Value<Postgres<V>>>,
 }
 
-impl<B: Backend> BoundQuery<B> {
+impl<V: PgVersion + 'static> BoundQuery<V> {
     /// Creates an owned bound query.
     #[must_use]
-    pub fn new(sql: alloc::string::String, binds: alloc::vec::Vec<Value<B>>) -> Self {
+    pub fn new(sql: alloc::string::String, binds: alloc::vec::Vec<Value<Postgres<V>>>) -> Self {
         Self {
             inner: alloc::sync::Arc::new(BoundQueryInner { sql, binds }),
         }
@@ -111,18 +112,18 @@ impl<B: Backend> BoundQuery<B> {
 
     /// Returns binds in placeholder order.
     #[must_use]
-    pub fn binds(&self) -> &[Value<B>] {
+    pub fn binds(&self) -> &[Value<Postgres<V>>] {
         &self.inner.binds
     }
 
     /// Borrows this query for a connector call.
     #[must_use]
-    pub fn as_read_query(&self) -> ReadQuery<'_, B> {
+    pub fn as_read_query(&self) -> ReadQuery<'_, V> {
         ReadQuery::borrowed(self.sql(), self.binds())
     }
 }
 
-impl<B: Backend> Clone for BoundQuery<B> {
+impl<V: PgVersion + 'static> Clone for BoundQuery<V> {
     fn clone(&self) -> Self {
         Self {
             inner: alloc::sync::Arc::clone(&self.inner),
@@ -130,7 +131,7 @@ impl<B: Backend> Clone for BoundQuery<B> {
     }
 }
 
-impl<B: Backend> core::fmt::Debug for BoundQuery<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for BoundQuery<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("BoundQuery")
             .field("sql", &self.inner.sql)
@@ -139,7 +140,7 @@ impl<B: Backend> core::fmt::Debug for BoundQuery<B> {
     }
 }
 
-impl<B: Backend> PartialEq for BoundQuery<B> {
+impl<V: PgVersion + 'static> PartialEq for BoundQuery<V> {
     fn eq(&self, other: &Self) -> bool {
         alloc::sync::Arc::ptr_eq(&self.inner, &other.inner)
             || (self.inner.sql == other.inner.sql && self.inner.binds == other.inner.binds)
@@ -147,15 +148,18 @@ impl<B: Backend> PartialEq for BoundQuery<B> {
 }
 
 /// SQL and typed binds passed to every connector read.
-pub struct ReadQuery<'a, B: Backend> {
+pub struct ReadQuery<'a, V: PgVersion + 'static> {
     sql: alloc::borrow::Cow<'a, str>,
-    binds: alloc::borrow::Cow<'a, [Value<B>]>,
+    binds: alloc::borrow::Cow<'a, [Value<Postgres<V>>]>,
 }
 
-impl<'a, B: Backend> ReadQuery<'a, B> {
+impl<'a, V: PgVersion + 'static> ReadQuery<'a, V> {
     /// Creates an owned query.
     #[must_use]
-    pub const fn owned(sql: alloc::string::String, binds: alloc::vec::Vec<Value<B>>) -> Self {
+    pub const fn owned(
+        sql: alloc::string::String,
+        binds: alloc::vec::Vec<Value<Postgres<V>>>,
+    ) -> Self {
         Self {
             sql: alloc::borrow::Cow::Owned(sql),
             binds: alloc::borrow::Cow::Owned(binds),
@@ -164,7 +168,7 @@ impl<'a, B: Backend> ReadQuery<'a, B> {
 
     /// Creates a borrowed query.
     #[must_use]
-    pub const fn borrowed(sql: &'a str, binds: &'a [Value<B>]) -> Self {
+    pub const fn borrowed(sql: &'a str, binds: &'a [Value<Postgres<V>>]) -> Self {
         Self {
             sql: alloc::borrow::Cow::Borrowed(sql),
             binds: alloc::borrow::Cow::Borrowed(binds),
@@ -185,18 +189,18 @@ impl<'a, B: Backend> ReadQuery<'a, B> {
 
     /// Returns binds in placeholder order.
     #[must_use]
-    pub fn binds(&self) -> &[Value<B>] {
+    pub fn binds(&self) -> &[Value<Postgres<V>>] {
         &self.binds
     }
 
     /// Converts borrowed fields to owned storage.
     #[must_use]
-    pub fn into_owned(self) -> ReadQuery<'static, B> {
+    pub fn into_owned(self) -> ReadQuery<'static, V> {
         ReadQuery::owned(self.sql.into_owned(), self.binds.into_owned())
     }
 }
 
-impl<B: Backend> Clone for ReadQuery<'_, B> {
+impl<V: PgVersion + 'static> Clone for ReadQuery<'_, V> {
     fn clone(&self) -> Self {
         Self {
             sql: self.sql.clone(),
@@ -205,7 +209,7 @@ impl<B: Backend> Clone for ReadQuery<'_, B> {
     }
 }
 
-impl<B: Backend> core::fmt::Debug for ReadQuery<'_, B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for ReadQuery<'_, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ReadQuery")
             .field("sql", &self.sql)
@@ -214,7 +218,7 @@ impl<B: Backend> core::fmt::Debug for ReadQuery<'_, B> {
     }
 }
 
-impl<B: Backend> PartialEq for ReadQuery<'_, B> {
+impl<V: PgVersion + 'static> PartialEq for ReadQuery<'_, V> {
     fn eq(&self, other: &Self) -> bool {
         self.sql == other.sql && self.binds == other.binds
     }
@@ -246,7 +250,7 @@ pub struct Snapshot<T, C: Checkpoint> {
 /// one row carrying a large text column is unbounded on its own.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::derive_partial_eq_without_eq)]
-pub struct RowPage<B: Backend> {
+pub struct RowPage<V: PgVersion + 'static> {
     /// Column names as the database reported them, in projection order.
     ///
     /// A captured query's projection can be an expression or an alias that no
@@ -254,7 +258,7 @@ pub struct RowPage<B: Backend> {
     /// looked up.
     pub columns: alloc::vec::Vec<alloc::string::String>,
     /// Rows, each in [`Self::columns`] order.
-    pub rows: alloc::vec::Vec<alloc::vec::Vec<Value<B>>>,
+    pub rows: alloc::vec::Vec<alloc::vec::Vec<Value<Postgres<V>>>>,
     /// Whether the budget stopped the read before the result ended.
     ///
     /// `false` means this page is the last one. It is the connector's answer
@@ -265,7 +269,7 @@ pub struct RowPage<B: Backend> {
 
 // Every caller is a diesel-backed reader spending a page budget.
 #[cfg(feature = "executor-diesel")]
-impl<B: Backend> RowPage<B> {
+impl<V: PgVersion + 'static> RowPage<V> {
     /// The encoded size of `row`, which is what a page's budget is spent in.
     ///
     /// postcard, because that is already the crate's encoding for a row's
@@ -275,7 +279,8 @@ impl<B: Backend> RowPage<B> {
     /// This is the canonical per-row cost an outside connector spends against
     /// the [`read_page`](Connector::read_page) budget, so call it rather than
     /// recompute a size that could drift from the one the budget is measured in.
-    pub fn row_bytes_of(row: &[Value<B>]) -> usize {
+    #[must_use]
+    pub fn row_bytes_of(row: &[Value<Postgres<V>>]) -> usize {
         postcard::experimental::serialized_size(row).unwrap_or(usize::MAX)
     }
 }
@@ -286,20 +291,20 @@ impl<B: Backend> RowPage<B> {
 /// reads run on it, so a cursor here is its whole answer, read in one
 /// snapshot when it opens and paged from memory under each fetch's budget.
 #[cfg(feature = "executor-diesel")]
-pub(super) struct HeldCursors<B: Backend, K: Checkpoint> {
+pub(super) struct HeldCursors<V: PgVersion + 'static, K: Checkpoint> {
     next: core::cell::Cell<u64>,
-    open: core::cell::RefCell<alloc::collections::BTreeMap<CursorId, HeldCursor<B, K>>>,
+    open: core::cell::RefCell<alloc::collections::BTreeMap<CursorId, HeldCursor<V, K>>>,
 }
 
 #[cfg(feature = "executor-diesel")]
-struct HeldCursor<B: Backend, K: Checkpoint> {
+struct HeldCursor<V: PgVersion + 'static, K: Checkpoint> {
     columns: alloc::vec::Vec<alloc::string::String>,
-    rows: alloc::collections::VecDeque<alloc::vec::Vec<Value<B>>>,
+    rows: alloc::collections::VecDeque<alloc::vec::Vec<Value<Postgres<V>>>>,
     fence: Option<K::Fence>,
 }
 
 #[cfg(feature = "executor-diesel")]
-impl<B: Backend, K: Checkpoint> HeldCursors<B, K> {
+impl<V: PgVersion + 'static, K: Checkpoint> HeldCursors<V, K> {
     pub(super) const fn new() -> Self {
         Self {
             next: core::cell::Cell::new(0),
@@ -310,7 +315,7 @@ impl<B: Backend, K: Checkpoint> HeldCursors<B, K> {
     /// Hold `read`, the cursor's whole answer, and name it.
     pub(super) fn hold<E>(
         &self,
-        read: Result<Snapshot<RowPage<B>, K>, E>,
+        read: Result<Snapshot<RowPage<V>, K>, E>,
     ) -> Result<CursorId, CursorError<E>> {
         let snapshot = read.map_err(CursorError::Connector)?;
         let id = CursorId(self.next.get());
@@ -331,13 +336,13 @@ impl<B: Backend, K: Checkpoint> HeldCursors<B, K> {
         &self,
         cursor: CursorId,
         max_bytes: usize,
-    ) -> Result<Snapshot<RowPage<B>, K>, CursorError<E>> {
+    ) -> Result<Snapshot<RowPage<V>, K>, CursorError<E>> {
         let mut open = self.open.borrow_mut();
         let held = open.get_mut(&cursor).ok_or(CursorError::Unknown(cursor))?;
         let mut rows = alloc::vec::Vec::new();
         let mut spent = 0_usize;
         while let Some(row) = held.rows.front() {
-            let cost = RowPage::<B>::row_bytes_of(row);
+            let cost = RowPage::<V>::row_bytes_of(row);
             if !rows.is_empty() && spent.saturating_add(cost) > max_bytes {
                 break;
             }
@@ -440,7 +445,7 @@ pub trait Connector {
 
     type Checkpoint: Checkpoint;
     /// Subql backend whose [`Value`] shape this connector produces.
-    type Backend: Backend;
+    type Version: PgVersion + 'static;
 
     /// Run the SQL and decode one scalar using the expected [`ScalarFamily`].
     ///
@@ -459,12 +464,12 @@ pub trait Connector {
     /// semantics of MIN/MAX).
     fn execute_scalar(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         kind: ScalarFamily,
         auth: &Self::AuthContext,
     ) -> Result<
         (
-            Value<Self::Backend>,
+            Value<Postgres<Self::Version>>,
             Option<<Self::Checkpoint as Checkpoint>::Fence>,
         ),
         Self::Error,
@@ -489,10 +494,10 @@ pub trait Connector {
     /// no progress and the caller would ask again forever.
     fn read_page(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         max_bytes: usize,
         auth: &Self::AuthContext,
-    ) -> Result<Snapshot<RowPage<Self::Backend>, Self::Checkpoint>, Self::Error>;
+    ) -> Result<Snapshot<RowPage<Self::Version>, Self::Checkpoint>, Self::Error>;
 
     /// Open a cursor over `sql` inside one read-only repeatable-read
     /// transaction, for a result with no key to resume from.
@@ -510,7 +515,7 @@ pub trait Connector {
     /// honest to say so, and the refusal names what the caller loses.
     fn open_cursor(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         auth: &Self::AuthContext,
     ) -> Result<CursorId, CursorError<Self::Error>> {
         let _ = (query, auth);
@@ -534,7 +539,7 @@ pub trait Connector {
         &self,
         cursor: CursorId,
         max_bytes: usize,
-    ) -> Result<Snapshot<RowPage<Self::Backend>, Self::Checkpoint>, CursorError<Self::Error>> {
+    ) -> Result<Snapshot<RowPage<Self::Version>, Self::Checkpoint>, CursorError<Self::Error>> {
         let _ = (cursor, max_bytes);
         Err(CursorError::Unsupported)
     }
@@ -587,12 +592,12 @@ pub trait Connector {
     /// override it for the full aggregate family.
     fn execute_scalar_row(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         kinds: &[ScalarFamily],
         auth: &Self::AuthContext,
     ) -> Result<
         (
-            alloc::vec::Vec<Value<Self::Backend>>,
+            alloc::vec::Vec<Value<Postgres<Self::Version>>>,
             Option<<Self::Checkpoint as Checkpoint>::Fence>,
         ),
         ScalarRowError<Self::Error>,
@@ -774,14 +779,14 @@ pub enum ScalarRowError<E> {
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres"
 ))]
-pub(super) fn drain_cursor_buffer<B: crate::backend::Backend>(
-    leftover: &mut alloc::collections::VecDeque<alloc::vec::Vec<Value<B>>>,
-    rows: &mut alloc::vec::Vec<alloc::vec::Vec<Value<B>>>,
+pub(super) fn drain_cursor_buffer<V: PgVersion + 'static>(
+    leftover: &mut alloc::collections::VecDeque<alloc::vec::Vec<Value<Postgres<V>>>>,
+    rows: &mut alloc::vec::Vec<alloc::vec::Vec<Value<Postgres<V>>>>,
     spent: &mut usize,
     max_bytes: usize,
 ) -> bool {
     while let Some(row) = leftover.front() {
-        let cost = RowPage::<B>::row_bytes_of(row);
+        let cost = RowPage::<V>::row_bytes_of(row);
         if !rows.is_empty() && *spent + cost > max_bytes {
             return true;
         }
@@ -797,12 +802,13 @@ pub(super) fn drain_cursor_buffer<B: crate::backend::Backend>(
 #[cfg(test)]
 mod bound_query_tests {
     use super::BoundQuery;
-    use crate::backend::{Postgres, Value};
+    use crate::backend::Pg18;
+    use crate::backend::Value;
     use alloc::sync::Arc;
 
     #[test]
     fn bound_query_exposes_owned_and_borrowed_views() {
-        let query = BoundQuery::<Postgres>::new(
+        let query = BoundQuery::<Pg18>::new(
             "SELECT amount FROM orders WHERE id = $1".to_string(),
             vec![Value::Int(7)],
         );
@@ -816,7 +822,7 @@ mod bound_query_tests {
 
     #[test]
     fn bound_query_clone_shares_storage() {
-        let query = BoundQuery::<Postgres>::new(
+        let query = BoundQuery::<Pg18>::new(
             "SELECT amount FROM orders WHERE id = $1".to_string(),
             vec![Value::Int(7)],
         );
@@ -835,7 +841,8 @@ mod bound_query_tests {
 ))]
 mod cursor_page_tests {
     use super::{drain_cursor_buffer, RowPage};
-    use crate::backend::{Postgres, Value};
+    use crate::backend::Value;
+    use crate::backend::{Pg18, Postgres};
     use alloc::collections::VecDeque;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -851,7 +858,7 @@ mod cursor_page_tests {
     #[test]
     fn a_row_wider_than_the_budget_is_still_delivered() {
         let row = row_of(Value::String("x".repeat(64)));
-        let cost = RowPage::<Postgres>::row_bytes_of(&row);
+        let cost = RowPage::<Pg18>::row_bytes_of(&row);
         let mut leftover = VecDeque::from([row.clone()]);
         let mut rows: Vec<Vec<Value<Postgres>>> = Vec::new();
         let mut spent = 0;
@@ -880,7 +887,7 @@ mod cursor_page_tests {
     #[test]
     fn the_budget_ends_the_page_and_keeps_the_rest_buffered() {
         let row = row_of(Value::Int(7));
-        let cost = RowPage::<Postgres>::row_bytes_of(&row);
+        let cost = RowPage::<Pg18>::row_bytes_of(&row);
         let mut leftover = VecDeque::from([row.clone(), row.clone(), row]);
         let mut rows: Vec<Vec<Value<Postgres>>> = Vec::new();
         let mut spent = 0;

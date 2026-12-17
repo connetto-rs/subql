@@ -2,7 +2,8 @@
 
 use super::domain_id_types::{ColumnId, TableId};
 use super::generic_id_types::{IdTypes, SubscriptionId, SubscriptionScope};
-use crate::backend::{Backend, ScalarFamily, Value, ValueKind, ValueKindOf};
+use crate::backend::{Pg18, PgVersion, Postgres};
+use crate::backend::{ScalarFamily, Value, ValueKind, ValueKindOf};
 use crate::checkpoint::{Checkpoint, NoCheckpoint};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -51,11 +52,11 @@ mod stated_request {
 
 /// Subscription request provided by caller
 ///
-/// `Eq` is not derived: `binds` holds [`crate::backend::Value<B>`]s,
+/// `Eq` is not derived: `binds` holds [`crate::backend::Value<Postgres<V>>`]s,
 /// which may carry `f64` and are only `PartialEq`.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(bound = "")]
-pub struct SubscriptionRequest<I: IdTypes, B: Backend = crate::backend::Postgres> {
+pub struct SubscriptionRequest<I: IdTypes, V: PgVersion + 'static = Pg18> {
     /// Consumer who owns this subscription.
     pub(crate) consumer_id: I::ConsumerId,
     /// Lifetime scope: durable or session-bound.
@@ -69,10 +70,8 @@ pub struct SubscriptionRequest<I: IdTypes, B: Backend = crate::backend::Postgres
     /// populated by the typed diesel API, which renders parameterised
     /// SQL plus these values.
     ///
-    /// Binds are typed to the observed [`crate::backend::Backend`]. When
-    /// binds are empty the `B` parameter is inferred from context; the
-    /// default `B = Postgres` covers the common Postgres-backed use.
-    pub(crate) binds: alloc::vec::Vec<Value<B>>,
+    /// Binds use the observed PostgreSQL version.
+    pub(crate) binds: alloc::vec::Vec<Value<Postgres<V>>>,
     /// The one value a term naming the caller's identity admits.
     ///
     /// Required by a filter carrying one, written
@@ -86,7 +85,7 @@ pub struct SubscriptionRequest<I: IdTypes, B: Backend = crate::backend::Postgres
     /// Trusting it is safe because visibility gates every delivery afterwards:
     /// a subscription claiming another identity receives nothing it is not
     /// permitted to see, it only fails to receive its own rows.
-    pub(crate) subscriber: Option<Value<B>>,
+    pub(crate) subscriber: Option<Value<Postgres<V>>>,
     /// The subjects a term naming the caller's set admits.
     ///
     /// A caller is a set. A login, a capability key, or several at once, and a
@@ -97,7 +96,7 @@ pub struct SubscriptionRequest<I: IdTypes, B: Backend = crate::backend::Postgres
     /// what the filter admits.
     ///
     /// An empty set admits no rows.
-    pub(crate) subjects: alloc::vec::Vec<Value<B>>,
+    pub(crate) subjects: alloc::vec::Vec<Value<Postgres<V>>>,
     /// The role and session settings this subscriber reads as, which settle
     /// the subscribed table's read rule and the read rules of a membership
     /// table a term reads through.
@@ -121,12 +120,12 @@ pub struct SubscriptionRequest<I: IdTypes, B: Backend = crate::backend::Postgres
     /// direction self-corrects: a missing row admits nobody until a membership
     /// row adds it, and a row the subscriber does not match keeps admitting rows
     /// to it, with no row to withdraw values whose membership never existed.
-    pub(crate) term_values: StatedTermValues<B>,
+    pub(crate) term_values: StatedTermValues<V>,
     /// Columns whose UPDATE a column subset reports although no projected cell moved.
     pub(crate) tracked_columns: alloc::vec::Vec<String>,
 }
 
-impl<I: IdTypes, B: Backend> Clone for SubscriptionRequest<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> Clone for SubscriptionRequest<I, V> {
     fn clone(&self) -> Self {
         Self {
             consumer_id: self.consumer_id,
@@ -146,12 +145,13 @@ impl<I: IdTypes, B: Backend> Clone for SubscriptionRequest<I, B> {
 /// Value rows stated per membership term: the compared column names, then the
 /// rows, each one the subject granting it and the values following the names'
 /// order.
-pub type StatedTermValues<B> = alloc::vec::Vec<(
-    alloc::vec::Vec<String>,
-    alloc::vec::Vec<(Value<B>, alloc::vec::Vec<Value<B>>)>,
-)>;
+pub type StatedTermValues<V> =
+    alloc::vec::Vec<(alloc::vec::Vec<String>, alloc::vec::Vec<StatedTermRow<V>>)>;
 
-impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
+/// A subject and its stated membership values.
+pub type StatedTermRow<V> = (Value<Postgres<V>>, alloc::vec::Vec<Value<Postgres<V>>>);
+
+impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     /// Create a new subscription request with default scope (`Durable`)
     /// and timestamp (`0`).
     pub fn new(consumer_id: I::ConsumerId, sql: impl Into<String>) -> Self {
@@ -188,7 +188,7 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
     /// SQL, in placeholder order (default: none). Used by the typed
     /// diesel API.
     #[must_use]
-    pub fn binds(mut self, binds: alloc::vec::Vec<Value<B>>) -> Self {
+    pub fn binds(mut self, binds: alloc::vec::Vec<Value<Postgres<V>>>) -> Self {
         self.binds = binds;
         self
     }
@@ -210,7 +210,7 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
     /// session value for the caller and the subject set beside it, and a
     /// caller whose identity is also a subject states it in both.
     #[must_use]
-    pub fn subscriber(mut self, subscriber: Value<B>) -> Self {
+    pub fn subscriber(mut self, subscriber: Value<Postgres<V>>) -> Self {
         self.subscriber = Some(subscriber);
         self
     }
@@ -229,7 +229,7 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
     ///
     /// Adds to what is already stated rather than replacing it.
     #[must_use]
-    pub fn subjects(mut self, subjects: impl IntoIterator<Item = Value<B>>) -> Self {
+    pub fn subjects(mut self, subjects: impl IntoIterator<Item = Value<Postgres<V>>>) -> Self {
         self.subjects.extend(subjects);
         self
     }
@@ -287,7 +287,7 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
     pub fn term_values<C: Into<String>>(
         mut self,
         columns: alloc::vec::Vec<C>,
-        rows: alloc::vec::Vec<(Value<B>, alloc::vec::Vec<Value<B>>)>,
+        rows: alloc::vec::Vec<StatedTermRow<V>>,
     ) -> Self {
         self.term_values
             .push((columns.into_iter().map(Into::into).collect(), rows));
@@ -300,7 +300,7 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
     /// ```
     /// use sql_traits::structs::ParserDB;
     /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Postgres, Value};
+    /// use subql::backend::{Pg18, Postgres, Value};
     /// use subql::testing::TestEvent;
     /// use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
     ///
@@ -309,8 +309,8 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
     /// )
     /// .expect("the schema parses");
     /// let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders");
-    /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database, PostgreSqlDialect {});
+    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    ///     SubscriptionEngine::new(database);
     /// engine
     ///     .register(
     ///         SubscriptionRequest::new(1u64, "SELECT id, status FROM orders")
@@ -338,7 +338,7 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
     /// Required for row re-reads on a table with row-level security. This is a
     /// compile-time request type, not a runtime flag.
     #[must_use]
-    pub const fn database_reads_per_consumer(self) -> PerConsumerDatabaseReads<I, B> {
+    pub const fn database_reads_per_consumer(self) -> PerConsumerDatabaseReads<I, V> {
         PerConsumerDatabaseReads(self)
     }
 }
@@ -347,15 +347,15 @@ impl<I: IdTypes, B: Backend> SubscriptionRequest<I, B> {
 ///
 /// The associated constant states whether downstream Rust code executes every
 /// database read under the individual consumer's database identity.
-pub trait RegistrationRequest<I: IdTypes, B: Backend> {
+pub trait RegistrationRequest<I: IdTypes, V: PgVersion + 'static> {
     /// `true` only when database reads are isolated per consumer.
     const DATABASE_READS_PER_CONSUMER: bool;
 
     /// Recover the SQL request consumed by registration.
-    fn into_request(self) -> SubscriptionRequest<I, B>;
+    fn into_request(self) -> SubscriptionRequest<I, V>;
 }
 
-impl<I: IdTypes, B: Backend> RegistrationRequest<I, B> for SubscriptionRequest<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> RegistrationRequest<I, V> for SubscriptionRequest<I, V> {
     const DATABASE_READS_PER_CONSUMER: bool = false;
 
     fn into_request(self) -> Self {
@@ -365,14 +365,16 @@ impl<I: IdTypes, B: Backend> RegistrationRequest<I, B> for SubscriptionRequest<I
 
 /// A subscription request whose database reads are isolated per consumer.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PerConsumerDatabaseReads<I: IdTypes, B: Backend = crate::backend::Postgres>(
-    SubscriptionRequest<I, B>,
+pub struct PerConsumerDatabaseReads<I: IdTypes, V: PgVersion + 'static = Pg18>(
+    SubscriptionRequest<I, V>,
 );
 
-impl<I: IdTypes, B: Backend> RegistrationRequest<I, B> for PerConsumerDatabaseReads<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> RegistrationRequest<I, V>
+    for PerConsumerDatabaseReads<I, V>
+{
     const DATABASE_READS_PER_CONSUMER: bool = true;
 
-    fn into_request(self) -> SubscriptionRequest<I, B> {
+    fn into_request(self) -> SubscriptionRequest<I, V> {
         self.0
     }
 }
@@ -394,7 +396,7 @@ impl<I: IdTypes, B: Backend> RegistrationRequest<I, B> for PerConsumerDatabaseRe
 ///
 /// use sql_traits::structs::ParserDB;
 /// use sqlparser::dialect::PostgreSqlDialect;
-/// use subql::backend::{Postgres, Value};
+/// use subql::backend::{Pg18, Postgres, Value};
 /// use subql::testing::TestEvent;
 /// use subql::{DefaultIds, EvictionPolicy, SubscriptionEngine, SubscriptionRequest};
 ///
@@ -402,8 +404,8 @@ impl<I: IdTypes, B: Backend> RegistrationRequest<I, B> for PerConsumerDatabaseRe
 ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
 /// )?;
 ///
-/// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-///     SubscriptionEngine::new(database, PostgreSqlDialect {})
+/// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+///     SubscriptionEngine::new(database)
 ///         .with_max_subscriptions(1, EvictionPolicy::EvictOldest);
 ///
 /// let first = engine.register(SubscriptionRequest::new(
@@ -430,7 +432,7 @@ pub enum EvictionPolicy {
     ///
     /// use sql_traits::structs::ParserDB;
     /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Postgres, Value};
+    /// use subql::backend::{Pg18, Postgres, Value};
     /// use subql::testing::TestEvent;
     /// use subql::{
     ///     DefaultIds, EvictionPolicy, RegisterError, SubscriptionEngine,
@@ -440,8 +442,8 @@ pub enum EvictionPolicy {
     /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
-    /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database, PostgreSqlDialect {})
+    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    ///     SubscriptionEngine::new(database)
     ///         .with_max_subscriptions(1, EvictionPolicy::Reject);
     ///
     /// engine.register(SubscriptionRequest::new(
@@ -481,7 +483,7 @@ pub enum EvictionPolicy {
     ///
     /// use sql_traits::structs::ParserDB;
     /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Postgres, Value};
+    /// use subql::backend::{Pg18, Postgres, Value};
     /// use subql::testing::TestEvent;
     /// use subql::{
     ///     catalog_helpers, ClockHandle, DefaultIds, EvictionPolicy, ManualClock,
@@ -491,17 +493,17 @@ pub enum EvictionPolicy {
     /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
-    /// let orders_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").unwrap();
+    /// let orders_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
     /// let clock = Arc::new(ManualClock::new(0));
     /// let handle: ClockHandle = clock.clone();
     ///
-    /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database, PostgreSqlDialect {})
+    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    ///     SubscriptionEngine::new(database)
     ///         .with_max_subscriptions(2, EvictionPolicy::EvictLeastActive)
     ///         .with_activity_clock(handle);
     ///
-    /// let make_event = |id: i64, amount: i64| -> TestEvent<Postgres> {
-    ///     TestEvent::<Postgres>::insert(
+    /// let make_event = |id: i64, amount: i64| -> TestEvent<Pg18> {
+    ///     TestEvent::<Pg18>::insert(
     ///         orders_id,
     ///         vec![Value::Int(id), Value::Int(amount)],
     ///     )
@@ -547,7 +549,7 @@ pub enum EvictionPolicy {
     ///
     /// use sql_traits::structs::ParserDB;
     /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Postgres, Value};
+    /// use subql::backend::{Pg18, Postgres, Value};
     /// use subql::testing::TestEvent;
     /// use subql::{
     ///     catalog_helpers, DefaultIds, EvictionPolicy,
@@ -557,10 +559,10 @@ pub enum EvictionPolicy {
     /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
-    /// let orders_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").unwrap();
+    /// let orders_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
     ///
-    /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database, PostgreSqlDialect {})
+    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    ///     SubscriptionEngine::new(database)
     ///         .with_max_subscriptions(2, EvictionPolicy::EvictColdest);
     ///
     /// let _hot = engine.register(SubscriptionRequest::new(
@@ -572,7 +574,7 @@ pub enum EvictionPolicy {
     ///     "SELECT * FROM orders WHERE amount = 9999",
     /// ))?;
     /// for i in 0..3 {
-    ///     let event = TestEvent::<Postgres>::insert(
+    ///     let event = TestEvent::<Pg18>::insert(
     ///         orders_id,
     ///         vec![Value::Int(i), Value::Int(5)],
     ///     )
@@ -596,7 +598,7 @@ pub enum EvictionPolicy {
     ///
     /// use sql_traits::structs::ParserDB;
     /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Postgres, Value};
+    /// use subql::backend::{Pg18, Postgres, Value};
     /// use subql::testing::TestEvent;
     /// use subql::{
     ///     DefaultIds, EvictionPolicy, SubscriptionEngine, SubscriptionRequest,
@@ -606,8 +608,8 @@ pub enum EvictionPolicy {
     /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
-    /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database, PostgreSqlDialect {})
+    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    ///     SubscriptionEngine::new(database)
     ///         .with_max_subscriptions(2, EvictionPolicy::EvictBySession);
     ///
     /// let _durable = engine.register(SubscriptionRequest::new(
@@ -636,7 +638,7 @@ pub enum EvictionPolicy {
     ///
     /// use sql_traits::structs::ParserDB;
     /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Postgres, Value};
+    /// use subql::backend::{Pg18, Postgres, Value};
     /// use subql::testing::TestEvent;
     /// use subql::{
     ///     DefaultIds, EvictionPolicy, SubscriptionEngine, SubscriptionRequest,
@@ -645,8 +647,8 @@ pub enum EvictionPolicy {
     /// let database = ParserDB::parse(&PostgreSqlDialect {},
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
-    /// let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database, PostgreSqlDialect {})
+    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    ///     SubscriptionEngine::new(database)
     ///         .with_max_subscriptions(3, EvictionPolicy::EvictByConsumer);
     ///
     /// let hog_a = engine.register(SubscriptionRequest::new(
@@ -786,10 +788,10 @@ impl<'a, I: IdTypes> IntoIterator for &'a SubscriptionsView<'_, I> {
 }
 
 /// Runnable seed query whose decode kinds order group values, native components, an optional double sum for widened single-precision totals, and the grouped source-row count.
-#[derive(Debug, PartialEq)]
-pub struct AggregateBootstrap<B: Backend = crate::backend::Postgres> {
+#[derive(PartialEq)]
+pub struct AggregateBootstrap<V: PgVersion + 'static = Pg18> {
     /// Runnable seed query with positionally-aliased component columns.
-    pub query: crate::reexec::BoundQuery<B>,
+    pub query: crate::reexec::BoundQuery<V>,
     /// Per-column decode kinds, in column order, group columns included.
     pub kinds: Vec<ScalarFamily>,
     /// How many leading columns of each row are group values.
@@ -799,7 +801,18 @@ pub struct AggregateBootstrap<B: Backend = crate::backend::Postgres> {
     pub group_columns: usize,
 }
 
-impl<B: Backend> Clone for AggregateBootstrap<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for AggregateBootstrap<V> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("AggregateBootstrap")
+            .field("query", &self.query)
+            .field("kinds", &self.kinds)
+            .field("group_columns", &self.group_columns)
+            .finish()
+    }
+}
+
+impl<V: PgVersion + 'static> Clone for AggregateBootstrap<V> {
     fn clone(&self) -> Self {
         Self {
             query: self.query.clone(),
@@ -821,9 +834,9 @@ impl<B: Backend> Clone for AggregateBootstrap<B> {
 ///
 /// [`Display`](core::fmt::Display) renders the sentence a caller logs today,
 /// so migrating is a match arm rather than a message change.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum NotServed<B: Backend> {
+pub enum NotServed<V: PgVersion + 'static> {
     /// A shared in-process answer over a row-security table would be one
     /// viewer's answer served to another, so the read happens per consumer.
     RowSecurityNeedsPerConsumerRead {
@@ -836,7 +849,7 @@ pub enum NotServed<B: Backend> {
         column: ColumnId,
         /// What a value of the column is, which is what the compiler knew
         /// when it refused: a family, or one custom type.
-        kind: ValueKindOf<B>,
+        kind: ValueKindOf<Postgres<V>>,
         /// The aggregate function, as the statement spelled it.
         function: String,
     },
@@ -849,7 +862,7 @@ pub enum NotServed<B: Backend> {
         column: ColumnId,
         /// What a value of the column is, which is what the compiler knew
         /// when it refused: a family, or one custom type.
-        kind: ValueKindOf<B>,
+        kind: ValueKindOf<Postgres<V>>,
     },
     /// The column's collation is one the in-process comparator cannot
     /// reproduce, so only the database can answer comparisons on it.
@@ -866,11 +879,11 @@ pub enum NotServed<B: Backend> {
         /// Left operand column.
         left: ColumnId,
         /// What a value of the left operand is.
-        left_kind: ValueKindOf<B>,
+        left_kind: ValueKindOf<Postgres<V>>,
         /// Right operand column.
         right: ColumnId,
         /// What a value of the right operand is.
-        right_kind: ValueKindOf<B>,
+        right_kind: ValueKindOf<Postgres<V>>,
     },
     /// A form with no structured cause to report, carrying the compiler's own
     /// words.
@@ -879,9 +892,9 @@ pub enum NotServed<B: Backend> {
 
 /// Renders a scalar kind the way a refusal message names it: the builtin's
 /// own name, without the wrapper `Debug` would print.
-struct ScalarKindName<'a, B: Backend>(&'a ValueKindOf<B>);
+struct ScalarKindName<'a, V: PgVersion + 'static>(&'a ValueKindOf<Postgres<V>>);
 
-impl<B: Backend> core::fmt::Display for ScalarKindName<'_, B> {
+impl<V: PgVersion + 'static> core::fmt::Display for ScalarKindName<'_, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.0 {
             ValueKind::Builtin(family) => write!(f, "{family:?}"),
@@ -890,7 +903,54 @@ impl<B: Backend> core::fmt::Display for ScalarKindName<'_, B> {
     }
 }
 
-impl<B: Backend> core::fmt::Display for NotServed<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for NotServed<V> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::RowSecurityNeedsPerConsumerRead { table } => formatter
+                .debug_struct("RowSecurityNeedsPerConsumerRead")
+                .field("table", table)
+                .finish(),
+            Self::UnfoldableAggregate {
+                column,
+                kind,
+                function,
+            } => formatter
+                .debug_struct("UnfoldableAggregate")
+                .field("column", column)
+                .field("kind", kind)
+                .field("function", function)
+                .finish(),
+            Self::OrderNotReproducible { column, kind } => formatter
+                .debug_struct("OrderNotReproducible")
+                .field("column", column)
+                .field("kind", kind)
+                .finish(),
+            Self::CollationNotReproducible { column, collation } => formatter
+                .debug_struct("CollationNotReproducible")
+                .field("column", column)
+                .field("collation", collation)
+                .finish(),
+            Self::CrossKindComparison {
+                left,
+                left_kind,
+                right,
+                right_kind,
+            } => formatter
+                .debug_struct("CrossKindComparison")
+                .field("left", left)
+                .field("left_kind", left_kind)
+                .field("right", right)
+                .field("right_kind", right_kind)
+                .finish(),
+            Self::UnsupportedSql(message) => formatter
+                .debug_tuple("UnsupportedSql")
+                .field(message)
+                .finish(),
+        }
+    }
+}
+
+impl<V: PgVersion + 'static> core::fmt::Display for NotServed<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::RowSecurityNeedsPerConsumerRead { .. } => {
@@ -904,13 +964,13 @@ impl<B: Backend> core::fmt::Display for NotServed<B> {
                 f,
                 "{function} requires a numeric column (Int, Float, or Decimal), \
                  but column {column} has type {kind}",
-                kind = ScalarKindName::<B>(kind)
+                kind = ScalarKindName::<V>(kind)
             ),
             Self::OrderNotReproducible { column, kind } => write!(
                 f,
                 "column {column} has type {kind}, whose ordered comparison \
                  subql cannot reproduce in process",
-                kind = ScalarKindName::<B>(kind)
+                kind = ScalarKindName::<V>(kind)
             ),
             Self::CollationNotReproducible { column, collation } => match collation {
                 Some(name) => write!(
@@ -933,8 +993,8 @@ impl<B: Backend> core::fmt::Display for NotServed<B> {
                 f,
                 "column {left} has type {left_name} and column {right} has type \
                  {right_name}, and subql does not reconcile the two in process",
-                left_name = ScalarKindName::<B>(left_kind),
-                right_name = ScalarKindName::<B>(right_kind)
+                left_name = ScalarKindName::<V>(left_kind),
+                right_name = ScalarKindName::<V>(right_kind)
             ),
             Self::UnsupportedSql(message) => f.write_str(message),
         }
@@ -942,13 +1002,13 @@ impl<B: Backend> core::fmt::Display for NotServed<B> {
 }
 
 /// What a registration produced: the identity, and the tier that maintains it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Registered<B: Backend = crate::backend::Postgres> {
+#[derive(Clone, PartialEq)]
+pub struct Registered<V: PgVersion + 'static = Pg18> {
     /// Engine-assigned identity, from the one counter every maintained answer
     /// draws from.
     pub subscription_id: SubscriptionId,
     /// How the answer is maintained, carrying whatever that tier needs.
-    pub tier: Tier<B>,
+    pub tier: Tier<V>,
     /// Subscriptions evicted to make room for this registration.
     ///
     /// Empty under the default policy ([`EvictionPolicy::Reject`]) and when the
@@ -961,7 +1021,7 @@ pub struct Registered<B: Backend = crate::backend::Postgres> {
     /// tier this is what the in-process evaluator said it could not do, which
     /// is the only thing telling a caller why its query costs a read per
     /// change rather than being answered from memory.
-    pub not_served_because: Option<NotServed<B>>,
+    pub not_served_because: Option<NotServed<V>>,
     /// The columns of each table the statement references, whichever tier
     /// maintains it. A caller whose readers hold column privileges answers
     /// `Reader::columns_read` from it.
@@ -973,13 +1033,27 @@ pub struct Registered<B: Backend = crate::backend::Postgres> {
     pub storage_layout: Option<crate::emit::StorageLayout>,
 }
 
-impl<B: Backend> Registered<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for Registered<V> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Registered")
+            .field("subscription_id", &self.subscription_id)
+            .field("tier", &self.tier)
+            .field("evicted", &self.evicted)
+            .field("not_served_because", &self.not_served_because)
+            .field("columns_read", &self.columns_read)
+            .field("storage_layout", &self.storage_layout)
+            .finish()
+    }
+}
+
+impl<V: PgVersion + 'static> Registered<V> {
     /// The registry's own record, for an answer it maintains in process.
     ///
     /// `None` for every tier that needs a read, which have no predicate and no
     /// normalized statement to report.
     #[must_use]
-    pub const fn served(&self) -> Option<&Served<B>> {
+    pub const fn served(&self) -> Option<&Served<V>> {
         match &self.tier {
             Tier::InProcess(served) => Some(served),
             Tier::Scalar { .. }
@@ -1008,42 +1082,69 @@ impl<B: Backend> Registered<B> {
 ///
 /// Every variant other than [`Self::InProcess`] hands the caller an executable
 /// bound query because the engine cannot read the database itself.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Tier<B: Backend = crate::backend::Postgres> {
+#[derive(Clone, PartialEq)]
+pub enum Tier<V: PgVersion + 'static = Pg18> {
     /// Maintained from the change stream alone, with no read at all.
     ///
     /// Rows or a fold: [`Served::projection`] says which, and a fold carries
     /// the query that seeds it.
-    InProcess(Served<B>),
+    InProcess(Served<V>),
     /// A scalar extreme, re-read when the extreme itself leaves the answer.
     Scalar {
         /// Bound query for the initial value and later triggers.
-        query: crate::reexec::BoundQuery<B>,
+        query: crate::reexec::BoundQuery<V>,
         /// Decode hint for the scalar result.
         column_kind: ScalarFamily,
     },
     /// Grouped extrema seeded together and re-read one displaced group at a time.
     GroupedScalar {
         /// Bound seed query and decode kinds for the initial group map.
-        bootstrap: AggregateBootstrap<B>,
+        bootstrap: AggregateBootstrap<V>,
     },
     /// One table's rows, re-read for the keys that changed.
     KeyedRows {
         /// Bound query, unchanged from the caller's request.
-        query: crate::reexec::BoundQuery<B>,
+        query: crate::reexec::BoundQuery<V>,
         /// The one table this tier reads, and the only one that triggers it.
         table_id: TableId,
     },
     /// The whole answer, re-read when any table it reads changes.
     WholeRows {
         /// Bound query, unchanged from the caller's request.
-        query: crate::reexec::BoundQuery<B>,
+        query: crate::reexec::BoundQuery<V>,
         /// Tables whose changes trigger a read.
         tables: Vec<TableId>,
     },
 }
 
-impl<B: Backend> Tier<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for Tier<V> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InProcess(served) => formatter.debug_tuple("InProcess").field(served).finish(),
+            Self::Scalar { query, column_kind } => formatter
+                .debug_struct("Scalar")
+                .field("query", query)
+                .field("column_kind", column_kind)
+                .finish(),
+            Self::GroupedScalar { bootstrap } => formatter
+                .debug_struct("GroupedScalar")
+                .field("bootstrap", bootstrap)
+                .finish(),
+            Self::KeyedRows { query, table_id } => formatter
+                .debug_struct("KeyedRows")
+                .field("query", query)
+                .field("table_id", table_id)
+                .finish(),
+            Self::WholeRows { query, tables } => formatter
+                .debug_struct("WholeRows")
+                .field("query", query)
+                .field("tables", tables)
+                .finish(),
+        }
+    }
+}
+
+impl<V: PgVersion + 'static> Tier<V> {
     /// This tier's bare name, for reporting and comparison.
     #[must_use]
     pub const fn kind(&self) -> TierKind {
@@ -1111,8 +1212,8 @@ impl From<ReadTier> for TierKind {
 }
 
 /// What the registry recorded for an answer it maintains itself.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Served<B: Backend = crate::backend::Postgres> {
+#[derive(Clone, PartialEq)]
+pub struct Served<V: PgVersion + 'static = Pg18> {
     /// Table this subscription applies to
     pub table_id: TableId,
     /// Normalized/canonicalized SQL
@@ -1130,10 +1231,25 @@ pub struct Served<B: Backend = crate::backend::Postgres> {
     /// (typing each column by [`AggregateBootstrap::kinds`]) and pass the
     /// decoded row to
     /// [`Install::install`](crate::Install::install) with [`AggregateSeedInstall`](crate::AggregateSeedInstall).
-    pub aggregate_bootstrap: Option<AggregateBootstrap<B>>,
+    pub aggregate_bootstrap: Option<AggregateBootstrap<V>>,
 }
 
-impl<B: Backend> Served<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for Served<V> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Served")
+            .field("table_id", &self.table_id)
+            .field("normalized_sql", &self.normalized_sql)
+            .field("predicate_hash", &self.predicate_hash)
+            .field("created_new_predicate", &self.created_new_predicate)
+            .field("read_rule_folded", &self.read_rule_folded)
+            .field("projection", &self.projection)
+            .field("aggregate_bootstrap", &self.aggregate_bootstrap)
+            .finish()
+    }
+}
+
+impl<V: PgVersion + 'static> Served<V> {
     /// The aggregate spec when the registered query is an aggregate, grouped
     /// or not, else `None` for a row-set (`SELECT *`) query.
     ///
@@ -1195,9 +1311,9 @@ pub trait Install<T> {
 
 /// Result of a scalar SQL read.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ScalarInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
+pub struct ScalarInstall<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// Scalar returned by SQL.
-    pub value: Value<B>,
+    pub value: Value<Postgres<V>>,
     /// Position of the change that caused the read, when known.
     pub checkpoint: Option<C>,
     /// What the read saw, so changes it already holds are not applied again
@@ -1207,11 +1323,11 @@ pub struct ScalarInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
 
 /// One page in a complete row result.
 #[derive(Clone, Debug, PartialEq)]
-pub struct InstalledPage<B: Backend, C: Checkpoint = NoCheckpoint> {
+pub struct InstalledPage<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// Column names reported by the database.
     pub columns: Vec<String>,
     /// Rows in column order.
-    pub rows: Vec<Vec<Value<B>>>,
+    pub rows: Vec<Vec<Value<Postgres<V>>>>,
     /// Whether another page follows.
     pub more: bool,
     /// Position the read is tied to, when known.
@@ -1220,41 +1336,41 @@ pub struct InstalledPage<B: Backend, C: Checkpoint = NoCheckpoint> {
 
 /// Complete row result from one database read.
 #[derive(Clone, Debug, PartialEq)]
-pub struct WholeRowsInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
+pub struct WholeRowsInstall<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// Read generation used to group pages from one replacement.
     pub generation: u64,
     /// Pages in delivery order.
-    pub pages: Vec<InstalledPage<B, C>>,
+    pub pages: Vec<InstalledPage<V, C>>,
 }
 
 /// One keyed row change returned by a database read.
 #[derive(Clone, Debug, PartialEq)]
-pub struct InstalledRowDelta<B: Backend, C: Checkpoint = NoCheckpoint> {
+pub struct InstalledRowDelta<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// Primary-key values in key-column order.
-    pub key: Vec<Value<B>>,
+    pub key: Vec<Value<Postgres<V>>>,
     /// Current row, or `None` when the row left the result.
-    pub row: Option<Vec<Value<B>>>,
+    pub row: Option<Vec<Value<Postgres<V>>>>,
     /// Position of the change that caused the read, when known.
     pub checkpoint: Option<C>,
 }
 
 /// Keyed row changes from one database read.
 #[derive(Clone, Debug, PartialEq)]
-pub struct KeyedRowsInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
+pub struct KeyedRowsInstall<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// Column names for `row`, in projection order.
     pub columns: Vec<String>,
     /// Changes in delivery order.
-    pub deltas: Vec<InstalledRowDelta<B, C>>,
+    pub deltas: Vec<InstalledRowDelta<V, C>>,
 }
 
 /// Starting rows for an in-process aggregate.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AggregateSeedInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
+pub struct AggregateSeedInstall<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// Decoded rows returned by the aggregate seed SQL.
     ///
     /// An ungrouped aggregate supplies exactly one row. A grouped aggregate
     /// supplies one row per group.
-    pub rows: Vec<Vec<Value<B>>>,
+    pub rows: Vec<Vec<Value<Postgres<V>>>>,
     /// What the read saw, so changes it already holds are not applied again
     /// and changes it missed are.
     pub fence: Option<C::Fence>,
@@ -1262,9 +1378,9 @@ pub struct AggregateSeedInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
 
 /// Starting rows for a grouped extreme.
 #[derive(Clone, Debug, PartialEq)]
-pub struct GroupedScalarSeedInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
+pub struct GroupedScalarSeedInstall<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// Group values, extreme and source-row count in bootstrap order.
-    pub rows: Vec<Vec<Value<B>>>,
+    pub rows: Vec<Vec<Value<Postgres<V>>>>,
     /// What the read saw, so changes it already holds are not applied again
     /// and changes it missed are.
     pub fence: Option<C::Fence>,
@@ -1272,11 +1388,11 @@ pub struct GroupedScalarSeedInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
 
 /// Result of re-reading one displaced extreme.
 #[derive(Clone, Debug, PartialEq)]
-pub struct GroupedScalarInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
+pub struct GroupedScalarInstall<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// Opaque canonical identity of the constrained group.
     pub group: Vec<u8>,
     /// Current extreme and source-row count returned by the scoped query.
-    pub row: Vec<Value<B>>,
+    pub row: Vec<Value<Postgres<V>>>,
     /// Position of the change that caused the read.
     pub checkpoint: Option<C>,
     /// What the read saw, so changes it already holds are not applied again
@@ -1296,12 +1412,12 @@ pub struct FenceInstall<C: Checkpoint = NoCheckpoint> {
 /// [`ReExecutionRead::TermSeed`](crate::reexec::ReExecutionRead::TermSeed)
 /// read, run as the subscription's consumer.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TermSeedInstall<B: Backend, C: Checkpoint = NoCheckpoint> {
+pub struct TermSeedInstall<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// The term the read restates, as the read named it.
     pub slot: u16,
     /// The rows the read returned, each the granting subject followed by one
     /// value per compared column in the filter's order.
-    pub rows: Vec<Vec<Value<B>>>,
+    pub rows: Vec<Vec<Value<Postgres<V>>>>,
     /// What the read saw, so a membership change it missed asks for it again.
     pub fence: Option<C::Fence>,
 }
@@ -1419,29 +1535,29 @@ pub enum AggregateInstallError {
 /// what was dropped, and the answers the engine maintains itself, which read
 /// only when the stream cannot answer them.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RestoredReads<B: Backend = crate::backend::Postgres> {
+pub struct RestoredReads<V: PgVersion + 'static = Pg18> {
     /// Answers that came back, each needing a read to fill it in.
-    pub restored: Vec<RestoredRead<B>>,
+    pub restored: Vec<RestoredRead<V>>,
     /// Answers that could not come back, with the reason.
     pub dropped: Vec<DroppedRead>,
     /// Answers the engine maintains itself, which read only when the
     /// stream cannot answer them and so still need a context.
-    pub in_process: Vec<RestoredInProcess<B>>,
+    pub in_process: Vec<RestoredInProcess<V>>,
 }
 
 /// One answer the engine maintains itself, come back from the file.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RestoredInProcess<B: Backend = crate::backend::Postgres> {
+pub struct RestoredInProcess<V: PgVersion + 'static = Pg18> {
     /// The identity it had before the restart, which it keeps.
     pub subscription_id: SubscriptionId,
     /// The statement it was registered with, which is what it falls back
     /// to reading.
-    pub source_query: crate::reexec::BoundQuery<B>,
+    pub source_query: crate::reexec::BoundQuery<V>,
     /// Its initial grouped read, when the answer is a folding aggregate.
-    pub aggregate_bootstrap: Option<crate::AggregateBootstrap<B>>,
+    pub aggregate_bootstrap: Option<crate::AggregateBootstrap<V>>,
 }
 
-impl<B: Backend> Default for RestoredReads<B> {
+impl<V: PgVersion + 'static> Default for RestoredReads<V> {
     fn default() -> Self {
         Self {
             restored: Vec::new(),
@@ -1453,11 +1569,11 @@ impl<B: Backend> Default for RestoredReads<B> {
 
 /// One answer that came back from the file.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RestoredRead<B: Backend = crate::backend::Postgres> {
+pub struct RestoredRead<V: PgVersion + 'static = Pg18> {
     /// The identity it had before the restart, which it keeps.
     pub subscription_id: SubscriptionId,
     /// The tier planning its SQL chose this time.
-    pub tier: Tier<B>,
+    pub tier: Tier<V>,
     /// Whether that tier differs from the one it was saved with.
     pub tier_changed: bool,
 }
@@ -1512,10 +1628,10 @@ pub struct MergeReport {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use crate::backend::Pg18;
     use alloc::collections::BTreeMap;
 
     use super::SubscriptionRequest;
-    use crate::backend::Postgres;
     use crate::DefaultIds;
 
     /// The stated request survives a round trip, so a subscription restored
@@ -1523,13 +1639,13 @@ mod tests {
     /// with.
     #[test]
     fn a_stated_request_round_trips() {
-        let spec: SubscriptionRequest<DefaultIds, Postgres> =
+        let spec: SubscriptionRequest<DefaultIds, Pg18> =
             SubscriptionRequest::new(1u64, "SELECT * FROM notes").request(rlsish::Request {
                 role: "reader".into(),
                 settings: BTreeMap::from([("app.user_id".into(), "alice".into())]),
             });
         let stored = serde_json::to_string(&spec).unwrap();
-        let restored: SubscriptionRequest<DefaultIds, Postgres> =
+        let restored: SubscriptionRequest<DefaultIds, Pg18> =
             serde_json::from_str(&stored).unwrap();
         assert_eq!(restored.request, spec.request);
         assert!(restored.request.is_some());

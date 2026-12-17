@@ -12,7 +12,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{
     AggValue, AggregateBootstrap, DefaultIds, NumericValue, SubscriptionEngine, SubscriptionRequest,
@@ -21,16 +21,16 @@ use subql::{
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, amount INT, status TEXT, \
                    big BIGINT);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> Engine {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    SubscriptionEngine::new(db, PostgreSqlDialect {})
+    SubscriptionEngine::new(db)
 }
 
 fn bootstrap_of(sql: &str) -> Option<AggregateBootstrap> {
     engine()
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql))
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql))
         .unwrap()
         .served()
         .expect("the engine maintains this one in process")
@@ -44,7 +44,7 @@ fn bootstrap_of(sql: &str) -> Option<AggregateBootstrap> {
 fn seeded_value(sql: &str, row: &[Value<Postgres>]) -> AggValue {
     let mut engine = engine();
     let registered = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql))
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql))
         .unwrap();
     let updates = subql::Install::install(
         &mut engine,
@@ -288,7 +288,7 @@ fn reseed_matches_recompute() {
 
     let mut engine = engine();
     let registered = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             1u64,
             "SELECT AVG(amount) FROM t",
         ))
@@ -336,9 +336,9 @@ const QUOTED_GROUPED_SQL: &str = "SELECT \"a\"\"b\", SUM(amount) FROM t GROUP BY
 
 fn quoted_bootstrap(ddl: &str, sql: &str) -> Option<AggregateBootstrap> {
     let db = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let mut engine: Engine = SubscriptionEngine::new(db);
     engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql))
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql))
         .unwrap()
         .served()
         .expect("the engine maintains this one in process")
@@ -468,7 +468,7 @@ fn a_widened_group_passes_its_having_on_the_seeded_total() {
     let sql = "SELECT status, VAR_POP(amount) FROM t GROUP BY status HAVING SUM(amount) > 10";
     let mut engine = engine();
     let registered = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql))
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql))
         .expect("the widened aggregate registers");
     let bundle = registered
         .served()

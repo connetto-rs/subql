@@ -3,7 +3,8 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, DurabilityMode, DurableShardMerge, DurableShardStore,
@@ -15,7 +16,7 @@ const FILTER: &str = "SELECT * FROM orders WHERE status = 'paid'";
 
 use crate::common::store::TempStore;
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn catalog() -> ParserDB {
     ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
@@ -42,7 +43,7 @@ fn stored_engine_with_one_answer() -> (TempStore, Engine) {
 /// leaves them holding a subscription they were told was gone.
 #[test]
 fn the_registration_trait_ends_a_subscription() {
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     let answer = engine
         .register(SubscriptionRequest::new(1u64, FILTER))
         .expect("registers")
@@ -150,7 +151,7 @@ fn the_merge_trait_runs_a_merge() {
 /// The durability settings are the ones that were set.
 #[test]
 fn the_durability_settings_are_read_back() {
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     engine.set_durability_mode(DurabilityMode::BestEffort);
     assert_eq!(engine.durability_mode(), DurabilityMode::BestEffort);
     engine.set_durability_mode(DurabilityMode::Required);

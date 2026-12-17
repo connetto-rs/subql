@@ -21,7 +21,7 @@
 use core::future::Future;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{
     AsyncConnector, AsyncMode, AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot,
     SyncMode,
@@ -49,7 +49,7 @@ impl Connector for Refusing {
     type AuthContext = ();
     type Error = RefusingError;
     type Checkpoint = NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -57,7 +57,7 @@ impl Connector for Refusing {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> Result<
@@ -72,10 +72,10 @@ impl Connector for Refusing {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, RefusingError> {
+    ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, RefusingError> {
         Err(RefusingError::ReadIssued)
     }
 }
@@ -85,7 +85,7 @@ impl AsyncConnector for Refusing {
     type AuthContext = ();
     type Error = RefusingError;
     type Checkpoint = NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -93,7 +93,7 @@ impl AsyncConnector for Refusing {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> impl Future<
@@ -110,32 +110,28 @@ impl AsyncConnector for Refusing {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> impl Future<Output = Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, RefusingError>> + Send
+    ) -> impl Future<Output = Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, RefusingError>> + Send
     {
         async move { Err(RefusingError::ReadIssued) }
     }
 }
 
-fn inner() -> SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> {
+fn inner() -> SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> {
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
-    SubscriptionEngine::new(database, PostgreSqlDialect {})
+    SubscriptionEngine::new(database)
 }
 
 /// The sync engine primes nothing for a filter the stream answers.
 #[test]
 fn sync_snapshot_of_a_stream_served_filter_reads_nothing() {
-    let mut engine: AutoResolvingEngine<
-        TestEvent<Postgres>,
-        DefaultIds,
-        ParserDB,
-        SyncMode<Refusing>,
-    > = AutoResolvingEngine::new(inner(), SyncMode(Refusing));
+    let mut engine: AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, SyncMode<Refusing>> =
+        AutoResolvingEngine::new(inner(), SyncMode(Refusing));
     let registered = engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, SERVED),
+            SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, SERVED),
             (),
         )
         .expect("the filter registers");
@@ -157,14 +153,14 @@ fn sync_snapshot_of_a_stream_served_filter_reads_nothing() {
 #[test]
 fn async_snapshot_of_a_stream_served_filter_reads_nothing() {
     let mut engine: AutoResolvingEngine<
-        TestEvent<Postgres>,
+        TestEvent<Pg18>,
         DefaultIds,
         ParserDB,
         AsyncMode<Refusing>,
     > = AutoResolvingEngine::new(inner(), AsyncMode::new(Refusing));
     let registered = engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, SERVED),
+            SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, SERVED),
             (),
         )
         .expect("the filter registers");

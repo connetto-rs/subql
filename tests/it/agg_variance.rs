@@ -7,8 +7,8 @@
 )]
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Backend, Postgres, Value};
+
+use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, DefaultIds, PgLsn, SubscriptionEngine, SubscriptionRequest, TableId,
@@ -19,18 +19,13 @@ const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, x DOUBLE PRECISION)";
 
 const ROWS: [f64; 3] = [100_000_000.0, 100_000_001.0, 100_000_002.0];
 
-/// A backend on the standard carriers.
-trait Folding: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
-
-impl<B> Folding for B where B: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
-
-struct Folding2<B: Folding> {
-    engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB>,
+struct Folding2<V: PgVersion + 'static> {
+    engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB>,
     table: TableId,
     lsn: u64,
 }
 
-impl<B: Folding> Folding2<B> {
+impl<V: PgVersion + 'static> Folding2<V> {
     /// Insert one row and answer the value the engine now reports.
     fn insert(&mut self, x: f64) -> Option<AggValue> {
         self.lsn += 10;
@@ -49,7 +44,7 @@ impl<B: Folding> Folding2<B> {
         ))
     }
 
-    fn dispatch(&mut self, event: TestEvent<B, PgLsn>) -> Option<AggValue> {
+    fn dispatch(&mut self, event: TestEvent<V, PgLsn>) -> Option<AggValue> {
         let event = event
             .with_pk_columns([0u16])
             .with_checkpoint(PgLsn(self.lsn));
@@ -89,20 +84,15 @@ impl<B: Folding> Folding2<B> {
 
 /// Register `sql`, seed it from `components`, and answer the fold plus the
 /// seed query the engine rendered.
-fn folding<B, D>(
-    ddl: &str,
-    dialect: D,
-    sql: &str,
-    components: Vec<Value<B>>,
-) -> (Folding2<B>, String)
+fn folding<V>(ddl: &str, sql: &str, components: Vec<Value<Postgres<V>>>) -> (Folding2<V>, String)
 where
-    B: Folding<Dialect = D>,
-    D: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, dialect);
+    let mut engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine.register(SubscriptionRequest::new(7, sql)).unwrap();
     let Tier::InProcess(served) = &registered.tier else {
         panic!("a variance aggregate folds in process")
@@ -134,12 +124,12 @@ where
 }
 
 /// An empty seed: no sum, no deviation, no rows.
-fn empty<B: Folding>() -> Vec<Value<B>> {
+fn empty<V: PgVersion + 'static>() -> Vec<Value<Postgres<V>>> {
     vec![Value::Null, Value::Null, Value::Int(0)]
 }
 
-fn pg(sql: &str) -> Folding2<Postgres> {
-    folding(PG_DDL, PostgreSqlDialect {}, sql, empty()).0
+fn pg(sql: &str) -> Folding2<Pg18> {
+    folding(PG_DDL, sql, empty()).0
 }
 
 /// The finding: at a large mean the answer is not the difference of two
@@ -227,12 +217,7 @@ fn one_row_has_no_sample_variance() {
 /// back at seed time.
 #[test]
 fn the_seed_carries_the_engines_own_variance() {
-    let (_, sql) = folding::<Postgres, _>(
-        PG_DDL,
-        PostgreSqlDialect {},
-        "SELECT VAR_POP(x) FROM t",
-        empty(),
-    );
+    let (_, sql) = folding::<Pg18>(PG_DDL, "SELECT VAR_POP(x) FROM t", empty());
     assert!(
         sql.contains("VAR_POP(x) * COUNT(x)"),
         "the seed projects the server's own sum of squared deviations, got `{sql}`"
@@ -243,9 +228,8 @@ fn the_seed_carries_the_engines_own_variance() {
 /// mean: `(sum, var_pop * count, count)` read back over the three rows.
 #[test]
 fn a_seeded_variance_matches_the_engine() {
-    let (mut folding, _) = folding::<Postgres, _>(
+    let (mut folding, _) = folding::<Pg18>(
         PG_DDL,
-        PostgreSqlDialect {},
         "SELECT VAR_POP(x) FROM t",
         vec![
             Value::Float(300_000_003.0),

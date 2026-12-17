@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, DurableAuthorizationError, DurableContext, DurableEngine,
@@ -12,7 +12,7 @@ use subql::{
     SubscriptionEngine, SubscriptionRequest, TableId,
 };
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Compiler = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 type Engine = DurableEngine<Event, DefaultIds, ParserDB>;
 
@@ -77,12 +77,8 @@ fn following_rules_refuses_what_they_no_longer_admit_in_its_own_receipt() {
     };
     let items = table(&catalog(), "items");
     let notes = table(&catalog(), "notes");
-    let mut engine = Engine::new(
-        SubscriptionEngine::new(catalog(), PostgreSqlDialect {}),
-        context(),
-        PgLsn(1),
-    )
-    .expect("durable engine");
+    let mut engine = Engine::new(SubscriptionEngine::new(catalog()), context(), PgLsn(1))
+        .expect("durable engine");
     for (instance, consumer, from, table_id) in [
         (42, 7, "items", items),
         (43, 7, "notes", notes),
@@ -158,7 +154,7 @@ fn following_rules_refuses_what_they_no_longer_admit_in_its_own_receipt() {
     assert!(engine.answer(42).is_some(), "instance 42 follows the rules");
     assert!(engine.answer(43).is_none() && engine.answer(44).is_none());
 
-    let mut compiler = SubscriptionEngine::new(catalog(), PostgreSqlDialect {});
+    let mut compiler = SubscriptionEngine::new(catalog());
     compiler.follow_access_rules(items_only());
     let restored = restored(&engine, compiler);
     assert!(restored.answer(42).is_some() && restored.answer(43).is_none());
@@ -171,15 +167,16 @@ mod read_rules {
     use subql::{DurableRefusalCause, PreparedDurable};
 
     use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::{Postgres, Value};
+
+    use subql::backend::{Pg18, Postgres, Value};
+
     use subql::testing::{deployment, TestEvent};
     use subql::{
         AggValue, DefaultIds, DurableError, PgLsn, ReplayAnswer, ReplayError, ReplayTable,
         ReplayValue, SubscriptionEngine, SubscriptionRequest, TableId,
     };
 
-    type Request = SubscriptionRequest<DefaultIds, Postgres>;
+    type Request = SubscriptionRequest<DefaultIds, Pg18>;
 
     /// The instances whose answer the transaction at `at` changed.
     fn commit(engine: &mut Engine, after: u64, at: u64, events: Vec<Event>) -> Vec<u64> {
@@ -222,7 +219,7 @@ mod read_rules {
     }
 
     fn compiler(db: ParserDB) -> Compiler {
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment::callers())
+        SubscriptionEngine::new(db).with_deployment(deployment::callers())
     }
 
     fn reader(user: &str, sql: &str) -> Request {
@@ -235,7 +232,7 @@ mod read_rules {
         vec![Value::Int(id), text(owner), text(body)]
     }
 
-    fn ids(answer: Option<&ReplayAnswer<Postgres>>) -> Vec<i64> {
+    fn ids(answer: Option<&ReplayAnswer<Pg18>>) -> Vec<i64> {
         let Some(ReplayAnswer::Rows(rows)) = answer else {
             panic!("a rows answer, got {answer:?}")
         };

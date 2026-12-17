@@ -13,7 +13,7 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use uuid::Uuid;
 
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, IdTypes, SubscriptionEngine, SubscriptionRequest, SubscriptionScope, TableId,
@@ -36,8 +36,8 @@ fn catalog() -> ParserDB {
 }
 
 /// `orders.id` is the PK; columns are `id=0, amount=1, status=2`.
-fn insert_event(table_id: TableId, id: i64, amount: i64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(
+fn insert_event(table_id: TableId, id: i64, amount: i64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(
         table_id,
         vec![
             Value::Int(id),
@@ -51,14 +51,13 @@ fn insert_event(table_id: TableId, id: i64, amount: i64) -> TestEvent<Postgres> 
 #[test]
 fn uuid_consumer_ids_dispatch() {
     let database = catalog();
-    let orders =
-        catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, UuidIds, ParserDB> =
-        SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, UuidIds, ParserDB> =
+        SubscriptionEngine::new(database);
 
     let consumer = Uuid::from_u128(0x0000_1234);
     engine
-        .register(SubscriptionRequest::<UuidIds, Postgres>::new(
+        .register(SubscriptionRequest::<UuidIds, Pg18>::new(
             consumer,
             "SELECT * FROM orders WHERE amount > 100",
         ))
@@ -87,16 +86,15 @@ fn uuid_consumer_ids_dispatch() {
 #[test]
 fn uuid_session_scope_unregister() {
     let database = catalog();
-    let orders =
-        catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "orders").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, UuidIds, ParserDB> =
-        SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, UuidIds, ParserDB> =
+        SubscriptionEngine::new(database);
 
     let consumer = Uuid::from_u128(0x0000_AAAA);
     let session = Uuid::from_u128(0x0000_BBBB);
     engine
         .register(
-            SubscriptionRequest::<UuidIds, Postgres>::new(
+            SubscriptionRequest::<UuidIds, Pg18>::new(
                 consumer,
                 "SELECT * FROM orders WHERE amount > 100",
             )
@@ -133,18 +131,17 @@ fn uuid_session_scope_unregister() {
 fn uuid_consumer_ids_survive_snapshot_restore() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_path_buf();
-    let orders =
-        catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog(), "orders").unwrap();
+    let orders = catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders").unwrap();
     let consumer = Uuid::from_u128(0x00C0_FFEE);
 
     {
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, UuidIds, ParserDB> =
-            SubscriptionEngine::with_storage(catalog(), PostgreSqlDialect {}, path.clone())
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, UuidIds, ParserDB> =
+            SubscriptionEngine::with_storage(catalog(), path.clone())
                 .expect("with_storage")
                 .into_parts()
                 .0;
         engine
-            .register(SubscriptionRequest::<UuidIds, Postgres>::new(
+            .register(SubscriptionRequest::<UuidIds, Pg18>::new(
                 consumer,
                 "SELECT * FROM orders WHERE amount > 100",
             ))
@@ -153,8 +150,8 @@ fn uuid_consumer_ids_survive_snapshot_restore() {
     }
 
     // Fresh engine over the same directory restores the binding from disk.
-    let mut restored: SubscriptionEngine<TestEvent<Postgres>, UuidIds, ParserDB> =
-        SubscriptionEngine::with_storage(catalog(), PostgreSqlDialect {}, path)
+    let mut restored: SubscriptionEngine<TestEvent<Pg18>, UuidIds, ParserDB> =
+        SubscriptionEngine::with_storage(catalog(), path)
             .expect("restore with_storage")
             .into_parts()
             .0;

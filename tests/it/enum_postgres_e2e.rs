@@ -8,7 +8,7 @@ use crate::common;
 
 use diesel::connection::SimpleConnection;
 use diesel::PgConnection;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{Connector, DieselConnector, PgDieselConnector, ReadQuery};
 
 const SETUP: &str = "CREATE TYPE team_role AS ENUM ('member', 'admin'); \
@@ -71,7 +71,7 @@ fn labels_read_back_through_the_generic_connector() {
     common::assert_docker_available();
     let db = common::pg_database();
     db.connect().batch_execute(SETUP).unwrap();
-    let connector: DieselConnector<PgConnection, Postgres> = DieselConnector::new(db.connect());
+    let connector: DieselConnector<PgConnection, Pg18> = DieselConnector::new(db.connect());
 
     let page = connector
         .read_page(&ReadQuery::without_binds(ROLES), 4096, &())

@@ -4,7 +4,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     DefaultIds, QueryProjection, RegistrationRequest, SubscriptionEngine, SubscriptionId,
@@ -14,21 +14,21 @@ use subql::{
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status TEXT);\
                    CREATE TABLE managers (id INT PRIMARY KEY);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
-struct DownstreamRequest(SubscriptionRequest<DefaultIds, Postgres>);
+struct DownstreamRequest(SubscriptionRequest<DefaultIds, Pg18>);
 
-impl RegistrationRequest<DefaultIds, Postgres> for DownstreamRequest {
+impl RegistrationRequest<DefaultIds, Pg18> for DownstreamRequest {
     const DATABASE_READS_PER_CONSUMER: bool = false;
 
-    fn into_request(self) -> SubscriptionRequest<DefaultIds, Postgres> {
+    fn into_request(self) -> SubscriptionRequest<DefaultIds, Pg18> {
         self.0
     }
 }
 
 fn engine() -> Engine {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    SubscriptionEngine::new(catalog, PostgreSqlDialect {})
+    SubscriptionEngine::new(catalog)
 }
 
 #[test]
@@ -143,11 +143,8 @@ fn every_shape_reports_the_tier_that_maintains_it() {
     match keyed {
         Tier::KeyedRows { table_id, .. } => assert_eq!(
             table_id,
-            subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(
-                engine.database(),
-                "orders"
-            )
-            .expect("orders resolves"),
+            subql::catalog_helpers::table_id::<Postgres, _>(engine.database(), "orders")
+                .expect("orders resolves"),
             "a keyed re-read reads exactly one table"
         ),
         other => panic!("expected a keyed re-read, got {other:?}"),
@@ -326,12 +323,11 @@ fn every_tier_draws_its_identity_from_one_counter() {
 #[test]
 fn not_served_because_carries_structured_operands() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    let orders =
-        subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "orders")
-            .expect("orders is known");
+    let orders = subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "orders")
+        .expect("orders is known");
     let status = subql::catalog_helpers::column_id::<Postgres, _>(&catalog, orders, "status")
         .expect("status column");
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+    let mut engine: Engine = SubscriptionEngine::new(catalog);
     let registered = engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -371,10 +367,10 @@ fn a_row_security_read_names_its_table() {
          ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;",
     )
     .expect("parse DDL");
-    let table =
-        subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "guarded")
-            .expect("guarded is known");
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+    let table = subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "guarded")
+        .expect("guarded is known");
+
+    let mut engine: Engine = SubscriptionEngine::new(catalog);
     let registered = engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT SUM(amount) FROM guarded WHERE id > 0")

@@ -6,7 +6,7 @@ use core::convert::Infallible;
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{
     Connector, CursorError, CursorId, ReExecutionRead, ReadQuery, RowPage, Snapshot,
 };
@@ -25,19 +25,19 @@ const WIDER_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, s
                          note TEXT);\
                          CREATE TABLE managers (id INT PRIMARY KEY);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 #[derive(Default)]
 struct RecordingConnector {
-    queries: parking_lot::Mutex<Vec<ReadQuery<'static, Postgres>>>,
+    queries: parking_lot::Mutex<Vec<ReadQuery<'static, Pg18>>>,
 }
 
 impl RecordingConnector {
-    fn queries(&self) -> Vec<ReadQuery<'static, Postgres>> {
+    fn queries(&self) -> Vec<ReadQuery<'static, Pg18>> {
         self.queries.lock().clone()
     }
 
-    fn record(&self, query: &ReadQuery<'_, Postgres>) {
+    fn record(&self, query: &ReadQuery<'_, Pg18>) {
         self.queries.lock().push(query.clone().into_owned());
     }
 }
@@ -46,7 +46,7 @@ impl Connector for RecordingConnector {
     type AuthContext = ();
     type Error = Infallible;
     type Checkpoint = NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -54,7 +54,7 @@ impl Connector for RecordingConnector {
 
     fn execute_scalar(
         &self,
-        query: &ReadQuery<'_, Postgres>,
+        query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> Result<
@@ -70,10 +70,10 @@ impl Connector for RecordingConnector {
 
     fn read_page(
         &self,
-        query: &ReadQuery<'_, Postgres>,
+        query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, Self::Error> {
+    ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, Self::Error> {
         self.record(query);
         Ok(Snapshot {
             value: RowPage {
@@ -87,7 +87,7 @@ impl Connector for RecordingConnector {
 
     fn open_cursor(
         &self,
-        query: &ReadQuery<'_, Postgres>,
+        query: &ReadQuery<'_, Pg18>,
         _auth: &(),
     ) -> Result<CursorId, CursorError<Self::Error>> {
         self.record(query);
@@ -98,7 +98,7 @@ impl Connector for RecordingConnector {
 fn restore_bound_reads() -> (subql::RestoredReads, [u64; 4]) {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().to_path_buf();
-    let (mut engine, _) = Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path.clone())
+    let (mut engine, _) = Engine::with_storage(catalog(DDL), path.clone())
         .expect("open store")
         .into_parts();
     let scalar = engine
@@ -139,7 +139,7 @@ fn restore_bound_reads() -> (subql::RestoredReads, [u64; 4]) {
     ];
     drop(engine);
 
-    let (_engine, report) = Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path)
+    let (_engine, report) = Engine::with_storage(catalog(DDL), path)
         .expect("reopen store")
         .into_parts();
     (report, ids)
@@ -157,10 +157,9 @@ fn save_then_restore(restore_ddl: &str) -> (subql::RestoredReads, Engine) {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_path_buf();
 
-    let (mut engine, first) =
-        Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path.clone())
-            .expect("open store")
-            .into_parts();
+    let (mut engine, first) = Engine::with_storage(catalog(DDL), path.clone())
+        .expect("open store")
+        .into_parts();
     assert!(
         first.restored.is_empty() && first.dropped.is_empty(),
         "an empty store restores nothing"
@@ -174,10 +173,9 @@ fn save_then_restore(restore_ddl: &str) -> (subql::RestoredReads, Engine) {
     assert_eq!(engine.reread_count(), 2);
     drop(engine);
 
-    let (restored_engine, report) =
-        Engine::with_storage(catalog(restore_ddl), PostgreSqlDialect {}, path)
-            .expect("reopen store")
-            .into_parts();
+    let (restored_engine, report) = Engine::with_storage(catalog(restore_ddl), path)
+        .expect("reopen store")
+        .into_parts();
     // The directory has to outlive the reopen, so it is dropped here.
     drop(dir);
     (report, restored_engine)
@@ -228,10 +226,9 @@ fn per_consumer_reads_on_a_row_secured_table_survive_a_restart() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_path_buf();
 
-    let (mut engine, _) =
-        Engine::with_storage(catalog(rls_ddl), PostgreSqlDialect {}, path.clone())
-            .expect("open store")
-            .into_parts();
+    let (mut engine, _) = Engine::with_storage(catalog(rls_ddl), path.clone())
+        .expect("open store")
+        .into_parts();
     let scalar = engine
         .register(SubscriptionRequest::new(1u64, EXTREME).database_reads_per_consumer())
         .expect("a per-consumer scalar registers on the row-secured table");
@@ -246,10 +243,9 @@ fn per_consumer_reads_on_a_row_secured_table_survive_a_restart() {
         .expect("a per-consumer grouped read registers on the row-secured table");
     drop(engine);
 
-    let (restored_engine, report) =
-        Engine::with_storage(catalog(rls_ddl), PostgreSqlDialect {}, path)
-            .expect("reopen store")
-            .into_parts();
+    let (restored_engine, report) = Engine::with_storage(catalog(rls_ddl), path)
+        .expect("reopen store")
+        .into_parts();
     drop(dir);
     assert!(
         report.dropped.is_empty(),
@@ -270,7 +266,7 @@ fn per_consumer_reads_on_a_row_secured_table_survive_a_restart() {
 fn restored_fixed_tiers_report_exact_executable_queries() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().to_path_buf();
-    let (mut engine, _) = Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path.clone())
+    let (mut engine, _) = Engine::with_storage(catalog(DDL), path.clone())
         .expect("open store")
         .into_parts();
     let bind = Value::String("paid".into());
@@ -293,7 +289,7 @@ fn restored_fixed_tiers_report_exact_executable_queries() {
         .expect("whole read registers");
     drop(engine);
 
-    let (_engine, report) = Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path)
+    let (_engine, report) = Engine::with_storage(catalog(DDL), path)
         .expect("reopen store")
         .into_parts();
     let expected = [
@@ -451,9 +447,9 @@ fn a_restored_answer_asks_before_it_answers() {
         .find(|r| matches!(r.tier, Tier::Scalar { .. }))
         .expect("the extreme came back");
 
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog(DDL), "orders")
-        .expect("orders resolves");
-    let event = TestEvent::<Postgres>::insert(
+    let table =
+        catalog_helpers::table_id::<Postgres, _>(&catalog(DDL), "orders").expect("orders resolves");
+    let event = TestEvent::<Pg18>::insert(
         table,
         vec![
             subql::backend::Value::Int(1),
@@ -492,9 +488,8 @@ fn an_answer_whose_table_moved_is_dropped_and_named() {
     );
     assert_eq!(engine.reread_count(), 0, "and neither is live");
 
-    let table =
-        catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog(WIDER_DDL), "orders")
-            .expect("orders resolves");
+    let table = catalog_helpers::table_id::<Postgres, _>(&catalog(WIDER_DDL), "orders")
+        .expect("orders resolves");
     let mut dropped: Vec<u64> = report.dropped.iter().map(|d| d.subscription_id).collect();
     dropped.sort_unstable();
     assert_eq!(dropped, vec![1, 2]);
@@ -515,7 +510,7 @@ fn an_answer_whose_table_moved_is_dropped_and_named() {
 fn a_grouped_scalar_read_restores_under_the_same_identity() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().to_path_buf();
-    let (mut engine, _) = Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path.clone())
+    let (mut engine, _) = Engine::with_storage(catalog(DDL), path.clone())
         .expect("open store")
         .into_parts();
     let registered = engine
@@ -527,7 +522,7 @@ fn a_grouped_scalar_read_restores_under_the_same_identity() {
     assert!(matches!(registered.tier, Tier::GroupedScalar { .. }));
     drop(engine);
 
-    let (_engine, report) = Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path)
+    let (_engine, report) = Engine::with_storage(catalog(DDL), path)
         .expect("reopen store")
         .into_parts();
     assert_eq!(report.dropped, [] as [subql::DroppedRead; 0]);
@@ -547,7 +542,7 @@ fn a_grouped_scalar_read_restores_under_the_same_identity() {
 fn grouped_read_restores_registration_binds() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().to_path_buf();
-    let (mut engine, _) = Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path.clone())
+    let (mut engine, _) = Engine::with_storage(catalog(DDL), path.clone())
         .expect("open store")
         .into_parts();
     let registered = engine
@@ -561,7 +556,7 @@ fn grouped_read_restores_registration_binds() {
         .expect("grouped minimum registers");
     drop(engine);
 
-    let (mut engine, report) = Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path)
+    let (mut engine, report) = Engine::with_storage(catalog(DDL), path)
         .expect("reopen store")
         .into_parts();
     assert_eq!(report.restored.len(), 1);
@@ -578,9 +573,9 @@ fn grouped_read_restores_registration_binds() {
         },
     )
     .expect("seed installs");
-    let orders = catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog(DDL), "orders")
-        .expect("orders resolves");
-    let event = TestEvent::<Postgres>::delete(
+    let orders =
+        catalog_helpers::table_id::<Postgres, _>(&catalog(DDL), "orders").expect("orders resolves");
+    let event = TestEvent::<Pg18>::delete(
         orders,
         vec![
             Value::Int(1),
@@ -608,7 +603,7 @@ fn grouped_read_restores_registration_binds() {
 fn a_having_extreme_restores_with_its_condition() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().to_path_buf();
-    let (mut engine, _) = Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path.clone())
+    let (mut engine, _) = Engine::with_storage(catalog(DDL), path.clone())
         .expect("open store")
         .into_parts();
     let registered = engine
@@ -619,7 +614,7 @@ fn a_having_extreme_restores_with_its_condition() {
         .expect("filtered grouped minimum registers");
     drop(engine);
 
-    let (mut engine, report) = Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, path)
+    let (mut engine, report) = Engine::with_storage(catalog(DDL), path)
         .expect("reopen store")
         .into_parts();
     assert_eq!(report.restored.len(), 1);
@@ -662,11 +657,10 @@ fn a_having_extreme_restores_with_its_condition() {
 #[test]
 fn ending_a_read_answer_by_id_reports_the_truth() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut engine =
-        Engine::with_storage(catalog(DDL), PostgreSqlDialect {}, dir.path().to_path_buf())
-            .expect("open store")
-            .into_parts()
-            .0;
+    let mut engine = Engine::with_storage(catalog(DDL), dir.path().to_path_buf())
+        .expect("open store")
+        .into_parts()
+        .0;
     let answer = engine
         .register(SubscriptionRequest::new(1u64, EXTREME))
         .expect("the extreme registers")

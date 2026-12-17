@@ -4,6 +4,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::Pg18;
 
 #[test]
 fn async_ungrouped_aggregate_folds_through_the_wrapper() {
@@ -115,7 +116,7 @@ fn async_ungrouped_aggregate_demotion_resolves_through_the_wrapper() {
         },
     )
     .unwrap();
-    let missing_old = TestEvent::<Postgres>::update(tid, vec![], row(1, 5.0))
+    let missing_old = TestEvent::<Pg18>::update(tid, vec![], row(1, 5.0))
         .with_pk_columns([0u16])
         .with_changed_columns([3u16]);
     let reads = block_on(e.apply(&missing_old).unwrap().resolve_collect())
@@ -174,11 +175,8 @@ fn async_snapshot_of_a_folding_aggregate_is_none() {
 
 #[test]
 fn async_a_seed_that_demotes_at_install_serves_the_whole_read() {
-    let inner = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-        catalog(),
-        PostgreSqlDialect {},
-    )
-    .with_max_groups_per_aggregate(1);
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog())
+        .with_max_groups_per_aggregate(1);
     let mut e = AutoResolvingEngine::new(inner, AsyncMode::new(MockAsyncConnector::new(vec![])));
     let grouped = match e
         .register(

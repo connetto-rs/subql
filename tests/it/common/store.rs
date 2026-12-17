@@ -5,13 +5,13 @@
 //! makes the pair worth holding together rather than repeating.
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RestoredReads, SubscriptionEngine};
 
 /// The engine shape every store-backed test in this suite uses.
-pub type StoredEngine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+pub type StoredEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 /// A store directory that lives as long as the test holding it.
 pub struct TempStore {
@@ -40,8 +40,8 @@ impl TempStore {
     }
 
     /// Open an engine on it, keeping the report of what came back.
-    pub fn open_reporting(&self, database: ParserDB) -> (StoredEngine, RestoredReads<Postgres>) {
-        StoredEngine::with_storage(database, PostgreSqlDialect {}, self.path())
+    pub fn open_reporting(&self, database: ParserDB) -> (StoredEngine, RestoredReads<Pg18>) {
+        StoredEngine::with_storage(database, self.path())
             .expect("the store opens")
             .into_parts()
     }

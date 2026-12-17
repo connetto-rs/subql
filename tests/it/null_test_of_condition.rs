@@ -5,17 +5,16 @@
 //! dispatch on its table with a VM type error, taking every other
 //! subscription on that table down with it.
 
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Pg18, PgVersion, Postgres, Value};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT)";
 
 /// Whether a row with `a` is delivered, the filter served in process.
-fn delivers<B>(predicate: &str, a: Value<B>) -> bool
+fn delivers<V>(predicate: &str, a: Value<Postgres<V>>) -> bool
 where
-    B: Backend<Int = i64> + subql::compiler::SqlLiteralParse + core::fmt::Debug,
-    B::Dialect: sqlparser::dialect::Dialect + Default + 'static,
+    V: PgVersion + 'static,
 {
-    crate::common::semantics::notifies::<B>(
+    crate::common::semantics::notifies::<V>(
         DDL,
         "t",
         &format!("SELECT * FROM t WHERE {predicate}"),
@@ -32,12 +31,12 @@ fn a_null_test_of_a_condition_asks_whether_it_is_unknown() {
         ("NOT ((a < 0) IS NULL)", true, false),
     ] {
         assert_eq!(
-            delivers::<Postgres>(predicate, Value::Int(5)),
+            delivers::<Pg18>(predicate, Value::Int(5)),
             on_five,
             "PostgreSQL {predicate} over 5"
         );
         assert_eq!(
-            delivers::<Postgres>(predicate, Value::Null),
+            delivers::<Pg18>(predicate, Value::Null),
             on_null,
             "PostgreSQL {predicate} over NULL"
         );

@@ -11,12 +11,11 @@ use alloc::vec::Vec;
 
 use hashbrown::HashMap;
 
-use crate::backend::{Backend, Value};
+use crate::backend::{PgVersion, Postgres, Value};
 use crate::ColumnId;
 
-/// One row image: a Backend-typed slice of `Value<B>` cells, indexed
-/// by [`ColumnId`].
-pub type Row<B> = Arc<[Value<B>]>;
+/// One row image indexed by [`ColumnId`].
+pub type Row<V> = Arc<[Value<Postgres<V>>]>;
 
 /// Per-PK delta between two row sets.
 ///
@@ -31,25 +30,25 @@ pub type Row<B> = Arc<[Value<B>]>;
 /// # Examples
 ///
 /// ```
-/// use subql::{backend::Postgres, RowSetDelta};
+/// use subql::{backend::Pg18, RowSetDelta};
 ///
-/// let delta = RowSetDelta::<Postgres>::default();
+/// let delta = RowSetDelta::<Pg18>::default();
 /// assert!(delta.inserted.is_empty());
 /// assert!(delta.deleted.is_empty());
 /// assert!(delta.updated.is_empty());
 /// ```
 #[derive(Debug, Clone)]
-pub struct RowSetDelta<B: Backend> {
+pub struct RowSetDelta<V: PgVersion + 'static> {
     /// Rows that appeared in `next` but were not in `prev`.
-    pub inserted: Vec<Row<B>>,
+    pub inserted: Vec<Row<V>>,
     /// Rows that disappeared from `next` but were in `prev`.
-    pub deleted: Vec<Row<B>>,
+    pub deleted: Vec<Row<V>>,
     /// `(prev_row, next_row)` for rows whose PK survived but whose
     /// cells changed.
-    pub updated: Vec<(Row<B>, Row<B>)>,
+    pub updated: Vec<(Row<V>, Row<V>)>,
 }
 
-impl<B: Backend> Default for RowSetDelta<B> {
+impl<V: PgVersion + 'static> Default for RowSetDelta<V> {
     fn default() -> Self {
         Self {
             inserted: Vec::new(),
@@ -95,12 +94,12 @@ impl<B: Backend> Default for RowSetDelta<B> {
 /// assert_eq!(delta.updated.len(), 1);
 /// ```
 #[must_use]
-pub fn row_set_delta<B: Backend>(
-    prev: &[Row<B>],
-    next: &[Row<B>],
+pub fn row_set_delta<V: PgVersion + 'static>(
+    prev: &[Row<V>],
+    next: &[Row<V>],
     pk_cols: &[ColumnId],
-) -> RowSetDelta<B> {
-    let mut prev_by_pk: HashMap<Vec<u8>, &Row<B>> = HashMap::with_capacity(prev.len());
+) -> RowSetDelta<V> {
+    let mut prev_by_pk: HashMap<Vec<u8>, &Row<V>> = HashMap::with_capacity(prev.len());
     for row in prev {
         prev_by_pk.insert(pk_key(row, pk_cols), row);
     }
@@ -131,8 +130,8 @@ pub fn row_set_delta<B: Backend>(
 /// for use as a `HashMap` key. Uses postcard so the encoding is
 /// deterministic for the same `(value, ordering)` and stable across
 /// the binary.
-fn pk_key<B: Backend>(row: &Row<B>, pk_cols: &[ColumnId]) -> Vec<u8> {
-    let pk_values: Vec<&Value<B>> = pk_cols
+fn pk_key<V: PgVersion + 'static>(row: &Row<V>, pk_cols: &[ColumnId]) -> Vec<u8> {
+    let pk_values: Vec<&Value<Postgres<V>>> = pk_cols
         .iter()
         .filter_map(|&c| row.get(c as usize))
         .collect();
@@ -140,7 +139,7 @@ fn pk_key<B: Backend>(row: &Row<B>, pk_cols: &[ColumnId]) -> Vec<u8> {
 }
 
 /// Cell-by-cell equality between two row images.
-fn rows_equal<B: Backend>(a: &Row<B>, b: &Row<B>) -> bool {
+fn rows_equal<V: PgVersion + 'static>(a: &Row<V>, b: &Row<V>) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
 }
 
@@ -148,9 +147,9 @@ fn rows_equal<B: Backend>(a: &Row<B>, b: &Row<B>) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::backend::{Postgres, Value};
+    use crate::backend::{Pg18, Postgres, Value};
 
-    fn row(id: i64, p: i64) -> Row<Postgres> {
+    fn row(id: i64, p: i64) -> Row<Pg18> {
         Arc::from([Value::<Postgres>::Int(id), Value::<Postgres>::Int(p)])
     }
 
@@ -193,7 +192,7 @@ mod tests {
     /// T7.3: empty inputs yield all-empty delta.
     #[test]
     fn t7_3_empty_inputs() {
-        let delta = row_set_delta::<Postgres>(&[], &[], &[0]);
+        let delta = row_set_delta::<Pg18>(&[], &[], &[0]);
         assert!(
             delta.inserted.is_empty(),
             "both inputs are empty so no row could have been added"

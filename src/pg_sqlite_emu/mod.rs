@@ -8,7 +8,7 @@
 //! [`pg_walstream::encode_message`], decodes it with `pg_walstream`'s
 //! `PgOutputDecoder`, and surfaces each row as a [`crate::PgChangeEvent`].
 //! The emitted events look identical to what a real Postgres logical
-//! replication stream would produce (`Backend = Postgres`).
+//! replication stream would produce (`Version = Pg18`).
 //!
 //! # When to use
 //!
@@ -32,7 +32,6 @@
 //! walks through.
 //!
 //! ```
-//! use sqlparser::dialect::PostgreSqlDialect;
 //! use subql::{
 //!     DefaultIds, PgChangeEvent, PgSqliteEmuSource, SourceItem, SubscriptionEngine,
 //!     SubscriptionRequest,
@@ -43,7 +42,7 @@
 //! let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL)?;
 //!
 //! let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, _> =
-//!     SubscriptionEngine::new(source.pg_catalog().clone(), PostgreSqlDialect {});
+//!     SubscriptionEngine::new(source.pg_catalog().clone());
 //! engine.register(SubscriptionRequest::new(
 //!     1,
 //!     "SELECT * FROM orders WHERE amount > 100",

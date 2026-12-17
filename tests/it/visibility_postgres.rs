@@ -15,7 +15,7 @@ use pg_walstream::{ChangeEvent, ColumnValue, Lsn, RowData};
 use sql_traits::structs::{Deployment, ParserDB, SessionSetting, SettingValue};
 use sqlparser::ast::DataType;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::reexec::DieselAsyncError;
 use subql::rlsish::Request;
 use subql::testing::TestEvent;
@@ -122,13 +122,13 @@ async fn granted<P>(
     watchers: &[Request],
 ) -> BTreeMap<&'static str, BTreeSet<i32>>
 where
-    P: VisibilityPolicy<Watcher = Request, Backend = Postgres>,
+    P: VisibilityPolicy<Watcher = Request, Version = Pg18>,
     P::Error: core::fmt::Debug,
 {
     let mut seen: BTreeMap<&'static str, BTreeSet<i32>> =
         USERS.iter().map(|&user| (user, BTreeSet::new())).collect();
     for (id, values) in rows {
-        let event = TestEvent::<Postgres>::insert(table, values.clone()).with_pk_columns([0u16]);
+        let event = TestEvent::<Pg18>::insert(table, values.clone()).with_pk_columns([0u16]);
         let row = EventRow::current(&event, database).expect("an insert carries a post-image");
         let mut verdicts = Vec::new();
         Verdict::reset(&mut verdicts, watchers.len());
@@ -314,7 +314,7 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
             .into_iter()
             .map(|position| watchers[position].clone())
             .collect();
-        let card = TestEvent::<Postgres>::insert(cards, rows[0].1.clone()).with_pk_columns([0u16]);
+        let card = TestEvent::<Pg18>::insert(cards, rows[0].1.clone()).with_pk_columns([0u16]);
         let row = EventRow::current(&card, &*database).expect("an insert carries a post-image");
         let mut verdicts = Vec::new();
         Verdict::reset(&mut verdicts, twice.len());
@@ -379,7 +379,7 @@ fn an_insert_whose_check_raises_is_denied_as_postgres_refuses_it() {
         let watcher = reading(&role, "alice");
         let mut verdicts = Vec::new();
         for (id, owner, code) in inserts {
-            let event = TestEvent::<Postgres>::insert(
+            let event = TestEvent::<Pg18>::insert(
                 tickets,
                 vec![
                     Value::Int(id.into()),
@@ -725,9 +725,9 @@ fn both_policies_judge_writes_as_postgres_applies_them() {
 fn write_cases(
     tasks: TableId,
     user: &str,
-) -> Vec<(String, TestEvent<Postgres>, Option<TestEvent<Postgres>>)> {
+) -> Vec<(String, TestEvent<Pg18>, Option<TestEvent<Pg18>>)> {
     let event = |id: i32, owner: &str, team: i32| {
-        TestEvent::<Postgres>::insert(
+        TestEvent::<Pg18>::insert(
             tasks,
             vec![
                 Value::Int(id.into()),
@@ -800,7 +800,7 @@ fn a_handle_reads_the_columns_its_watcher_names() {
         Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
     let event =
-        TestEvent::<Postgres>::insert(notes, vec![Value::Int(1), Value::String("hello".into())])
+        TestEvent::<Pg18>::insert(notes, vec![Value::Int(1), Value::String("hello".into())])
             .with_pk_columns([0u16]);
     let row = EventRow::current(&event, &*database).expect("a post-image");
     let narrow = |columns: Vec<ColumnId>| Narrow {
@@ -843,7 +843,7 @@ fn a_watcher_naming_a_column_the_table_lacks_is_refused() {
         Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
     let event =
-        TestEvent::<Postgres>::insert(notes, vec![Value::Int(1), Value::String("hello".into())])
+        TestEvent::<Pg18>::insert(notes, vec![Value::Int(1), Value::String("hello".into())])
             .with_pk_columns([0u16]);
     let row = EventRow::current(&event, &*database).expect("a post-image");
     let watchers = [Narrow {
@@ -894,7 +894,7 @@ async fn carol_reads(
     values: Vec<Value<Postgres>>,
 ) -> (Result<(), PostgresPolicyError>, Vec<Verdict>) {
     let docs = catalog_helpers::table_id::<Postgres, _>(database, "docs").expect("docs");
-    let event = TestEvent::<Postgres>::insert(docs, values).with_pk_columns([0u16]);
+    let event = TestEvent::<Pg18>::insert(docs, values).with_pk_columns([0u16]);
     let row = EventRow::current(&event, database).expect("an insert carries a post-image");
     let mut verdicts = Vec::new();
     Verdict::reset(&mut verdicts, 1);
@@ -1145,7 +1145,7 @@ fn followed_watchers() -> [Request; 2] {
 /// served cells wherever the live table declares their columns.
 fn answers_under_the_served_ids<P>(policy: &P, served: &ParserDB)
 where
-    P: PolicyReach<Watcher = Request, Backend = Postgres>,
+    P: PolicyReach<Watcher = Request, Version = Pg18>,
     P::Error: std::fmt::Debug,
 {
     let (items, members) = (served_id(served, "items"), served_id(served, "members"));
@@ -1160,7 +1160,7 @@ where
     assert_eq!(*policy.depending("app.user_id", &watchers[0]), [items]);
 
     let membership =
-        TestEvent::<Postgres>::insert(members, vec![Value::Int(7), Value::String("alice".into())]);
+        TestEvent::<Pg18>::insert(members, vec![Value::Int(7), Value::String("alice".into())]);
     let row = EventRow::current(&membership, served).expect("a post-image");
     let mut concerned = [false; 2];
     policy
@@ -1170,14 +1170,14 @@ where
 }
 
 /// A row of `drafts`, which the live database lacks.
-fn draft_event(served: &ParserDB) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(served_id(served, "drafts"), vec![Value::Int(1)])
+fn draft_event(served: &ParserDB) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(served_id(served, "drafts"), vec![Value::Int(1)])
         .with_pk_columns([0u16])
 }
 
 /// An `items` row alice owns, its cells in the served catalog's order.
-fn alices_item(served: &ParserDB) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(
+fn alices_item(served: &ParserDB) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(
         served_id(served, "items"),
         vec![Value::Int(1), Value::Int(7), Value::String("alice".into())],
     )

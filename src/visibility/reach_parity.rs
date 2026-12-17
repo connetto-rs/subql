@@ -23,6 +23,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use super::judging::Rules;
+
 use crate::backend::Postgres;
 use crate::{catalog_helpers, TableId};
 

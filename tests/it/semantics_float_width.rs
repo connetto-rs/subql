@@ -23,7 +23,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{CdcEvent, RowKind, Value};
+use subql::backend::{CdcEvent, Pg18, Postgres, RowKind, Value};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str =
@@ -35,7 +35,7 @@ fn catalog() -> ParserDB {
 
 /// One wal2json insert carrying `text` in both float columns, which is what
 /// the server writes when both hold the same source value.
-fn event(text: &str) -> impl CdcEvent<Backend = subql::backend::Postgres> {
+fn event(text: &str) -> impl CdcEvent<Version = Pg18> {
     let payload = format!(
         r#"{{"action":"I","schema":"public","table":"readings",
              "columns":[{{"name":"id","type":"integer","value":1}},
@@ -57,12 +57,10 @@ fn event(text: &str) -> impl CdcEvent<Backend = subql::backend::Postgres> {
 #[test]
 fn a_real_cell_decodes_at_float4_width() {
     let db = catalog();
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
-        .expect("readings is cataloged");
-    let single = catalog_helpers::column_id::<subql::backend::Postgres, _>(&db, table, "single")
-        .expect("single");
-    let double = catalog_helpers::column_id::<subql::backend::Postgres, _>(&db, table, "double")
-        .expect("double");
+    let table =
+        catalog_helpers::table_id::<Postgres, _>(&db, "readings").expect("readings is cataloged");
+    let single = catalog_helpers::column_id::<Postgres, _>(&db, table, "single").expect("single");
+    let double = catalog_helpers::column_id::<Postgres, _>(&db, table, "double").expect("double");
     let ev = event("0.1");
 
     assert_eq!(
@@ -79,7 +77,7 @@ fn a_real_cell_decodes_at_float4_width() {
 
 fn notifies(predicate: &str, text: &str) -> bool {
     let mut engine: SubscriptionEngine<_, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog(), PostgreSqlDialect {});
+        SubscriptionEngine::new(catalog());
     engine
         .register(SubscriptionRequest::new(1u64, predicate))
         .expect("the predicate registers");

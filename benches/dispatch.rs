@@ -7,7 +7,7 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use std::hint::black_box;
 use std::time::Duration;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::dispatch_fixtures::{
     bench_catalog_folded, bounded_i64, equality_tree_sql, fallback_tree_sql,
     make_test_event_folded, mix_seed, mixed_tree_sql, order_row, order_values, range_tree_sql,
@@ -77,10 +77,10 @@ fn scaling_tree_sql(seed: u64) -> String {
 
 fn build_scaling_engine(
     predicate_count: usize,
-) -> SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> {
+) -> SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> {
     let catalog = bench_catalog_folded();
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(catalog);
 
     for i in 0..predicate_count {
         let i_u64 = u64::try_from(i).unwrap_or(0);
@@ -94,7 +94,7 @@ fn build_scaling_engine(
     engine
 }
 
-fn make_test_update_event(seed: u64) -> TestEvent<Postgres> {
+fn make_test_update_event(seed: u64) -> TestEvent<Pg18> {
     let old = order_row(seed);
     let mut new = old.clone();
     let changed_columns: Vec<u16> = match mix_seed(seed ^ 0xDEAD_BEEF) % 4 {
@@ -123,20 +123,20 @@ fn make_test_update_event(seed: u64) -> TestEvent<Postgres> {
         }
     };
 
-    TestEvent::<Postgres>::update(1, order_values(&old, None), order_values(&new, None))
+    TestEvent::<Pg18>::update(1, order_values(&old, None), order_values(&new, None))
         .with_pk_columns([0u16])
         .with_changed_columns(changed_columns)
 }
 
-fn make_test_delete_event(seed: u64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::delete(1, order_values(&order_row(seed), None)).with_pk_columns([0u16])
+fn make_test_delete_event(seed: u64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::delete(1, order_values(&order_row(seed), None)).with_pk_columns([0u16])
 }
 
 fn event_corpus(
     size: usize,
     corpus_seed: u64,
-    make_event: fn(u64) -> TestEvent<Postgres>,
-) -> Vec<TestEvent<Postgres>> {
+    make_event: fn(u64) -> TestEvent<Pg18>,
+) -> Vec<TestEvent<Pg18>> {
     (0..size)
         .map(|i| {
             let i_u64 = u64::try_from(i).unwrap_or(0);
@@ -253,8 +253,7 @@ fn index_efficiency_benchmark(c: &mut Criterion) {
 
     let mut equality_engine = {
         let catalog = bench_catalog_folded();
-        let mut engine =
-            SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {});
+        let mut engine = SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog);
 
         // Register 1000 equality-dominant trees.
         for i in 0_u64..1_000 {
@@ -285,8 +284,7 @@ fn index_efficiency_benchmark(c: &mut Criterion) {
 
     let mut range_engine = {
         let catalog = bench_catalog_folded();
-        let mut engine =
-            SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {});
+        let mut engine = SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog);
 
         // Register 1000 range-heavy trees.
         for i in 0_u64..1_000 {
@@ -316,8 +314,7 @@ fn index_efficiency_benchmark(c: &mut Criterion) {
 
     let mut complex_engine = {
         let catalog = bench_catalog_folded();
-        let mut engine =
-            SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {});
+        let mut engine = SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog);
 
         // Register 1000 fallback-heavy trees.
         for i in 0_u64..1_000 {
@@ -365,10 +362,8 @@ fn registration_benchmark(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let catalog = bench_catalog_folded();
-                let engine = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-                    catalog,
-                    PostgreSqlDialect {},
-                );
+                let engine =
+                    SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog);
                 let seed = next_seed;
                 next_seed = next_seed.wrapping_add(1);
                 (engine, seed)
@@ -388,10 +383,7 @@ fn registration_benchmark(c: &mut Criterion) {
             || {
                 let catalog = bench_catalog_folded();
                 let mut engine =
-                    SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-                        catalog,
-                        PostgreSqlDialect {},
-                    );
+                    SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog);
 
                 // Pre-register one predicate so the measured operation always
                 // takes the dedup/reuse path against a stable engine state.
@@ -451,8 +443,7 @@ fn deduplication_benchmark(c: &mut Criterion) {
 
     let mut high_dedup_engine = {
         let catalog = bench_catalog_folded();
-        let mut engine =
-            SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {});
+        let mut engine = SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog);
 
         // Register same realistic tree for 1000 users.
         let shared_sql = mixed_tree_sql(13_579);
@@ -484,8 +475,7 @@ fn deduplication_benchmark(c: &mut Criterion) {
 
     let mut low_dedup_engine = {
         let catalog = bench_catalog_folded();
-        let mut engine =
-            SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog, PostgreSqlDialect {});
+        let mut engine = SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog);
 
         // Register unique realistic tree per user.
         for i in 0_u64..1_000 {
@@ -537,8 +527,8 @@ fn pattern_dispatch_benchmark(c: &mut Criterion) {
 
     for (label, operator) in [("like", "LIKE"), ("ilike", "ILIKE")] {
         let catalog = bench_catalog_folded();
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(catalog);
         for i in 0..1_000_u64 {
             engine
                 .register(SubscriptionRequest::new(
@@ -570,8 +560,8 @@ fn pattern_dispatch_benchmark(c: &mut Criterion) {
 fn shared_predicate_engine(
     subscriber_count: u64,
 ) -> (
-    SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>,
-    TestEvent<Postgres>,
+    SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
+    TestEvent<Pg18>,
 ) {
     let catalog = ParserDB::parse(
         &PostgreSqlDialect {},
@@ -579,7 +569,7 @@ fn shared_predicate_engine(
     )
     .unwrap();
     let table = subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "items").unwrap();
-    let mut engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+    let mut engine = SubscriptionEngine::new(catalog);
     for consumer in 0..subscriber_count {
         engine
             .register(SubscriptionRequest::new(
@@ -588,7 +578,7 @@ fn shared_predicate_engine(
             ))
             .unwrap();
     }
-    let event = TestEvent::<Postgres>::insert(
+    let event = TestEvent::<Pg18>::insert(
         table,
         vec![
             Value::Int(7),

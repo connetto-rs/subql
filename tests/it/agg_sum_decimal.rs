@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, DefaultIds, NumericValue, PgLsn, SubscriptionEngine,
@@ -13,7 +13,7 @@ use subql::{
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, amount NUMERIC, \
                    whole INT, approx DOUBLE PRECISION)";
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 /// Register `sql`, assert the engine serves it in process, and seed it
@@ -21,7 +21,8 @@ type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 fn served(sql: &str, components: Vec<Value<Postgres>>) -> (Engine, TableId) {
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
+
+    let mut engine: Engine = SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(7, sql))
         .expect("the aggregate registers");
@@ -190,7 +191,7 @@ fn an_unfoldable_column_is_refused_rather_than_ignored() {
         "CREATE TABLE u (id INT PRIMARY KEY, label TEXT)",
     )
     .unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: Engine = SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(7, "SELECT SUM(label) FROM u"))
         .expect("it registers on a re-read tier");

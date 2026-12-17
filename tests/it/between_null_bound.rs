@@ -1,16 +1,15 @@
 use crate::common::semantics::served;
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Pg18, PgVersion, Value};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, b BIGINT, n BIGINT)";
 
 /// Whether a row with `b = 0` and `n` NULL is delivered, the filter served in
 /// process.
-fn delivers<B>(predicate: &str) -> bool
+fn delivers<V>(predicate: &str) -> bool
 where
-    B: Backend<Int = i64> + subql::compiler::SqlLiteralParse + core::fmt::Debug,
-    B::Dialect: sqlparser::dialect::Dialect + Default + 'static,
+    V: PgVersion + 'static,
 {
-    crate::common::semantics::notifies::<B>(
+    crate::common::semantics::notifies::<V>(
         DDL,
         "t",
         &format!("SELECT * FROM t WHERE {predicate}"),
@@ -31,7 +30,7 @@ fn a_null_bound_leaves_only_its_own_side_unknown() {
         ("b NOT BETWEEN NULL AND 1", false),
     ] {
         assert_eq!(
-            delivers::<Postgres>(predicate),
+            delivers::<Pg18>(predicate),
             selected,
             "PostgreSQL {predicate}"
         );
@@ -41,7 +40,7 @@ fn a_null_bound_leaves_only_its_own_side_unknown() {
         ("n NOT BETWEEN 1 AND 2", false),
     ] {
         assert_eq!(
-            delivers::<Postgres>(predicate),
+            delivers::<Pg18>(predicate),
             selected,
             "PostgreSQL {predicate}"
         );
@@ -57,9 +56,6 @@ fn a_null_bound_is_served_on_postgres() {
         "b BETWEEN ((NULL)) AND n",
     ] {
         let sql = format!("SELECT * FROM t WHERE {predicate}");
-        assert!(
-            served::<Postgres>(DDL, &sql),
-            "PostgreSQL serves {predicate}"
-        );
+        assert!(served::<Pg18>(DDL, &sql), "PostgreSQL serves {predicate}");
     }
 }

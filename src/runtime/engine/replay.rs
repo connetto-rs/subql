@@ -19,11 +19,10 @@ use sql_traits::prelude::DatabaseLike;
 
 use super::SubscriptionEngine;
 use crate::backend::{
-    Backend, CdcEvent, ColumnComparisonOf, ComparisonContext, GroupKeyEncoder, RowKind,
-    ScalarFamily, TextOperation, TextRule, Value,
+    Backend, CdcEvent, ColumnComparisonOf, ComparisonContext, GroupKeyEncoder, PgVersion, Postgres,
+    RowKind, ScalarFamily, TextOperation, TextRule, Value,
 };
 use crate::compiler::{
-    literals::SqlLiteralParse,
     sql_shape::{AggSpec, QueryProjection, ScalarAggKind},
     value_cmp::{compare_ordered_values, values_equal},
     BytecodeProgram, Possible, Tri, Vm,
@@ -42,12 +41,12 @@ use crate::{catalog_helpers, ColumnId, IdTypes, RegisterError, SubscriptionReque
 const WIRE_FORMAT: u32 = 1;
 
 /// One complete captured dependency input at the bootstrap boundary.
-pub struct ReplayTable<B: Backend> {
+pub struct ReplayTable<V: PgVersion + 'static> {
     pub table_id: TableId,
-    pub rows: Vec<Vec<Value<B>>>,
+    pub rows: Vec<Vec<Value<Postgres<V>>>>,
 }
 
-impl<B: Backend> core::fmt::Debug for ReplayTable<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for ReplayTable<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ReplayTable")
             .field("table_id", &self.table_id)
@@ -83,24 +82,24 @@ pub enum ReplayError {
 }
 
 /// One value of a scalar replay answer.
-pub enum ReplayValue<B: Backend> {
+pub enum ReplayValue<V: PgVersion + 'static> {
     /// A folded aggregate value.
     Folded(AggValue),
     /// A plain scalar cell, `NULL` for an empty extreme.
-    Scalar(Value<B>),
+    Scalar(Value<Postgres<V>>),
 }
 
 /// The selected result a detector maintains exactly.
-pub enum ReplayAnswer<B: Backend> {
+pub enum ReplayAnswer<V: PgVersion + 'static> {
     /// Distinct projected rows with their multiplicities, unordered.
-    Rows(Vec<(Vec<Value<B>>, u64)>),
+    Rows(Vec<(Vec<Value<Postgres<V>>>, u64)>),
     /// One scalar value.
-    Scalar(ReplayValue<B>),
+    Scalar(ReplayValue<V>),
     /// One value per surviving group, in group-key order.
-    Grouped(Vec<(GroupIdentity<B>, ReplayValue<B>)>),
+    Grouped(Vec<(GroupIdentity<V>, ReplayValue<V>)>),
 }
 
-impl<B: Backend> Clone for ReplayTable<B> {
+impl<V: PgVersion + 'static> Clone for ReplayTable<V> {
     fn clone(&self) -> Self {
         Self {
             table_id: self.table_id,
@@ -109,7 +108,7 @@ impl<B: Backend> Clone for ReplayTable<B> {
     }
 }
 
-impl<B: Backend> Clone for ReplayValue<B> {
+impl<V: PgVersion + 'static> Clone for ReplayValue<V> {
     fn clone(&self) -> Self {
         match self {
             Self::Folded(value) => Self::Folded(value.clone()),
@@ -118,7 +117,7 @@ impl<B: Backend> Clone for ReplayValue<B> {
     }
 }
 
-impl<B: Backend> Clone for ReplayAnswer<B> {
+impl<V: PgVersion + 'static> Clone for ReplayAnswer<V> {
     fn clone(&self) -> Self {
         match self {
             Self::Rows(rows) => Self::Rows(rows.clone()),
@@ -141,7 +140,7 @@ impl<B: Backend> Clone for ReplayAnswer<B> {
     }
 }
 
-impl<B: Backend> core::fmt::Debug for ReplayValue<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for ReplayValue<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Folded(value) => f.debug_tuple("Folded").field(value).finish(),
@@ -150,7 +149,7 @@ impl<B: Backend> core::fmt::Debug for ReplayValue<B> {
     }
 }
 
-impl<B: Backend> core::fmt::Debug for ReplayAnswer<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for ReplayAnswer<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Rows(rows) => f.debug_tuple("Rows").field(rows).finish(),
@@ -160,31 +159,31 @@ impl<B: Backend> core::fmt::Debug for ReplayAnswer<B> {
     }
 }
 
-impl<B: Backend> PartialEq for ReplayValue<B> {
+impl<V: PgVersion + 'static> PartialEq for ReplayValue<V> {
     fn eq(&self, other: &Self) -> bool {
         replay_values_match(self, other)
     }
 }
 
-impl<B: Backend> PartialEq for ReplayAnswer<B> {
+impl<V: PgVersion + 'static> PartialEq for ReplayAnswer<V> {
     fn eq(&self, other: &Self) -> bool {
         answers_match(self, other)
     }
 }
 
-struct OwnedRow<B: Backend>(Vec<Value<B>>);
+struct OwnedRow<V: PgVersion + 'static>(Vec<Value<Postgres<V>>>);
 
-struct RowView<'a, B: Backend> {
-    row: &'a [Value<B>],
+struct RowView<'a, V: PgVersion + 'static> {
+    row: &'a [Value<Postgres<V>>],
     columns: Option<&'a [ColumnId]>,
 }
 
-impl<B: Backend> RowView<'_, B> {
+impl<V: PgVersion + 'static> RowView<'_, V> {
     fn len(&self) -> usize {
         self.columns.map_or(self.row.len(), <[ColumnId]>::len)
     }
 
-    fn cells(&self) -> impl Iterator<Item = &Value<B>> {
+    fn cells(&self) -> impl Iterator<Item = &Value<Postgres<V>>> {
         self.row
             .iter()
             .take(self.columns.map_or(self.row.len(), |_| 0))
@@ -197,13 +196,13 @@ impl<B: Backend> RowView<'_, B> {
     }
 }
 
-impl<B: Backend> From<&RowView<'_, B>> for OwnedRow<B> {
-    fn from(view: &RowView<'_, B>) -> Self {
+impl<V: PgVersion + 'static> From<&RowView<'_, V>> for OwnedRow<V> {
+    fn from(view: &RowView<'_, V>) -> Self {
         Self(view.cells().cloned().collect())
     }
 }
 
-impl<B: Backend> PartialEq for RowView<'_, B> {
+impl<V: PgVersion + 'static> PartialEq for RowView<'_, V> {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len()
             && self
@@ -213,9 +212,9 @@ impl<B: Backend> PartialEq for RowView<'_, B> {
     }
 }
 
-impl<B: Backend> Eq for RowView<'_, B> {}
+impl<V: PgVersion + 'static> Eq for RowView<'_, V> {}
 
-impl<B: Backend> Hash for RowView<'_, B> {
+impl<V: PgVersion + 'static> Hash for RowView<'_, V> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.len().hash(state);
         for value in self.cells() {
@@ -246,7 +245,7 @@ impl<B: Backend> Hash for RowView<'_, B> {
                 }
                 Value::Jsonb(value) => {
                     if let Some(value) = (value as &dyn Any).downcast_ref::<serde_json::Value>() {
-                        match postgres_jsonb_canonical::encode::<B::JsonbVersion>(value) {
+                        match postgres_jsonb_canonical::encode::<V>(value) {
                             Ok(bytes) => bytes.hash(state),
                             Err(_) => value.hash(state),
                         }
@@ -257,7 +256,7 @@ impl<B: Backend> Hash for RowView<'_, B> {
     }
 }
 
-impl<B: Backend> PartialEq for OwnedRow<B> {
+impl<V: PgVersion + 'static> PartialEq for OwnedRow<V> {
     fn eq(&self, other: &Self) -> bool {
         RowView {
             row: &self.0,
@@ -269,9 +268,9 @@ impl<B: Backend> PartialEq for OwnedRow<B> {
     }
 }
 
-impl<B: Backend> Eq for OwnedRow<B> {}
+impl<V: PgVersion + 'static> Eq for OwnedRow<V> {}
 
-impl<B: Backend> Hash for OwnedRow<B> {
+impl<V: PgVersion + 'static> Hash for OwnedRow<V> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         RowView {
             row: &self.0,
@@ -281,8 +280,8 @@ impl<B: Backend> Hash for OwnedRow<B> {
     }
 }
 
-impl<B: Backend> hashbrown::Equivalent<OwnedRow<B>> for RowView<'_, B> {
-    fn equivalent(&self, key: &OwnedRow<B>) -> bool {
+impl<V: PgVersion + 'static> hashbrown::Equivalent<OwnedRow<V>> for RowView<'_, V> {
+    fn equivalent(&self, key: &OwnedRow<V>) -> bool {
         *self
             == RowView {
                 row: &key.0,
@@ -291,7 +290,10 @@ impl<B: Backend> hashbrown::Equivalent<OwnedRow<B>> for RowView<'_, B> {
     }
 }
 
-fn cells_match<B: Backend>(left: &Value<B>, right: &Value<B>) -> bool {
+fn cells_match<V: PgVersion + 'static>(
+    left: &Value<Postgres<V>>,
+    right: &Value<Postgres<V>>,
+) -> bool {
     left == right
         || matches!((left, right), (Value::Float(left), Value::Float(right))
         if left.partial_cmp(left).is_none() && right.partial_cmp(right).is_none())
@@ -307,17 +309,17 @@ fn canonical_float_bits(value: f64) -> u64 {
     }
 }
 
-type CkRow<B> = Arc<Vec<Value<B>>>;
+type CkRow<V> = Arc<Vec<Value<Postgres<V>>>>;
 
-struct InputBag<B: Backend> {
-    rows: VectorSync<CkRow<B>>,
+struct InputBag<V: PgVersion + 'static> {
+    rows: VectorSync<CkRow<V>>,
     sizes: VectorSync<usize>,
     bytes: usize,
     keys: RedBlackTreeMap<Vec<u8>, usize>,
-    encoder: Option<GroupKeyEncoder<B>>,
+    encoder: Option<GroupKeyEncoder<Postgres<V>>>,
 }
 
-impl<B: Backend> Clone for InputBag<B> {
+impl<V: PgVersion + 'static> Clone for InputBag<V> {
     fn clone(&self) -> Self {
         Self {
             rows: self.rows.clone(),
@@ -329,9 +331,9 @@ impl<B: Backend> Clone for InputBag<B> {
     }
 }
 
-impl<B: Backend> InputBag<B> {
+impl<V: PgVersion + 'static> InputBag<V> {
     fn new<DB: DatabaseLike>(
-        rows: VectorSync<CkRow<B>>,
+        rows: VectorSync<CkRow<V>>,
         pk: &[ColumnId],
         table: TableId,
         db: &DB,
@@ -342,12 +344,14 @@ impl<B: Backend> InputBag<B> {
         } else {
             let columns = pk
                 .iter()
-                .map(|column| catalog_helpers::column_comparison::<B, DB>(db, table, *column))
+                .map(|column| {
+                    catalog_helpers::column_comparison::<Postgres<V>, DB>(db, table, *column)
+                })
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| {
                     ReplayError::Unsupported("the primary key has no comparison contract".into())
                 })?;
-            Some(B::group_key_encoder(columns).ok_or_else(|| {
+            Some(Postgres::<V>::group_key_encoder(columns).ok_or_else(|| {
                 ReplayError::Unsupported("the primary key has no canonical encoder".into())
             })?)
         };
@@ -377,7 +381,11 @@ impl<B: Backend> InputBag<B> {
         Ok(bag)
     }
 
-    fn row_key(&self, pk: &[ColumnId], row: &[Value<B>]) -> Result<Option<Vec<u8>>, ReplayError> {
+    fn row_key(
+        &self,
+        pk: &[ColumnId],
+        row: &[Value<Postgres<V>>],
+    ) -> Result<Option<Vec<u8>>, ReplayError> {
         self.encoder
             .as_ref()
             .map(|encoder| {
@@ -392,7 +400,7 @@ impl<B: Backend> InputBag<B> {
             .transpose()
     }
 
-    fn insert(&mut self, row: CkRow<B>, pk: &[ColumnId], budget: usize) -> Result<(), ReplayError> {
+    fn insert(&mut self, row: CkRow<V>, pk: &[ColumnId], budget: usize) -> Result<(), ReplayError> {
         let size = encoded_row_size(&row, budget)?;
         let bytes = self.bytes.saturating_add(size);
         if bytes > budget {
@@ -415,7 +423,7 @@ impl<B: Backend> InputBag<B> {
     fn replace(
         &mut self,
         position: usize,
-        row: CkRow<B>,
+        row: CkRow<V>,
         pk: &[ColumnId],
         budget: usize,
     ) -> Result<(), ReplayError> {
@@ -442,7 +450,7 @@ impl<B: Backend> InputBag<B> {
         Ok(())
     }
 
-    fn remove(&mut self, position: usize, pk: &[ColumnId]) -> Result<CkRow<B>, ReplayError> {
+    fn remove(&mut self, position: usize, pk: &[ColumnId]) -> Result<CkRow<V>, ReplayError> {
         let old = Arc::clone(&self.rows[position]);
         if let Some(key) = self.row_key(pk, &old)? {
             self.keys.remove_mut(&key);
@@ -470,7 +478,7 @@ impl<B: Backend> InputBag<B> {
     }
 
     /// The position of the row whose primary key holds `values`, if any.
-    fn key_position(&self, values: &[Value<B>]) -> Result<Option<usize>, ReplayError> {
+    fn key_position(&self, values: &[Value<Postgres<V>>]) -> Result<Option<usize>, ReplayError> {
         let key = self
             .encoder
             .as_ref()
@@ -491,7 +499,7 @@ impl<B: Backend> InputBag<B> {
         arity: usize,
     ) -> Result<(), ReplayError>
     where
-        E2: CdcEvent<Backend = B>,
+        E2: CdcEvent<Version = V>,
         DB2: DatabaseLike,
     {
         match event.kind() {
@@ -551,20 +559,23 @@ impl<B: Backend> InputBag<B> {
     }
 }
 
-fn encoded_row_size<B: Backend>(row: &[Value<B>], budget: usize) -> Result<usize, ReplayError> {
+fn encoded_row_size<V: PgVersion + 'static>(
+    row: &[Value<Postgres<V>>],
+    budget: usize,
+) -> Result<usize, ReplayError> {
     super::state_codec::encoded_size(row, budget).map_err(|error| match error {
         super::state_codec::StateCodecError::OverBudget(_) => ReplayError::Capacity(budget),
         error => ReplayError::InvalidState(error.to_string()),
     })
 }
 
-struct PendingFold<B: Backend> {
-    values: Vec<Value<B>>,
+struct PendingFold<V: PgVersion + 'static> {
+    values: Vec<Value<Postgres<V>>>,
     rows: i64,
-    cells: BTreeMap<Vec<u8>, (CkRow<B>, i64)>,
+    cells: BTreeMap<Vec<u8>, (CkRow<V>, i64)>,
 }
 
-impl<B: Backend> PendingFold<B> {
+impl<V: PgVersion + 'static> PendingFold<V> {
     fn delta(&self, spec: &AggSpec, widens: bool) -> Result<Option<AggDelta>, ReplayError> {
         let mut merged: Option<AggDelta> = None;
         for (row, weight) in self.cells.values() {
@@ -586,7 +597,7 @@ impl<B: Backend> PendingFold<B> {
 }
 
 /// The one shape the subscription replays in process.
-enum Tier<B: Backend> {
+enum Tier<V: PgVersion + 'static> {
     Rows {
         projection: QueryProjection,
     },
@@ -600,7 +611,7 @@ enum Tier<B: Backend> {
         rule: FoldRule,
         having: Option<GroupHaving>,
         widens: bool,
-        encoder: GroupKeyEncoder<B>,
+        encoder: GroupKeyEncoder<Postgres<V>>,
     },
     ScalarExtreme {
         kind: ScalarAggKind,
@@ -610,14 +621,14 @@ enum Tier<B: Backend> {
         kind: ScalarAggKind,
         column: ColumnId,
         groups: Vec<ColumnId>,
-        encoder: GroupKeyEncoder<B>,
-        having: Option<GroupedHavingCheck<B>>,
+        encoder: GroupKeyEncoder<Postgres<V>>,
+        having: Option<GroupedHavingCheck<V>>,
     },
 }
 
 #[derive(Serialize)]
 #[serde(bound = "")]
-enum TierSig<'a, B: Backend> {
+enum TierSig<'a, V: PgVersion + 'static> {
     Rows {
         projection: &'a QueryProjection,
     },
@@ -639,20 +650,20 @@ enum TierSig<'a, B: Backend> {
         kind: u8,
         column: ColumnId,
         groups: &'a [ColumnId],
-        having: Option<&'a GroupedHavingCheck<B>>,
+        having: Option<&'a GroupedHavingCheck<V>>,
     },
 }
 
 /// Everything `restore` and `apply` re-derive must agree with at byte level.
 #[derive(Serialize)]
 #[serde(bound = "")]
-struct PlanSig<'a, B: Backend> {
-    bytecode: &'a BytecodeProgram<B>,
+struct PlanSig<'a, V: PgVersion + 'static> {
+    bytecode: &'a BytecodeProgram<Postgres<V>>,
     table: TableId,
     pks: &'a [Vec<ColumnId>],
     terms: TermPlans<'a>,
-    tier: TierSig<'a, B>,
-    extreme_comparison: Option<&'a ExtremeComparison<B>>,
+    tier: TierSig<'a, V>,
+    extreme_comparison: Option<&'a ExtremeComparison<V>>,
 }
 
 struct TermPlans<'a>(&'a [TermPlan]);
@@ -680,7 +691,7 @@ const fn kind_tag(kind: ScalarAggKind) -> u8 {
     }
 }
 
-fn tier_sig<B: Backend>(tier: &Tier<B>) -> TierSig<'_, B> {
+fn tier_sig<V: PgVersion + 'static>(tier: &Tier<V>) -> TierSig<'_, V> {
     match tier {
         Tier::Rows { projection } => TierSig::Rows { projection },
         Tier::ScalarFold { spec, widens } => TierSig::ScalarFold {
@@ -729,64 +740,64 @@ struct WireFp {
 
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
-struct WireInput<'a, B: Backend> {
+struct WireInput<'a, V: PgVersion + 'static> {
     table: TableId,
-    rows: Cow<'a, VectorSync<CkRow<B>>>,
+    rows: Cow<'a, VectorSync<CkRow<V>>>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
-struct WireGroup<'a, B: Backend> {
+struct WireGroup<'a, V: PgVersion + 'static> {
     key: Cow<'a, [u8]>,
-    values: Cow<'a, [Value<B>]>,
+    values: Cow<'a, [Value<Postgres<V>>]>,
     rows: i64,
     acc: FoldSnapshot,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
-struct WireExtremeGroup<'a, B: Backend> {
+struct WireExtremeGroup<'a, V: PgVersion + 'static> {
     key: Cow<'a, [u8]>,
-    values: Cow<'a, [Value<B>]>,
-    extreme: Cow<'a, Option<Value<B>>>,
+    values: Cow<'a, [Value<Postgres<V>>]>,
+    extreme: Cow<'a, Option<Value<Postgres<V>>>>,
     rows: i64,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
-enum WireState<'a, B: Backend> {
-    Rows(Cow<'a, [(Vec<Value<B>>, u64)]>),
+enum WireState<'a, V: PgVersion + 'static> {
+    Rows(Cow<'a, [(Vec<Value<Postgres<V>>>, u64)]>),
     Empty,
-    ScalarExtreme(Cow<'a, Option<Value<B>>>),
-    GroupedExtreme(Vec<WireExtremeGroup<'a, B>>),
+    ScalarExtreme(Cow<'a, Option<Value<Postgres<V>>>>),
+    GroupedExtreme(Vec<WireExtremeGroup<'a, V>>),
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(bound = "")]
-struct Wire<'a, B: Backend> {
+struct Wire<'a, V: PgVersion + 'static> {
     format: u32,
     backend: Cow<'a, str>,
     fingerprints: Cow<'a, [WireFp]>,
     plan_signature: Cow<'a, [u8]>,
-    inputs: Vec<WireInput<'a, B>>,
+    inputs: Vec<WireInput<'a, V>>,
     fold: Option<FoldSnapshot>,
-    groups: Vec<WireGroup<'a, B>>,
-    state: WireState<'a, B>,
+    groups: Vec<WireGroup<'a, V>>,
+    state: WireState<'a, V>,
 }
 
-struct GroupState<B: Backend> {
-    values: Vec<Value<B>>,
+struct GroupState<V: PgVersion + 'static> {
+    values: Vec<Value<Postgres<V>>>,
     acc: AggAccumulator,
     rows: i64,
 }
 
-struct ExtremeGroupState<B: Backend> {
-    values: Vec<Value<B>>,
-    extreme: Option<Value<B>>,
+struct ExtremeGroupState<V: PgVersion + 'static> {
+    values: Vec<Value<Postgres<V>>>,
+    extreme: Option<Value<Postgres<V>>>,
     rows: i64,
 }
 
-impl<B: Backend> Clone for GroupState<B> {
+impl<V: PgVersion + 'static> Clone for GroupState<V> {
     fn clone(&self) -> Self {
         Self {
             values: self.values.clone(),
@@ -796,7 +807,7 @@ impl<B: Backend> Clone for GroupState<B> {
     }
 }
 
-impl<B: Backend> Clone for ExtremeGroupState<B> {
+impl<V: PgVersion + 'static> Clone for ExtremeGroupState<V> {
     fn clone(&self) -> Self {
         Self {
             values: self.values.clone(),
@@ -806,23 +817,23 @@ impl<B: Backend> Clone for ExtremeGroupState<B> {
     }
 }
 
-struct ReplayPlan<B: Backend> {
+struct ReplayPlan<V: PgVersion + 'static> {
     backend: String,
     fingerprints: Vec<WireFp>,
     plan_signature: Vec<u8>,
-    program: Arc<BytecodeProgram<B>>,
+    program: Arc<BytecodeProgram<Postgres<V>>>,
     table: TableId,
     deps: Vec<TableId>,
     pks: Vec<Vec<ColumnId>>,
     arity: Vec<usize>,
     term_plans: Vec<TermPlan>,
-    term_subjects: Vec<HashSet<TermKey<B>>>,
-    tier: Tier<B>,
-    extreme_comparison: Option<ExtremeComparison<B>>,
+    term_subjects: Vec<HashSet<TermKey<V>>>,
+    tier: Tier<V>,
+    extreme_comparison: Option<ExtremeComparison<V>>,
 }
 
-impl<B: Backend> ReplayPlan<B> {
-    const fn comparison(&self) -> &ExtremeComparison<B> {
+impl<V: PgVersion + 'static> ReplayPlan<V> {
+    const fn comparison(&self) -> &ExtremeComparison<V> {
         self.extreme_comparison
             .as_ref()
             .expect("an extreme tier carries its comparison contract")
@@ -831,15 +842,15 @@ impl<B: Backend> ReplayPlan<B> {
 
 #[derive(Serialize)]
 #[serde(bound = "")]
-struct ExtremeComparison<B: Backend> {
-    column: ColumnComparisonOf<B>,
+struct ExtremeComparison<V: PgVersion + 'static> {
+    column: ColumnComparisonOf<Postgres<V>>,
     ordering_text: Option<TextRule>,
     equality_text: Option<TextRule>,
     having_text: Option<TextRule>,
 }
 
-impl<B: Backend> ExtremeComparison<B> {
-    const fn ordering(&self) -> ComparisonContext<'_, B> {
+impl<V: PgVersion + 'static> ExtremeComparison<V> {
+    const fn ordering(&self) -> ComparisonContext<'_, Postgres<V>> {
         ComparisonContext {
             left: Some(&self.column),
             right: Some(&self.column),
@@ -847,7 +858,7 @@ impl<B: Backend> ExtremeComparison<B> {
         }
     }
 
-    const fn equality(&self) -> ComparisonContext<'_, B> {
+    const fn equality(&self) -> ComparisonContext<'_, Postgres<V>> {
         ComparisonContext {
             left: Some(&self.column),
             right: Some(&self.column),
@@ -855,7 +866,7 @@ impl<B: Backend> ExtremeComparison<B> {
         }
     }
 
-    const fn having(&self) -> ComparisonContext<'_, B> {
+    const fn having(&self) -> ComparisonContext<'_, Postgres<V>> {
         ComparisonContext {
             left: Some(&self.column),
             right: None,
@@ -864,14 +875,14 @@ impl<B: Backend> ExtremeComparison<B> {
     }
 }
 
-fn extreme_comparison<B: Backend, DB: DatabaseLike>(
+fn extreme_comparison<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
     table: TableId,
     column: ColumnId,
     has_having: bool,
-) -> Result<ExtremeComparison<B>, ReplayError> {
-    let column =
-        catalog_helpers::column_comparison::<B, DB>(database, table, column).ok_or_else(|| {
+) -> Result<ExtremeComparison<V>, ReplayError> {
+    let column = catalog_helpers::column_comparison::<Postgres<V>, DB>(database, table, column)
+        .ok_or_else(|| {
             ReplayError::Unsupported("the extreme column has no comparison contract".into())
         })?;
     if matches!(
@@ -890,11 +901,13 @@ fn extreme_comparison<B: Backend, DB: DatabaseLike>(
     };
     if comparison.column.kind.family() == Some(ScalarFamily::String) {
         let rule = |context, operation| {
-            B::text_rule(&context, operation).rule().ok_or_else(|| {
-                ReplayError::Unsupported(
-                    "the extreme text comparison is not reproducible in process".into(),
-                )
-            })
+            Postgres::<V>::text_rule(&context, operation)
+                .rule()
+                .ok_or_else(|| {
+                    ReplayError::Unsupported(
+                        "the extreme text comparison is not reproducible in process".into(),
+                    )
+                })
         };
         let ordering_text = rule(comparison.ordering(), TextOperation::Ordering)?;
         let equality_text = rule(comparison.equality(), TextOperation::Equality)?;
@@ -909,18 +922,18 @@ fn extreme_comparison<B: Backend, DB: DatabaseLike>(
 }
 
 /// A compiled subscription and its transactionally retained inputs and result.
-pub struct ReplayDetector<B: Backend> {
-    plan: Arc<ReplayPlan<B>>,
-    bags: Vec<InputBag<B>>,
-    grants: Arc<Vec<HashSet<Vec<TermKey<B>>>>>,
+pub struct ReplayDetector<V: PgVersion + 'static> {
+    plan: Arc<ReplayPlan<V>>,
+    bags: Vec<InputBag<V>>,
+    grants: Arc<Vec<HashSet<Vec<TermKey<V>>>>>,
     fold: Option<AggAccumulator>,
-    groups: RedBlackTreeMap<Vec<u8>, GroupState<B>>,
-    extreme: Option<Value<B>>,
-    extreme_groups: RedBlackTreeMap<Vec<u8>, ExtremeGroupState<B>>,
-    answer: Arc<ReplayAnswer<B>>,
+    groups: RedBlackTreeMap<Vec<u8>, GroupState<V>>,
+    extreme: Option<Value<Postgres<V>>>,
+    extreme_groups: RedBlackTreeMap<Vec<u8>, ExtremeGroupState<V>>,
+    answer: Arc<ReplayAnswer<V>>,
 }
 
-impl<B: Backend> Clone for ReplayDetector<B> {
+impl<V: PgVersion + 'static> Clone for ReplayDetector<V> {
     fn clone(&self) -> Self {
         Self {
             plan: Arc::clone(&self.plan),
@@ -935,7 +948,7 @@ impl<B: Backend> Clone for ReplayDetector<B> {
     }
 }
 
-impl<B: Backend> core::fmt::Debug for ReplayDetector<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for ReplayDetector<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ReplayDetector")
             .field("dependencies", &self.plan.deps)
@@ -944,10 +957,10 @@ impl<B: Backend> core::fmt::Debug for ReplayDetector<B> {
     }
 }
 
-struct ResolvedPlan<B: Backend> {
-    tier: Tier<B>,
-    extreme_comparison: Option<ExtremeComparison<B>>,
-    program: Arc<BytecodeProgram<B>>,
+struct ResolvedPlan<V: PgVersion + 'static> {
+    tier: Tier<V>,
+    extreme_comparison: Option<ExtremeComparison<V>>,
+    program: Arc<BytecodeProgram<Postgres<V>>>,
     table: TableId,
     deps: Vec<TableId>,
     pks: Vec<Vec<ColumnId>>,
@@ -957,7 +970,6 @@ struct ResolvedPlan<B: Backend> {
 impl<E, I, DB> SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
 {
@@ -967,9 +979,9 @@ where
     /// Refuses unsupported statements and duplicate, missing, or incomplete inputs.
     pub fn replay_detector(
         &self,
-        spec: &SubscriptionRequest<I, E::Backend>,
-        tables: Vec<ReplayTable<E::Backend>>,
-    ) -> Result<ReplayDetector<E::Backend>, ReplayError> {
+        spec: &SubscriptionRequest<I, E::Version>,
+        tables: Vec<ReplayTable<E::Version>>,
+    ) -> Result<ReplayDetector<E::Version>, ReplayError> {
         self.replay_detector_bounded(spec, tables, usize::MAX)
     }
 
@@ -983,17 +995,17 @@ where
     /// The refusal `replay_detector` gives a statement or caller it does not replay.
     pub fn replay_dependencies(
         &self,
-        spec: &SubscriptionRequest<I, E::Backend>,
+        spec: &SubscriptionRequest<I, E::Version>,
     ) -> Result<Vec<TableId>, ReplayError> {
         self.resolve(spec).map(|plan| plan.deps)
     }
 
     pub(crate) fn replay_detector_bounded(
         &self,
-        spec: &SubscriptionRequest<I, E::Backend>,
-        tables: Vec<ReplayTable<E::Backend>>,
+        spec: &SubscriptionRequest<I, E::Version>,
+        tables: Vec<ReplayTable<E::Version>>,
         budget: usize,
-    ) -> Result<ReplayDetector<E::Backend>, ReplayError> {
+    ) -> Result<ReplayDetector<E::Version>, ReplayError> {
         let plan = self.resolve(spec)?;
         let plan_signature = plan_signature_bytes(&plan, spec, budget)?;
         let (bags, arity) = validate_inputs(&self.database, &plan.deps, &plan.pks, tables, budget)?;
@@ -1005,11 +1017,11 @@ where
     /// plan is the one `detector` runs.
     pub(crate) fn refold_replay_detector(
         &self,
-        spec: &SubscriptionRequest<I, E::Backend>,
-        detector: &ReplayDetector<E::Backend>,
-        captured: &[CapturedTable<E::Backend>],
+        spec: &SubscriptionRequest<I, E::Version>,
+        detector: &ReplayDetector<E::Version>,
+        captured: &[CapturedTable<E::Version>],
         budget: usize,
-    ) -> Result<Option<ReplayDetector<E::Backend>>, ReplayError> {
+    ) -> Result<Option<ReplayDetector<E::Version>>, ReplayError> {
         let plan = self.resolve(spec)?;
         let plan_signature = plan_signature_bytes(&plan, spec, budget)?;
         if plan_signature == detector.plan.plan_signature {
@@ -1037,12 +1049,12 @@ where
     /// A detector over `bags` with its folds seeded and its answer computed from their rows.
     fn seeded_detector(
         &self,
-        spec: &SubscriptionRequest<I, E::Backend>,
-        plan: ResolvedPlan<E::Backend>,
+        spec: &SubscriptionRequest<I, E::Version>,
+        plan: ResolvedPlan<E::Version>,
         plan_signature: Vec<u8>,
-        bags: Vec<InputBag<E::Backend>>,
+        bags: Vec<InputBag<E::Version>>,
         arity: Vec<usize>,
-    ) -> Result<ReplayDetector<E::Backend>, ReplayError> {
+    ) -> Result<ReplayDetector<E::Version>, ReplayError> {
         let fingerprints = fingerprints_of(&self.database, &plan.deps)?;
         let mut detector =
             Self::unfolded_detector(spec, plan, fingerprints, plan_signature, bags, arity)?;
@@ -1057,13 +1069,13 @@ where
     /// Returns [`ReplayError::Restore`] for incompatible bytes, plans, or catalogs.
     pub fn restore_replay_detector(
         &self,
-        spec: &SubscriptionRequest<I, E::Backend>,
+        spec: &SubscriptionRequest<I, E::Version>,
         operator: &[u8],
-    ) -> Result<ReplayDetector<E::Backend>, ReplayError> {
+    ) -> Result<ReplayDetector<E::Version>, ReplayError> {
         let plan = self.resolve(spec)?;
-        let wire = super::state_codec::decode::<Wire<'static, E::Backend>>(operator)
+        let wire = super::state_codec::decode::<Wire<'static, E::Version>>(operator)
             .map_err(|error| ReplayError::Restore(error.to_string()))?;
-        let backend = core::any::type_name::<E::Backend>().to_string();
+        let backend = core::any::type_name::<Postgres<E::Version>>().to_string();
         if wire.format != WIRE_FORMAT || wire.backend != backend.as_str() {
             return Err(ReplayError::Restore(
                 "the operator state is not for this backend".into(),
@@ -1122,18 +1134,18 @@ where
     /// A detector over `bags` holding no fold, group or extreme yet, which
     /// the caller then seeds from the rows or restores from saved state.
     fn unfolded_detector(
-        spec: &SubscriptionRequest<I, E::Backend>,
-        plan: ResolvedPlan<E::Backend>,
+        spec: &SubscriptionRequest<I, E::Version>,
+        plan: ResolvedPlan<E::Version>,
         fingerprints: Vec<WireFp>,
         plan_signature: Vec<u8>,
-        bags: Vec<InputBag<E::Backend>>,
+        bags: Vec<InputBag<E::Version>>,
         arity: Vec<usize>,
-    ) -> Result<ReplayDetector<E::Backend>, ReplayError> {
+    ) -> Result<ReplayDetector<E::Version>, ReplayError> {
         let term_subjects = term_subjects(spec, &plan.term_plans)?;
         let grants = grant_sets(&term_subjects, &plan.term_plans, &bags, &plan.deps)?;
         Ok(ReplayDetector {
             plan: Arc::new(ReplayPlan {
-                backend: core::any::type_name::<E::Backend>().to_string(),
+                backend: core::any::type_name::<Postgres<E::Version>>().to_string(),
                 fingerprints,
                 plan_signature,
                 program: plan.program,
@@ -1160,8 +1172,8 @@ where
 
     fn resolve(
         &self,
-        spec: &SubscriptionRequest<I, E::Backend>,
-    ) -> Result<ResolvedPlan<E::Backend>, ReplayError> {
+        spec: &SubscriptionRequest<I, E::Version>,
+    ) -> Result<ResolvedPlan<E::Version>, ReplayError> {
         match self.compile_spec(spec.clone(), &spec.tracked_columns, super::Readers::Owner) {
             Ok(compiled) => self.resolve_compiled(compiled),
             Err(RegisterError::UnsupportedSql(_) | RegisterError::NotServedInProcess(_)) => {
@@ -1173,8 +1185,8 @@ where
 
     fn resolve_compiled(
         &self,
-        compiled: super::CompiledSpec<I, E::Backend>,
-    ) -> Result<ResolvedPlan<E::Backend>, ReplayError> {
+        compiled: super::CompiledSpec<I, E::Version>,
+    ) -> Result<ResolvedPlan<E::Version>, ReplayError> {
         let table = compiled.table_id;
         if self
             .access_rules()
@@ -1218,29 +1230,31 @@ where
                         "only COUNT and SUM folds are replayed in process".into(),
                     ));
                 }
-                let comparisons: Option<Vec<crate::backend::ColumnComparisonOf<E::Backend>>> =
-                    groups
-                        .iter()
-                        .map(|column| {
-                            catalog_helpers::column_comparison::<E::Backend, DB>(
-                                &self.database,
-                                table,
-                                *column,
-                            )
-                        })
-                        .collect();
-                let Some(encoder) = comparisons.and_then(E::Backend::group_key_encoder) else {
+                let comparisons: Option<
+                    Vec<crate::backend::ColumnComparisonOf<Postgres<E::Version>>>,
+                > = groups
+                    .iter()
+                    .map(|column| {
+                        catalog_helpers::column_comparison::<Postgres<E::Version>, DB>(
+                            &self.database,
+                            table,
+                            *column,
+                        )
+                    })
+                    .collect();
+                let Some(encoder) = comparisons.and_then(Postgres::<E::Version>::group_key_encoder)
+                else {
                     return Err(ReplayError::Unsupported(
                         "the group key cannot be encoded canonically".into(),
                     ));
                 };
-                let rule = catalog_helpers::grouped_fold_rule::<E::Backend, DB>(
+                let rule = catalog_helpers::grouped_fold_rule::<E::Version, DB>(
                     agg,
                     having.as_ref(),
                     &self.database,
                     table,
                 );
-                let check = compile_having::<E::Backend>(having.as_ref(), rule)?;
+                let check = compile_having::<E::Version>(having.as_ref(), rule)?;
                 Tier::GroupedFold {
                     groups: groups.clone(),
                     spec: agg.clone(),
@@ -1253,7 +1267,7 @@ where
         };
         match &tier {
             Tier::ScalarFold { spec, widens } | Tier::GroupedFold { spec, widens, .. } => {
-                validate_fold_carrier::<E::Backend, DB>(spec, *widens, &self.database, table)?;
+                validate_fold_carrier::<E::Version, DB>(spec, *widens, &self.database, table)?;
             }
             _ => {}
         }
@@ -1272,21 +1286,20 @@ where
 
     fn resolve_reread(
         &self,
-        spec: &SubscriptionRequest<I, E::Backend>,
-    ) -> Result<ResolvedPlan<E::Backend>, ReplayError> {
+        spec: &SubscriptionRequest<I, E::Version>,
+    ) -> Result<ResolvedPlan<E::Version>, ReplayError> {
         let query = BoundQuery::new(spec.sql.clone(), spec.binds.clone());
-        let plan =
-            build_plan(&query, self.dialect(), &self.database).map_err(|error| match error {
-                RegisterError::UnsupportedSql(prose) => ReplayError::Unsupported(prose),
-                other => ReplayError::InvalidState(other.to_string()),
-            })?;
+        let plan = build_plan(&query, &self.database).map_err(|error| match error {
+            RegisterError::UnsupportedSql(prose) => ReplayError::Unsupported(prose),
+            other => ReplayError::InvalidState(other.to_string()),
+        })?;
         match plan {
             QueryPlan::Partial(plan) if plan.where_program.term_columns.is_empty() => {
                 let table = plan.table_id;
                 let (program, term_plans) = self.owner_filter(spec, table, plan.where_program)?;
                 let deps = dependency_tables(table, &term_plans);
                 Ok(ResolvedPlan {
-                    extreme_comparison: Some(extreme_comparison::<E::Backend, DB>(
+                    extreme_comparison: Some(extreme_comparison::<E::Version, DB>(
                         &self.database,
                         table,
                         plan.agg_column,
@@ -1308,7 +1321,7 @@ where
                 let (program, term_plans) = self.owner_filter(spec, table, plan.where_program)?;
                 let deps = dependency_tables(table, &term_plans);
                 Ok(ResolvedPlan {
-                    extreme_comparison: Some(extreme_comparison::<E::Backend, DB>(
+                    extreme_comparison: Some(extreme_comparison::<E::Version, DB>(
                         &self.database,
                         table,
                         plan.agg_column,
@@ -1347,10 +1360,10 @@ where
     )]
     fn owner_filter(
         &self,
-        spec: &SubscriptionRequest<I, E::Backend>,
+        spec: &SubscriptionRequest<I, E::Version>,
         table: TableId,
-        program: Arc<BytecodeProgram<E::Backend>>,
-    ) -> Result<(Arc<BytecodeProgram<E::Backend>>, Vec<TermPlan>), ReplayError> {
+        program: Arc<BytecodeProgram<Postgres<E::Version>>>,
+    ) -> Result<(Arc<BytecodeProgram<Postgres<E::Version>>>, Vec<TermPlan>), ReplayError> {
         if !self
             .access_rules()
             .table_has_rls(table)
@@ -1362,24 +1375,21 @@ where
         {
             let statement = crate::compiler::sql_shape::parse_single_statement(
                 &spec.sql,
-                self.dialect() as &dyn sqlparser::dialect::Dialect,
+                &sqlparser::dialect::PostgreSqlDialect {},
             )
             .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
-            let columns_read = crate::ColumnsRead::of::<E::Backend, DB>(&statement, &self.database);
+            let columns_read = crate::ColumnsRead::of::<E::Version, DB>(&statement, &self.database);
             if let (Some(rule), Some(request)) = (
                 self.caller_read_rule(spec, table, columns_read.get(table))
                     .map_err(|error| ReplayError::InvalidState(error.to_string()))?,
                 &spec.request,
             ) {
-                if let Ok((folded, terms)) =
-                    crate::compiler::parser::parse_table_and_where_terms::<E::Backend, DB>(
-                        &spec.sql,
-                        self.dialect(),
-                        &self.database,
-                        &spec.binds,
-                        Some(&rule),
-                    )
-                {
+                if let Ok((folded, terms)) = crate::compiler::parser::parse_table_and_where_terms::<
+                    E::Version,
+                    DB,
+                >(
+                    &spec.sql, &self.database, &spec.binds, Some(&rule)
+                ) {
                     if let Some(plans) = self.folded_term_plans(spec, &terms, table, request) {
                         // The fold tiers' compile settles the same seeds, so both admit the same callers.
                         self.settle_term_seeds(&terms, &plans, table, spec)
@@ -1395,13 +1405,13 @@ where
     }
 }
 
-fn compile_having<B: Backend>(
+fn compile_having<V: PgVersion + 'static>(
     having: Option<&crate::AggHaving>,
     rule: FoldRule,
 ) -> Result<Option<GroupHaving>, ReplayError> {
     let check = having
         .map(|having| {
-            GroupHaving::new::<B>(having).ok_or_else(|| {
+            GroupHaving::new::<V>(having).ok_or_else(|| {
                 ReplayError::InvalidState(
                     "the `HAVING` threshold does not parse as a number".into(),
                 )
@@ -1410,7 +1420,7 @@ fn compile_having<B: Backend>(
         .transpose()?;
     if check
         .as_ref()
-        .is_some_and(|check| !check.comparisons_served::<B>(rule))
+        .is_some_and(|check| !check.comparisons_served::<V>(rule))
     {
         return Err(ReplayError::Unsupported(
             "the backend does not serve the `HAVING` numeric comparison".into(),
@@ -1443,9 +1453,9 @@ fn primary_keys<DB2: DatabaseLike>(
         .collect()
 }
 
-fn plan_signature_bytes<I: IdTypes, B: Backend>(
-    plan: &ResolvedPlan<B>,
-    spec: &SubscriptionRequest<I, B>,
+fn plan_signature_bytes<I: IdTypes, V: PgVersion + 'static>(
+    plan: &ResolvedPlan<V>,
+    spec: &SubscriptionRequest<I, V>,
     budget: usize,
 ) -> Result<Vec<u8>, ReplayError> {
     let signature = PlanSig {
@@ -1487,19 +1497,19 @@ fn fingerprints_of<DB2: DatabaseLike>(
 }
 
 /// One complete captured dependency input, its bag shared by every detector built from it.
-pub(crate) struct CapturedTable<B: Backend> {
+pub(crate) struct CapturedTable<V: PgVersion + 'static> {
     table_id: TableId,
-    bag: InputBag<B>,
+    bag: InputBag<V>,
 }
 
 /// `tables` as shared captures, refused unless they name each of `deps` exactly once and
 /// nothing else, with every row as wide as its table, no cell missing and no primary key
 /// supplied twice.
-pub(crate) fn captured_inputs<B: Backend, DB2: DatabaseLike>(
+pub(crate) fn captured_inputs<V: PgVersion + 'static, DB2: DatabaseLike>(
     database: &DB2,
     deps: &[TableId],
-    tables: Vec<ReplayTable<B>>,
-) -> Result<Vec<CapturedTable<B>>, ReplayError> {
+    tables: Vec<ReplayTable<V>>,
+) -> Result<Vec<CapturedTable<V>>, ReplayError> {
     check_inputs(database, deps, &tables)?;
     tables
         .into_iter()
@@ -1525,9 +1535,9 @@ pub(crate) fn captured_inputs<B: Backend, DB2: DatabaseLike>(
 /// Events of a table outside `tables` are skipped.
 pub(crate) fn rewind_capture<E2, DB2>(
     database: &DB2,
-    tables: Vec<ReplayTable<E2::Backend>>,
+    tables: Vec<ReplayTable<E2::Version>>,
     events: &[E2],
-) -> Result<Vec<ReplayTable<E2::Backend>>, ReplayError>
+) -> Result<Vec<ReplayTable<E2::Version>>, ReplayError>
 where
     E2: CdcEvent,
     DB2: DatabaseLike,
@@ -1562,7 +1572,7 @@ where
                 clippy::needless_collect,
                 reason = "dropping the bag first leaves each row one handle to unwrap without a copy"
             )]
-            let rows: Vec<CkRow<E2::Backend>> = bag.rows.iter().cloned().collect();
+            let rows: Vec<CkRow<E2::Version>> = bag.rows.iter().cloned().collect();
             drop(bag);
             ReplayTable {
                 table_id,
@@ -1573,23 +1583,23 @@ where
 }
 
 /// Where the rows one dependency of a new detector start from come from.
-enum DependencyRows<B: Backend> {
+enum DependencyRows<V: PgVersion + 'static> {
     /// A complete capture at the boundary, its rows checked by [`check_inputs`].
-    Captured(Vec<CkRow<B>>),
+    Captured(Vec<CkRow<V>>),
     /// Rows already in a bag at the same boundary, retained by an earlier detector or
     /// captured by [`captured_inputs`].
-    Bag(InputBag<B>),
+    Bag(InputBag<V>),
 }
 
 /// One bag and one width per table of `deps`, filled from what `rows_of` answers for it,
 /// within a `budget` the bags share.
-fn dependency_bags<B: Backend, DB2: DatabaseLike>(
+fn dependency_bags<V: PgVersion + 'static, DB2: DatabaseLike>(
     database: &DB2,
     deps: &[TableId],
     pks: &[Vec<ColumnId>],
     budget: usize,
-    mut rows_of: impl FnMut(TableId) -> Result<DependencyRows<B>, ReplayError>,
-) -> Result<(Vec<InputBag<B>>, Vec<usize>), ReplayError> {
+    mut rows_of: impl FnMut(TableId) -> Result<DependencyRows<V>, ReplayError>,
+) -> Result<(Vec<InputBag<V>>, Vec<usize>), ReplayError> {
     let mut bags = Vec::with_capacity(deps.len());
     let mut arity = Vec::with_capacity(deps.len());
     let mut remaining = budget;
@@ -1619,13 +1629,13 @@ fn dependency_bags<B: Backend, DB2: DatabaseLike>(
     Ok((bags, arity))
 }
 
-fn validate_inputs<B: Backend, DB2: DatabaseLike>(
+fn validate_inputs<V: PgVersion + 'static, DB2: DatabaseLike>(
     database: &DB2,
     deps: &[TableId],
     pks: &[Vec<ColumnId>],
-    mut tables: Vec<ReplayTable<B>>,
+    mut tables: Vec<ReplayTable<V>>,
     budget: usize,
-) -> Result<(Vec<InputBag<B>>, Vec<usize>), ReplayError> {
+) -> Result<(Vec<InputBag<V>>, Vec<usize>), ReplayError> {
     check_inputs(database, deps, &tables)?;
     dependency_bags(database, deps, pks, budget, |dep| {
         let position = tables
@@ -1645,10 +1655,10 @@ fn validate_inputs<B: Backend, DB2: DatabaseLike>(
 
 /// Refuses `tables` unless they name each of `deps` exactly once and nothing else, with every
 /// row as wide as its table and no cell missing.
-fn check_inputs<B: Backend, DB2: DatabaseLike>(
+fn check_inputs<V: PgVersion + 'static, DB2: DatabaseLike>(
     database: &DB2,
     deps: &[TableId],
-    tables: &[ReplayTable<B>],
+    tables: &[ReplayTable<V>],
 ) -> Result<(), ReplayError> {
     if tables.iter().any(|input| !deps.contains(&input.table_id)) {
         return Err(ReplayError::InvalidState(
@@ -1666,9 +1676,9 @@ fn check_inputs<B: Backend, DB2: DatabaseLike>(
 
 /// The width of each of `tables`, refused unless no table is supplied twice and every row is
 /// as wide as its table with no cell missing.
-fn check_rows<B: Backend, DB2: DatabaseLike>(
+fn check_rows<V: PgVersion + 'static, DB2: DatabaseLike>(
     database: &DB2,
-    tables: &[ReplayTable<B>],
+    tables: &[ReplayTable<V>],
 ) -> Result<Vec<usize>, ReplayError> {
     let mut seen = HashSet::new();
     let mut widths = Vec::with_capacity(tables.len());
@@ -1697,14 +1707,14 @@ fn check_rows<B: Backend, DB2: DatabaseLike>(
     Ok(widths)
 }
 
-fn term_subjects<I: IdTypes, B: Backend>(
-    spec: &SubscriptionRequest<I, B>,
+fn term_subjects<I: IdTypes, V: PgVersion + 'static>(
+    spec: &SubscriptionRequest<I, V>,
     plans: &[TermPlan],
-) -> Result<Vec<HashSet<TermKey<B>>>, ReplayError> {
+) -> Result<Vec<HashSet<TermKey<V>>>, ReplayError> {
     plans
         .iter()
         .map(|plan| {
-            let values: &[Value<B>] = match plan.caller {
+            let values: &[Value<Postgres<V>>] = match plan.caller {
                 TermCaller::Identity => spec.subscriber.as_slice(),
                 TermCaller::Subjects => &spec.subjects,
             };
@@ -1721,12 +1731,12 @@ fn term_subjects<I: IdTypes, B: Backend>(
         .collect()
 }
 
-fn grant_sets<B: Backend>(
-    subjects: &[HashSet<TermKey<B>>],
+fn grant_sets<V: PgVersion + 'static>(
+    subjects: &[HashSet<TermKey<V>>],
     term_plans: &[TermPlan],
-    bags: &[InputBag<B>],
+    bags: &[InputBag<V>],
     deps: &[TableId],
-) -> Result<Vec<HashSet<Vec<TermKey<B>>>>, ReplayError> {
+) -> Result<Vec<HashSet<Vec<TermKey<V>>>>, ReplayError> {
     term_plans
         .iter()
         .zip(subjects)
@@ -1769,7 +1779,9 @@ fn grant_sets<B: Backend>(
         .collect()
 }
 
-fn cell_read(value: &Value<impl Backend>) -> Result<AggCellRead, ReplayError> {
+fn cell_read(
+    value: &Value<Postgres<impl PgVersion + 'static>>,
+) -> Result<AggCellRead, ReplayError> {
     let unsupported = || {
         ReplayError::Unsupported(
             "the backend's numeric carrier is unsupported by the fold kernel".into(),
@@ -1798,7 +1810,7 @@ fn cell_read(value: &Value<impl Backend>) -> Result<AggCellRead, ReplayError> {
     })
 }
 
-fn validate_fold_carrier<B: Backend, DB: DatabaseLike>(
+fn validate_fold_carrier<V: PgVersion + 'static, DB: DatabaseLike>(
     spec: &AggSpec,
     widens: bool,
     database: &DB,
@@ -1810,17 +1822,10 @@ fn validate_fold_carrier<B: Backend, DB: DatabaseLike>(
     let Some(column) = spec.column() else {
         return Ok(());
     };
-    let kind = catalog_helpers::column_comparison::<B, DB>(database, table, column)
+    let kind = catalog_helpers::column_comparison::<Postgres<V>, DB>(database, table, column)
         .and_then(|column| column.kind.family());
     let supported = match kind {
-        Some(ScalarFamily::Int) => {
-            core::any::TypeId::of::<B::Int>() == core::any::TypeId::of::<i64>()
-        }
-        Some(ScalarFamily::Float) => {
-            core::any::TypeId::of::<B::Float>() == core::any::TypeId::of::<f64>()
-        }
-        // Every decimal carrier reads as a `BigDecimal`.
-        Some(ScalarFamily::Decimal) => true,
+        Some(ScalarFamily::Int | ScalarFamily::Float | ScalarFamily::Decimal) => true,
         // Every backend carries an interval as the same type, and only the
         // engine that has one classifies a column as an interval.
         Some(ScalarFamily::Interval) => !widens,
@@ -1835,7 +1840,9 @@ fn validate_fold_carrier<B: Backend, DB: DatabaseLike>(
     }
 }
 
-fn contribution_key<B: Backend>(cell: &Value<B>) -> Result<Vec<u8>, ReplayError> {
+fn contribution_key<V: PgVersion + 'static>(
+    cell: &Value<Postgres<V>>,
+) -> Result<Vec<u8>, ReplayError> {
     let encoded = match cell {
         Value::Float(value) => {
             let value = (value as &dyn Any).downcast_ref::<f64>().ok_or_else(|| {
@@ -1862,7 +1869,7 @@ const fn delta_spec(spec: &AggSpec, widens: bool) -> DeltaSpec<'_> {
 }
 
 fn row_delta(
-    cells: &[Value<impl Backend>],
+    cells: &[Value<Postgres<impl PgVersion + 'static>>],
     spec: DeltaSpec<'_>,
     weight: i64,
 ) -> Result<Option<AggDelta>, ReplayError> {
@@ -1897,7 +1904,7 @@ fn row_delta(
 }
 
 fn apply_delta(
-    cells: &[Value<impl Backend>],
+    cells: &[Value<Postgres<impl PgVersion + 'static>>],
     spec: DeltaSpec<'_>,
     weight: i64,
     acc: &mut AggAccumulator,
@@ -1909,7 +1916,7 @@ fn apply_delta(
         .map_err(|error| ReplayError::Evaluation(format!("{error:?}")))
 }
 
-fn rows_match<B: Backend>(a: &[Value<B>], b: &[Value<B>]) -> bool {
+fn rows_match<V: PgVersion + 'static>(a: &[Value<Postgres<V>>], b: &[Value<Postgres<V>>]) -> bool {
     RowView {
         row: a,
         columns: None,
@@ -1919,7 +1926,10 @@ fn rows_match<B: Backend>(a: &[Value<B>], b: &[Value<B>]) -> bool {
     }
 }
 
-fn option_values_match<B: Backend>(a: Option<&Value<B>>, b: Option<&Value<B>>) -> bool {
+fn option_values_match<V: PgVersion + 'static>(
+    a: Option<&Value<Postgres<V>>>,
+    b: Option<&Value<Postgres<V>>>,
+) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => cells_match(a, b),
@@ -1927,7 +1937,7 @@ fn option_values_match<B: Backend>(a: Option<&Value<B>>, b: Option<&Value<B>>) -
     }
 }
 
-fn replay_values_match<B: Backend>(a: &ReplayValue<B>, b: &ReplayValue<B>) -> bool {
+fn replay_values_match<V: PgVersion + 'static>(a: &ReplayValue<V>, b: &ReplayValue<V>) -> bool {
     match (a, b) {
         (ReplayValue::Scalar(a), ReplayValue::Scalar(b)) => cells_match(a, b),
         (ReplayValue::Folded(a), ReplayValue::Folded(b)) => {
@@ -1944,8 +1954,11 @@ fn replay_values_match<B: Backend>(a: &ReplayValue<B>, b: &ReplayValue<B>) -> bo
     }
 }
 
-fn bags_match<B: Backend>(a: &[(Vec<Value<B>>, u64)], b: &[(Vec<Value<B>>, u64)]) -> bool {
-    let mut counts: HashMap<RowView<'_, B>, u128> = HashMap::new();
+fn bags_match<V: PgVersion + 'static>(
+    a: &[(Vec<Value<Postgres<V>>>, u64)],
+    b: &[(Vec<Value<Postgres<V>>>, u64)],
+) -> bool {
+    let mut counts: HashMap<RowView<'_, V>, u128> = HashMap::new();
     for (row, count) in a {
         if *count != 0 {
             *counts.entry(RowView { row, columns: None }).or_default() += u128::from(*count);
@@ -1971,7 +1984,7 @@ fn bags_match<B: Backend>(a: &[(Vec<Value<B>>, u64)], b: &[(Vec<Value<B>>, u64)]
     counts.is_empty()
 }
 
-fn answers_match<B: Backend>(a: &ReplayAnswer<B>, b: &ReplayAnswer<B>) -> bool {
+fn answers_match<V: PgVersion + 'static>(a: &ReplayAnswer<V>, b: &ReplayAnswer<V>) -> bool {
     match (a, b) {
         (ReplayAnswer::Scalar(a), ReplayAnswer::Scalar(b)) => replay_values_match(a, b),
         (ReplayAnswer::Rows(a), ReplayAnswer::Rows(b)) => bags_match(a, b),
@@ -1985,10 +1998,10 @@ fn answers_match<B: Backend>(a: &ReplayAnswer<B>, b: &ReplayAnswer<B>) -> bool {
     }
 }
 
-impl<B: Backend> ReplayDetector<B> {
+impl<V: PgVersion + 'static> ReplayDetector<V> {
     /// The selected result at the last applied boundary.
     #[must_use]
-    pub fn answer(&self) -> &ReplayAnswer<B> {
+    pub fn answer(&self) -> &ReplayAnswer<V> {
         &self.answer
     }
 
@@ -2020,7 +2033,7 @@ impl<B: Backend> ReplayDetector<B> {
         database: &DB2,
     ) -> Result<bool, ReplayError>
     where
-        E2: CdcEvent<Backend = B>,
+        E2: CdcEvent<Version = V>,
         DB2: DatabaseLike,
     {
         let (staged, changed) = self.stage_transaction(events, database, usize::MAX)?;
@@ -2039,7 +2052,7 @@ impl<B: Backend> ReplayDetector<B> {
         budget: usize,
     ) -> Result<(bool, Vec<u8>), ReplayError>
     where
-        E2: CdcEvent<Backend = B>,
+        E2: CdcEvent<Version = V>,
         DB2: DatabaseLike,
     {
         let (staged, changed) = self.stage_transaction(events, database, budget)?;
@@ -2055,7 +2068,7 @@ impl<B: Backend> ReplayDetector<B> {
         budget: usize,
     ) -> Result<(Self, bool), ReplayError>
     where
-        E2: CdcEvent<Backend = B>,
+        E2: CdcEvent<Version = V>,
         DB2: DatabaseLike,
     {
         let mut staged = self.clone();
@@ -2158,10 +2171,10 @@ impl<B: Backend> ReplayDetector<B> {
         event: &E2,
         db: &DB2,
         budget: usize,
-        folds: &mut BTreeMap<Vec<u8>, PendingFold<B>>,
+        folds: &mut BTreeMap<Vec<u8>, PendingFold<V>>,
     ) -> Result<(), ReplayError>
     where
-        E2: CdcEvent<Backend = B>,
+        E2: CdcEvent<Version = V>,
         DB2: DatabaseLike,
     {
         let table = event.table_id(db);
@@ -2220,9 +2233,9 @@ impl<B: Backend> ReplayDetector<B> {
 
     fn stage_fold_row(
         &self,
-        row: CkRow<B>,
+        row: CkRow<V>,
         weight: i64,
-        folds: &mut BTreeMap<Vec<u8>, PendingFold<B>>,
+        folds: &mut BTreeMap<Vec<u8>, PendingFold<V>>,
     ) -> Result<(), ReplayError> {
         if !self.matches_where(&row)? {
             return Ok(());
@@ -2289,7 +2302,7 @@ impl<B: Backend> ReplayDetector<B> {
 
     fn finish_folds(
         &mut self,
-        folds: BTreeMap<Vec<u8>, PendingFold<B>>,
+        folds: BTreeMap<Vec<u8>, PendingFold<V>>,
     ) -> Result<(), ReplayError> {
         let plan = Arc::clone(&self.plan);
         let (spec, widens, rule) = match &plan.tier {
@@ -2352,9 +2365,9 @@ impl<B: Backend> ReplayDetector<B> {
         db: &DB2,
         dep: usize,
         budget: usize,
-    ) -> Result<(Option<CkRow<B>>, Option<CkRow<B>>), ReplayError>
+    ) -> Result<(Option<CkRow<V>>, Option<CkRow<V>>), ReplayError>
     where
-        E2: CdcEvent<Backend = B>,
+        E2: CdcEvent<Version = V>,
         DB2: DatabaseLike,
     {
         let arity = self.plan.arity[dep];
@@ -2409,8 +2422,8 @@ impl<B: Backend> ReplayDetector<B> {
 
     fn apply_row_change(
         &mut self,
-        old: Option<&[Value<B>]>,
-        new: Option<&[Value<B>]>,
+        old: Option<&[Value<Postgres<V>>]>,
+        new: Option<&[Value<Postgres<V>>]>,
     ) -> Result<(), ReplayError> {
         let plan = Arc::clone(&self.plan);
         match &plan.tier {
@@ -2493,7 +2506,7 @@ impl<B: Backend> ReplayDetector<B> {
 
     fn seed_folds<DB2: DatabaseLike>(&mut self, db: &DB2) -> Result<(), ReplayError> {
         if let Tier::ScalarFold { spec, .. } = &self.plan.tier {
-            let rule = catalog_helpers::fold_rule::<B, DB2>(spec, db, self.plan.table);
+            let rule = catalog_helpers::fold_rule::<V, DB2>(spec, db, self.plan.table);
             self.fold = Some(AggAccumulator::from_spec(spec, rule));
         }
         let rows = self.bags[0].rows.clone();
@@ -2515,7 +2528,7 @@ impl<B: Backend> ReplayDetector<B> {
                 let mut rows = Vec::new();
                 for (key, group) in &self.groups {
                     let passes = match having {
-                        Some(check) => check.passes::<B>(group.rows, &group.acc).map_err(|_| {
+                        Some(check) => check.passes::<V>(group.rows, &group.acc).map_err(|_| {
                             ReplayError::Evaluation(
                                 "the `HAVING` comparison exceeds native numeric range".into(),
                             )
@@ -2557,12 +2570,12 @@ impl<B: Backend> ReplayDetector<B> {
         Ok(())
     }
 
-    fn recompute_rows_answer(&self) -> Result<ReplayAnswer<B>, ReplayError> {
+    fn recompute_rows_answer(&self) -> Result<ReplayAnswer<V>, ReplayError> {
         let Tier::Rows { projection } = &self.plan.tier else {
             unreachable!("only a rows tier recomputes its answer by scan");
         };
-        let mut vm = Vm::<B>::new();
-        let mut multiplicity: HashMap<OwnedRow<B>, u64> = HashMap::new();
+        let mut vm = Vm::<Postgres<V>>::new();
+        let mut multiplicity: HashMap<OwnedRow<V>, u64> = HashMap::new();
         for row in &self.bags[0].rows {
             let values = row.as_slice();
             if self.verdict(&mut vm, values)? != Tri::True {
@@ -2590,7 +2603,11 @@ impl<B: Backend> ReplayDetector<B> {
 
     /// The where verdict of one retained row image, with each term slot's
     /// truth read from the recomputed grants.
-    fn verdict(&self, vm: &mut Vm<B>, cells: &[Value<B>]) -> Result<Tri, ReplayError> {
+    fn verdict(
+        &self,
+        vm: &mut Vm<Postgres<V>>,
+        cells: &[Value<Postgres<V>>],
+    ) -> Result<Tri, ReplayError> {
         if self.plan.program.term_columns.is_empty() {
             return vm
                 .eval(&self.plan.program, cells)
@@ -2626,16 +2643,16 @@ impl<B: Backend> ReplayDetector<B> {
             .map_err(|error| ReplayError::Evaluation(format!("{error:?}")))
     }
 
-    fn matches_where(&self, cells: &[Value<B>]) -> Result<bool, ReplayError> {
-        let mut vm = Vm::<B>::new();
+    fn matches_where(&self, cells: &[Value<Postgres<V>>]) -> Result<bool, ReplayError> {
+        let mut vm = Vm::<Postgres<V>>::new();
         Ok(self.verdict(&mut vm, cells)? == Tri::True)
     }
 
     fn better(
-        context: ComparisonContext<'_, B>,
+        context: ComparisonContext<'_, Postgres<V>>,
         kind: ScalarAggKind,
-        cand: &Value<B>,
-        cur: &Value<B>,
+        cand: &Value<Postgres<V>>,
+        cur: &Value<Postgres<V>>,
     ) -> Result<bool, ReplayError> {
         let predicate = match kind {
             ScalarAggKind::Min => core::cmp::Ordering::is_lt,
@@ -2650,7 +2667,7 @@ impl<B: Backend> ReplayDetector<B> {
         &mut self,
         kind: ScalarAggKind,
         column: ColumnId,
-        cells: &[Value<B>],
+        cells: &[Value<Postgres<V>>],
     ) -> Result<(), ReplayError> {
         let cand = &cells[usize::from(column)];
         let Some(cur) = self.extreme.as_ref() else {
@@ -2672,7 +2689,7 @@ impl<B: Backend> ReplayDetector<B> {
         &mut self,
         kind: ScalarAggKind,
         column: ColumnId,
-        cells: &[Value<B>],
+        cells: &[Value<Postgres<V>>],
     ) -> Result<(), ReplayError> {
         let cand = &cells[usize::from(column)];
         if cand.is_absent() {
@@ -2692,9 +2709,9 @@ impl<B: Backend> ReplayDetector<B> {
         &self,
         kind: ScalarAggKind,
         column: ColumnId,
-    ) -> Result<Option<Value<B>>, ReplayError> {
-        let mut vm = Vm::<B>::new();
-        let mut best: Option<Value<B>> = None;
+    ) -> Result<Option<Value<Postgres<V>>>, ReplayError> {
+        let mut vm = Vm::<Postgres<V>>::new();
+        let mut best: Option<Value<Postgres<V>>> = None;
         for row in &self.bags[0].rows {
             let values = row.as_slice();
             if self.verdict(&mut vm, values)? != Tri::True {
@@ -2719,11 +2736,11 @@ impl<B: Backend> ReplayDetector<B> {
         &mut self,
         kind: ScalarAggKind,
         groups: &[ColumnId],
-        encoder: &GroupKeyEncoder<B>,
+        encoder: &GroupKeyEncoder<Postgres<V>>,
         column: ColumnId,
-        cells: &[Value<B>],
+        cells: &[Value<Postgres<V>>],
     ) -> Result<(), ReplayError> {
-        let group_values: Vec<Value<B>> = groups
+        let group_values: Vec<Value<Postgres<V>>> = groups
             .iter()
             .map(|c| cells[usize::from(*c)].clone())
             .collect();
@@ -2765,11 +2782,11 @@ impl<B: Backend> ReplayDetector<B> {
         &mut self,
         kind: ScalarAggKind,
         groups: &[ColumnId],
-        encoder: &GroupKeyEncoder<B>,
+        encoder: &GroupKeyEncoder<Postgres<V>>,
         column: ColumnId,
-        cells: &[Value<B>],
+        cells: &[Value<Postgres<V>>],
     ) -> Result<(), ReplayError> {
-        let group_values: Vec<Value<B>> = groups
+        let group_values: Vec<Value<Postgres<V>>> = groups
             .iter()
             .map(|c| cells[usize::from(*c)].clone())
             .collect();
@@ -2797,14 +2814,14 @@ impl<B: Backend> ReplayDetector<B> {
         }
         if holds_extreme {
             let _ = entry;
-            let mut vm = Vm::<B>::new();
-            let mut best: Option<Value<B>> = None;
+            let mut vm = Vm::<Postgres<V>>::new();
+            let mut best: Option<Value<Postgres<V>>> = None;
             for row in &self.bags[0].rows {
                 let values = row.as_slice();
                 if self.verdict(&mut vm, values)? != Tri::True {
                     continue;
                 }
-                let row_values: Vec<Value<B>> = groups
+                let row_values: Vec<Value<Postgres<V>>> = groups
                     .iter()
                     .map(|c| values[usize::from(*c)].clone())
                     .collect();
@@ -2837,8 +2854,8 @@ impl<B: Backend> ReplayDetector<B> {
 
     fn extreme_group_visible(
         &self,
-        having: Option<&GroupedHavingCheck<B>>,
-        group: &ExtremeGroupState<B>,
+        having: Option<&GroupedHavingCheck<V>>,
+        group: &ExtremeGroupState<V>,
     ) -> Result<bool, ReplayError> {
         let Some(check) = having else {
             return Ok(true);
@@ -2870,7 +2887,7 @@ impl<B: Backend> ReplayDetector<B> {
     fn restore_state<DB2: DatabaseLike>(
         &mut self,
         db: &DB2,
-        wire: Wire<'_, B>,
+        wire: Wire<'_, V>,
     ) -> Result<(), ReplayError> {
         let plan = Arc::clone(&self.plan);
         if wire.fold.is_some() != matches!(plan.tier, Tier::ScalarFold { .. })
@@ -2885,7 +2902,7 @@ impl<B: Backend> ReplayDetector<B> {
                 .fold
                 .as_ref()
                 .ok_or_else(|| ReplayError::Restore("the fold snapshot is missing".into()))?;
-            let rule = catalog_helpers::fold_rule::<B, DB2>(spec, db, plan.table);
+            let rule = catalog_helpers::fold_rule::<V, DB2>(spec, db, plan.table);
             self.fold = Some(
                 AggAccumulator::from_snapshot(snapshot, spec, rule)
                     .map_err(|error| ReplayError::Restore(error.into()))?,
@@ -3080,7 +3097,11 @@ impl<B: Backend> ReplayDetector<B> {
         Ok(())
     }
 
-    fn group_apply(&mut self, cells: &[Value<B>], weight: i64) -> Result<(), ReplayError> {
+    fn group_apply(
+        &mut self,
+        cells: &[Value<Postgres<V>>],
+        weight: i64,
+    ) -> Result<(), ReplayError> {
         let plan = Arc::clone(&self.plan);
         let Tier::GroupedFold {
             groups,
@@ -3094,7 +3115,7 @@ impl<B: Backend> ReplayDetector<B> {
             unreachable!("only a grouped fold applies a group delta");
         };
         let widens = *widens;
-        let group_values: Vec<Value<B>> = groups
+        let group_values: Vec<Value<Postgres<V>>> = groups
             .iter()
             .map(|column| cells[usize::from(*column)].clone())
             .collect();
@@ -3128,15 +3149,15 @@ impl<B: Backend> ReplayDetector<B> {
     }
 }
 
-fn read_complete<E2, B, DB2>(
+fn read_complete<E2, V, DB2>(
     event: &E2,
     db: &DB2,
     row: RowKind,
     arity: usize,
-) -> Result<Vec<Value<B>>, ReplayError>
+) -> Result<Vec<Value<Postgres<V>>>, ReplayError>
 where
-    E2: CdcEvent<Backend = B>,
-    B: Backend,
+    E2: CdcEvent<Version = V>,
+    V: PgVersion + 'static,
     DB2: DatabaseLike,
 {
     let mut values = Vec::with_capacity(arity);
@@ -3156,16 +3177,16 @@ where
     Ok(values)
 }
 
-fn merge_image<E2, B, DB2>(
+fn merge_image<E2, V, DB2>(
     event: &E2,
     db: &DB2,
     row: RowKind,
-    retained: &[Value<B>],
+    retained: &[Value<Postgres<V>>],
     arity: usize,
-) -> Result<Vec<Value<B>>, ReplayError>
+) -> Result<Vec<Value<Postgres<V>>>, ReplayError>
 where
-    E2: CdcEvent<Backend = B>,
-    B: Backend,
+    E2: CdcEvent<Version = V>,
+    V: PgVersion + 'static,
     DB2: DatabaseLike,
 {
     (0..arity)
@@ -3185,15 +3206,15 @@ where
 }
 
 /// The primary key of `event`, each cell from the first of `images` that carries it.
-fn pk_key<E2, B, DB2>(
+fn pk_key<E2, V, DB2>(
     event: &E2,
     db: &DB2,
     pk: &[ColumnId],
     images: &[RowKind],
-) -> Result<Vec<Value<B>>, ReplayError>
+) -> Result<Vec<Value<Postgres<V>>>, ReplayError>
 where
-    E2: CdcEvent<Backend = B>,
-    B: Backend,
+    E2: CdcEvent<Version = V>,
+    V: PgVersion + 'static,
     DB2: DatabaseLike,
 {
     let mut key = Vec::with_capacity(pk.len());
@@ -3219,15 +3240,15 @@ where
 
 /// The row an update replaced, its cells from the previous image and, where the new image
 /// leaves a cell missing as unchanged, from `current`.
-fn previous_image<E2, B, DB2>(
+fn previous_image<E2, V, DB2>(
     event: &E2,
     db: &DB2,
-    current: &[Value<B>],
+    current: &[Value<Postgres<V>>],
     arity: usize,
-) -> Result<Vec<Value<B>>, ReplayError>
+) -> Result<Vec<Value<Postgres<V>>>, ReplayError>
 where
-    E2: CdcEvent<Backend = B>,
-    B: Backend,
+    E2: CdcEvent<Version = V>,
+    V: PgVersion + 'static,
     DB2: DatabaseLike,
 {
     (0..arity)
@@ -3251,6 +3272,9 @@ where
         .collect()
 }
 
-fn no_pk_position<B: Backend>(bag: &VectorSync<CkRow<B>>, row: &[Value<B>]) -> Option<usize> {
+fn no_pk_position<V: PgVersion + 'static>(
+    bag: &VectorSync<CkRow<V>>,
+    row: &[Value<Postgres<V>>],
+) -> Option<usize> {
     bag.iter().position(|retained| rows_match(retained, row))
 }

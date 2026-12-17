@@ -8,7 +8,7 @@
 //! and hand it down, and the doc-hidden resolved hooks pass through the id
 //! their caller already holds.
 
-use crate::backend::{ArrayCell, Backend, RowKind, Value};
+use crate::backend::{ArrayCell, PgVersion, Postgres, RowKind, Value};
 use crate::types::{ColumnId, EventKind, TableId};
 use crate::Checkpoint;
 use alloc::vec::Vec;
@@ -17,7 +17,7 @@ use sql_traits::prelude::DatabaseLike;
 /// One CDC wire format, read against an already-resolved table.
 pub trait WireEvent {
     /// The database this format observes.
-    type Backend: Backend;
+    type Version: PgVersion + 'static;
     /// The position this format carries, if any.
     type Checkpoint: Checkpoint;
 
@@ -37,7 +37,7 @@ pub trait WireEvent {
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<Value<Self::Backend>, crate::ValueError>;
+    ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError>;
 
     /// One array cell of the `row` image, as
     /// [`CdcEvent::list_at`](crate::backend::CdcEvent::list_at) answers it.
@@ -47,7 +47,7 @@ pub trait WireEvent {
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<ArrayCell<Self::Backend>, crate::ValueError>;
+    ) -> Result<ArrayCell<Self::Version>, crate::ValueError>;
 
     /// The columns an UPDATE moved, empty for every other kind.
     fn wire_changed_columns<DB: DatabaseLike>(&self, db: &DB, table_id: TableId) -> Vec<ColumnId>;
@@ -73,7 +73,7 @@ pub trait WireEvent {
         db: &DB,
         table_id: TableId,
         col: ColumnId,
-    ) -> Result<Value<Self::Backend>, crate::ValueError> {
+    ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
         let Some(row) = self.pk_row() else {
             return Ok(Value::Missing);
         };
@@ -86,9 +86,9 @@ pub trait WireEvent {
 /// Every wire format's impl is the same delegation, so it is spelled once
 /// here rather than four times over.
 macro_rules! wire_cdc_event {
-    ($wire:ty, $backend:ty, $checkpoint:ty) => {
+    ($wire:ty, $version:ty, $checkpoint:ty) => {
         impl $crate::backend::CdcEvent for $wire {
-            type Backend = $backend;
+            type Version = $version;
             type Checkpoint = $checkpoint;
 
             fn kind(&self) -> $crate::types::EventKind {
@@ -143,7 +143,7 @@ macro_rules! wire_cdc_event {
                 db: &DB,
                 row: $crate::backend::RowKind,
                 col: $crate::types::ColumnId,
-            ) -> Result<$crate::backend::Value<Self::Backend>, $crate::ValueError> {
+            ) -> Result<$crate::backend::Value<Postgres<Self::Version>>, $crate::ValueError> {
                 let table_id = $crate::wal::wire_event::WireEvent::wire_table_id(self, db);
                 $crate::wal::wire_event::WireEvent::wire_value_at(self, db, table_id, row, col)
             }
@@ -154,7 +154,7 @@ macro_rules! wire_cdc_event {
                 table_id: $crate::types::TableId,
                 row: $crate::backend::RowKind,
                 col: $crate::types::ColumnId,
-            ) -> Result<$crate::backend::Value<Self::Backend>, $crate::ValueError> {
+            ) -> Result<$crate::backend::Value<Postgres<Self::Version>>, $crate::ValueError> {
                 $crate::wal::wire_event::WireEvent::wire_value_at(self, db, table_id, row, col)
             }
 
@@ -162,7 +162,7 @@ macro_rules! wire_cdc_event {
                 &self,
                 db: &DB,
                 col: $crate::types::ColumnId,
-            ) -> Result<$crate::backend::Value<Self::Backend>, $crate::ValueError> {
+            ) -> Result<$crate::backend::Value<Postgres<Self::Version>>, $crate::ValueError> {
                 let table_id = $crate::wal::wire_event::WireEvent::wire_table_id(self, db);
                 $crate::wal::wire_event::WireEvent::wire_value_at_known_pk(self, db, table_id, col)
             }
@@ -172,7 +172,7 @@ macro_rules! wire_cdc_event {
                 db: &DB,
                 table_id: $crate::types::TableId,
                 col: $crate::types::ColumnId,
-            ) -> Result<$crate::backend::Value<Self::Backend>, $crate::ValueError> {
+            ) -> Result<$crate::backend::Value<Postgres<Self::Version>>, $crate::ValueError> {
                 $crate::wal::wire_event::WireEvent::wire_value_at_known_pk(self, db, table_id, col)
             }
 
@@ -181,7 +181,7 @@ macro_rules! wire_cdc_event {
                 db: &DB,
                 row: $crate::backend::RowKind,
                 col: $crate::types::ColumnId,
-            ) -> Result<$crate::backend::ArrayCell<Self::Backend>, $crate::ValueError> {
+            ) -> Result<$crate::backend::ArrayCell<Self::Version>, $crate::ValueError> {
                 let table_id = $crate::wal::wire_event::WireEvent::wire_table_id(self, db);
                 $crate::wal::wire_event::WireEvent::wire_list_at(self, db, table_id, row, col)
             }

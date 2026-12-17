@@ -8,14 +8,14 @@ use sql_values::postgres::{
     parse_date, parse_time, parse_timestamp, parse_timestamp_tz, PgJsonb, PgUuid,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Interval, Postgres, Value};
+use subql::backend::{Interval, Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, DefaultIds, NumericValue, ReplayAnswer, ReplayDetector, ReplayError,
     ReplayTable, ReplayValue, SubscriptionEngine, SubscriptionRequest, TableId,
 };
 
-type Event = TestEvent<Postgres>;
+type Event = TestEvent<Pg18>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 const WIDE_DDL: &str = "CREATE TABLE wide (
@@ -66,7 +66,7 @@ fn table_of(db: &ParserDB, name: &str) -> TableId {
 }
 
 fn engine_of(db: ParserDB) -> Engine {
-    SubscriptionEngine::new(db, PostgreSqlDialect {})
+    SubscriptionEngine::new(db)
 }
 
 fn insert(table: TableId, row: Vec<Value<Postgres>>) -> Event {
@@ -86,7 +86,7 @@ fn detector_of(
     sql: &str,
     table: TableId,
     rows: Vec<Vec<Value<Postgres>>>,
-) -> ReplayDetector<Postgres> {
+) -> ReplayDetector<Pg18> {
     engine
         .replay_detector(
             &SubscriptionRequest::new(1, sql),
@@ -98,22 +98,22 @@ fn detector_of(
         .expect("the statement replays in process")
 }
 
-fn restored_of(engine: &Engine, sql: &str, bytes: &[u8]) -> ReplayDetector<Postgres> {
+fn restored_of(engine: &Engine, sql: &str, bytes: &[u8]) -> ReplayDetector<Pg18> {
     engine
         .restore_replay_detector(&SubscriptionRequest::new(1, sql), bytes)
         .expect("the checkpoint verifies against the same plan and catalog")
 }
 
-fn rows_of(answer: &ReplayAnswer<Postgres>) -> Vec<(Vec<Value<Postgres>>, u64)> {
+fn rows_of(answer: &ReplayAnswer<Pg18>) -> Vec<(Vec<Value<Postgres>>, u64)> {
     match answer {
         ReplayAnswer::Rows(rows) => rows.clone(),
         other => panic!("the rows tier answers rows, got {other:?}"),
     }
 }
 
-fn grouped_of<F>(answer: &ReplayAnswer<Postgres>, extract: F) -> Vec<(i64, i64)>
+fn grouped_of<F>(answer: &ReplayAnswer<Pg18>, extract: F) -> Vec<(i64, i64)>
 where
-    F: Fn(&ReplayValue<Postgres>) -> i64,
+    F: Fn(&ReplayValue<Pg18>) -> i64,
 {
     match answer {
         ReplayAnswer::Grouped(rows) => {
@@ -132,14 +132,14 @@ where
     }
 }
 
-fn grouped_fold_of(answer: &ReplayAnswer<Postgres>) -> Vec<(i64, i64)> {
+fn grouped_fold_of(answer: &ReplayAnswer<Pg18>) -> Vec<(i64, i64)> {
     grouped_of(answer, |value| match value {
         ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Integer(s)))) => *s,
         other => panic!("the group total is an exact integer, got {other:?}"),
     })
 }
 
-fn grouped_extreme_of(answer: &ReplayAnswer<Postgres>) -> Vec<(i64, f64)> {
+fn grouped_extreme_of(answer: &ReplayAnswer<Pg18>) -> Vec<(i64, f64)> {
     match answer {
         ReplayAnswer::Grouped(rows) => {
             let mut out = Vec::new();
@@ -161,28 +161,28 @@ fn grouped_extreme_of(answer: &ReplayAnswer<Postgres>) -> Vec<(i64, f64)> {
     }
 }
 
-fn extreme_of(answer: &ReplayAnswer<Postgres>) -> Value<Postgres> {
+fn extreme_of(answer: &ReplayAnswer<Pg18>) -> Value<Postgres> {
     match answer {
         ReplayAnswer::Scalar(ReplayValue::Scalar(value)) => value.clone(),
         other => panic!("a scalar extreme answers one scalar, got {other:?}"),
     }
 }
 
-fn count_star_of(answer: &ReplayAnswer<Postgres>) -> i64 {
+fn count_star_of(answer: &ReplayAnswer<Pg18>) -> i64 {
     match answer {
         ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::CountStar(n))) => *n,
         other => panic!("count(*) answers a row count, got {other:?}"),
     }
 }
 
-fn count_column_of(answer: &ReplayAnswer<Postgres>) -> i64 {
+fn count_column_of(answer: &ReplayAnswer<Pg18>) -> i64 {
     match answer {
         ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::CountColumn(n))) => *n,
         other => panic!("count(col) answers a non-null count, got {other:?}"),
     }
 }
 
-fn sum_integer_of(answer: &ReplayAnswer<Postgres>) -> i64 {
+fn sum_integer_of(answer: &ReplayAnswer<Pg18>) -> i64 {
     match answer {
         ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Integer(
             n,
@@ -191,7 +191,7 @@ fn sum_integer_of(answer: &ReplayAnswer<Postgres>) -> i64 {
     }
 }
 
-fn sum_decimal_of(answer: &ReplayAnswer<Postgres>) -> BigDecimal {
+fn sum_decimal_of(answer: &ReplayAnswer<Pg18>) -> BigDecimal {
     match answer {
         ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Decimal(
             n,
@@ -698,7 +698,7 @@ fn grouped_extreme_round_trips_a_having_threshold() {
     assert_eq!(grouped_extreme_of(restored.answer()), vec![(1, 2.0)]);
 }
 
-fn sum_is_nan(detector: &ReplayDetector<Postgres>) -> bool {
+fn sum_is_nan(detector: &ReplayDetector<Pg18>) -> bool {
     matches!(
         detector.answer(),
         ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Double(x)))))
@@ -706,7 +706,7 @@ fn sum_is_nan(detector: &ReplayDetector<Postgres>) -> bool {
     )
 }
 
-fn extreme_is_nan(detector: &ReplayDetector<Postgres>) -> bool {
+fn extreme_is_nan(detector: &ReplayDetector<Pg18>) -> bool {
     matches!(
         detector.answer(),
         ReplayAnswer::Scalar(ReplayValue::Scalar(Value::Float(x))) if x.is_nan()
@@ -819,7 +819,7 @@ fn owned_item(id: i64, owner: &str, grp: i64, qty: i64, price: f64) -> Vec<Value
 }
 
 #[cfg(feature = "membership-term")]
-fn alice_reading(sql: &str) -> SubscriptionRequest<DefaultIds, Postgres> {
+fn alice_reading(sql: &str) -> SubscriptionRequest<DefaultIds, Pg18> {
     SubscriptionRequest::new(1, sql)
         .request(subql::testing::deployment::reading("alice", &[]))
         .subscriber(Value::String("alice".into()))
@@ -827,7 +827,7 @@ fn alice_reading(sql: &str) -> SubscriptionRequest<DefaultIds, Postgres> {
 
 /// How a case spells the answer it expects.
 #[cfg(feature = "membership-term")]
-type AnswerText = fn(&ReplayAnswer<Postgres>) -> String;
+type AnswerText = fn(&ReplayAnswer<Pg18>) -> String;
 
 #[cfg(feature = "membership-term")]
 #[test]
@@ -1246,7 +1246,7 @@ fn restored_floating_totals_preserve_accumulation_history() {
         sql,
         &detector.checkpoint().expect("the historical total encodes"),
     );
-    let value = |answer: &ReplayAnswer<Postgres>| match answer {
+    let value = |answer: &ReplayAnswer<Pg18>| match answer {
         ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Double(
             value,
         ))))) => *value,
@@ -1332,7 +1332,7 @@ fn grouped_having_preserves_exact_thresholds_across_restore() {
     let table = table_of(&db, "readings");
     let engine = engine_of(db.clone());
     let row = |qty| vec![Value::Int(1), Value::Int(1), Value::Int(qty)];
-    let total = |value: &ReplayValue<Postgres>| match value {
+    let total = |value: &ReplayValue<Pg18>| match value {
         ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Decimal(sum)))) => {
             sum.to_string().parse().expect("the total fits an integer")
         }
@@ -1387,7 +1387,7 @@ fn projected_json_changes_need_no_sql_equality_operator() {
     );
 }
 
-fn zero_bag(answer: &ReplayAnswer<Postgres>) -> Vec<(f64, u64)> {
+fn zero_bag(answer: &ReplayAnswer<Pg18>) -> Vec<(f64, u64)> {
     let mut out = Vec::new();
     for (row, multiplicity) in rows_of(answer) {
         let [Value::Float(value)] = row.as_slice() else {

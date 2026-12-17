@@ -4,6 +4,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::Pg18;
 
 #[test]
 fn permanent_read_failure_stops_only_its_subscription() {
@@ -413,7 +414,7 @@ fn grouped_batch_keeps_one_trigger_per_displaced_group() {
     )
     .expect("group map installs");
     let delete = |id, price, status: &str| {
-        TestEvent::<Postgres>::delete(
+        TestEvent::<Pg18>::delete(
             table,
             vec![
                 Value::Int(id),
@@ -469,7 +470,7 @@ fn a_failed_install_drops_the_read_instead_of_requeueing_it() {
     .expect("group map installs");
     engine
         .apply_leaving_reads_queued(
-            &TestEvent::<Postgres>::delete(
+            &TestEvent::<Pg18>::delete(
                 table,
                 vec![
                     Value::Int(1),
@@ -517,7 +518,7 @@ fn a_failed_install_drops_the_read_instead_of_requeueing_it() {
 /// process lifetime and every snapshot rescans dead history.
 #[test]
 fn key_removal_reclaims_queue_storage() {
-    let mut queue: super::ReadQueue<DefaultIds, crate::NoCheckpoint, Postgres> =
+    let mut queue: super::ReadQueue<DefaultIds, crate::NoCheckpoint, Pg18> =
         super::ReadQueue::new();
     for round in 0..64u64 {
         queue.enqueue(crate::reexec::ReExecutionTrigger {
@@ -613,7 +614,7 @@ fn a_row_moving_groups_reads_for_the_group_it_left() {
 
     // The row holding the minimum of `paid` becomes a `void` row, so the
     // group it left and the group it joined are both displaced.
-    let moved = TestEvent::<Postgres>::update(
+    let moved = TestEvent::<Pg18>::update(
         table,
         vec![
             Value::Int(1),

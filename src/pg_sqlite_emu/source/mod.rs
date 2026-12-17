@@ -171,6 +171,7 @@ impl PgSqliteEmuSource {
     /// a file, a shared cache URL, or an existing pool handle.
     ///
     /// ```
+    /// use subql::backend::{Postgres};
     /// use diesel::{Connection, SqliteConnection};
     /// use subql::{catalog_helpers, PgSqliteEmuSource};
     ///
@@ -179,7 +180,7 @@ impl PgSqliteEmuSource {
     ///     conn,
     ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
     /// )?;
-    /// assert!(catalog_helpers::table_id::<subql::backend::Postgres, _>(source.pg_catalog(), "orders").is_some());
+    /// assert!(catalog_helpers::table_id::<Postgres, _>(source.pg_catalog(), "orders").is_some());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new(mut connection: SqliteConnection, pg_ddl: &str) -> Result<Self, PgSqliteEmuError> {
@@ -472,13 +473,13 @@ impl PgSqliteEmuSource {
     /// path exercised end-to-end.
     ///
     /// ```
-    /// use subql::backend::CdcEvent;
+    /// use subql::backend::{Postgres, CdcEvent};
     /// use subql::{catalog_helpers, EventKind, PgSqliteEmuSource, SourceItem};
     ///
     /// let mut source = PgSqliteEmuSource::open_in_memory(
     ///     "CREATE TABLE items (id INT PRIMARY KEY);",
     /// )?;
-    /// let table_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(source.pg_catalog(), "items")
+    /// let table_id = catalog_helpers::table_id::<Postgres, _>(source.pg_catalog(), "items")
     ///     .expect("items table resolves");
     /// source.inject_truncate(table_id)?;
     /// let relation = source
@@ -800,7 +801,7 @@ impl crate::CdcSource for PgSqliteEmuSource {
 mod tests {
     use super::row_lookup::{key_predicate, DynTable};
     use super::PgSqliteEmuSource;
-    use crate::backend::{CdcEvent, RowKind, Value};
+    use crate::backend::{CdcEvent, Postgres, RowKind, Value};
     use crate::catalog_helpers;
     use crate::SourceItem;
     use diesel::{sql_query, Connection, RunQueryDsl, SqliteConnection};
@@ -1137,9 +1138,8 @@ mod tests {
     #[test]
     fn truncate_injection_reaches_engine_dispatch() {
         let mut src = build_source();
-        let table_id =
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(src.pg_catalog(), "orders")
-                .expect("orders id");
+        let table_id = catalog_helpers::table_id::<Postgres, _>(src.pg_catalog(), "orders")
+            .expect("orders id");
         src.inject_truncate(table_id).expect("truncate");
         // A fresh source states the table's relation ahead of its first frame.
         let first = src.poll_next_item().unwrap();
@@ -1181,9 +1181,8 @@ mod tests {
             matches!(src.poll_next_item().unwrap(), Some(SourceItem::Commit(_))),
             "the insert's transaction ends in a commit"
         );
-        let table_id =
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(src.pg_catalog(), "orders")
-                .expect("orders id");
+        let table_id = catalog_helpers::table_id::<Postgres, _>(src.pg_catalog(), "orders")
+            .expect("orders id");
         src.inject_truncate(table_id).expect("truncate");
         let ev = src
             .poll_next_item()

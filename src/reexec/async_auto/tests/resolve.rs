@@ -4,6 +4,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::Pg18;
 
 /// Full path through the async engine: register, snapshot (which
 /// installs), unrelated insert (no connector call), delete of the
@@ -410,7 +411,7 @@ fn whole_read_with_queued_fence_delivers_buffered_pages() {
         triggers[0].read,
         crate::reexec::ReExecutionRead::Fence
     ));
-    let missing_old = TestEvent::<Postgres>::update(table_id, vec![], row(2, 9.0))
+    let missing_old = TestEvent::<Pg18>::update(table_id, vec![], row(2, 9.0))
         .with_pk_columns([0u16])
         .with_changed_columns([3u16]);
     let dispatched = engine.apply_leaving_reads_queued(&missing_old).unwrap();

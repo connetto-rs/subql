@@ -59,7 +59,7 @@ fn items_table() -> SimpleTable {
 
 fn engine() -> SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
-    SubscriptionEngine::new(catalog, PostgreSqlDialect {})
+    SubscriptionEngine::new(catalog)
 }
 
 struct RefusedItems;

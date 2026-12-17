@@ -28,7 +28,7 @@
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
-use sqlparser::dialect::PostgreSqlDialect;
+
 use subql::backend::CdcEvent;
 use subql::{
     DefaultIds, EventKind, PgChangeEvent, PgSqliteEmuSource, SourceItem, SubscriptionEngine,
@@ -142,10 +142,8 @@ fn oracle(subs: &[Subscription], old_row: Option<&Row>, new_row: Option<&Row>) -
 fn build_engine(
     source: &PgSqliteEmuSource,
 ) -> SubscriptionEngine<PgChangeEvent, DefaultIds, sql_traits::structs::ParserDB> {
-    let mut engine = SubscriptionEngine::<PgChangeEvent, DefaultIds, _>::new(
-        source.pg_catalog().clone(),
-        PostgreSqlDialect {},
-    );
+    let mut engine =
+        SubscriptionEngine::<PgChangeEvent, DefaultIds, _>::new(source.pg_catalog().clone());
     for sub in subscriptions() {
         engine
             .register(SubscriptionRequest::new(sub.consumer_id, sub.sql))

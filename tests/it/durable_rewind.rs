@@ -2,7 +2,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, DurableContext, DurableEngine, DurableError, PgCommitPosition,
@@ -10,7 +10,7 @@ use subql::{
     TableId,
 };
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = DurableEngine<Event, DefaultIds, ParserDB>;
 type Row = Vec<Value<Postgres>>;
 
@@ -31,7 +31,7 @@ fn table(name: &str) -> TableId {
 /// An empty engine at `PgLsn(1)`.
 fn engine() -> Engine {
     Engine::new(
-        SubscriptionEngine::new(catalog(), PostgreSqlDialect {}),
+        SubscriptionEngine::new(catalog()),
         DurableContext {
             source: SOURCE.to_vec(),
             authority: b"policy-1".to_vec(),
@@ -59,7 +59,7 @@ fn sorted<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Vec<String> {
     rows
 }
 
-fn rows_answer(answer: Option<&ReplayAnswer<Postgres>>) -> Vec<String> {
+fn rows_answer(answer: Option<&ReplayAnswer<Pg18>>) -> Vec<String> {
     let Some(ReplayAnswer::Rows(rows)) = answer else {
         panic!("a rows answer, got {answer:?}")
     };
@@ -388,10 +388,11 @@ fn a_rewind_refuses_events_outside_the_commits_it_spans() {
 /// capture stands at rewind.
 #[test]
 fn a_rewind_takes_row_positions_up_to_the_capture_commit() {
-    type RowEvent = TestEvent<Postgres, PgCommitPosition>;
+    type RowEvent = TestEvent<Pg18, PgCommitPosition>;
+
     let items = table("items");
     let engine = DurableEngine::<RowEvent, DefaultIds, ParserDB>::new(
-        SubscriptionEngine::new(catalog(), PostgreSqlDialect {}),
+        SubscriptionEngine::new(catalog()),
         DurableContext {
             source: SOURCE.to_vec(),
             authority: b"policy-1".to_vec(),

@@ -4,6 +4,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::Pg18;
 
 /// A queued read must not outlive its subscription, the async twin:
 /// unregistering purges it, so the next resolve is a clean no-op rather
@@ -143,7 +144,7 @@ fn unregistering_by_statement_drops_the_queued_read_async() {
 
     let mut cells = row(1, 5.0);
     cells[3] = Value::Missing;
-    let event = TestEvent::<Postgres>::update(tid, row(1, 5.0), cells)
+    let event = TestEvent::<Pg18>::update(tid, row(1, 5.0), cells)
         .with_pk_columns([0u16])
         .with_changed_columns([1u16]);
     e.apply_leaving_reads_queued(&event)

@@ -2,7 +2,7 @@ use diesel::connection::SimpleConnection;
 use diesel::{ExpressionMethods, PgConnection, RunQueryDsl};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Value};
 use subql::reexec::{AutoResolvingEngine, CursorError, ReExecError, ResolvedReads, ResolverMode};
 #[cfg(feature = "executor-diesel-postgres")]
 use subql::reexec::{Connector, SyncMode};
@@ -33,7 +33,7 @@ pub fn register_and_queue<Mode>(
     engine: &mut AutoResolvingEngine<Wal2JsonV2Event, DefaultIds, ParserDB, Mode>,
 ) -> (u64, u64)
 where
-    Mode: ResolverMode<Postgres, AuthContext = ()>,
+    Mode: ResolverMode<Pg18, AuthContext = ()>,
 {
     let stopped_subscription = engine
         .register(
@@ -62,7 +62,7 @@ where
 pub fn queue_reads<Mode>(
     engine: &mut AutoResolvingEngine<Wal2JsonV2Event, DefaultIds, ParserDB, Mode>,
 ) where
-    Mode: ResolverMode<Postgres, AuthContext = ()>,
+    Mode: ResolverMode<Pg18, AuthContext = ()>,
 {
     for row in [
         r#"{"action":"U","schema":"public","table":"dropped"}"#,
@@ -76,7 +76,7 @@ pub fn queue_reads<Mode>(
 }
 
 pub fn assert_stopped<Error: core::fmt::Debug>(
-    reads: &ResolvedReads<DefaultIds, Postgres, PgCommitPosition, Error>,
+    reads: &ResolvedReads<DefaultIds, Pg18, PgCommitPosition, Error>,
     stopped_subscription: u64,
     healthy_subscription: u64,
     assert_error: impl FnOnce(&Error),
@@ -110,14 +110,12 @@ pub fn dropped_table<Connection>(
     mut connection: PgConnection,
     assert_error: impl FnOnce(&Connection::Error),
 ) where
-    Connection: Connector<Backend = Postgres, Checkpoint = PgCommitPosition, AuthContext = ()>,
+    Connection: Connector<Version = Pg18, Checkpoint = PgCommitPosition, AuthContext = ()>,
+
     Connection::Error: core::fmt::Debug,
 {
     let catalog = prepare(&mut connection);
-    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(
-        catalog,
-        PostgreSqlDialect {},
-    );
+    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(catalog);
     let mut engine = AutoResolvingEngine::new(inner, SyncMode(connector));
     let (stopped_subscription, healthy_subscription) = register_and_queue(&mut engine);
     assert_eq!(engine.pending_read_count(), 2);

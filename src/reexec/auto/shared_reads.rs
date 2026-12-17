@@ -3,9 +3,9 @@
 //! Each lives here because the sync and async engines differ only in how they
 //! obtain a page, and everything after that is identical.
 
-use super::{
-    Backend, IdTypes, ReExecError, RowDelta, ScalarFamily, String, SubscriptionId, Value, Vec,
-};
+use super::{IdTypes, ReExecError, RowDelta, ScalarFamily, String, SubscriptionId, Value, Vec};
+use crate::backend::Backend;
+use crate::backend::{PgVersion, Postgres};
 
 /// Carry a connector's read fence into the event-fence domain.
 ///
@@ -36,14 +36,14 @@ pub fn reconcile_fence<F: crate::Checkpoint, T: crate::Checkpoint>(
 /// and a caller's statement timeout applies per statement, so one unbounded
 /// request puts the duration under the burst's control rather than the
 /// caller's.
-pub struct KeyBatches<'a, B: Backend> {
-    keys: &'a [Vec<Value<B>>],
+pub struct KeyBatches<'a, V: PgVersion + 'static> {
+    keys: &'a [Vec<Value<Postgres<V>>>],
     size: usize,
     at: usize,
 }
 
-impl<'a, B: Backend> KeyBatches<'a, B> {
-    pub const fn new(keys: &'a [Vec<Value<B>>], size: usize) -> Self {
+impl<'a, V: PgVersion + 'static> KeyBatches<'a, V> {
+    pub const fn new(keys: &'a [Vec<Value<Postgres<V>>>], size: usize) -> Self {
         Self {
             keys,
             // Zero would never advance.
@@ -53,8 +53,8 @@ impl<'a, B: Backend> KeyBatches<'a, B> {
     }
 }
 
-impl<'a, B: Backend> Iterator for KeyBatches<'a, B> {
-    type Item = &'a [Vec<Value<B>>];
+impl<'a, V: PgVersion + 'static> Iterator for KeyBatches<'a, V> {
+    type Item = &'a [Vec<Value<Postgres<V>>>];
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.at >= self.keys.len() {
@@ -73,11 +73,11 @@ impl<'a, B: Backend> Iterator for KeyBatches<'a, B> {
 /// are ordinary and the empty one is not a failure: a batch whose keys
 /// all came back is answered.
 #[derive(Debug)]
-pub enum KeyedPage<B: Backend> {
+pub enum KeyedPage<V: PgVersion + 'static> {
     /// This batch is answered. Stop reading it.
     Answered,
     /// Read this batch again for the keys that have not come back.
-    Resume(Vec<Vec<Value<B>>>),
+    Resume(Vec<Vec<Value<Postgres<V>>>>),
 }
 
 /// Absorb one page of a keyed batch read, and say whether to read again.
@@ -111,21 +111,21 @@ pub enum KeyedPage<B: Backend> {
 /// and, the requested key never having come back, delete the row that was.
 /// The check is arity only: a row carrying a different column at that
 /// position is indistinguishable from the right one and is absorbed.
-pub fn absorb_keyed_page<B: Backend, Err>(
+pub fn absorb_keyed_page<V: PgVersion + 'static, Err>(
     subscription: SubscriptionId,
-    page: crate::reexec::RowPage<B>,
-    batch: &[Vec<Value<B>>],
+    page: crate::reexec::RowPage<V>,
+    batch: &[Vec<Value<Postgres<V>>>],
     key_positions: &[usize],
     columns: &mut Vec<String>,
-    seen: &mut SeenKeys<B>,
-    present: &mut Vec<(Vec<Value<B>>, Vec<Value<B>>)>,
-) -> Result<KeyedPage<B>, ReExecError<Err>> {
+    seen: &mut SeenKeys<V>,
+    present: &mut Vec<(Vec<Value<Postgres<V>>>, Vec<Value<Postgres<V>>>)>,
+) -> Result<KeyedPage<V>, ReExecError<Err>> {
     if columns.is_empty() {
         columns.clone_from(&page.columns);
     }
     let before = seen.distinct();
     for row in page.rows {
-        let mut key: Vec<Value<B>> = Vec::with_capacity(key_positions.len());
+        let mut key: Vec<Value<Postgres<V>>> = Vec::with_capacity(key_positions.len());
         for position in key_positions {
             let Some(value) = row.get(*position) else {
                 return Err(ReExecError::KeyedRowShape {
@@ -141,7 +141,7 @@ pub fn absorb_keyed_page<B: Backend, Err>(
     if !page.more || seen.distinct() == before {
         return Ok(KeyedPage::Answered);
     }
-    let remaining: Vec<Vec<Value<B>>> = batch
+    let remaining: Vec<Vec<Value<Postgres<V>>>> = batch
         .iter()
         .filter(|key| !seen.contains(key))
         .cloned()
@@ -161,10 +161,10 @@ pub fn absorb_keyed_page<B: Backend, Err>(
 /// than one row, no row, or a first page that claims a second all mean
 /// the statement was not the one this tier thinks it sent, and guessing
 /// which row to install would install an aggregate for the wrong group.
-pub fn one_grouped_row<B: Backend, Err>(
+pub fn one_grouped_row<V: PgVersion + 'static, Err>(
     subscription: SubscriptionId,
-    page: crate::reexec::RowPage<B>,
-) -> Result<Vec<Value<B>>, ReExecError<Err>> {
+    page: crate::reexec::RowPage<V>,
+) -> Result<Vec<Value<Postgres<V>>>, ReExecError<Err>> {
     if page.more || page.rows.len() != 1 {
         return Err(crate::AggregateInstallError::RowCount {
             subscription,
@@ -179,11 +179,14 @@ pub fn one_grouped_row<B: Backend, Err>(
         .expect("the row count was just checked"))
 }
 
-pub fn decode_grouped_seed_rows<B: Backend>(rows: &mut [Vec<Value<B>>], kinds: &[ScalarFamily]) {
+pub fn decode_grouped_seed_rows<V: PgVersion + 'static>(
+    rows: &mut [Vec<Value<Postgres<V>>>],
+    kinds: &[ScalarFamily],
+) {
     for row in rows {
         for (value, kind) in row.iter_mut().zip(kinds) {
             let raw = core::mem::replace(value, Value::Missing);
-            *value = B::decode_group_value(crate::backend::ValueKind::from(*kind), raw)
+            *value = Postgres::<V>::decode_group_value(crate::backend::ValueKind::from(*kind), raw)
                 .unwrap_or(Value::Missing);
         }
     }
@@ -197,12 +200,12 @@ pub fn decode_grouped_seed_rows<B: Backend>(rows: &mut [Vec<Value<B>>], kinds: &
 /// carries floats, so it has neither `Hash` nor `Ord`, and a key that
 /// cannot be encoded falls back to a scan of its peers, which is correct
 /// and merely slower.
-pub struct SeenKeys<B: Backend> {
+pub struct SeenKeys<V: PgVersion + 'static> {
     encoded: hashbrown::HashSet<Vec<u8>>,
-    unencodable: Vec<Vec<Value<B>>>,
+    unencodable: Vec<Vec<Value<Postgres<V>>>>,
 }
 
-impl<B: Backend> SeenKeys<B> {
+impl<V: PgVersion + 'static> SeenKeys<V> {
     pub fn new() -> Self {
         Self {
             encoded: hashbrown::HashSet::new(),
@@ -216,7 +219,7 @@ impl<B: Backend> SeenKeys<B> {
         self.encoded.len() + self.unencodable.len()
     }
 
-    pub fn record(&mut self, key: &[Value<B>]) {
+    pub fn record(&mut self, key: &[Value<Postgres<V>>]) {
         match crate::backend::encode_value_key(key) {
             Some(encoded) => {
                 self.encoded.insert(encoded);
@@ -232,7 +235,7 @@ impl<B: Backend> SeenKeys<B> {
         }
     }
 
-    pub fn contains(&self, key: &[Value<B>]) -> bool {
+    pub fn contains(&self, key: &[Value<Postgres<V>>]) -> bool {
         crate::backend::encode_value_key(key).map_or_else(
             || self.unencodable.iter().any(|held| held == key),
             |encoded| self.encoded.contains(&encoded),
@@ -248,17 +251,17 @@ impl<B: Backend> SeenKeys<B> {
 /// one. `columns` is turned into one shared allocation carried by every
 /// upsert, and a removal carries a shared empty schema: there is no row to
 /// describe.
-pub fn deltas_from<I, B, C>(
+pub fn deltas_from<I, V, C>(
     subscription_id: SubscriptionId,
     consumer_id: I::ConsumerId,
     checkpoint: Option<&C>,
-    keys: &[Vec<Value<B>>],
-    present: &[(Vec<Value<B>>, Vec<Value<B>>)],
+    keys: &[Vec<Value<Postgres<V>>>],
+    present: &[(Vec<Value<Postgres<V>>>, Vec<Value<Postgres<V>>>)],
     columns: Vec<String>,
-) -> Vec<RowDelta<I, B, C>>
+) -> Vec<RowDelta<I, V, C>>
 where
     I: IdTypes,
-    B: Backend,
+    V: PgVersion + 'static,
     C: crate::Checkpoint,
 {
     let columns: alloc::sync::Arc<[String]> = columns.into();
@@ -306,8 +309,8 @@ where
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{absorb_keyed_page, one_grouped_row, KeyedPage, SeenKeys};
-    use crate::backend::Postgres;
     use crate::backend::Value;
+    use crate::backend::{Pg18, Postgres};
     use crate::reexec::RowPage;
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -317,7 +320,7 @@ mod tests {
     const SUBSCRIPTION: crate::SubscriptionId = 1;
 
     /// One page holding `rows`, each row being one key column and one payload.
-    pub fn page(rows: &[i64], more: bool) -> RowPage<Postgres> {
+    pub fn page(rows: &[i64], more: bool) -> RowPage<Pg18> {
         RowPage {
             columns: alloc::vec![String::from("id"), String::from("status")],
             rows: rows
@@ -340,7 +343,7 @@ mod tests {
         let mut columns = Vec::new();
         let mut seen = SeenKeys::new();
         let mut present = Vec::new();
-        let outcome = absorb_keyed_page::<Postgres, ()>(
+        let outcome = absorb_keyed_page::<Pg18, ()>(
             SUBSCRIPTION,
             page(&[1, 2], false),
             &keys,
@@ -361,7 +364,7 @@ mod tests {
         let mut columns = Vec::new();
         let mut seen = SeenKeys::new();
         let mut present = Vec::new();
-        let outcome = absorb_keyed_page::<Postgres, ()>(
+        let outcome = absorb_keyed_page::<Pg18, ()>(
             SUBSCRIPTION,
             page(&[1], true),
             &keys,
@@ -394,7 +397,7 @@ mod tests {
         let mut columns = Vec::new();
         let mut seen = SeenKeys::new();
         let mut present = Vec::new();
-        let first = absorb_keyed_page::<Postgres, ()>(
+        let first = absorb_keyed_page::<Pg18, ()>(
             SUBSCRIPTION,
             page(&[1], true),
             &keys,
@@ -404,7 +407,7 @@ mod tests {
             &mut present,
         );
         assert!(matches!(first, Ok(KeyedPage::Resume(_))));
-        let second = absorb_keyed_page::<Postgres, ()>(
+        let second = absorb_keyed_page::<Pg18, ()>(
             SUBSCRIPTION,
             page(&[2], true),
             &keys,
@@ -435,7 +438,7 @@ mod tests {
         let mut columns = Vec::new();
         let mut seen = SeenKeys::new();
         let mut present = Vec::new();
-        let outcome = absorb_keyed_page::<Postgres, ()>(
+        let outcome = absorb_keyed_page::<Pg18, ()>(
             SUBSCRIPTION,
             page(&[], true),
             &keys,
@@ -460,7 +463,7 @@ mod tests {
         let mut columns = Vec::new();
         let mut seen = SeenKeys::new();
         let mut present = Vec::new();
-        let first = absorb_keyed_page::<Postgres, ()>(
+        let first = absorb_keyed_page::<Pg18, ()>(
             SUBSCRIPTION,
             page(&[1], true),
             &keys,
@@ -470,7 +473,7 @@ mod tests {
             &mut present,
         );
         assert!(matches!(first, Ok(KeyedPage::Resume(_))));
-        let repeat = absorb_keyed_page::<Postgres, ()>(
+        let repeat = absorb_keyed_page::<Pg18, ()>(
             SUBSCRIPTION,
             page(&[1], true),
             &keys,
@@ -500,7 +503,7 @@ mod tests {
             rows: alloc::vec![alloc::vec![Value::Int(1)]],
             more: false,
         };
-        let refused = absorb_keyed_page::<Postgres, ()>(
+        let refused = absorb_keyed_page::<Pg18, ()>(
             SUBSCRIPTION,
             short,
             &keys,
@@ -537,22 +540,22 @@ mod tests {
     /// refused rather than guessed at.
     #[test]
     pub fn a_grouped_read_takes_exactly_one_row() {
-        let one = one_grouped_row::<Postgres, ()>(SUBSCRIPTION, page(&[7], false));
+        let one = one_grouped_row::<Pg18, ()>(SUBSCRIPTION, page(&[7], false));
         assert_eq!(
             one.unwrap(),
             alloc::vec![Value::Int(7), Value::String("paid".into())],
             "one row is the answer"
         );
         assert!(
-            one_grouped_row::<Postgres, ()>(SUBSCRIPTION, page(&[7, 8], false)).is_err(),
+            one_grouped_row::<Pg18, ()>(SUBSCRIPTION, page(&[7, 8], false)).is_err(),
             "two rows are not one group's aggregate"
         );
         assert!(
-            one_grouped_row::<Postgres, ()>(SUBSCRIPTION, page(&[], false)).is_err(),
+            one_grouped_row::<Pg18, ()>(SUBSCRIPTION, page(&[], false)).is_err(),
             "no row is not one group's aggregate either"
         );
         assert!(
-            one_grouped_row::<Postgres, ()>(SUBSCRIPTION, page(&[7], true)).is_err(),
+            one_grouped_row::<Pg18, ()>(SUBSCRIPTION, page(&[7], true)).is_err(),
             "a first page claiming a second was not the statement this tier sent"
         );
     }

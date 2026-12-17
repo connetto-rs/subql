@@ -2,7 +2,8 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
+
 use subql::compiler::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 use subql::testing::TestEvent;
 use subql::{
@@ -15,13 +16,14 @@ const OVERFLOWS: &str = "SELECT * FROM t WHERE qty + 9223372036854775807 > 0";
 /// Dispatch one row of `qty` against `predicate` and hand back the whole
 /// notification set, so a test can assert both what fired and what failed.
 macro_rules! dispatch {
-    ($backend:ty, $dialect:ty, $ddl:expr, $predicate:expr, $qty:expr) => {{
+    ($version:ty, $ddl:expr, $predicate:expr, $qty:expr) => {{
         let db =
-            ParserDB::parse(crate::common::parser_dialect::<$dialect>(), $ddl).expect("DDL parses");
-        let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
-            .expect("t is in the catalog");
-        let mut engine: SubscriptionEngine<TestEvent<$backend>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(db, <$dialect>::default());
+            ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, $ddl).expect("DDL parses");
+        let table =
+            catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
+        let mut engine: SubscriptionEngine<TestEvent<$version>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(db);
+
         let registered = engine
             .register(SubscriptionRequest::new(1u64, $predicate))
             .expect("the predicate registers");
@@ -41,7 +43,7 @@ macro_rules! dispatch {
 /// process down. This is the debug-build panic.
 #[test]
 fn overflow_does_not_panic() {
-    let notifications = dispatch!(Postgres, PostgreSqlDialect, DDL, OVERFLOWS, 1);
+    let notifications = dispatch!(Pg18, DDL, OVERFLOWS, 1);
     assert!(
         notifications.inserted().is_empty(),
         "an overflow is not a match"
@@ -52,7 +54,7 @@ fn overflow_does_not_panic() {
 /// failure is reported with the consumer it belongs to.
 #[test]
 fn pg_overflow_fails_the_subscription() {
-    let notifications = dispatch!(Postgres, PostgreSqlDialect, DDL, OVERFLOWS, 1);
+    let notifications = dispatch!(Pg18, DDL, OVERFLOWS, 1);
     assert_eq!(
         notifications.evaluation_failures(),
         &[EvaluationFailure {
@@ -75,10 +77,9 @@ fn pg_overflow_fails_the_subscription() {
 #[test]
 fn overflow_fails_only_its_own_subscription() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
-        .expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     engine
         .register(SubscriptionRequest::new(1u64, OVERFLOWS))
         .expect("the overflowing predicate registers");
@@ -115,13 +116,7 @@ fn overflow_fails_only_its_own_subscription() {
 /// The control: arithmetic that does not overflow is unaffected.
 #[test]
 fn sound_arithmetic_still_answers() {
-    let notifications = dispatch!(
-        Postgres,
-        PostgreSqlDialect,
-        DDL,
-        "SELECT * FROM t WHERE qty + 10 > 12",
-        5
-    );
+    let notifications = dispatch!(Pg18, DDL, "SELECT * FROM t WHERE qty + 10 > 12", 5);
     assert_eq!(notifications.evaluation_failures(), []);
     assert_eq!(notifications.inserted(), &[1], "15 is above 12");
 }
@@ -132,10 +127,9 @@ fn sound_arithmetic_still_answers() {
 #[test]
 fn one_consumer_with_two_subscriptions_fails_only_the_overflowing_one() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
-        .expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
 
     let overflowing = engine
         .register(SubscriptionRequest::new(7u64, OVERFLOWS))
@@ -182,10 +176,9 @@ fn one_consumer_with_two_subscriptions_fails_only_the_overflowing_one() {
 #[test]
 fn an_update_refused_on_one_version_reports_no_transition() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
-        .expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     // The first disjunct short-circuits for a negative `qty`, so only a
     // positive one reaches the arithmetic, where it overflows.
     let predicate = "SELECT * FROM t WHERE qty < 0 OR qty + 9223372036854775807 > 0";
@@ -257,10 +250,10 @@ fn a_term_that_short_circuits_the_overflow_keeps_its_subscriber_answered() {
          OR qty + 9223372036854775807 > 0";
 
     let db = deployment::db(DDL_TERM);
-    let docs = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "docs")
-        .expect("docs is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {}).with_deployment(deployment::callers());
+    let docs =
+        catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db).with_deployment(deployment::callers());
 
     let subscribe = |consumer: u64, projects: &[i64]| {
         SubscriptionRequest::new(consumer, PREDICATE)
@@ -321,10 +314,9 @@ fn a_term_that_short_circuits_the_overflow_keeps_its_subscriber_answered() {
 #[test]
 fn an_overflowing_aggregate_filter_stops_maintenance() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
-        .expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     let subscription = engine
         .register(SubscriptionRequest::new(
             9u64,
@@ -373,10 +365,11 @@ fn an_aggregate_update_refused_on_one_version_folds_nothing() {
         (1, -1, "the mirror"),
     ] {
         let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-        let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
-            .expect("t is in the catalog");
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(db, PostgreSqlDialect {});
+        let table =
+            catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(db);
+
         let subscription = engine
             .register(SubscriptionRequest::new(9u64, FILTER))
             .expect("the aggregate registers")

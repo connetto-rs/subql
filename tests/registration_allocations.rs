@@ -15,7 +15,7 @@ fn blocks_for_registration(subscriptions: u64) -> u64 {
     )
     .expect("catalog");
     let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+        SubscriptionEngine::new(catalog);
     let specs = (0..subscriptions)
         .map(|i| {
             SubscriptionRequest::new(i, format!("SELECT * FROM items WHERE owner = 'user-{i}'"))

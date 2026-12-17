@@ -12,7 +12,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
@@ -22,8 +22,8 @@ fn catalog() -> ParserDB {
     ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
 }
 
-fn insert_event(table_id: subql::TableId, id: i64, amount: i64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(
+fn insert_event(table_id: subql::TableId, id: i64, amount: i64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(
         table_id,
         vec![
             Value::Int(id),
@@ -43,13 +43,13 @@ fn restore_populates_column_kinds_cache() {
     // Register a range predicate; the prefilter emits a `Range` atom for
     // `amount > 100`, so `arity` matters at dispatch time.
     {
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::with_storage(catalog(), PostgreSqlDialect {}, path.clone())
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::with_storage(catalog(), path.clone())
                 .expect("with_storage")
                 .into_parts()
                 .0;
         engine
-            .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+            .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
                 7u64,
                 "SELECT * FROM orders WHERE amount > 100",
             ))
@@ -57,8 +57,8 @@ fn restore_populates_column_kinds_cache() {
         engine.snapshot_table(orders).expect("snapshot");
     }
 
-    let mut restored: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::with_storage(catalog(), PostgreSqlDialect {}, path)
+    let mut restored: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::with_storage(catalog(), path)
             .expect("restore with_storage")
             .into_parts()
             .0;

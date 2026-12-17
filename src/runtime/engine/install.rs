@@ -1,14 +1,12 @@
 //! [`crate::Install`] implementations: how each read tier's database result
 //! enters the engine.
-use super::{
-    CdcEvent, DatabaseLike, IdTypes, SqlLiteralParse, SubscriptionEngine, SubscriptionId, Vec,
-};
+use super::{CdcEvent, DatabaseLike, IdTypes, SubscriptionEngine, SubscriptionId, Vec};
+use crate::backend::{PgVersion, Postgres};
 use alloc::string::String;
 
 impl<E, I, DB> SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
 {
@@ -22,10 +20,10 @@ where
         &self,
         table: crate::TableId,
         watch: &super::TermWatch,
-        rows: Vec<Vec<crate::backend::Value<E::Backend>>>,
-    ) -> Result<Vec<crate::term::TermGrant<E::Backend>>, String> {
+        rows: Vec<Vec<crate::backend::Value<Postgres<E::Version>>>>,
+    ) -> Result<Vec<crate::term::TermGrant<E::Version>>, String> {
         let kind_of = |table, column| {
-            crate::catalog_helpers::column_scalar_kind::<E::Backend, _>(
+            crate::catalog_helpers::column_scalar_kind::<Postgres<E::Version>, _>(
                 &self.database,
                 table,
                 column,
@@ -49,8 +47,10 @@ where
             for (cell, kind) in row.into_iter().zip(&kinds) {
                 let cell = match kind {
                     Some(kind) => {
-                        <E::Backend as crate::backend::Backend>::decode_group_value(*kind, cell)
-                            .unwrap_or(crate::backend::Value::Missing)
+                        <Postgres<E::Version> as crate::backend::Backend>::decode_group_value(
+                            *kind, cell,
+                        )
+                        .unwrap_or(crate::backend::Value::Missing)
                     }
                     None => cell,
                 };
@@ -83,12 +83,12 @@ where
 
 /// One narrowing per subscription sharing a restated set, per value row
 /// that entered or left it.
-fn restated_narrowings<B: crate::backend::Backend>(
+fn restated_narrowings<V: PgVersion + 'static>(
     watch: &super::TermWatch,
     subscriptions: &[SubscriptionId],
-    entered: Vec<crate::term::TermRow<B>>,
-    left: Vec<crate::term::TermRow<B>>,
-) -> Vec<crate::TermNarrowing<B>> {
+    entered: Vec<crate::term::TermRow<V>>,
+    left: Vec<crate::term::TermRow<V>>,
+) -> Vec<crate::TermNarrowing<V>> {
     let mut narrowings = Vec::new();
     for (values, entered) in entered
         .into_iter()
@@ -116,11 +116,11 @@ fn restated_narrowings<B: crate::backend::Backend>(
 
 /// The answer a grouped-scalar install gives: every group whose value moved,
 /// and a read for every group the install could not settle alone.
-fn grouped_scalar_output<I: IdTypes, B: crate::backend::Backend, C: crate::Checkpoint>(
+fn grouped_scalar_output<I: IdTypes, V: PgVersion + 'static, C: crate::Checkpoint>(
     subscription_id: SubscriptionId,
     consumer: I::ConsumerId,
-    grouped: crate::reexec::maintain::GroupedMaintenance<B, C>,
-) -> crate::AggregateMaintenanceOutput<I, B, C> {
+    grouped: crate::reexec::maintain::GroupedMaintenance<V, C>,
+) -> crate::AggregateMaintenanceOutput<I, V, C> {
     crate::AggregateMaintenanceOutput {
         updates: grouped
             .changes
@@ -155,7 +155,6 @@ fn grouped_scalar_output<I: IdTypes, B: crate::backend::Backend, C: crate::Check
 impl<E, I, DB> crate::Install<crate::FenceInstall<E::Checkpoint>> for SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
 {
@@ -188,15 +187,14 @@ where
     }
 }
 
-impl<E, I, DB> crate::Install<crate::TermSeedInstall<E::Backend, E::Checkpoint>>
+impl<E, I, DB> crate::Install<crate::TermSeedInstall<E::Version, E::Checkpoint>>
     for SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
 {
-    type Output = crate::reexec::TermSeedInstalled<I, E::Backend, E::Checkpoint>;
+    type Output = crate::reexec::TermSeedInstalled<I, E::Version, E::Checkpoint>;
     type Error = crate::InstallError;
 
     /// Replace what the subscription's set holds through the term with the
@@ -205,7 +203,7 @@ where
     fn install(
         &mut self,
         subscription_id: SubscriptionId,
-        input: crate::TermSeedInstall<E::Backend, E::Checkpoint>,
+        input: crate::TermSeedInstall<E::Version, E::Checkpoint>,
     ) -> Result<Self::Output, Self::Error> {
         let slot = input.slot;
         let unknown = crate::InstallError::UnknownSubscription(subscription_id);
@@ -302,21 +300,20 @@ where
     }
 }
 
-impl<E, I, DB> crate::Install<crate::ScalarInstall<E::Backend, E::Checkpoint>>
+impl<E, I, DB> crate::Install<crate::ScalarInstall<E::Version, E::Checkpoint>>
     for SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
 {
-    type Output = crate::reexec::ScalarInstalled<I, E::Backend, E::Checkpoint>;
+    type Output = crate::reexec::ScalarInstalled<I, E::Version, E::Checkpoint>;
     type Error = crate::InstallError;
 
     fn install(
         &mut self,
         subscription_id: SubscriptionId,
-        input: crate::ScalarInstall<E::Backend, E::Checkpoint>,
+        input: crate::ScalarInstall<E::Version, E::Checkpoint>,
     ) -> Result<Self::Output, Self::Error> {
         let tier = self
             .reexec
@@ -356,21 +353,20 @@ where
         )
     }
 }
-impl<E, I, DB> crate::Install<crate::GroupedScalarSeedInstall<E::Backend, E::Checkpoint>>
+impl<E, I, DB> crate::Install<crate::GroupedScalarSeedInstall<E::Version, E::Checkpoint>>
     for SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
 {
-    type Output = crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint>;
+    type Output = crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>;
     type Error = crate::AggregateInstallError;
 
     fn install(
         &mut self,
         subscription_id: SubscriptionId,
-        input: crate::GroupedScalarSeedInstall<E::Backend, E::Checkpoint>,
+        input: crate::GroupedScalarSeedInstall<E::Version, E::Checkpoint>,
     ) -> Result<Self::Output, Self::Error> {
         let group_limit = self.max_groups_per_aggregate;
         let pending_cap = self.max_changes_during_aggregate_read;
@@ -429,21 +425,20 @@ where
     }
 }
 
-impl<E, I, DB> crate::Install<crate::GroupedScalarInstall<E::Backend, E::Checkpoint>>
+impl<E, I, DB> crate::Install<crate::GroupedScalarInstall<E::Version, E::Checkpoint>>
     for SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
 {
-    type Output = crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint>;
+    type Output = crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>;
     type Error = crate::AggregateInstallError;
 
     fn install(
         &mut self,
         subscription_id: SubscriptionId,
-        input: crate::GroupedScalarInstall<E::Backend, E::Checkpoint>,
+        input: crate::GroupedScalarInstall<E::Version, E::Checkpoint>,
     ) -> Result<Self::Output, Self::Error> {
         let group_limit = self.max_groups_per_aggregate;
         let asked = self.record_fence(input.fence.as_ref());
@@ -485,22 +480,21 @@ where
     }
 }
 
-impl<E, I, DB, C> crate::Install<crate::WholeRowsInstall<E::Backend, C>>
+impl<E, I, DB, C> crate::Install<crate::WholeRowsInstall<E::Version, C>>
     for SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     C: crate::Checkpoint,
     DB: DatabaseLike + 'static,
 {
-    type Output = Vec<crate::reexec::RowsUpdate<I, E::Backend, C>>;
+    type Output = Vec<crate::reexec::RowsUpdate<I, E::Version, C>>;
     type Error = crate::InstallError;
 
     fn install(
         &mut self,
         subscription_id: SubscriptionId,
-        input: crate::WholeRowsInstall<E::Backend, C>,
+        input: crate::WholeRowsInstall<E::Version, C>,
     ) -> Result<Self::Output, Self::Error> {
         let entry = self
             .reexec
@@ -528,22 +522,21 @@ where
     }
 }
 
-impl<E, I, DB, C> crate::Install<crate::KeyedRowsInstall<E::Backend, C>>
+impl<E, I, DB, C> crate::Install<crate::KeyedRowsInstall<E::Version, C>>
     for SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     C: crate::Checkpoint,
     DB: DatabaseLike + 'static,
 {
-    type Output = Vec<crate::reexec::RowDelta<I, E::Backend, C>>;
+    type Output = Vec<crate::reexec::RowDelta<I, E::Version, C>>;
     type Error = crate::InstallError;
 
     fn install(
         &mut self,
         subscription_id: SubscriptionId,
-        input: crate::KeyedRowsInstall<E::Backend, C>,
+        input: crate::KeyedRowsInstall<E::Version, C>,
     ) -> Result<Self::Output, Self::Error> {
         let entry = self
             .reexec
@@ -580,21 +573,20 @@ where
     }
 }
 
-impl<E, I, DB> crate::Install<crate::AggregateSeedInstall<E::Backend, E::Checkpoint>>
+impl<E, I, DB> crate::Install<crate::AggregateSeedInstall<E::Version, E::Checkpoint>>
     for SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
 {
-    type Output = crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint>;
+    type Output = crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>;
     type Error = crate::AggregateInstallError;
 
     fn install(
         &mut self,
         subscription_id: SubscriptionId,
-        input: crate::AggregateSeedInstall<E::Backend, E::Checkpoint>,
+        input: crate::AggregateSeedInstall<E::Version, E::Checkpoint>,
     ) -> Result<Self::Output, Self::Error> {
         self.record_fence(input.fence.as_ref());
         if self.grouped_aggregates.contains_key(&subscription_id) {

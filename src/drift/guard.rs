@@ -27,6 +27,7 @@
 //! refused at once and yield one [`DriftSignal::RulesChanged`] naming each
 //! table whose rules changed, with the database read.
 
+use crate::backend::{Pg18, PgVersion};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -44,7 +45,7 @@ use super::refusal::RefusalView;
 use super::rules::TableRules;
 use super::shape::TableShape;
 use super::verdict::{refusal_reasons, Incompatibility};
-use crate::backend::{Backend, CdcEvent};
+use crate::backend::CdcEvent;
 use crate::clock::Timer;
 use crate::types::TableId;
 use crate::wal::{BoundedCdcSource, CdcSource, SourceItem, SourceItemOf};
@@ -65,7 +66,7 @@ pub trait DriftTableSignal: Send + Sync {
 /// changes.
 impl DriftTableSignal for crate::wal::PgRelation {
     fn table<DB: DatabaseLike>(&self, catalog: &DB) -> Option<TableId> {
-        crate::catalog_helpers::table_id_in_schema::<crate::backend::Postgres, DB>(
+        crate::catalog_helpers::table_id_in_schema::<Pg18, DB>(
             catalog,
             Some(self.schema()),
             self.table(),
@@ -379,7 +380,7 @@ where
     T: Timer,
 {
     inner: S,
-    judge: Judge<C, R, <S::Event as CdcEvent>::Backend>,
+    judge: Judge<C, R, <S::Event as CdcEvent>::Version>,
     timer: T,
     /// The reconciliation interval in the timer's microseconds, `None` when
     /// the guard runs no timed run.
@@ -451,11 +452,11 @@ impl<S: BoundedCdcSource> SourceRead<S> for Before<S::Boundary> {
 }
 
 /// The catalog, the live reader and the judgments made so far, under the
-/// rules of backend `B`.
+/// rules of backend `V`.
 ///
 /// Kept apart from the inner source, so a run judges while the source's
 /// pending read stays polled.
-struct Judge<C, R: LiveShapeReader, B> {
+struct Judge<C, R: LiveShapeReader, V> {
     catalog: C,
     reader: R,
     /// The refused tables, shared with the apply path through
@@ -475,7 +476,7 @@ struct Judge<C, R: LiveShapeReader, B> {
     /// not follow them.
     following: Option<Following>,
     /// The backend whose rules name the catalog shape's columns.
-    backend: PhantomData<fn() -> B>,
+    backend: PhantomData<fn() -> V>,
 }
 
 /// The live rules a [`Judge`] follows.
@@ -802,11 +803,11 @@ where
     }
 }
 
-impl<C, R, B> Judge<C, R, B>
+impl<C, R, V> Judge<C, R, V>
 where
     C: DatabaseLike,
     R: LiveShapeReader,
-    B: Backend,
+    V: PgVersion + 'static,
 {
     /// Whether `table` is a catalog table the judge judges.
     fn judges(&self, table: TableId) -> bool {
@@ -882,7 +883,7 @@ where
         // Every judged id comes from the catalog, so neither lookup fails.
         let Some((catalog_table, catalog_shape)) =
             catalog_table(&self.catalog, table).and_then(|catalog_table| {
-                TableShape::from_table::<B, C>(catalog_table, &self.catalog)
+                TableShape::from_table::<V, C>(catalog_table, &self.catalog)
                     .ok()
                     .map(|shape| (catalog_table, shape))
             })
@@ -1089,6 +1090,7 @@ async fn beside<O, W: Future>(
 #[expect(clippy::unwrap_used, reason = "The protocol fixtures must be valid.")]
 mod tests {
     use super::*;
+    use crate::backend::{Pg18, Postgres};
     use alloc::string::{String, ToString};
     use alloc::sync::Arc;
     use core::future::ready;
@@ -1097,7 +1099,7 @@ mod tests {
     use sql_traits::structs::{IdentifierCase, ParserDB};
     use sqlparser::dialect::PostgreSqlDialect;
 
-    use crate::backend::{Postgres, RowKind, Value};
+    use crate::backend::{RowKind, Value};
     use crate::catalog_helpers;
     use crate::clock::ManualClock;
     use crate::testing::{block_on, TestEvent};
@@ -1227,8 +1229,7 @@ mod tests {
                         .unwrap()
                         .map(|found| {
                             let rules = TableRules::of(found, &catalog);
-                            let shape =
-                                TableShape::from_table::<Postgres, _>(found, &catalog).unwrap();
+                            let shape = TableShape::from_table::<Pg18, _>(found, &catalog).unwrap();
                             (shape, rules)
                         })
                 })
@@ -1244,7 +1245,7 @@ mod tests {
     }
 
     impl CdcSource for TransactionSource {
-        type Event = TestEvent<Postgres, PgCommitPosition>;
+        type Event = TestEvent<Pg18, PgCommitPosition>;
         type Commit = PgCommit;
         type Relation = TableSignal;
         type Error = std::io::Error;
@@ -1279,7 +1280,7 @@ mod tests {
     struct IdleSource(Arc<Mutex<VecDeque<SourceItemOf<Self>>>>);
 
     impl CdcSource for IdleSource {
-        type Event = TestEvent<Postgres, PgCommitPosition>;
+        type Event = TestEvent<Pg18, PgCommitPosition>;
         type Commit = PgCommit;
         type Relation = TableSignal;
         type Error = std::io::Error;
@@ -1323,7 +1324,7 @@ mod tests {
     }
 
     impl CdcSource for KeepaliveSource {
-        type Event = TestEvent<Postgres, PgCommitPosition>;
+        type Event = TestEvent<Pg18, PgCommitPosition>;
         type Commit = PgCommit;
         type Relation = TableSignal;
         type Error = std::io::Error;
@@ -1402,7 +1403,7 @@ mod tests {
         clock: &Arc<ManualClock>,
     ) -> Guard<S>
     where
-        S: CdcSource<Event = TestEvent<Postgres, PgCommitPosition>, Relation = TableSignal>,
+        S: CdcSource<Event = TestEvent<Pg18, PgCommitPosition>, Relation = TableSignal>,
     {
         block_on(DriftGuard::new(
             source,
@@ -1445,7 +1446,7 @@ mod tests {
     /// when it is built, with `policy_changes` as the marker table.
     fn following_guard<S>(source: S, probe: &LiveProbe, clock: &Arc<ManualClock>) -> Guard<S>
     where
-        S: CdcSource<Event = TestEvent<Postgres, PgCommitPosition>, Relation = TableSignal>,
+        S: CdcSource<Event = TestEvent<Pg18, PgCommitPosition>, Relation = TableSignal>,
     {
         following_guard_judging(source, probe, clock, None)
     }
@@ -1459,7 +1460,7 @@ mod tests {
         judged: Option<&[&str]>,
     ) -> Guard<S>
     where
-        S: CdcSource<Event = TestEvent<Postgres, PgCommitPosition>, Relation = TableSignal>,
+        S: CdcSource<Event = TestEvent<Pg18, PgCommitPosition>, Relation = TableSignal>,
     {
         let catalog = parse(RULES);
         let mut reader = LiveReader(probe.clone());

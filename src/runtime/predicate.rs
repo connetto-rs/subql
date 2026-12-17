@@ -2,7 +2,7 @@
 
 use super::ids::{ConsumerOrdinal, PredicateHash, PredicateId};
 use super::indexes::IndexableAtom;
-use crate::backend::Backend;
+use crate::backend::{PgVersion, Postgres};
 #[cfg(feature = "std")]
 use crate::term::TermSeed;
 use crate::term::{TermKey, TermRow};
@@ -18,12 +18,8 @@ use hashbrown::{HashMap, HashSet};
 use roaring::RoaringBitmap;
 use rpds::{HashTrieMapSync, RedBlackTreeSetSync};
 
-/// Compiled predicate with metadata.
-///
-/// Storage-shaped type parameterised on the observed [`Backend`]. The
-/// bytecode program pins the backend it was compiled against; the runtime
-/// re-executes it via `Vm<B>` in response to every `E: CdcEvent<Backend = B>`.
-pub struct Predicate<B: Backend> {
+/// Compiled predicate and metadata for PostgreSQL version `V`.
+pub struct Predicate<V: PgVersion + 'static> {
     /// Stable predicate ID (slab index).
     pub id: PredicateId,
     /// Hash of normalized SQL (for deduplication).
@@ -31,7 +27,7 @@ pub struct Predicate<B: Backend> {
     /// Normalized / canonicalised SQL WHERE clause.
     pub normalized_sql: Arc<str>,
     /// Compiled bytecode for VM evaluation.
-    pub bytecode: Arc<BytecodeProgram<B>>,
+    pub bytecode: Arc<BytecodeProgram<Postgres<V>>>,
     /// Columns the predicate reads, plus the aggregated column for a column
     /// aggregate. Prunes aggregate UPDATE candidates, and selects row
     /// predicates reading a cell that failed to decode.
@@ -43,19 +39,15 @@ pub struct Predicate<B: Backend> {
     /// Projection kind: row events or aggregate deltas.
     pub projection: QueryProjection,
     /// Canonical group identity selected during planning.
-    pub group_key_encoder: Option<crate::backend::GroupKeyEncoder<B>>,
+    pub group_key_encoder: Option<crate::backend::GroupKeyEncoder<Postgres<V>>>,
     /// Reference count (number of subscriptions using this predicate).
     /// Timestamp for conflict resolution in merge (milliseconds since Unix epoch).
     pub updated_at_unix_ms: u64,
 }
 
-// `Clone` and `Debug` are hand-implemented so their bounds fall on the
-// `Arc<BytecodeProgram<B>>` field (which is always `Clone + Debug`
-// regardless of `B`) rather than on `B` itself. `#[derive(...)]` would
-// defensively add `B: Clone` / `B: Debug`, which is not implied by
-// `Backend`.
+// Manual implementations keep trait bounds off the version marker.
 
-impl<B: Backend> Clone for Predicate<B> {
+impl<V: PgVersion + 'static> Clone for Predicate<V> {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
@@ -72,7 +64,7 @@ impl<B: Backend> Clone for Predicate<B> {
     }
 }
 
-impl<B: Backend> core::fmt::Debug for Predicate<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for Predicate<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Predicate")
             .field("id", &self.id)
@@ -89,7 +81,7 @@ impl<B: Backend> core::fmt::Debug for Predicate<B> {
     }
 }
 
-impl<B: Backend> Predicate<B> {
+impl<V: PgVersion + 'static> Predicate<V> {
     /// The hash the statement alone gives this predicate, which differs from [`Self::hash`] only when it tracks columns.
     #[must_use]
     pub(crate) fn statement_hash(&self) -> PredicateHash {
@@ -145,13 +137,13 @@ impl<I: IdTypes> Copy for SubscriptionBinding<I> {}
 /// caller because one of them stopped would lose rows the other still reaches,
 /// permanently. The granting subjects are therefore kept, for the ordinals
 /// claiming more than one and no others.
-pub struct TermMembers<B: Backend> {
+pub struct TermMembers<V: PgVersion + 'static> {
     /// Which consumer ordinals a compared value row admits, keyed by the
     /// values in the filter's column order (one-wide for a single-column
     /// term).
-    by_value: TermAdmissions<B>,
+    by_value: TermAdmissions<V>,
     /// Which consumer ordinals claim each subscriber identity.
-    by_subscriber: HashTrieMapSync<TermKey<B>, RoaringBitmap>,
+    by_subscriber: HashTrieMapSync<TermKey<V>, RoaringBitmap>,
     /// Ordinals holding at least one claim, so seeding one a second time is
     /// recognised without reading the claim index backwards.
     claimed: RoaringBitmap,
@@ -160,22 +152,20 @@ pub struct TermMembers<B: Backend> {
     several: RoaringBitmap,
     /// Which subjects of a several-subject ordinal grant a value row, keyed by
     /// ordinal first so a withdrawal reaches them through the row it holds.
-    granted_by: HashTrieMapSync<ConsumerOrdinal, TermGrants<B>>,
+    granted_by: HashTrieMapSync<ConsumerOrdinal, TermGrants<V>>,
     /// Ordinals whose member rows may have moved since their set was last
     /// stated, until a reread of their seed restates it.
     awaiting: RoaringBitmap,
 }
 
 /// Which ordinals each compared value row admits.
-pub type TermAdmissions<B> = HashTrieMapSync<TermRow<B>, RoaringBitmap>;
+pub type TermAdmissions<V> = HashTrieMapSync<TermRow<V>, RoaringBitmap>;
 
 /// Which subjects of one ordinal grant each value row it holds.
-pub type TermGrants<B> = HashTrieMapSync<TermRow<B>, Vec<TermKey<B>>>;
+pub type TermGrants<V> = HashTrieMapSync<TermRow<V>, Vec<TermKey<V>>>;
 
-// `Clone` and `Debug` are hand-implemented so their bounds fall on the scalar
-// types `TermKey<B>` names rather than on the backend marker `B`, for the same
-// reason `Value<B>`'s are. The maps are tries, so this shares their nodes.
-impl<B: Backend> Clone for TermMembers<B> {
+// Manual implementations keep trait bounds off the version marker.
+impl<V: PgVersion + 'static> Clone for TermMembers<V> {
     fn clone(&self) -> Self {
         Self {
             by_value: self.by_value.clone(),
@@ -188,7 +178,7 @@ impl<B: Backend> Clone for TermMembers<B> {
     }
 }
 
-impl<B: Backend> core::fmt::Debug for TermMembers<B> {
+impl<V: PgVersion + 'static> core::fmt::Debug for TermMembers<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TermMembers")
             .field("by_value", &self.by_value)
@@ -201,7 +191,7 @@ impl<B: Backend> core::fmt::Debug for TermMembers<B> {
     }
 }
 
-impl<B: Backend> Default for TermMembers<B> {
+impl<V: PgVersion + 'static> Default for TermMembers<V> {
     fn default() -> Self {
         Self {
             by_value: TermAdmissions::new_sync(),
@@ -214,21 +204,21 @@ impl<B: Backend> Default for TermMembers<B> {
     }
 }
 
-impl<B: Backend> TermMembers<B> {
+impl<V: PgVersion + 'static> TermMembers<V> {
     /// The consumer ordinals `values` admit, empty when they admit none.
     #[must_use]
-    pub fn admits(&self, values: &[TermKey<B>]) -> Option<&RoaringBitmap> {
+    pub fn admits(&self, values: &[TermKey<V>]) -> Option<&RoaringBitmap> {
         self.by_value.get(values)
     }
 
     /// The ordinals `values` admit today, ready to be changed and put back.
-    fn admitted(&self, values: &[TermKey<B>]) -> RoaringBitmap {
+    fn admitted(&self, values: &[TermKey<V>]) -> RoaringBitmap {
         self.by_value.get(values).cloned().unwrap_or_default()
     }
 
     /// Record that `ordinal` matches `values` through this term, granted by
     /// `subject`.
-    fn admit(&mut self, subject: &TermKey<B>, values: TermRow<B>, ordinal: ConsumerOrdinal) {
+    fn admit(&mut self, subject: &TermKey<V>, values: TermRow<V>, ordinal: ConsumerOrdinal) {
         if self.several.contains(ordinal.get()) {
             self.grant(ordinal, &values, subject);
         }
@@ -238,7 +228,7 @@ impl<B: Backend> TermMembers<B> {
     }
 
     /// Record that `subject` grants `values` to `ordinal`.
-    fn grant(&mut self, ordinal: ConsumerOrdinal, values: &TermRow<B>, subject: &TermKey<B>) {
+    fn grant(&mut self, ordinal: ConsumerOrdinal, values: &TermRow<V>, subject: &TermKey<V>) {
         let mut rows = self
             .granted_by
             .get(&ordinal)
@@ -258,7 +248,7 @@ impl<B: Backend> TermMembers<B> {
     /// here on. One that claimed a single subject until now was admitted
     /// through that subject and no other, so the rows it already holds are
     /// attributed to it here rather than left for the first withdrawal to take.
-    fn claim(&mut self, subjects: &[TermKey<B>], ordinal: ConsumerOrdinal) {
+    fn claim(&mut self, subjects: &[TermKey<V>], ordinal: ConsumerOrdinal) {
         let held = if self.claimed.contains(ordinal.get()) && !self.several.contains(ordinal.get())
         {
             self.subjects_of(ordinal)
@@ -296,7 +286,7 @@ impl<B: Backend> TermMembers<B> {
     ///
     /// Reads the claim index backwards, which only a second seeding of an
     /// ordinal already claiming one subject needs.
-    fn subjects_of(&self, ordinal: ConsumerOrdinal) -> Vec<TermKey<B>> {
+    fn subjects_of(&self, ordinal: ConsumerOrdinal) -> Vec<TermKey<V>> {
         self.by_subscriber
             .iter()
             .filter(|(_, ordinals)| ordinals.contains(ordinal.get()))
@@ -306,7 +296,7 @@ impl<B: Backend> TermMembers<B> {
 
     /// The consumer ordinals filtering for `subscriber`.
     #[must_use]
-    pub fn claimed_by(&self, subscriber: &TermKey<B>) -> Option<&RoaringBitmap> {
+    pub fn claimed_by(&self, subscriber: &TermKey<V>) -> Option<&RoaringBitmap> {
         self.by_subscriber.get(subscriber)
     }
 
@@ -339,15 +329,15 @@ impl<B: Backend> TermMembers<B> {
     pub fn restate(
         &mut self,
         ordinal: ConsumerOrdinal,
-        rows: &[(TermKey<B>, TermRow<B>)],
+        rows: &[(TermKey<V>, TermRow<V>)],
         settled: bool,
-    ) -> Result<crate::term::TermRestated<B>, TermKey<B>> {
+    ) -> Result<crate::term::TermRestated<V>, TermKey<V>> {
         let subjects = self.subjects_of(ordinal);
         if let Some((unclaimed, _)) = rows.iter().find(|(subject, _)| !subjects.contains(subject)) {
             return Err(unclaimed.clone());
         }
         let only = RoaringBitmap::from_iter([ordinal.get()]);
-        let mut held: Vec<(TermKey<B>, TermRow<B>)> = Vec::new();
+        let mut held: Vec<(TermKey<V>, TermRow<V>)> = Vec::new();
         for (values, admitted) in &self.by_value {
             if !admitted.contains(ordinal.get()) {
                 continue;
@@ -395,8 +385,8 @@ impl<B: Backend> TermMembers<B> {
     /// One seed per ordinal holding a subject claim, pairing its claimed subjects with the value rows it admits today, each row under the subject granting it.
     #[cfg(feature = "std")]
     #[must_use]
-    pub(crate) fn snapshot_seeds(&self) -> Vec<(ConsumerOrdinal, TermSeed<B>)> {
-        let mut seeds: BTreeMap<ConsumerOrdinal, TermSeed<B>> = BTreeMap::new();
+    pub(crate) fn snapshot_seeds(&self) -> Vec<(ConsumerOrdinal, TermSeed<V>)> {
+        let mut seeds: BTreeMap<ConsumerOrdinal, TermSeed<V>> = BTreeMap::new();
         for ordinal in &self.claimed {
             seeds.insert(
                 ConsumerOrdinal::new(ordinal),
@@ -442,8 +432,8 @@ impl<B: Backend> TermMembers<B> {
     /// already.
     pub fn widen(
         &mut self,
-        values: TermRow<B>,
-        subject: &TermKey<B>,
+        values: TermRow<V>,
+        subject: &TermKey<V>,
         ordinals: &RoaringBitmap,
     ) -> RoaringBitmap {
         for ordinal in &(ordinals & &self.several) {
@@ -463,8 +453,8 @@ impl<B: Backend> TermMembers<B> {
     /// still grants it, which is the whole reason the grants are kept.
     pub fn narrow(
         &mut self,
-        values: &[TermKey<B>],
-        subject: &TermKey<B>,
+        values: &[TermKey<V>],
+        subject: &TermKey<V>,
         ordinals: &RoaringBitmap,
     ) -> RoaringBitmap {
         let Some(admitted) = self.by_value.get(values) else {
@@ -505,7 +495,7 @@ impl<B: Backend> TermMembers<B> {
     /// The subscriber claims stay: the subscriptions are still registered and
     /// still filter for the same identities, so a membership row appearing again
     /// moves them back.
-    pub fn clear_admissions(&mut self) -> Vec<(TermRow<B>, RoaringBitmap)> {
+    pub fn clear_admissions(&mut self) -> Vec<(TermRow<V>, RoaringBitmap)> {
         let withdrawn = self
             .by_value
             .iter()
@@ -555,11 +545,11 @@ where
 }
 
 /// Every predicate of one table, by id.
-pub type PredicateMap<B> = HashTrieMapSync<PredicateId, Predicate<B>>;
+pub type PredicateMap<V> = HashTrieMapSync<PredicateId, Predicate<V>>;
 
 /// Which subscribers each of a predicate's term slots admits, one shared entry
 /// per slot.
-pub type TermSlots<B> = HashMap<(PredicateId, u16), Arc<TermMembers<B>>>;
+pub type TermSlots<V> = HashMap<(PredicateId, u16), Arc<TermMembers<V>>>;
 
 /// Every index is shared rather than inline.
 ///
@@ -611,9 +601,9 @@ impl PredicateBindings {
     }
 }
 
-pub struct PredicateStore<I: IdTypes, B: Backend> {
+pub struct PredicateStore<I: IdTypes, V: PgVersion + 'static> {
     /// Every predicate on this table, by id.
-    pub predicates: PredicateMap<B>,
+    pub predicates: PredicateMap<V>,
     /// The next id to hand out when nothing has been released.
     next_predicate: usize,
     /// Ids released by removed predicates, newest first.
@@ -646,11 +636,11 @@ pub struct PredicateStore<I: IdTypes, B: Backend> {
     ///
     /// Each slot is shared on its own, so a membership row touching one term
     /// copies that term's members and leaves every other slot's pointer alone.
-    pub term_members: Arc<TermSlots<B>>,
+    pub term_members: Arc<TermSlots<V>>,
 }
 
-// Manual cloning keeps `Clone` bounds off the backend and identity markers.
-impl<I: IdTypes, B: Backend> Clone for PredicateStore<I, B> {
+// Manual cloning keeps `Clone` bounds off the version and identity markers.
+impl<I: IdTypes, V: PgVersion + 'static> Clone for PredicateStore<I, V> {
     fn clone(&self) -> Self {
         Self {
             predicates: self.predicates.clone(),
@@ -667,7 +657,7 @@ impl<I: IdTypes, B: Backend> Clone for PredicateStore<I, B> {
     }
 }
 
-impl<I: IdTypes, B: Backend> PredicateStore<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> PredicateStore<I, V> {
     /// Create new empty predicate store
     #[must_use]
     pub fn new() -> Self {
@@ -709,7 +699,7 @@ impl<I: IdTypes, B: Backend> PredicateStore<I, B> {
 
     /// Get predicate by ID
     #[must_use]
-    pub fn get_predicate(&self, id: PredicateId) -> Option<&Predicate<B>> {
+    pub fn get_predicate(&self, id: PredicateId) -> Option<&Predicate<V>> {
         self.predicates.get(&id)
     }
 
@@ -721,7 +711,7 @@ impl<I: IdTypes, B: Backend> PredicateStore<I, B> {
         &mut self,
         pred: PredicateId,
         slot: u16,
-    ) -> Option<&mut TermMembers<B>> {
+    ) -> Option<&mut TermMembers<V>> {
         Arc::make_mut(&mut self.term_members)
             .get_mut(&(pred, slot))
             .map(Arc::make_mut)
@@ -730,7 +720,7 @@ impl<I: IdTypes, B: Backend> PredicateStore<I, B> {
     /// Add new predicate
     ///
     /// Returns allocated `PredicateId` from slab insertion.
-    pub fn add_predicate(&mut self, mut predicate: Predicate<B>) -> PredicateId {
+    pub fn add_predicate(&mut self, mut predicate: Predicate<V>) -> PredicateId {
         let id = self.released.pop().unwrap_or_else(|| {
             let id = PredicateId::from_slab_index(self.next_predicate);
             self.next_predicate += 1;
@@ -1024,8 +1014,8 @@ impl<I: IdTypes, B: Backend> PredicateStore<I, B> {
         pred: PredicateId,
         slot: u16,
         ordinal: ConsumerOrdinal,
-        subjects: &[TermKey<B>],
-        rows: Vec<(TermKey<B>, TermRow<B>)>,
+        subjects: &[TermKey<V>],
+        rows: Vec<(TermKey<V>, TermRow<V>)>,
     ) {
         let members = Arc::make_mut(
             Arc::make_mut(&mut self.term_members)
@@ -1041,12 +1031,12 @@ impl<I: IdTypes, B: Backend> PredicateStore<I, B> {
     /// The subscribers one term admits, or [`None`] when the predicate carries
     /// no term in that slot.
     #[must_use]
-    pub fn term_members(&self, pred: PredicateId, slot: u16) -> Option<&TermMembers<B>> {
+    pub fn term_members(&self, pred: PredicateId, slot: u16) -> Option<&TermMembers<V>> {
         self.term_members.get(&(pred, slot)).map(|slot| &**slot)
     }
 }
 
-impl<I: IdTypes, B: Backend> Default for PredicateStore<I, B> {
+impl<I: IdTypes, V: PgVersion + 'static> Default for PredicateStore<I, V> {
     fn default() -> Self {
         Self::new()
     }
@@ -1056,11 +1046,11 @@ impl<I: IdTypes, B: Backend> Default for PredicateStore<I, B> {
 #[allow(clippy::unwrap_used, clippy::clone_on_copy)]
 mod tests {
     use super::*;
-    use crate::backend::Postgres;
+    use crate::backend::Pg18;
     use crate::compiler::{Instruction, PrefilterPlan};
     use crate::DefaultIds;
 
-    fn make_predicate(id: usize, hash: u128) -> Predicate<Postgres> {
+    fn make_predicate(id: usize, hash: u128) -> Predicate<Pg18> {
         Predicate {
             id: PredicateId::from_slab_index(id),
             hash,
@@ -1077,7 +1067,7 @@ mod tests {
 
     #[test]
     fn test_add_and_find_predicate() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
 
         let pred = make_predicate(0, 0x1234);
         let id = store.add_predicate(pred);
@@ -1090,7 +1080,7 @@ mod tests {
     /// second removal is what takes it away.
     #[test]
     fn the_last_binding_takes_the_predicate_with_it() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let id = store.add_predicate(make_predicate(0, 0x1234));
 
         for sub_id in [1u64, 2] {
@@ -1118,8 +1108,8 @@ mod tests {
 
     #[test]
     fn admitting_one_row_leaves_the_other_sets_where_they_were() {
-        let subject = TermKey::<Postgres>::String("alice".into());
-        let mut members = TermMembers::<Postgres>::default();
+        let subject = TermKey::<Pg18>::String("alice".into());
+        let mut members = TermMembers::<Pg18>::default();
         let ordinal = ConsumerOrdinal::new(0);
         members.claim(core::slice::from_ref(&subject), ordinal);
         for value in 0..256i64 {
@@ -1147,7 +1137,7 @@ mod tests {
 
     #[test]
     fn test_binding_lifecycle() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
 
         let binding = SubscriptionBinding {
             subscription_id: 100,
@@ -1170,7 +1160,7 @@ mod tests {
 
     #[test]
     fn test_predicate_consumers_bitmap() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
 
         let pred_id = PredicateId::from_slab_index(0);
 
@@ -1203,7 +1193,7 @@ mod tests {
 
     #[test]
     fn test_add_binding_overwrite_cleans_secondary_indexes() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
 
         let pred1 = make_predicate(0, 0x1111);
         let pred2 = make_predicate(1, 0x2222);
@@ -1244,7 +1234,7 @@ mod tests {
 
     #[test]
     fn test_remove_binding_keeps_bitmap_when_same_consumer_has_another_binding() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
 
         let pred = make_predicate(0, 0x3333);
         let pred_id = store.add_predicate(pred);
@@ -1281,13 +1271,13 @@ mod tests {
 
     #[test]
     fn test_predicate_store_default() {
-        let store = PredicateStore::<DefaultIds, Postgres>::default();
+        let store = PredicateStore::<DefaultIds, Pg18>::default();
         assert!(store.predicates.is_empty());
     }
 
     #[test]
     fn test_predicate_store_rejects_or_normalizes_mismatched_predicate_id() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
 
         // Intentionally provide an ID that does not match the first free slab slot.
         let pred = make_predicate(99, 0xBEEF);
@@ -1309,7 +1299,7 @@ mod tests {
 
     #[test]
     fn test_hash_collision_lookup_uses_normalized_sql() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
 
         let mut pred1 = make_predicate(0, 0x00C0_FFEE);
         pred1.normalized_sql = "amount > 100".into();
@@ -1336,7 +1326,7 @@ mod tests {
 
     #[test]
     fn test_is_consumer_referenced() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
 
         let pred = make_predicate(0, 0xAABB);
         let pred_id = store.add_predicate(pred);
@@ -1362,7 +1352,7 @@ mod tests {
     /// after dispatch matches a predicate.
     #[test]
     fn test_binding_lookup_resolves_subscription_id() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let pred = make_predicate(0, 0xBEEF);
         let pred_id = store.add_predicate(pred);
         let ord = ConsumerOrdinal::new(7);
@@ -1395,7 +1385,7 @@ mod tests {
     /// surface from `binding_lookup`.
     #[test]
     fn test_binding_lookup_handles_multiple_scopes_per_pair() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let pred = make_predicate(0, 0xCAFE);
         let pred_id = store.add_predicate(pred);
         let ord = ConsumerOrdinal::new(0);
@@ -1440,9 +1430,9 @@ mod tests {
     /// another consumer, and an unbind.
     #[test]
     fn the_consumer_count_says_what_walking_the_bindings_says() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let pred_id = store.add_predicate(make_predicate(0, 0xAABB));
-        let bind = |store: &mut PredicateStore<DefaultIds, Postgres>,
+        let bind = |store: &mut PredicateStore<DefaultIds, Pg18>,
                     subscription_id: u64,
                     consumer_id: u64| {
             store.add_binding(SubscriptionBinding {
@@ -1456,7 +1446,7 @@ mod tests {
                 updated_at_unix_ms: 0,
             });
         };
-        let agrees = |store: &PredicateStore<DefaultIds, Postgres>| {
+        let agrees = |store: &PredicateStore<DefaultIds, Pg18>| {
             (0..4u64).all(|consumer| {
                 let walked = store
                     .bindings
@@ -1502,7 +1492,7 @@ mod tests {
 
     #[test]
     fn test_active_consumer_ids() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
 
         let pred = make_predicate(0, 0xCCDD);
         let pred_id = store.add_predicate(pred);
@@ -1536,11 +1526,11 @@ mod tests {
     #[test]
     #[cfg(feature = "std")]
     fn snapshot_seeds_roundtrips_the_state_a_withdrawal_leaves() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let pred = store.add_predicate(make_predicate(0, 0xAA11));
         let ordinal = ConsumerOrdinal::new(0);
-        let s1 = TermKey::<Postgres>::String("s1".into());
-        let s2 = TermKey::<Postgres>::String("s2".into());
+        let s1 = TermKey::<Pg18>::String("s1".into());
+        let s2 = TermKey::<Pg18>::String("s2".into());
         let r1 = alloc::vec![TermKey::Int(1)];
         let r2 = alloc::vec![TermKey::Int(2)];
         let r3 = alloc::vec![TermKey::Int(3)];
@@ -1573,7 +1563,7 @@ mod tests {
         assert!(seed.subjects.contains(&s1));
         assert!(seed.subjects.contains(&s2));
         assert_eq!(seed.rows.len(), 3);
-        let grants = |subject: &TermKey<Postgres>, row: &TermRow<Postgres>| {
+        let grants = |subject: &TermKey<Pg18>, row: &TermRow<Pg18>| {
             seed.rows
                 .iter()
                 .any(|(held_subject, held_row)| *held_subject == *subject && *held_row == *row)
@@ -1589,7 +1579,7 @@ mod tests {
             "the withdrawn grant of r1 must not reappear in the seed"
         );
 
-        let mut restored = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut restored = PredicateStore::<DefaultIds, Pg18>::new();
         let restored_pred = restored.add_predicate(make_predicate(0, 0xAA11));
         restored.seed_term(restored_pred, 0, ordinal, &seed.subjects, seed.rows);
         let after = restored
@@ -1600,7 +1590,7 @@ mod tests {
         for subject in [&s1, &s2] {
             assert_eq!(after.claimed_by(subject), members.claimed_by(subject));
         }
-        let granted = |members: &TermMembers<Postgres>, row: &TermRow<Postgres>| {
+        let granted = |members: &TermMembers<Pg18>, row: &TermRow<Pg18>| {
             members
                 .granted_by
                 .get(&ordinal)
@@ -1613,7 +1603,7 @@ mod tests {
             assert_eq!(after.admits(row), members.admits(row));
         }
 
-        let mut bare = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut bare = PredicateStore::<DefaultIds, Pg18>::new();
         let bare_pred = bare.add_predicate(make_predicate(1, 0xAA22));
         let bare_ordinal = ConsumerOrdinal::new(0);
         bare.seed_term(bare_pred, 0, bare_ordinal, &[], Vec::new());
@@ -1633,7 +1623,7 @@ mod tests {
 
     #[test]
     fn predicate_ids_for_lists_distinct_predicates_in_order() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let pred_a = store.add_predicate(make_predicate(0, 0xA001));
         let pred_b = store.add_predicate(make_predicate(1, 0xA002));
         let ord = ConsumerOrdinal::new(7);
@@ -1680,7 +1670,7 @@ mod tests {
 
     #[test]
     fn predicate_ids_for_survives_overwrite() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let pred_a = store.add_predicate(make_predicate(0, 0xA101));
         let pred_b = store.add_predicate(make_predicate(1, 0xA102));
         let ord = ConsumerOrdinal::new(3);
@@ -1729,7 +1719,7 @@ mod tests {
 
     #[test]
     fn predicate_ids_for_keeps_the_predicate_while_another_scope_holds_it() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let pred = store.add_predicate(make_predicate(0, 0xA201));
         let ord = ConsumerOrdinal::new(0);
 
@@ -1766,7 +1756,7 @@ mod tests {
 
     #[test]
     fn predicate_ids_for_is_fresh_after_an_ordinal_is_issued_twice() {
-        let mut store = PredicateStore::<DefaultIds, Postgres>::new();
+        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let pred_a = store.add_predicate(make_predicate(0, 0xA301));
         let pred_b = store.add_predicate(make_predicate(1, 0xA302));
         let ord = ConsumerOrdinal::new(0);

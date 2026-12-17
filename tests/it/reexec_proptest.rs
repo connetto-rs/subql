@@ -18,7 +18,7 @@ use proptest::prelude::*;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use std::collections::BTreeMap;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     ColumnId, DefaultIds, Registered, SubscriptionEngine, SubscriptionRequest, TableId, Tier,
@@ -36,8 +36,7 @@ fn catalog() -> ParserDB {
 }
 
 fn orders_id(database: &ParserDB) -> TableId {
-    subql::catalog_helpers::table_id::<subql::backend::Postgres, _>(database, "orders")
-        .expect("orders table")
+    subql::catalog_helpers::table_id::<Postgres, _>(database, "orders").expect("orders table")
 }
 
 // orders columns: id=0, price=1, quantity=2, status=3.
@@ -50,12 +49,12 @@ fn row(id: i64, price: i64) -> Vec<Value<Postgres>> {
     ]
 }
 
-fn insert_event(tid: TableId, id: i64, price: i64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(tid, row(id, price)).with_pk_columns([0u16])
+fn insert_event(tid: TableId, id: i64, price: i64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(tid, row(id, price)).with_pk_columns([0u16])
 }
 
-fn delete_event(tid: TableId, id: i64, price: i64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::delete(tid, row(id, price)).with_pk_columns([0u16])
+fn delete_event(tid: TableId, id: i64, price: i64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::delete(tid, row(id, price)).with_pk_columns([0u16])
 }
 
 fn update_event(
@@ -64,8 +63,8 @@ fn update_event(
     old_price: i64,
     new_price: i64,
     changed: &[ColumnId],
-) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::update(tid, row(id, old_price), row(id, new_price))
+) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::update(tid, row(id, old_price), row(id, new_price))
         .with_pk_columns([0u16])
         .with_changed_columns(changed.iter().copied())
 }
@@ -89,7 +88,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     ]
 }
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 const fn value(price: i64) -> Value<Postgres> {
     Value::Float(price as f64)
@@ -143,7 +142,7 @@ fn register(engine: &mut Engine, is_min: bool) -> u64 {
 fn dispatch_and_service(
     engine: &mut Engine,
     qid: u64,
-    event: &TestEvent<Postgres>,
+    event: &TestEvent<Pg18>,
     model: &BTreeMap<i64, i64>,
     is_min: bool,
     current: &mut Value<Postgres>,
@@ -179,9 +178,10 @@ proptest! {
     fn min_partial(ops in prop::collection::vec(op_strategy(), 0..40)) {
         let database = catalog();
         let tid = orders_id(&database);
-        let inner = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
+        let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(
+
             database,
-            PostgreSqlDialect {},
+
         );
         let mut engine = inner;
         let qid = register(&mut engine, true);
@@ -239,9 +239,11 @@ proptest! {
     fn max_partial(ops in prop::collection::vec(op_strategy(), 0..40)) {
         let database = catalog();
         let tid = orders_id(&database);
-        let inner = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
+        let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(
+
+
             database,
-            PostgreSqlDialect {},
+
         );
         let mut engine = inner;
         let qid = register(&mut engine, false);

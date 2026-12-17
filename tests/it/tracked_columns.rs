@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, RowKind, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, RowKind, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, DispatchError, QueryProjection, RegisterError,
@@ -16,15 +16,12 @@ const DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT); \
                    CREATE TABLE bag (a INT, b INT, c INT)";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine() -> (Engine, subql::TableId) {
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    (
-        SubscriptionEngine::new(database, PostgreSqlDialect {}),
-        table,
-    )
+    (SubscriptionEngine::new(database), table)
 }
 
 fn row(price: f64, quantity: i64, status: &str) -> Vec<Value<Postgres>> {
@@ -36,7 +33,7 @@ fn row(price: f64, quantity: i64, status: &str) -> Vec<Value<Postgres>> {
     ]
 }
 
-fn updated(engine: &mut Engine, event: &TestEvent<Postgres>) -> Vec<u64> {
+fn updated(engine: &mut Engine, event: &TestEvent<Pg18>) -> Vec<u64> {
     let mut updated = engine.consumers(event).unwrap().updated().to_vec();
     updated.sort_unstable();
     updated
@@ -114,7 +111,7 @@ fn subscriptions_over_one_statement_report_only_their_own_tracked_columns() {
 fn an_old_image_lacking_a_tracked_cell_reports_the_update() {
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let bag = catalog_helpers::table_id::<Postgres, _>(&database, "bag").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: Engine = SubscriptionEngine::new(database);
     engine
         .register(SubscriptionRequest::new(1u64, "SELECT a FROM bag").tracked_columns(["c"]))
         .unwrap();
@@ -138,8 +135,9 @@ fn an_undecodable_tracked_cell_stops_the_subscription() {
     for image in [RowKind::Old, RowKind::New] {
         let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-        let mut engine: SubscriptionEngine<AlteredCell<TestEvent<Postgres>>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, PostgreSqlDialect {});
+        let mut engine: SubscriptionEngine<AlteredCell<TestEvent<Pg18>>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
+
         engine
             .register(
                 SubscriptionRequest::new(1u64, "SELECT id, status FROM orders")
@@ -223,7 +221,7 @@ fn a_value_read_per_consumer_refuses_tracked_columns() {
          ALTER TABLE notes ENABLE ROW LEVEL SECURITY;",
     )
     .unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: Engine = SubscriptionEngine::new(database);
     for sql in [
         "SELECT COUNT(*) FROM notes",
         "SELECT status, COUNT(*) FROM notes GROUP BY status",

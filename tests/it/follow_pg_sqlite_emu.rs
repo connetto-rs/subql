@@ -24,7 +24,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{CdcEvent, Value};
 use subql::{
     DefaultIds, EventKind, PgChangeEvent, PgSqliteEmuSource, SourceItem, SubscriptionEngine,
@@ -49,7 +48,7 @@ fn next_event(source: &mut PgSqliteEmuSource) -> PgChangeEvent {
 fn follow_row_receives_inserted_row_delta() {
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("build source");
     let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, _> =
-        SubscriptionEngine::new(source.pg_catalog().clone(), PostgreSqlDialect {});
+        SubscriptionEngine::new(source.pg_catalog().clone());
 
     // Registering a follow before the row exists is the interesting
     // ordering: any INSERT arriving after this call should reach
@@ -89,7 +88,7 @@ fn follow_row_ignores_unrelated_deletes() {
     // spuriously fire on later inserts targeting a different PK.
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("build source");
     let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, _> =
-        SubscriptionEngine::new(source.pg_catalog().clone(), PostgreSqlDialect {});
+        SubscriptionEngine::new(source.pg_catalog().clone());
 
     engine
         .follow_row(1, "users", vec![Value::Int(7)])
@@ -136,7 +135,7 @@ fn deleting_a_followed_row_auto_closes_the_pk_follow() {
     // the auto-close was disabled and the follow leaked.
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("build source");
     let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, _> =
-        SubscriptionEngine::new(source.pg_catalog().clone(), PostgreSqlDialect {});
+        SubscriptionEngine::new(source.pg_catalog().clone());
 
     source
         .execute_sql("INSERT INTO users (id, name) VALUES (11, 'eleven')")
@@ -181,7 +180,7 @@ fn deleting_an_unrelated_row_leaves_the_pk_follow_open() {
     // condition is a PK match, not a table-wide DELETE sweep.
     let mut source = PgSqliteEmuSource::open_in_memory(PG_DDL).expect("build source");
     let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, _> =
-        SubscriptionEngine::new(source.pg_catalog().clone(), PostgreSqlDialect {});
+        SubscriptionEngine::new(source.pg_catalog().clone());
 
     source
         .execute_sql("INSERT INTO users (id, name) VALUES (20, 'twenty')")

@@ -106,7 +106,7 @@ fn measure(
     binary: bool,
 ) -> Run {
     let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog.clone(), PostgreSqlDialect {});
+        SubscriptionEngine::new(catalog.clone());
     for (consumer, filter) in (1u64..).zip(FILTERS) {
         engine
             .register(SubscriptionRequest::new(consumer, *filter))

@@ -15,7 +15,8 @@
 //! giving the synchronous suite locks it does not need in order to delete
 //! lines, which is the wrong trade.
 
-use crate::backend::{Postgres, Value};
+use crate::backend::Value;
+use crate::backend::{Pg18, Postgres};
 use crate::testing::TestEvent;
 use crate::TableId;
 use alloc::vec::Vec;
@@ -36,7 +37,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 /// says more than "for MIN" did.
 pub(super) fn register_scalar_query<M>(
     engine: &mut crate::reexec::AutoResolvingEngine<
-        TestEvent<Postgres>,
+        TestEvent<Pg18>,
         crate::DefaultIds,
         ParserDB,
         M,
@@ -45,7 +46,7 @@ pub(super) fn register_scalar_query<M>(
     sql: &str,
 ) -> crate::SubscriptionId
 where
-    M: crate::reexec::ResolverMode<Postgres, AuthContext = ()>,
+    M: crate::reexec::ResolverMode<Pg18, AuthContext = ()>,
 {
     match engine
         .register(crate::SubscriptionRequest::new(consumer, sql), ())
@@ -66,7 +67,7 @@ where
 /// re-execution, so a test that forgets it measures nothing.
 pub(super) fn bootstrap_scalar_query<M>(
     engine: &mut crate::reexec::AutoResolvingEngine<
-        TestEvent<Postgres>,
+        TestEvent<Pg18>,
         crate::DefaultIds,
         ParserDB,
         M,
@@ -76,7 +77,7 @@ pub(super) fn bootstrap_scalar_query<M>(
     seed: f64,
 ) -> crate::SubscriptionId
 where
-    M: crate::reexec::ResolverMode<Postgres, AuthContext = ()>,
+    M: crate::reexec::ResolverMode<Pg18, AuthContext = ()>,
 {
     let subscription_id = register_scalar_query(engine, consumer, sql);
     crate::Install::install(
@@ -119,13 +120,13 @@ pub(super) fn row(id: i64, price: f64) -> Vec<Value<Postgres>> {
 }
 
 /// That row arriving as an insert.
-pub(super) fn insert_event(table_id: TableId, id: i64, price: f64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(table_id, row(id, price)).with_pk_columns([0u16])
+pub(super) fn insert_event(table_id: TableId, id: i64, price: f64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(table_id, row(id, price)).with_pk_columns([0u16])
 }
 
 /// That row leaving as a delete.
-pub(super) fn delete_event(table_id: TableId, id: i64, price: f64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::delete(table_id, row(id, price)).with_pk_columns([0u16])
+pub(super) fn delete_event(table_id: TableId, id: i64, price: f64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::delete(table_id, row(id, price)).with_pk_columns([0u16])
 }
 
 /// An update that changes nothing the row images differ on, and declares
@@ -133,8 +134,8 @@ pub(super) fn delete_event(table_id: TableId, id: i64, price: f64) -> TestEvent<
 ///
 /// The images being equal is deliberate: it is how a test asks what the
 /// tier does with a change it was told about but cannot see.
-pub(super) fn update_status_only(table_id: TableId, id: i64, price: f64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::update(table_id, row(id, price), row(id, price))
+pub(super) fn update_status_only(table_id: TableId, id: i64, price: f64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::update(table_id, row(id, price), row(id, price))
         .with_pk_columns([0u16])
         .with_changed_columns([3u16])
 }

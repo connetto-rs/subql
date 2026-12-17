@@ -14,7 +14,8 @@
 
 use super::oracle::{Engine, Oracle, OracleCase, OracleVerdict};
 use super::sweep::sweep;
-use subql::backend::Postgres;
+
+use subql::backend::Pg18;
 use subql::compiler::Tri;
 
 // Kept apart from the shipped sweeps' file, whose replay set a manufactured failure would pollute.
@@ -27,13 +28,9 @@ const STOP_REGRESSIONS: &str = "target/triage-stops-the-sweep.proptest-regressio
 struct ContraryOracle;
 
 impl Oracle for ContraryOracle {
-    type Backend = Postgres;
+    type Version = Pg18;
 
     const ENGINE: Engine = Engine::Postgres;
-
-    fn dialect() -> sqlparser::dialect::PostgreSqlDialect {
-        sqlparser::dialect::PostgreSqlDialect {}
-    }
 
     fn answer(&mut self, _case: &OracleCase<'_>) -> OracleVerdict {
         OracleVerdict::Answered(Tri::True)

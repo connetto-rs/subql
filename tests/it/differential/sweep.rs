@@ -41,6 +41,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use sql_traits::structs::ParserDB;
 use subql::backend::{Backend, Value};
+use subql::backend::{PgVersion, Postgres};
 use subql::compiler::Tri;
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
@@ -85,25 +86,21 @@ impl Case {
     fn subql_says<O>(&self) -> SubqlAnswer
     where
         O: Oracle,
-        O::Backend: Backend<Int = i64, Float = f64, String = String> + 'static,
-        <O::Backend as Backend>::Bool: From<bool>,
-        <O::Backend as Backend>::Bytes: From<Vec<u8>>,
-        <O::Backend as Backend>::Dialect: sqlparser::dialect::Dialect + Default,
+        O::Version: PgVersion + 'static,
+        <Postgres<O::Version> as Backend>::Bool: From<bool>,
+        <Postgres<O::Version> as Backend>::Bytes: From<Vec<u8>>,
     {
         let catalog_ddl = self.schema.join(";\n");
-        let Ok(database) = ParserDB::parse(
-            crate::common::parser_dialect::<<O::Backend as Backend>::Dialect>(),
-            &catalog_ddl,
-        ) else {
-            return SubqlAnswer::Unparsed;
-        };
-        let Some(table) = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "t")
+        let Ok(database) = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog_ddl)
         else {
             return SubqlAnswer::Unparsed;
         };
+        let Some(table) = catalog_helpers::table_id::<Postgres, _>(&database, "t") else {
+            return SubqlAnswer::Unparsed;
+        };
         let arity = catalog_helpers::table_arity(&database, table).unwrap_or(0);
-        let mut engine: SubscriptionEngine<TestEvent<O::Backend>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, O::dialect());
+        let mut engine: SubscriptionEngine<TestEvent<O::Version>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
         let registered = match engine.register(SubscriptionRequest::new(
             1u64,
             format!("SELECT * FROM t WHERE {}", self.predicate),
@@ -118,7 +115,7 @@ impl Case {
         if registered.not_served_because.is_some() {
             return SubqlAnswer::NeedsRead;
         }
-        let cells = self.cells_in_schema_order::<O::Backend>(arity, O::ENGINE);
+        let cells = self.cells_in_schema_order::<O::Version>(arity, O::ENGINE);
         let notifications = match engine.consumers(&TestEvent::insert(table, cells)) {
             Ok(notifications) => notifications,
             Err(error) => return SubqlAnswer::Rejected(format!("{error}")),
@@ -143,14 +140,12 @@ impl Case {
 
     /// The row as the event carries it: every column of the schema in
     /// order, with the generated cells placed and the rest `NULL`.
-    fn cells_in_schema_order<B>(&self, arity: usize, engine: Engine) -> Vec<Value<B>>
+    fn cells_in_schema_order<V>(&self, arity: usize, engine: Engine) -> Vec<Value<Postgres<V>>>
     where
-        B: Backend<Int = i64, Float = f64, String = String>,
-        B::Bool: From<bool>,
-        B::Bytes: From<Vec<u8>>,
+        V: PgVersion + 'static,
     {
         let catalog_ddl = self.schema.join(";\n");
-        let mut cells: Vec<Value<B>> = (0..arity).map(|_| Value::Null).collect();
+        let mut cells: Vec<Value<Postgres<V>>> = (0..arity).map(|_| Value::Null).collect();
         if let Some(first) = cells.first_mut() {
             *first = Value::Int(1);
         }
@@ -165,7 +160,7 @@ impl Case {
                     // wire carries the padded value.
                     *place = cell
                         .as_stored(engine, &declared_type(&catalog_ddl, name))
-                        .value::<B>();
+                        .value::<V>();
                 }
             }
         }
@@ -281,12 +276,9 @@ pub fn sweep<O>(
 ) -> Sweep
 where
     O: Oracle,
-    O::Backend: Backend<Int = i64, Float = f64, String = String>
-        + subql::compiler::SqlLiteralParse
-        + 'static,
-    <O::Backend as Backend>::Bool: From<bool>,
-    <O::Backend as Backend>::Bytes: From<Vec<u8>>,
-    <O::Backend as Backend>::Dialect: sqlparser::dialect::Dialect + Default,
+    O::Version: PgVersion + 'static,
+    <Postgres<O::Version> as Backend>::Bool: From<bool>,
+    <Postgres<O::Version> as Backend>::Bytes: From<Vec<u8>>,
 {
     let counts = core::cell::RefCell::new(Sweep::default());
     // proptest hands the case closure out as `Fn`, so both the
@@ -403,6 +395,7 @@ pub const REGRESSIONS: &str = "tests/it/differential/sweep.proptest-regressions"
 #[cfg(test)]
 mod tests {
     use super::{case_strategy, sweep, Case, REGRESSIONS};
+    use subql::backend::{PgVersion, Postgres};
 
     /// Rows per predicate form.
     ///
@@ -574,10 +567,9 @@ mod tests {
     fn assert_null_pairings_agree<O>(oracle: &mut O, engine: Engine, forms: &[&str])
     where
         O: crate::differential::oracle::Oracle,
-        O::Backend: subql::backend::Backend<Int = i64, Float = f64, String = String> + 'static,
-        <O::Backend as subql::backend::Backend>::Bool: From<bool>,
-        <O::Backend as subql::backend::Backend>::Bytes: From<Vec<u8>>,
-        <O::Backend as subql::backend::Backend>::Dialect: sqlparser::dialect::Dialect + Default,
+        O::Version: PgVersion + 'static,
+        <Postgres<O::Version> as subql::backend::Backend>::Bool: From<bool>,
+        <Postgres<O::Version> as subql::backend::Backend>::Bytes: From<Vec<u8>>,
     {
         use crate::differential::generators::{Cell, Row};
         use crate::differential::oracle::OracleVerdict;

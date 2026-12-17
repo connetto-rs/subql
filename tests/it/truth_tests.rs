@@ -2,21 +2,20 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT, flag BOOLEAN)";
 
 /// Why `predicate` over `t` is not served in process, `None` when it is.
-fn not_served<B, D>(dialect: D, predicate: &str) -> Option<NotServed<B>>
+fn not_served<V>(predicate: &str) -> Option<NotServed<V>>
 where
-    B: Backend<Dialect = D> + subql::compiler::SqlLiteralParse,
-    D: sqlparser::dialect::Dialect,
+    V: PgVersion + 'static,
 {
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, dialect);
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     engine
         .register(SubscriptionRequest::new(
             7u64,
@@ -45,7 +44,7 @@ const UNKNOWN: [&str; 3] = [
 fn each_engine_serves_the_truth_tests_it_accepts() {
     for predicate in EVERYWHERE.iter().chain(&UNKNOWN) {
         assert_eq!(
-            not_served::<Postgres, _>(PostgreSqlDialect {}, predicate),
+            not_served::<Pg18>(predicate),
             None,
             "PostgreSQL serves {predicate}"
         );
@@ -64,7 +63,7 @@ fn a_non_boolean_operand_is_left_to_the_engine() {
         "NOT (n + 1)",
     ] {
         assert!(
-            not_served::<Postgres, _>(PostgreSqlDialect {}, predicate).is_some(),
+            not_served::<Pg18>(predicate).is_some(),
             "PostgreSQL routes {predicate}"
         );
     }
@@ -78,8 +77,9 @@ fn a_missing_cell_leaves_a_truth_test_unanswered() {
     let dispatch = |predicate: &str, row: Vec<Value<Postgres>>| {
         let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, PostgreSqlDialect {});
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
+
         engine
             .register(SubscriptionRequest::new(
                 1u64,

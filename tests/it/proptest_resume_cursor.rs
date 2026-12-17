@@ -27,7 +27,8 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{AdvanceCursorError, DefaultIds, OpaqueCheckpoint, SubscriptionEngine, SubscriptionId};
 
@@ -36,7 +37,8 @@ const MAX_SUBS: u64 = 4;
 const MAX_CHECKPOINT_LEN: usize = 4;
 
 type SessionId = u64;
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+
 type Model = HashMap<(SessionId, SubscriptionId), OpaqueCheckpoint>;
 
 fn fresh_engine() -> Engine {
@@ -46,7 +48,6 @@ fn fresh_engine() -> Engine {
             "CREATE TABLE orders (id INT PRIMARY KEY);",
         )
         .unwrap(),
-        PostgreSqlDialect {},
     )
 }
 

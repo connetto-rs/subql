@@ -2,7 +2,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
@@ -11,10 +11,9 @@ const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, qty BIGINT, \
 
 fn pg_matches(predicate: &str, cells: Vec<Value<Postgres>>) -> bool {
     let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
-        .expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     engine
         .register(SubscriptionRequest::new(1u64, predicate))
         .expect("the predicate registers");

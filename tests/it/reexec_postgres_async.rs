@@ -30,7 +30,7 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::AsyncPgConnection;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{
     AsyncConnector, AsyncMode, AutoResolvingEngine, PgAsyncDieselConnector, SessionSetup,
     SnapshotResult,
@@ -120,10 +120,7 @@ async fn pg_async_pool(url: &str) -> Pool<AsyncPgConnection> {
 const KEYLESS_UPDATE: &str = r#"{"action":"U","schema":"public","table":"orders"}"#;
 
 fn build_engine(catalog: ParserDB, pool: Pool<AsyncPgConnection>) -> Engine {
-    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(
-        catalog,
-        PostgreSqlDialect {},
-    );
+    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(catalog);
     AutoResolvingEngine::new(inner, AsyncMode::new(PgAsyncDieselConnector::new(pool)))
 }
 
@@ -264,7 +261,7 @@ fn engine_and_captured_paths_coexist_through_pg_async_connector() {
         let engine_consumer: u64 = 1;
         let engine_reg = engine
             .register(
-                SubscriptionRequest::<DefaultIds, Postgres>::new(
+                SubscriptionRequest::<DefaultIds, Pg18>::new(
                     engine_consumer,
                     "SELECT * FROM orders WHERE price > 8.0",
                 ),
@@ -410,10 +407,9 @@ fn execute_scalar_row_decodes_integer_aggregate_seed_async() {
         "CREATE TABLE nums (id INT PRIMARY KEY, amount INT);",
     )
     .expect("parse nums DDL");
-    let mut engine =
-        SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(db, PostgreSqlDialect {});
+    let mut engine = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(db);
     let bundle = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             1u64,
             "SELECT VAR_POP(amount) FROM nums",
         ))
@@ -770,7 +766,7 @@ fn the_keyed_tier_delivers_row_deltas_through_the_async_engine() {
         // evaluate, over one table with a primary key, so this is the keyed tier.
         let subscription_id = match engine
             .register(
-                SubscriptionRequest::<DefaultIds, Postgres>::new(
+                SubscriptionRequest::<DefaultIds, Pg18>::new(
                     1u64,
                     "SELECT * FROM orders WHERE lower(status) = 'paid'",
                 ),
@@ -884,7 +880,7 @@ fn the_whole_reread_tier_delivers_pages_through_the_async_engine() {
         // tier rather than the keyed one.
         let subscription_id = match engine
             .register(
-                SubscriptionRequest::<DefaultIds, Postgres>::new(
+                SubscriptionRequest::<DefaultIds, Pg18>::new(
                     1u64,
                     "SELECT DISTINCT status FROM orders WHERE lower(status) = 'paid'",
                 ),
@@ -972,7 +968,7 @@ fn the_async_batch_path_delivers_row_deltas_and_transitions_a_keyless_change() {
         let mut engine = build_engine(common::pg::orders_catalog(), pool);
         let subscription_id = match engine
             .register(
-                SubscriptionRequest::<DefaultIds, Postgres>::new(
+                SubscriptionRequest::<DefaultIds, Pg18>::new(
                     1u64,
                     "SELECT * FROM orders WHERE lower(status) = 'paid'",
                 ),
@@ -1161,7 +1157,7 @@ fn a_captured_query_snapshots_its_rows_on_either_tier_async() {
 fn register_captured(engine: &mut Engine, consumer: u64, sql: &str, keyed: bool) -> u64 {
     match engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(consumer, sql),
+            SubscriptionRequest::<DefaultIds, Pg18>::new(consumer, sql),
             (),
         )
         .expect("captured registration")
@@ -1310,7 +1306,7 @@ fn grouped_min_snapshots_and_rereads_one_group_async() {
         let mut engine = build_engine(common::pg::orders_catalog(), pool.clone());
         let subscription = match engine
             .register(
-                SubscriptionRequest::<DefaultIds, Postgres>::new(
+                SubscriptionRequest::<DefaultIds, Pg18>::new(
                     1u64,
                     "SELECT status, MIN(price) FROM orders GROUP BY status",
                 ),

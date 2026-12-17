@@ -11,18 +11,18 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, EvictionPolicy, RegisterError, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine_capped_at_two() -> Engine {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    SubscriptionEngine::new(catalog, PostgreSqlDialect {})
-        .with_max_subscriptions(2, EvictionPolicy::Reject)
+    SubscriptionEngine::new(catalog).with_max_subscriptions(2, EvictionPolicy::Reject)
 }
 
 /// A spec that shares its predicate with an earlier one still fills a seat.
@@ -67,8 +67,8 @@ fn a_deduplicated_spec_in_a_batch_still_counts_against_the_cap() {
 #[test]
 fn evicting_by_consumer_takes_a_seat_from_the_largest_holder() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {})
-        .with_max_subscriptions(3, EvictionPolicy::EvictByConsumer);
+    let mut engine: Engine =
+        SubscriptionEngine::new(catalog).with_max_subscriptions(3, EvictionPolicy::EvictByConsumer);
 
     // Consumer 1 holds one seat and carries the lowest id, which is what
     // the tie breaker reaches for when no holder stands out.

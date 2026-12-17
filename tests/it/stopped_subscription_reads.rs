@@ -5,7 +5,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, RowKind, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, RowKind, ScalarFamily, Value};
 use subql::reexec::{AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot, SyncMode};
 use subql::testing::TestEvent;
 use subql::{
@@ -18,7 +18,7 @@ use crate::common::altered_cell::AlteredCell;
 const DDL: &str =
     "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT COLLATE \"C\", amount INTEGER, status TEXT);";
 
-type Event = TestEvent<Postgres>;
+type Event = TestEvent<Pg18>;
 type AlteredEvent = AlteredCell<Event>;
 type Engine = AutoResolvingEngine<AlteredEvent, DefaultIds, ParserDB, SyncMode<RefusingReads>>;
 
@@ -40,7 +40,7 @@ impl Connector for RefusingReads {
     type AuthContext = ();
     type Error = RefusedRead;
     type Checkpoint = NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -48,7 +48,7 @@ impl Connector for RefusingReads {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> Result<
@@ -63,10 +63,10 @@ impl Connector for RefusingReads {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, RefusedRead> {
+    ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, RefusedRead> {
         Err(RefusedRead::StoppedSubscription)
     }
 }
@@ -81,7 +81,7 @@ impl Connector for AnsweringSouth {
     type AuthContext = ();
     type Error = RefusedRead;
     type Checkpoint = PgLsn;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -89,7 +89,7 @@ impl Connector for AnsweringSouth {
 
     fn execute_scalar(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> Result<(Value<Postgres>, Option<PgLsn>), RefusedRead> {
@@ -98,10 +98,10 @@ impl Connector for AnsweringSouth {
 
     fn read_page(
         &self,
-        _query: &ReadQuery<'_, Postgres>,
+        _query: &ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
-    ) -> Result<Snapshot<RowPage<Postgres>, PgLsn>, RefusedRead> {
+    ) -> Result<Snapshot<RowPage<Pg18>, PgLsn>, RefusedRead> {
         Ok(Snapshot {
             value: RowPage {
                 // The group key travels with the read trigger, so the answer
@@ -115,7 +115,7 @@ impl Connector for AnsweringSouth {
     }
 }
 
-type FencedEvent = TestEvent<Postgres, PgLsn>;
+type FencedEvent = TestEvent<Pg18, PgLsn>;
 type AlteredFenced = AlteredCell<FencedEvent>;
 type FencedEngine =
     AutoResolvingEngine<AlteredFenced, DefaultIds, ParserDB, SyncMode<AnsweringSouth>>;
@@ -181,14 +181,11 @@ fn a_stopped_subscription_takes_its_queued_reads_with_it() {
     // The wrapper records a read context for every registration it makes, so
     // the seed lands on the engine before it is wrapped. This test never
     // resolves one of the grouped subscription's reads, which is the point.
-    let mut inner = SubscriptionEngine::<AlteredEvent, DefaultIds, ParserDB>::new(
-        catalog,
-        PostgreSqlDialect {},
-    );
+    let mut inner = SubscriptionEngine::<AlteredEvent, DefaultIds, ParserDB>::new(catalog);
     // A grouped extreme seeded over its regions, so a later change to an
     // unseen group asks for a scoped read.
     let registered = inner
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             7u64,
             "SELECT region, MIN(amount) FROM orders WHERE status = 'paid' GROUP BY region",
         ))
@@ -283,17 +280,14 @@ fn a_stopped_subscription_takes_its_held_re_read_with_it() {
     let orders =
         catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
     let mut engine: FencedEngine = AutoResolvingEngine::new(
-        SubscriptionEngine::<AlteredFenced, DefaultIds, ParserDB>::new(
-            catalog,
-            PostgreSqlDialect {},
-        ),
+        SubscriptionEngine::<AlteredFenced, DefaultIds, ParserDB>::new(catalog),
         SyncMode(AnsweringSouth),
     );
     // Registration goes through the wrapper, which is what records the read
     // context the resolve below runs under.
     let registered = engine
         .register(
-            SubscriptionRequest::<DefaultIds, Postgres>::new(
+            SubscriptionRequest::<DefaultIds, Pg18>::new(
                 7u64,
                 "SELECT region, MIN(amount) FROM orders WHERE status = 'paid' GROUP BY region",
             ),

@@ -1,6 +1,7 @@
 //! The live re-read: a database connection that loads its own catalog,
 //! and the readers that turn it into the guard's [`LiveShapeReader`].
 
+use crate::backend::PgVersion;
 use alloc::vec::Vec;
 
 use sql_traits::errors::LookupError;
@@ -10,7 +11,6 @@ use sql_traits::structs::TargetName;
 use super::guard::{LiveLoad, LiveShapeReader};
 use super::rules::TableRules;
 use super::shape::TableShape;
-use crate::backend::Backend;
 
 /// A connection to a live database that loads that database's catalog.
 ///
@@ -25,7 +25,7 @@ use crate::backend::Backend;
 /// without one through the session's search path.
 pub trait LiveCatalog {
     /// The backend whose rules name the live shape's columns.
-    type Backend: Backend;
+    type Version: PgVersion + 'static;
     /// The catalog a load answers.
     type Database: DatabaseLike;
     /// The error a load or a shape can surface.
@@ -64,7 +64,7 @@ pub trait LiveCatalog {
         database: &Self::Database,
         table: &<Self::Database as DatabaseLike>::Table,
     ) -> Result<TableShape, Self::Error> {
-        TableShape::from_table::<Self::Backend, _>(table, database).map_err(Into::into)
+        TableShape::from_table::<Self::Version, _>(table, database).map_err(Into::into)
     }
 }
 
@@ -211,6 +211,7 @@ where
 #[expect(clippy::unwrap_used, reason = "The fixtures must be valid.")]
 mod tests {
     use super::*;
+    use crate::backend::Pg18;
     use alloc::collections::VecDeque;
     use alloc::string::String;
     use core::future::Future;
@@ -256,7 +257,7 @@ mod tests {
     }
 
     impl LiveCatalog for FakeCatalog {
-        type Backend = crate::backend::Postgres;
+        type Version = Pg18;
         type Database = ParserDB;
         type Error = FakeError;
 

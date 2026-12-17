@@ -2,20 +2,20 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
-type PgEngine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 const PG_DDL: &str = "CREATE TABLE readings (id INT PRIMARY KEY, value DOUBLE PRECISION, \
                       whole INT, exact NUMERIC)";
 
 fn pg_engine() -> (PgEngine, TableId) {
     let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "readings")
+    let table = catalog_helpers::table_id::<Postgres, _>(&db, "readings")
         .expect("readings is in the catalog");
-    (SubscriptionEngine::new(db, PostgreSqlDialect {}), table)
+    (SubscriptionEngine::new(db), table)
 }
 
 /// The same row over the wider PostgreSQL schema.

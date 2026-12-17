@@ -8,7 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::common::semantics::{notifies, register, served};
-use subql::backend::{Interval, Postgres, Value};
+use subql::backend::{Interval, Pg18, Postgres, Value};
 
 const DDL: &str = "CREATE TABLE shifts (id INT PRIMARY KEY, span INTERVAL);";
 
@@ -20,7 +20,7 @@ fn shift(span: &str) -> Vec<Value<Postgres>> {
 }
 
 fn reaches(predicate: &str, span: &str) -> bool {
-    notifies::<Postgres>(
+    notifies::<Pg18>(
         DDL,
         "shifts",
         &format!("SELECT * FROM shifts WHERE {predicate}"),
@@ -70,7 +70,7 @@ fn an_in_list_matches_by_span() {
 }
 
 type PgEngine = subql::SubscriptionEngine<
-    subql::testing::TestEvent<Postgres>,
+    subql::testing::TestEvent<Pg18>,
     subql::DefaultIds,
     sql_traits::structs::ParserDB,
 >;
@@ -79,10 +79,7 @@ fn engine() -> (PgEngine, subql::TableId) {
     let db = sql_traits::structs::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL)
         .unwrap();
     let table = subql::catalog_helpers::table_id::<Postgres, _>(&db, "shifts").unwrap();
-    (
-        subql::SubscriptionEngine::new(db, sqlparser::dialect::PostgreSqlDialect {}),
-        table,
-    )
+    (subql::SubscriptionEngine::new(db), table)
 }
 
 /// Text that PostgreSQL would refuse as an interval, a field list or a
@@ -146,7 +143,7 @@ fn interval_grouping_is_reread() {
         "SELECT span, COUNT(*) FROM shifts GROUP BY span",
         "SELECT * FROM shifts WHERE id = interval '1 hour'",
     ] {
-        let registered = register::<Postgres>(DDL, statement);
+        let registered = register::<Pg18>(DDL, statement);
         assert!(
             registered.not_served_because.is_some(),
             "{statement} is served in process"
@@ -159,7 +156,7 @@ fn interval_grouping_is_reread() {
 #[test]
 fn engines_without_the_type_reread_interval_predicates() {
     let predicate = "SELECT * FROM shifts WHERE span = '01:00:00'";
-    assert!(served::<Postgres>(DDL, predicate));
+    assert!(served::<Pg18>(DDL, predicate));
 }
 
 /// Interval arithmetic plans only where the engine has the type, so an
@@ -170,6 +167,6 @@ fn engines_without_the_type_reread_interval_arithmetic() {
         "SELECT * FROM shifts WHERE span + interval '1 day' > '2 hours'",
         "SELECT * FROM shifts WHERE span - interval '1 day' > '2 hours'",
     ] {
-        assert!(served::<Postgres>(DDL, predicate));
+        assert!(served::<Pg18>(DDL, predicate));
     }
 }

@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use hashbrown::HashMap;
 use sql_traits::prelude::{ColumnLike, DatabaseLike, TableLike};
 
-use crate::backend::Postgres;
+use crate::backend::Pg18;
 use crate::{catalog_helpers, CatalogError, ColumnId, TableId};
 
 /// One served table as the judged database holds it.
@@ -85,7 +85,7 @@ impl ServedIds {
         served: &S,
         judged: &DB,
     ) -> Result<Self, CatalogError> {
-        let pairs = crate::access_rules::matched_tables::<Postgres, S, DB>(served, judged);
+        let pairs = crate::access_rules::matched_tables::<Pg18, S, DB>(served, judged);
         Self::paired(served, judged, pairs)
     }
 

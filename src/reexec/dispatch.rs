@@ -5,8 +5,8 @@ use super::async_connector::AsyncConnector;
 use super::auto::{AutoResolvingEngine, ResolverMode, SyncMode};
 use super::connector::{Connector, ReExecError};
 use super::engine::{Dispatched, ReadDelivery, ResolvedReads};
-use crate::backend::{Backend, CdcEvent};
-use crate::compiler::literals::SqlLiteralParse;
+use crate::backend::CdcEvent;
+use crate::backend::PgVersion;
 use crate::{Checkpoint, IdTypes};
 use sql_traits::prelude::DatabaseLike;
 
@@ -33,7 +33,6 @@ use sql_traits::prelude::DatabaseLike;
 ///
 /// ```
 /// use subql::backend::CdcEvent;
-/// use subql::compiler::SqlLiteralParse;
 /// use subql::reexec::{AutoResolvingEngine, ResolverMode};
 /// use subql::{DatabaseLike, IdTypes};
 ///
@@ -43,10 +42,9 @@ use sql_traits::prelude::DatabaseLike;
 /// ) -> usize
 /// where
 ///     E: CdcEvent,
-///     E::Backend: SqlLiteralParse,
 ///     I: IdTypes,
 ///     DB: DatabaseLike + 'static,
-///     M: ResolverMode<E::Backend>,
+///     M: ResolverMode<E::Version>,
 /// {
 ///     engine.apply(event).expect("the event applies").outstanding()
 /// }
@@ -57,7 +55,6 @@ use sql_traits::prelude::DatabaseLike;
 ///
 /// ```compile_fail
 /// use subql::backend::CdcEvent;
-/// use subql::compiler::SqlLiteralParse;
 /// use subql::reexec::{AutoResolvingEngine, ResolverMode};
 /// use subql::{DatabaseLike, IdTypes};
 ///
@@ -66,10 +63,9 @@ use sql_traits::prelude::DatabaseLike;
 ///     event: &E,
 /// ) where
 ///     E: CdcEvent,
-///     E::Backend: SqlLiteralParse,
 ///     I: IdTypes,
 ///     DB: DatabaseLike + 'static,
-///     M: ResolverMode<E::Backend>,
+///     M: ResolverMode<E::Version>,
 /// {
 ///     let dispatch = engine.apply(event).expect("the event applies");
 ///     let _ = dispatch.aggregate_updates;
@@ -82,7 +78,6 @@ use sql_traits::prelude::DatabaseLike;
 /// ```compile_fail
 /// #![deny(unused_must_use)]
 /// use subql::backend::CdcEvent;
-/// use subql::compiler::SqlLiteralParse;
 /// use subql::reexec::{AutoResolvingEngine, ResolverMode};
 /// use subql::{DatabaseLike, IdTypes};
 ///
@@ -91,10 +86,9 @@ use sql_traits::prelude::DatabaseLike;
 ///     event: &E,
 /// ) where
 ///     E: CdcEvent,
-///     E::Backend: SqlLiteralParse,
 ///     I: IdTypes,
 ///     DB: DatabaseLike + 'static,
-///     M: ResolverMode<E::Backend>,
+///     M: ResolverMode<E::Version>,
 /// {
 ///     engine.apply(event).expect("the event applies");
 /// }
@@ -103,26 +97,24 @@ use sql_traits::prelude::DatabaseLike;
 pub struct Dispatch<'engine, E, I, DB, M>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike,
-    M: ResolverMode<E::Backend>,
+    M: ResolverMode<E::Version>,
 {
     engine: &'engine mut AutoResolvingEngine<E, I, DB, M>,
-    notifications: Dispatched<I, E::Backend, E::Checkpoint>,
+    notifications: Dispatched<I, E::Version, E::Checkpoint>,
 }
 
 impl<'engine, E, I, DB, M> Dispatch<'engine, E, I, DB, M>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike,
-    M: ResolverMode<E::Backend>,
+    M: ResolverMode<E::Version>,
 {
     pub(super) const fn new(
         engine: &'engine mut AutoResolvingEngine<E, I, DB, M>,
-        notifications: Dispatched<I, E::Backend, E::Checkpoint>,
+        notifications: Dispatched<I, E::Version, E::Checkpoint>,
     ) -> Self {
         Self {
             engine,
@@ -146,10 +138,9 @@ where
 impl<E, I, DB, X> Dispatch<'_, E, I, DB, SyncMode<X>>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
-    X: Connector<Backend = E::Backend>,
+    X: Connector<Version = E::Version>,
 {
     /// Execute every read this event queued, delivering each installed answer
     /// into `sink` as it completes, and hand back both halves.
@@ -159,9 +150,9 @@ where
     /// arrives either way. The event was folded exactly once and nothing will
     /// offer those notifications again, so a failed read cannot be allowed to
     /// take them with it.
-    pub fn resolve<S>(self, sink: S) -> Settled<I, E::Backend, E::Checkpoint, X::Error, ()>
+    pub fn resolve<S>(self, sink: S) -> Settled<I, E::Version, E::Checkpoint, X::Error, ()>
     where
-        S: FnMut(ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>),
+        S: FnMut(ReadDelivery<I, E::Version, E::Checkpoint, X::Error>),
     {
         let Self {
             engine,
@@ -178,7 +169,7 @@ where
     ///
     /// The convenience shape over [`resolve`](Self::resolve), with the same
     /// split of fates between the two halves.
-    pub fn resolve_collect(self) -> Settled<I, E::Backend, E::Checkpoint, X::Error> {
+    pub fn resolve_collect(self) -> Settled<I, E::Version, E::Checkpoint, X::Error> {
         let Self {
             engine,
             notifications,
@@ -195,14 +186,12 @@ where
 impl<'engine, E, I, DB, X> Dispatch<'engine, E, I, DB, AsyncMode<X>>
 where
     E: CdcEvent + Send + Sync,
-    E::Backend: SqlLiteralParse,
-    <E::Backend as Backend>::Dialect: Send + Sync,
     E::Checkpoint: Send + Sync,
     I: IdTypes,
     I::ConsumerId: Send,
     I::SessionId: Send,
     DB: DatabaseLike + Send + Sync + 'static,
-    X: AsyncConnector<Backend = E::Backend>,
+    X: AsyncConnector<Version = E::Version>,
 {
     /// Async twin of the synchronous `resolve`, with the concurrency the
     /// async engine's drain describes.
@@ -221,11 +210,11 @@ where
     pub fn resolve<S>(
         self,
         sink: S,
-    ) -> impl core::future::Future<Output = Settled<I, E::Backend, E::Checkpoint, X::Error, ()>>
+    ) -> impl core::future::Future<Output = Settled<I, E::Version, E::Checkpoint, X::Error, ()>>
            + Send
            + 'engine
     where
-        S: FnMut(ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>) + Send + 'engine,
+        S: FnMut(ReadDelivery<I, E::Version, E::Checkpoint, X::Error>) + Send + 'engine,
     {
         let Self {
             engine,
@@ -246,7 +235,7 @@ where
     /// reason.
     pub fn resolve_collect(
         self,
-    ) -> impl core::future::Future<Output = Settled<I, E::Backend, E::Checkpoint, X::Error>>
+    ) -> impl core::future::Future<Output = Settled<I, E::Version, E::Checkpoint, X::Error>>
            + Send
            + 'engine {
         let Self {
@@ -275,9 +264,15 @@ where
 /// later drain through [`AutoResolvingEngine::resolve`], never a second
 /// `apply` of the same event.
 #[must_use = "both halves carry deliveries, and dropping either one drops its subscriptions' updates"]
-pub struct Settled<I: IdTypes, B: Backend, C: Checkpoint, XE, R = ResolvedReads<I, B, C, XE>> {
+pub struct Settled<
+    I: IdTypes,
+    V: PgVersion + 'static,
+    C: Checkpoint,
+    XE,
+    R = ResolvedReads<I, V, C, XE>,
+> {
     /// What the event answered in process, with no database round trip.
-    pub dispatched: Dispatched<I, B, C>,
+    pub dispatched: Dispatched<I, V, C>,
     /// What the queued reads answered, or the failure that stopped them.
     pub reads: Result<R, ReExecError<XE>>,
 }

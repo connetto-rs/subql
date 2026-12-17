@@ -11,11 +11,10 @@ pub use sql_predicate_vm::backend::{
     CheckTexts, ColumnCollation, ColumnComparison, ColumnComparisonOf, ComparisonContext,
     CustomScalars, DecimalQuotientError, DeclaredType, DivisionRule, FloatOrder, FloatSumOverflow,
     FloatWidth, GroupKeyEncoder, IntWidth, Interval, JsonDocument, MeanRule, NamedColumnCollation,
-    NoCustom, NoCustomScalars, NullSafeEquality, NumericWidening, NumericWidth, Pg14, Pg15, Pg16,
-    Pg17, Pg18, PgVersion, Postgres, ScalarCore, ScalarDecimal, ScalarFamily, ScalarKey,
-    ScalarKind, ScalarKindOf, ScalarText, ScalarTruth, SumRule, TextCase, TextOperation,
-    TextResolution, TextRule, TextWidth, TrailingSpaces, TypeNames, Value, ValueKind, ValueKindOf,
-    VarianceSeed,
+    NoCustom, NoCustomScalars, NullSafeEquality, NumericWidening, NumericWidth, Pg15, Pg16, Pg17,
+    Pg18, PgVersion, Postgres, ScalarCore, ScalarDecimal, ScalarFamily, ScalarKey, ScalarKind,
+    ScalarKindOf, ScalarText, ScalarTruth, SumRule, TextCase, TextOperation, TextResolution,
+    TextRule, TextWidth, TrailingSpaces, TypeNames, Value, ValueKind, ValueKindOf, VarianceSeed,
 };
 
 pub(crate) mod cdc_event;

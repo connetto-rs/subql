@@ -3,15 +3,15 @@
 //! `r > 0` over `r = 0.0025` is a row on every engine. The candidate index
 //! reads a range as integers, where `> 0` starts at `1`, so a float between
 //! two integers must not be filed under it.
-use subql::backend::{Backend, Postgres, Value};
+
+use subql::backend::{Pg18, PgVersion, Value};
 
 /// Whether a row with `r = 0.0025` is delivered.
-fn delivers<B>(ddl: &str, predicate: &str) -> bool
+fn delivers<V>(ddl: &str, predicate: &str) -> bool
 where
-    B: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse + core::fmt::Debug,
-    B::Dialect: sqlparser::dialect::Dialect + Default + 'static,
+    V: PgVersion + 'static,
 {
-    crate::common::semantics::notifies::<B>(
+    crate::common::semantics::notifies::<V>(
         ddl,
         "t",
         &format!("SELECT * FROM t WHERE {predicate}"),
@@ -31,7 +31,7 @@ fn an_integer_bound_on_a_float_column_keeps_the_fraction() {
         ("NOT (r > 0)", false),
     ] {
         assert_eq!(
-            delivers::<Postgres>(
+            delivers::<Pg18>(
                 "CREATE TABLE t (id INT PRIMARY KEY, r DOUBLE PRECISION)",
                 predicate
             ),

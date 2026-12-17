@@ -4,11 +4,11 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 /// `reports` and `"Reports"` are two PostgreSQL tables.
 const TWINS: &str = r#"CREATE TABLE reports (id INT PRIMARY KEY, title TEXT);
@@ -40,7 +40,7 @@ fn tables_heard(
                 .unwrap_or_else(|| panic!("{table} is in the catalog"))
         })
         .collect();
-    let mut engine = Engine::new(catalog, PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog);
     subscribe(&mut engine);
 
     let mut heard = Vec::new();
@@ -150,7 +150,7 @@ fn a_followed_row_belongs_to_the_table_its_name_resolves_to() {
 #[test]
 fn a_quoted_spelling_no_table_holds_is_refused_as_written() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, TWINS).expect("DDL parses");
-    let mut engine = Engine::new(catalog, PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog);
     assert!(matches!(
         engine.register(SubscriptionRequest::new(1u64, r#"SELECT * FROM "REPORTS""#)),
         Err(RegisterError::UnknownTable(name)) if name == r#""REPORTS""#
@@ -169,7 +169,7 @@ fn a_follow_of_a_quoted_table_refuses_a_key_it_cannot_match() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("DDL parses");
     let notes = catalog_helpers::table_id::<Postgres, _>(&catalog, r#""Notes""#)
         .expect("Notes is in the catalog");
-    let mut engine = Engine::new(catalog, PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog);
     assert!(matches!(
         engine.follow_row(1u64, r#""Reports""#, vec![]),
         Err(RegisterError::UnsupportedSql(message)) if message

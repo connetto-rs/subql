@@ -4,6 +4,7 @@
 
 use super::fixtures::*;
 use super::*;
+use crate::backend::Pg18;
 
 /// `debounced` counts the unanswered-cell path, not only the trigger
 /// path.
@@ -33,7 +34,7 @@ fn a_debounced_unanswered_read_is_reported() {
     let unanswerable = |id: i64| {
         let mut cells = row(id, 5.0);
         cells[3] = Value::Missing;
-        TestEvent::<Postgres>::update(tid, row(id, 5.0), cells)
+        TestEvent::<Pg18>::update(tid, row(id, 5.0), cells)
             .with_pk_columns([0u16])
             .with_changed_columns([1u16])
     };

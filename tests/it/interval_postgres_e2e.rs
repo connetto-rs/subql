@@ -7,7 +7,7 @@
 use crate::common;
 
 use diesel::connection::SimpleConnection;
-use subql::backend::{Interval, Postgres, Value};
+use subql::backend::{Interval, Pg18, Postgres, Value};
 use subql::reexec::{Connector, PgDieselConnector, ReadQuery};
 
 const SETUP: &str = "CREATE TABLE shifts (id INT PRIMARY KEY, span INTERVAL); \
@@ -74,10 +74,11 @@ fn interval_aggregates_seed_and_fold_as_postgres_answers() {
     .unwrap();
     let table = subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "shifts").unwrap();
     let mut engine: subql::SubscriptionEngine<
-        TestEvent<Postgres>,
+        TestEvent<Pg18>,
         subql::DefaultIds,
         sql_traits::structs::ParserDB,
-    > = subql::SubscriptionEngine::new(catalog, sqlparser::dialect::PostgreSqlDialect {});
+    > = subql::SubscriptionEngine::new(catalog);
+
     let connector = PgDieselConnector::new(db.connect());
     let mut held = (String::new(), String::new());
     let mut record = |updates: Vec<subql::AggregateValueUpdate<subql::DefaultIds>>| {
@@ -129,7 +130,7 @@ fn interval_aggregates_seed_and_fold_as_postgres_answers() {
     db.connect()
         .batch_execute("INSERT INTO shifts VALUES (4, '1 year -00:00:00.000007')")
         .unwrap();
-    let insert = TestEvent::<Postgres>::insert(
+    let insert = TestEvent::<Pg18>::insert(
         table,
         vec![Value::Int(4), interval("1 year -00:00:00.000007")],
     )

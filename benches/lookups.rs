@@ -10,7 +10,7 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use std::fmt::Write as _;
 use std::hint::black_box;
-use subql::backend::CdcEvent;
+use subql::backend::{CdcEvent, Pg18, Postgres};
 use subql::wal::{parse_wal2json_v1, ChangeV1, Wal2JsonV2Event, Wal2JsonV2Reader};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
@@ -86,15 +86,12 @@ fn v1_update(changed: usize) -> ChangeV1 {
 /// Resolving every column name of a wide table by ordinal.
 fn column_name_benchmark(c: &mut Criterion) {
     let db = wide_catalog();
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "wide")
-        .expect("wide resolves");
+    let table = catalog_helpers::table_id::<Postgres, _>(&db, "wide").expect("wide resolves");
     let mut group = c.benchmark_group("catalog_column_name");
     group.bench_function("wide_table_every_ordinal", |b| {
         b.iter(|| {
             for column in 0..u16::try_from(WIDTH).unwrap_or(0) {
-                black_box(catalog_helpers::column_name::<subql::backend::Postgres, _>(
-                    &db, table, column,
-                ));
+                black_box(catalog_helpers::column_name::<Pg18, _>(&db, table, column));
             }
         });
     });
@@ -125,7 +122,7 @@ fn wire_dispatch_benchmark(c: &mut Criterion) {
     for predicates in [1usize, 16] {
         let db = wide_catalog();
         let mut engine: SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(db, PostgreSqlDialect {});
+            SubscriptionEngine::new(db);
         for subscription in 0..predicates {
             engine
                 .register(SubscriptionRequest::new(

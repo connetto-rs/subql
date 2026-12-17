@@ -2,7 +2,8 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
+
 use subql::compiler::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
@@ -10,13 +11,14 @@ use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, qty BIGINT, rate DOUBLE PRECISION)";
 
 macro_rules! dispatch {
-    ($backend:ty, $dialect:ty, $ddl:expr, $predicate:expr, $cells:expr) => {{
+    ($version:ty, $ddl:expr, $predicate:expr, $cells:expr) => {{
         let db =
-            ParserDB::parse(crate::common::parser_dialect::<$dialect>(), $ddl).expect("DDL parses");
-        let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, "t")
-            .expect("t is in the catalog");
-        let mut engine: SubscriptionEngine<TestEvent<$backend>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(db, <$dialect>::default());
+            ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, $ddl).expect("DDL parses");
+        let table =
+            catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
+        let mut engine: SubscriptionEngine<TestEvent<$version>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(db);
+
         let registered = engine
             .register(SubscriptionRequest::new(1u64, $predicate))
             .expect("the predicate registers");
@@ -41,8 +43,7 @@ fn row(qty: i64, rate: f64) -> Vec<Value<Postgres>> {
 #[test]
 fn pg_division_by_zero_fails_the_subscription() {
     let notifications = dispatch!(
-        Postgres,
-        PostgreSqlDialect,
+        Pg18,
         DDL,
         "SELECT * FROM t WHERE 100 / qty > 0",
         row(0, 1.0)
@@ -65,8 +66,7 @@ fn pg_division_by_zero_fails_the_subscription() {
 #[test]
 fn pg_modulo_by_zero_fails_the_subscription() {
     let notifications = dispatch!(
-        Postgres,
-        PostgreSqlDialect,
+        Pg18,
         DDL,
         "SELECT * FROM t WHERE 100 % qty > 0",
         row(0, 1.0)
@@ -88,8 +88,7 @@ fn pg_modulo_by_zero_fails_the_subscription() {
 #[test]
 fn pg_float_division_by_zero_fails_the_subscription() {
     let notifications = dispatch!(
-        Postgres,
-        PostgreSqlDialect,
+        Pg18,
         DDL,
         "SELECT * FROM t WHERE 100.0 / rate > 0",
         row(1, 0.0)
@@ -111,8 +110,7 @@ fn pg_float_division_by_zero_fails_the_subscription() {
 #[test]
 fn sound_division_still_answers() {
     let notifications = dispatch!(
-        Postgres,
-        PostgreSqlDialect,
+        Pg18,
         DDL,
         "SELECT * FROM t WHERE 100 / qty > 9",
         row(10, 1.0)
@@ -124,8 +122,7 @@ fn sound_division_still_answers() {
 #[test]
 fn the_one_quotient_that_does_not_fit_is_an_overflow() {
     let notifications = dispatch!(
-        Postgres,
-        PostgreSqlDialect,
+        Pg18,
         DDL,
         "SELECT * FROM t WHERE qty / -1 > 0",
         row(i64::MIN, 1.0)
@@ -146,8 +143,7 @@ fn the_one_quotient_that_does_not_fit_is_an_overflow() {
 #[test]
 fn modulo_has_no_overflow_case() {
     let notifications = dispatch!(
-        Postgres,
-        PostgreSqlDialect,
+        Pg18,
         DDL,
         "SELECT * FROM t WHERE qty % -1 = 0",
         row(i64::MIN, 1.0)
@@ -166,8 +162,8 @@ fn modulo_has_no_overflow_case() {
 fn an_aggregate_refused_on_both_images_reports_the_first_refusal() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     let subscription = engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -207,8 +203,9 @@ fn an_aggregate_refused_on_both_images_reports_the_first_refusal() {
 fn dispatch_reports_a_refused_aggregate() {
     let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
     let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
+
     let subscription = engine
         .register(SubscriptionRequest::new(
             7u64,

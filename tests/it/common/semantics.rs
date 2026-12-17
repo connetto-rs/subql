@@ -1,38 +1,25 @@
-//! Register-and-dispatch scaffold shared by the `semantics_*` suites.
-//!
-//! Five suites carried the same six statements and two carried the same
-//! registration, and the `not_served_because` guard was present in only
-//! two of them. Without it a predicate the engine demoted to a database
-//! read dispatches nothing, `inserted()` comes back empty, and a negative
-//! assertion passes for the wrong reason. That hid a stale claim in
-//! `semantics_bpchar.rs`.
-//!
-//! These are functions, not macros. Nothing here needed one, and writing
-//! it as a function is what revealed that the dialect the five copies
-//! passed alongside the backend is redundant: `SubscriptionEngine::new`
-//! takes `B::Dialect`, so the two could never disagree.
+//! Shared registration and dispatch helpers.
 
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::Dialect;
-use subql::backend::{Backend, Value};
-use subql::compiler::SqlLiteralParse;
+
+use subql::backend::PgVersion;
+use subql::backend::Postgres;
+use subql::backend::Value;
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, Registered, SubscriptionEngine, SubscriptionRequest};
 
 /// Register `predicate`, assert it is answered in process, and report
 /// whether an insert of `cells` into `table` reaches a consumer.
-pub fn notifies<B>(ddl: &str, table: &str, predicate: &str, cells: Vec<Value<B>>) -> bool
+pub fn notifies<V>(ddl: &str, table: &str, predicate: &str, cells: Vec<Value<Postgres<V>>>) -> bool
 where
-    B: Backend + SqlLiteralParse + core::fmt::Debug,
-    B::Dialect: Dialect + Default + 'static,
+    V: PgVersion + 'static,
 {
-    let db =
-        ParserDB::parse(crate::common::parser_dialect::<B::Dialect>(), ddl).expect("DDL parses");
+    let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).expect("DDL parses");
     // Every copy resolved the table through `Postgres` whatever the backend.
-    let table_id = catalog_helpers::table_id::<subql::backend::Postgres, _>(&db, table)
-        .expect("the table is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, <B::Dialect as Default>::default());
+    let table_id =
+        catalog_helpers::table_id::<Postgres, _>(&db, table).expect("the table is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     let registered = engine
         .register(SubscriptionRequest::new(1u64, predicate))
         .expect("the predicate registers");
@@ -49,15 +36,13 @@ where
 
 /// The registration for `predicate`, for the tests that assert a tier or a
 /// refusal cause rather than an answer.
-pub fn register<B>(ddl: &str, predicate: &str) -> Registered<B>
+pub fn register<V>(ddl: &str, predicate: &str) -> Registered<V>
 where
-    B: Backend + SqlLiteralParse,
-    B::Dialect: Dialect + Default + 'static,
+    V: PgVersion + 'static,
 {
-    let db =
-        ParserDB::parse(crate::common::parser_dialect::<B::Dialect>(), ddl).expect("DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, <B::Dialect as Default>::default());
+    let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).expect("DDL parses");
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     engine
         .register(SubscriptionRequest::new(1u64, predicate))
         .expect("registration succeeds, in process or as a read")
@@ -65,15 +50,13 @@ where
 
 /// Whether `predicate` is answered in process. A registration that fails,
 /// as a statement the engine itself would refuse does, is not.
-pub fn served<B>(ddl: &str, predicate: &str) -> bool
+pub fn served<V>(ddl: &str, predicate: &str) -> bool
 where
-    B: Backend + SqlLiteralParse,
-    B::Dialect: Dialect + Default + 'static,
+    V: PgVersion + 'static,
 {
-    let db =
-        ParserDB::parse(crate::common::parser_dialect::<B::Dialect>(), ddl).expect("DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db, <B::Dialect as Default>::default());
+    let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).expect("DDL parses");
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db);
     engine
         .register(SubscriptionRequest::new(1u64, predicate))
         .is_ok_and(|registered| registered.not_served_because.is_none())

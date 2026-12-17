@@ -1,3 +1,4 @@
+use crate::backend::{PgVersion, Postgres};
 use crate::{catalog_helpers, RegisterError, TableId};
 use alloc::string::{String, ToString};
 use sql_traits::prelude::DatabaseLike;
@@ -60,7 +61,7 @@ impl<'a> SqlTableName<'a> {
     /// [`RegisterError::AmbiguousTable`] when the qualifier and the search path
     /// reach different tables, and [`RegisterError::UnknownTable`], naming the
     /// reference as written, when neither reaches one.
-    pub fn resolve<B: crate::backend::Backend, DB: DatabaseLike>(
+    pub fn resolve<V: PgVersion + 'static, DB: DatabaseLike>(
         &self,
         database: &DB,
     ) -> Result<TableId, RegisterError> {
@@ -69,7 +70,7 @@ impl<'a> SqlTableName<'a> {
             name.clone()
                 .with_schema(&schema.value, schema.quote_style.is_some())
         });
-        resolve_table_reference::<B, DB>(qualified.as_ref(), &name, database).map_err(|error| {
+        resolve_table_reference::<V, DB>(qualified.as_ref(), &name, database).map_err(|error| {
             match error {
                 TableResolutionError::Ambiguous {
                     qualified,
@@ -93,29 +94,31 @@ impl<'a> SqlTableName<'a> {
 
 /// Resolve a written reference through its qualifier, and through the search
 /// path by its name alone, refusing one the two resolve differently.
-pub fn resolve_table_reference<B: crate::backend::Backend, DB: DatabaseLike>(
+pub fn resolve_table_reference<V: PgVersion + 'static, DB: DatabaseLike>(
     qualified: Option<&TargetName<'_>>,
     unqualified: &TargetName<'_>,
     database: &DB,
 ) -> Result<TableId, TableResolutionError> {
-    let qualified_id = qualified
-        .and_then(|target| catalog_helpers::table_id_for_name::<B, DB>(database, target.clone()));
-    let unqualified_id = catalog_helpers::table_id_for_name::<B, DB>(database, unqualified.clone());
+    let qualified_id = qualified.and_then(|target| {
+        catalog_helpers::table_id_for_name::<Postgres<V>, DB>(database, target.clone())
+    });
+    let unqualified_id =
+        catalog_helpers::table_id_for_name::<Postgres<V>, DB>(database, unqualified.clone());
     resolve_table_ids(qualified_id, unqualified_id, || {
         (qualified.map(ToString::to_string), unqualified.to_string())
     })
 }
 
 /// Resolve table-name parts carried as wire identifier values.
-pub fn resolve_table_parts<B: crate::backend::Backend, DB: DatabaseLike>(
+pub fn resolve_table_parts<V: PgVersion + 'static, DB: DatabaseLike>(
     schema: Option<&str>,
     table: &str,
     database: &DB,
 ) -> Result<TableId, TableResolutionError> {
     let qualified_id = schema.and_then(|schema| {
-        catalog_helpers::table_id_in_schema::<B, DB>(database, Some(schema), table)
+        catalog_helpers::table_id_in_schema::<V, DB>(database, Some(schema), table)
     });
-    let unqualified_id = catalog_helpers::table_id_in_schema::<B, DB>(database, None, table);
+    let unqualified_id = catalog_helpers::table_id_in_schema::<V, DB>(database, None, table);
     resolve_table_ids(qualified_id, unqualified_id, || {
         (
             schema.map(|schema| alloc::format!("{schema}.{table}")),
@@ -156,6 +159,7 @@ fn resolve_table_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{Pg18, Postgres};
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::GenericDialect;
 
@@ -166,14 +170,11 @@ mod tests {
     #[test]
     fn resolves_known_table() {
         let db = parse("CREATE TABLE orders (id INT);");
-        let resolved = resolve_table_reference::<crate::backend::Postgres, _>(
-            None,
-            &TargetName::new("orders", false),
-            &db,
-        )
-        .expect("resolution should succeed");
+        let resolved =
+            resolve_table_reference::<Pg18, _>(None, &TargetName::new("orders", false), &db)
+                .expect("resolution should succeed");
         assert_eq!(
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "orders"),
+            catalog_helpers::table_id::<Postgres, _>(&db, "orders"),
             Some(resolved)
         );
     }
@@ -192,16 +193,15 @@ mod tests {
             r#"CREATE TABLE "my.table" (id INT);"#,
         )
         .expect("DDL parses");
-        let expected =
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, r#""my.table""#)
-                .expect("the quoted spelling resolves");
+        let expected = catalog_helpers::table_id::<Postgres, _>(&db, r#""my.table""#)
+            .expect("the quoted spelling resolves");
 
         assert_eq!(
-            resolve_table_parts::<crate::backend::Postgres, _>(None, "my.table", &db),
+            resolve_table_parts::<Pg18, _>(None, "my.table", &db),
             Ok(expected)
         );
         assert_eq!(
-            resolve_table_parts::<crate::backend::Postgres, _>(Some("public"), "my.table", &db),
+            resolve_table_parts::<Pg18, _>(Some("public"), "my.table", &db),
             Ok(expected),
             "and the schema the catalog stores it under reaches it too"
         );
@@ -217,15 +217,14 @@ mod tests {
                CREATE TABLE "App"."Docs" (id INT);"#,
         )
         .expect("DDL parses");
-        let expected =
-            catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, r#""App"."Docs""#)
-                .expect("the mixed-case table exists");
-        let folded = catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "app.docs")
+        let expected = catalog_helpers::table_id::<Postgres, _>(&db, r#""App"."Docs""#)
+            .expect("the mixed-case table exists");
+        let folded = catalog_helpers::table_id::<Postgres, _>(&db, "app.docs")
             .expect("the folded table exists");
 
         assert_ne!(expected, folded);
         assert_eq!(
-            resolve_table_parts::<crate::backend::Postgres, _>(Some("App"), "Docs", &db),
+            resolve_table_parts::<Pg18, _>(Some("App"), "Docs", &db),
             Ok(expected)
         );
     }
@@ -242,10 +241,8 @@ mod tests {
                CREATE TABLE Sales."Ledger" (id INT);"#,
         )
         .expect("DDL parses");
-        let written = |name| catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, name);
-        let wire = |schema, table| {
-            resolve_table_parts::<crate::backend::Postgres, _>(Some(schema), table, &db).ok()
-        };
+        let written = |name| catalog_helpers::table_id::<Postgres, _>(&db, name);
+        let wire = |schema, table| resolve_table_parts::<Pg18, _>(Some(schema), table, &db).ok();
 
         assert_eq!(wire("sales", "orders"), written("sales.orders"));
         assert_eq!(wire("sales", "Ledger"), written(r#"sales."Ledger""#));
@@ -258,7 +255,7 @@ mod tests {
     fn unknown_contains_best_available_reference() {
         let db = parse("CREATE TABLE elsewhere (id INT);");
 
-        let err = resolve_table_reference::<crate::backend::Postgres, _>(
+        let err = resolve_table_reference::<Pg18, _>(
             Some(&TargetName::new("orders", false).with_schema("public", false)),
             &TargetName::new("orders", false),
             &db,
@@ -272,12 +269,9 @@ mod tests {
             } if qualified == "public.orders" && unqualified == "orders"
         ));
 
-        let err_unqualified = resolve_table_reference::<crate::backend::Postgres, _>(
-            None,
-            &TargetName::new("orders", false),
-            &db,
-        )
-        .expect_err("unqualified missing table should fail");
+        let err_unqualified =
+            resolve_table_reference::<Pg18, _>(None, &TargetName::new("orders", false), &db)
+                .expect_err("unqualified missing table should fail");
         assert!(matches!(
             err_unqualified,
             TableResolutionError::Unknown {

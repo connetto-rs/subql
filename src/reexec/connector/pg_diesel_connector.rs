@@ -4,6 +4,8 @@
 
 #[cfg(feature = "executor-diesel-postgres")]
 use super::diesel_connector::{load_page_postgres, load_scalar, load_scalar_row};
+#[cfg(feature = "executor-diesel-postgres")]
+use crate::backend::{Pg18, Postgres};
 // The async connector reads the fence row type from this module, so the
 // module is compiled without the sync feature: everything the sync connector
 // alone needs follows it.
@@ -152,7 +154,7 @@ impl<S: SessionSetup> Connector for PgDieselConnector<S> {
     type AuthContext = S;
     type Error = diesel::result::Error;
     type Checkpoint = crate::PgCommitPosition;
-    type Backend = crate::backend::Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, error: &Self::Error) -> super::FailureClass {
         <diesel::pg::Pg as super::DieselFailureClass>::failure_class(error)
@@ -160,22 +162,28 @@ impl<S: SessionSetup> Connector for PgDieselConnector<S> {
 
     fn execute_scalar(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         kind: ScalarFamily,
         auth: &S,
-    ) -> Result<(Value<Self::Backend>, Option<crate::PgSnapshotFence>), Self::Error> {
+    ) -> Result<
+        (
+            Value<Postgres<Self::Version>>,
+            Option<crate::PgSnapshotFence>,
+        ),
+        Self::Error,
+    > {
         let mut conn = self.conn.borrow_mut();
         read_in_snapshot(&mut conn, auth.setup_statements(), |conn| {
-            load_scalar::<_, Self::Backend>(conn, query, kind)
+            load_scalar::<_, Self::Version>(conn, query, kind)
         })
     }
 
     fn read_page(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         max_bytes: usize,
         auth: &S,
-    ) -> Result<Snapshot<RowPage<crate::backend::Postgres>, Self::Checkpoint>, Self::Error> {
+    ) -> Result<Snapshot<RowPage<Pg18>, Self::Checkpoint>, Self::Error> {
         let mut conn = self.conn.borrow_mut();
         // The page and the fence share one snapshot, so a caller reconciling
         // pages against the change stream knows exactly which changes this one
@@ -191,7 +199,7 @@ impl<S: SessionSetup> Connector for PgDieselConnector<S> {
     /// transaction. The first cursor's session setup is the transaction's.
     fn open_cursor(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         auth: &S,
     ) -> Result<super::CursorId, super::CursorError<Self::Error>> {
         use diesel::connection::TransactionManager as _;
@@ -243,7 +251,7 @@ impl<S: SessionSetup> Connector for PgDieselConnector<S> {
         &self,
         cursor: super::CursorId,
         max_bytes: usize,
-    ) -> Result<Snapshot<RowPage<Self::Backend>, Self::Checkpoint>, super::CursorError<Self::Error>>
+    ) -> Result<Snapshot<RowPage<Self::Version>, Self::Checkpoint>, super::CursorError<Self::Error>>
     {
         let mut conn = self.conn.borrow_mut();
         let mut cursors = self.cursors.borrow_mut();
@@ -283,19 +291,19 @@ impl<S: SessionSetup> Connector for PgDieselConnector<S> {
 
     fn execute_scalar_row(
         &self,
-        query: &ReadQuery<'_, Self::Backend>,
+        query: &ReadQuery<'_, Self::Version>,
         kinds: &[ScalarFamily],
         auth: &S,
     ) -> Result<
         (
-            alloc::vec::Vec<Value<Self::Backend>>,
+            alloc::vec::Vec<Value<Postgres<Self::Version>>>,
             Option<crate::PgSnapshotFence>,
         ),
         ScalarRowError<Self::Error>,
     > {
         let mut conn = self.conn.borrow_mut();
         read_in_snapshot(&mut conn, auth.setup_statements(), |conn| {
-            load_scalar_row::<_, Self::Backend>(conn, query, kinds)
+            load_scalar_row::<_, Self::Version>(conn, query, kinds)
         })
         .map_err(ScalarRowError::Connector)
     }
@@ -342,7 +350,7 @@ pub(super) struct PgCursorState {
     pub(super) name: String,
     fence: Option<crate::PgSnapshotFence>,
     columns: alloc::vec::Vec<String>,
-    leftover: alloc::collections::VecDeque<alloc::vec::Vec<Value<crate::backend::Postgres>>>,
+    leftover: alloc::collections::VecDeque<alloc::vec::Vec<Value<Postgres>>>,
 }
 
 #[cfg(feature = "executor-diesel-postgres")]
@@ -369,9 +377,8 @@ pub(super) fn fetch_page_from(
     held: &mut PgCursorState,
     max_bytes: usize,
     batch: usize,
-) -> diesel::QueryResult<Snapshot<RowPage<crate::backend::Postgres>, crate::PgCommitPosition>> {
-    let mut rows: alloc::vec::Vec<alloc::vec::Vec<Value<crate::backend::Postgres>>> =
-        alloc::vec::Vec::new();
+) -> diesel::QueryResult<Snapshot<RowPage<Pg18>, crate::PgCommitPosition>> {
+    let mut rows: alloc::vec::Vec<alloc::vec::Vec<Value<Postgres>>> = alloc::vec::Vec::new();
     let mut spent = 0_usize;
     loop {
         if super::drain_cursor_buffer(&mut held.leftover, &mut rows, &mut spent, max_bytes) {

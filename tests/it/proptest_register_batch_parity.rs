@@ -39,7 +39,8 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
+use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{
     DefaultIds, EvictionPolicy, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest,
@@ -48,11 +49,11 @@ use subql::{
 
 const CATALOG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn fresh(cap: Option<usize>, policy: Option<EvictionPolicy>) -> Engine {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).unwrap();
-    let mut engine = SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+    let mut engine = SubscriptionEngine::new(catalog);
     if let (Some(cap), Some(policy)) = (cap, policy) {
         engine = engine.with_max_subscriptions(cap, policy);
     }
@@ -61,8 +62,7 @@ fn fresh(cap: Option<usize>, policy: Option<EvictionPolicy>) -> Engine {
 
 fn fresh_custom(cap: usize) -> Engine {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).unwrap();
-    SubscriptionEngine::new(catalog, PostgreSqlDialect {})
-        .with_custom_eviction(cap, lowest_consumer_evictor)
+    SubscriptionEngine::new(catalog).with_custom_eviction(cap, lowest_consumer_evictor)
 }
 
 /// Distinct SQL strings per `(consumer, tag)` so registrations are not
@@ -76,7 +76,7 @@ fn spec_sql(consumer_id: u64, tag: u32) -> String {
     )
 }
 
-fn build_spec(consumer_id: u64, tag: u32) -> SubscriptionRequest<DefaultIds, Postgres> {
+fn build_spec(consumer_id: u64, tag: u32) -> SubscriptionRequest<DefaultIds, Pg18> {
     SubscriptionRequest::new(consumer_id, spec_sql(consumer_id, tag))
 }
 
@@ -84,7 +84,7 @@ fn arb_spec_pairs() -> impl Strategy<Value = Vec<(u64, u32)>> {
     vec((0u64..6, 0u32..32), 0..16)
 }
 
-fn materialise(pairs: &[(u64, u32)]) -> Vec<SubscriptionRequest<DefaultIds, Postgres>> {
+fn materialise(pairs: &[(u64, u32)]) -> Vec<SubscriptionRequest<DefaultIds, Pg18>> {
     pairs.iter().map(|(c, t)| build_spec(*c, *t)).collect()
 }
 
@@ -105,7 +105,7 @@ fn arb_scoped_spec_triples() -> impl Strategy<Value = Vec<(u64, u32, ScopeChoice
 
 fn materialise_scoped(
     triples: &[(u64, u32, ScopeChoice)],
-) -> Vec<SubscriptionRequest<DefaultIds, Postgres>> {
+) -> Vec<SubscriptionRequest<DefaultIds, Pg18>> {
     triples
         .iter()
         .map(|(c, t, scope)| {
@@ -227,7 +227,7 @@ fn assert_engine_state_match(
 
 fn run_sequential(
     engine: &mut Engine,
-    specs: Vec<SubscriptionRequest<DefaultIds, Postgres>>,
+    specs: Vec<SubscriptionRequest<DefaultIds, Pg18>>,
 ) -> Vec<Result<Registered, RegisterError>> {
     specs.into_iter().map(|s| engine.register(s)).collect()
 }

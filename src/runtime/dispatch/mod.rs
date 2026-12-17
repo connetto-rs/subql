@@ -8,7 +8,7 @@ use super::{
     partition::TablePartition,
     predicate::{Predicate, PredicateStore},
 };
-use crate::backend::{Backend, CdcEvent, EventRow, RowKind};
+use crate::backend::{CdcEvent, EventRow, PgVersion, Postgres, RowKind};
 use crate::term::TermLookup;
 use crate::{
     compiler::{
@@ -55,7 +55,7 @@ struct DispatchReports {
 struct EvalContext<'a, E: CdcEvent, DB: DatabaseLike> {
     event: &'a E,
     row: RowKind,
-    vm: &'a mut Vm<E::Backend>,
+    vm: &'a mut Vm<Postgres<E::Version>>,
     db: &'a DB,
 }
 
@@ -204,8 +204,8 @@ fn split_transition(
 /// event could not answer it. An unchanged column reads its new value (see
 /// `ResolvedEvent::cell_at`), so this costs nothing on an update to other
 /// columns.
-fn report_absent_cells<I: IdTypes, B: Backend>(
-    (predicates, pred_id): (&PredicateStore<I, B>, PredicateId),
+fn report_absent_cells<I: IdTypes, V: PgVersion + 'static>(
+    (predicates, pred_id): (&PredicateStore<I, V>, PredicateId),
     new: Option<(RoaringBitmap, crate::ColumnId)>,
     old: Option<(RoaringBitmap, crate::ColumnId)>,
     refused: &mut RoaringBitmap,
@@ -245,12 +245,12 @@ enum TermFacts<'a> {
 /// describes. Exact for `AND`, `OR` and any nesting, and it does not grow with
 /// subscriber count.
 fn matched_for_row<'a, I, E, DB>(
-    pred: &Predicate<E::Backend>,
+    pred: &Predicate<E::Version>,
     bitmap: &'a RoaringBitmap,
-    store: &'a PredicateStore<I, E::Backend>,
+    store: &'a PredicateStore<I, E::Version>,
     event: &E,
     row: RowKind,
-    vm: &mut Vm<E::Backend>,
+    vm: &mut Vm<Postgres<E::Version>>,
     db: &DB,
 ) -> Result<RowVerdict<'a>, DispatchError>
 where
@@ -390,9 +390,9 @@ where
 
 /// Each term slot's subscribers awaiting a reread of their set, [`None`] where
 /// nobody does.
-fn awaiting_slots<'a, I: IdTypes, B: crate::backend::Backend>(
-    pred: &Predicate<B>,
-    store: &'a PredicateStore<I, B>,
+fn awaiting_slots<'a, I: IdTypes, V: PgVersion + 'static>(
+    pred: &Predicate<V>,
+    store: &'a PredicateStore<I, V>,
     slots: usize,
 ) -> Vec<Option<&'a RoaringBitmap>> {
     (0..slots)
@@ -408,8 +408,8 @@ fn awaiting_slots<'a, I: IdTypes, B: crate::backend::Backend>(
 
 /// Move every match through a set awaiting its reread to `unanswered`, since
 /// only the reread can confirm it, and answer the column it is reported on.
-fn withhold<B: crate::backend::Backend>(
-    pred: &Predicate<B>,
+fn withhold<V: PgVersion + 'static>(
+    pred: &Predicate<V>,
     varying: &[usize],
     awaiting: &[Option<&RoaringBitmap>],
     matched: &mut RoaringBitmap,
@@ -457,8 +457,8 @@ fn describe_term(
 /// A term's columns are read here rather than by the VM, so an absent one is
 /// invisible to [`Vm::absent_column`] and is carried out alongside the facts.
 fn term_facts_for_row<'a, I, E, DB>(
-    pred: &Predicate<E::Backend>,
-    store: &'a PredicateStore<I, E::Backend>,
+    pred: &Predicate<E::Version>,
+    store: &'a PredicateStore<I, E::Version>,
     event: &E,
     row: RowKind,
     db: &DB,
@@ -480,7 +480,7 @@ where
 
 fn term_fact_for_row<'a, I, E, DB>(
     (predicate, slot, columns): (PredicateId, usize, &[crate::ColumnId]),
-    store: &'a PredicateStore<I, E::Backend>,
+    store: &'a PredicateStore<I, E::Version>,
     event: &E,
     row: RowKind,
     db: &DB,
@@ -672,11 +672,11 @@ impl<I: IdTypes> Iterator for MatchedConsumers<'_, I> {
     }
 }
 
-fn notifications_for_truncate_with_stamps<I: IdTypes, B: Backend, C>(
-    partition: &TablePartition<I, B>,
+fn notifications_for_truncate_with_stamps<I: IdTypes, V: PgVersion + 'static, C>(
+    partition: &TablePartition<I, V>,
     consumer_dict: &ConsumerDictionary<I>,
     stamps: &mut Vec<SubscriptionId>,
-) -> ConsumerNotifications<I, C, B>
+) -> ConsumerNotifications<I, C, V>
 where
     C: crate::Checkpoint,
 {
@@ -791,12 +791,12 @@ fn resolve_ordinals<I: IdTypes>(
 /// probing, see [`TablePartition::select_update_candidates`].
 pub fn dispatch_consumers<I, E, DB>(
     event: &E,
-    partition: &TablePartition<I, E::Backend>,
+    partition: &TablePartition<I, E::Version>,
     consumer_dict: &ConsumerDictionary<I>,
-    vm: &mut Vm<E::Backend>,
+    vm: &mut Vm<Postgres<E::Version>>,
     arity: usize,
     db: &DB,
-) -> ConsumerNotifications<I, E::Checkpoint, E::Backend>
+) -> ConsumerNotifications<I, E::Checkpoint, E::Version>
 where
     I: IdTypes,
     E: CdcEvent,
@@ -815,13 +815,13 @@ where
 /// on `PredicateStore`.
 pub fn dispatch_consumers_with_stamps<I, E, DB>(
     event: &E,
-    partition: &TablePartition<I, E::Backend>,
+    partition: &TablePartition<I, E::Version>,
     consumer_dict: &ConsumerDictionary<I>,
-    vm: &mut Vm<E::Backend>,
+    vm: &mut Vm<Postgres<E::Version>>,
     arity: usize,
     db: &DB,
 ) -> (
-    ConsumerNotifications<I, E::Checkpoint, E::Backend>,
+    ConsumerNotifications<I, E::Checkpoint, E::Version>,
     Vec<SubscriptionId>,
 )
 where
@@ -832,7 +832,7 @@ where
     let checkpoint = event.checkpoint();
     let mut stamps: Vec<SubscriptionId> = Vec::new();
     let mut reports = DispatchReports::default();
-    let notifs: ConsumerNotifications<I, E::Checkpoint, E::Backend> = match event.kind() {
+    let notifs: ConsumerNotifications<I, E::Checkpoint, E::Version> = match event.kind() {
         EventKind::Truncate => {
             let _ = vm;
             notifications_for_truncate_with_stamps(partition, consumer_dict, &mut stamps)
@@ -921,8 +921,8 @@ where
 /// several subscriptions, and only the ones bound to this predicate are
 /// affected. `payload` is the reason, an unreadable [`crate::ColumnId`] or
 /// an [`EvaluationRefusal`], carried unchanged onto each row.
-fn collect_bound_subscriptions<I: IdTypes, B: Backend, T: Copy>(
-    predicates: &PredicateStore<I, B>,
+fn collect_bound_subscriptions<I: IdTypes, V: PgVersion + 'static, T: Copy>(
+    predicates: &PredicateStore<I, V>,
     pred_id: PredicateId,
     consumers: &RoaringBitmap,
     payload: T,
@@ -940,8 +940,8 @@ fn collect_bound_subscriptions<I: IdTypes, B: Backend, T: Copy>(
 
 /// Extend `out` with every subscription through which one of `consumers`
 /// holds `pred_id`.
-fn extend_subscriptions<I: IdTypes, B: Backend>(
-    predicates: &PredicateStore<I, B>,
+fn extend_subscriptions<I: IdTypes, V: PgVersion + 'static>(
+    predicates: &PredicateStore<I, V>,
     pred_id: PredicateId,
     consumers: &RoaringBitmap,
     out: &mut impl Extend<SubscriptionId>,
@@ -954,8 +954,8 @@ fn extend_subscriptions<I: IdTypes, B: Backend>(
 }
 
 /// Record one deterministic predicate failure against every subscription bound to it.
-fn collect_stopped_subscriptions<I: IdTypes, B: Backend>(
-    predicates: &PredicateStore<I, B>,
+fn collect_stopped_subscriptions<I: IdTypes, V: PgVersion + 'static>(
+    predicates: &PredicateStore<I, V>,
     pred_id: PredicateId,
     consumers: &RoaringBitmap,
     error: &DispatchError,
@@ -1012,13 +1012,13 @@ where
 )]
 fn dispatch_update_with_stamps<I, E, DB>(
     event: &E,
-    partition: &TablePartition<I, E::Backend>,
+    partition: &TablePartition<I, E::Version>,
     consumer_dict: &ConsumerDictionary<I>,
-    vm: &mut Vm<E::Backend>,
+    vm: &mut Vm<Postgres<E::Version>>,
     db: &DB,
     stamps: &mut Vec<SubscriptionId>,
     reports: &mut DispatchReports,
-) -> ConsumerNotifications<I, E::Checkpoint, E::Backend>
+) -> ConsumerNotifications<I, E::Checkpoint, E::Version>
 where
     I: IdTypes,
     E: CdcEvent,
@@ -1176,8 +1176,8 @@ where
 fn dispatch_single_eval_bitmap_with_stamps<I, E, DB>(
     event: &E,
     row: RowKind,
-    partition: &TablePartition<I, E::Backend>,
-    vm: &mut Vm<E::Backend>,
+    partition: &TablePartition<I, E::Version>,
+    vm: &mut Vm<Postgres<E::Version>>,
     arity: usize,
     db: &DB,
     accumulators: (&mut Vec<SubscriptionId>, &mut DispatchReports),
@@ -1233,7 +1233,7 @@ where
 
 fn for_each_matching_predicate<I, E, F, DB>(
     candidates: &RoaringBitmap,
-    store: &PredicateStore<I, E::Backend>,
+    store: &PredicateStore<I, E::Version>,
     context: &mut EvalContext<'_, E, DB>,
     reports: &mut DispatchReports,
     mut on_match: F,
@@ -1241,7 +1241,7 @@ fn for_each_matching_predicate<I, E, F, DB>(
     I: IdTypes,
     E: CdcEvent,
     DB: DatabaseLike,
-    F: FnMut(&Predicate<E::Backend>, &RoaringBitmap) -> Result<(), DispatchError>,
+    F: FnMut(&Predicate<E::Version>, &RoaringBitmap) -> Result<(), DispatchError>,
 {
     for pred_id_u32 in candidates {
         let Some(pred_id) = super::ids::PredicateId::try_from_u32(pred_id_u32) else {
@@ -1348,9 +1348,9 @@ const fn weighted_rows_for_agg(kind: EventKind) -> &'static [(i64, RowKind)] {
 
 /// Net aggregate change per subscription and group.
 #[derive(Debug)]
-pub(crate) struct AggregateDelta<B: crate::backend::Backend> {
+pub(crate) struct AggregateDelta<V: PgVersion + 'static> {
     pub subscription: SubscriptionId,
-    pub group: Option<crate::GroupIdentity<B>>,
+    pub group: Option<crate::GroupIdentity<V>>,
     pub delta: Option<AggDelta>,
     /// Source-row change, independent of NULL aggregate cells.
     pub rows: i64,
@@ -1363,9 +1363,9 @@ pub(crate) struct AggregateDelta<B: crate::backend::Backend> {
 /// was served: an update's fold needs both versions, and folding half of it
 /// would move the total by a row the filter never judged. The caller
 /// applies the stop after folding, so the removal happens here.
-fn reported_subscriptions<B: crate::backend::Backend, T>(
+fn reported_subscriptions<V: PgVersion + 'static, T>(
     reports: Vec<(ConsumerOrdinal, SubscriptionId, T)>,
-    deltas: &mut Vec<AggregateDelta<B>>,
+    deltas: &mut Vec<AggregateDelta<V>>,
 ) -> Vec<(SubscriptionId, T)> {
     let mut reported: Vec<(SubscriptionId, T)> = reports
         .into_iter()
@@ -1385,8 +1385,8 @@ fn reported_subscriptions<B: crate::backend::Backend, T>(
     reported
 }
 
-pub(crate) struct AggregateComputation<I: IdTypes, B: crate::backend::Backend> {
-    pub deltas: Vec<AggregateDelta<B>>,
+pub(crate) struct AggregateComputation<I: IdTypes, V: PgVersion + 'static> {
+    pub deltas: Vec<AggregateDelta<V>>,
     pub missing_old: Vec<SubscriptionId>,
     pub group_key_failed: Vec<SubscriptionId>,
     /// Subscriptions whose filter the engine refuses to evaluate for this
@@ -1405,27 +1405,27 @@ pub(crate) struct AggregateComputation<I: IdTypes, B: crate::backend::Backend> {
     pub stopped: Vec<crate::types::StoppedSubscription<I>>,
 }
 
-type AggregateNet<B> = HashMap<
+type AggregateNet<V> = HashMap<
     (SubscriptionId, Option<Vec<u8>>),
-    (Option<AggDelta>, i64, Option<crate::GroupIdentity<B>>),
+    (Option<AggDelta>, i64, Option<crate::GroupIdentity<V>>),
 >;
 
-struct AggregateDeltaState<'a, I: IdTypes, B: crate::backend::Backend> {
-    store: &'a PredicateStore<I, B>,
+struct AggregateDeltaState<'a, I: IdTypes, V: PgVersion + 'static> {
+    store: &'a PredicateStore<I, V>,
     missing_old: &'a HashSet<SubscriptionId>,
-    net: &'a mut AggregateNet<B>,
+    net: &'a mut AggregateNet<V>,
 }
 
-fn accumulate_aggregate_deltas<I, B>(
-    state: &mut AggregateDeltaState<'_, I, B>,
+fn accumulate_aggregate_deltas<I, V>(
+    state: &mut AggregateDeltaState<'_, I, V>,
     consumers: &RoaringBitmap,
     predicate: PredicateId,
-    group: Option<&crate::GroupIdentity<B>>,
+    group: Option<&crate::GroupIdentity<V>>,
     delta: Option<&AggDelta>,
     rows: i64,
 ) where
     I: IdTypes,
-    B: crate::backend::Backend,
+    V: PgVersion + 'static,
 {
     for ordinal in consumers {
         let ordinal = ConsumerOrdinal::new(ordinal);
@@ -1451,7 +1451,7 @@ fn accumulate_aggregate_deltas<I, B>(
 fn subscriptions_missing_old<I, E, DB>(
     event: &E,
     candidates: &RoaringBitmap,
-    store: &PredicateStore<I, E::Backend>,
+    store: &PredicateStore<I, E::Version>,
     db: &DB,
 ) -> HashSet<SubscriptionId>
 where
@@ -1491,9 +1491,9 @@ where
     missing
 }
 
-enum AggregateGroup<B: crate::backend::Backend> {
+enum AggregateGroup<V: PgVersion + 'static> {
     Ungrouped,
-    Group(crate::GroupIdentity<B>),
+    Group(crate::GroupIdentity<V>),
     Unencodable,
 }
 
@@ -1501,9 +1501,9 @@ fn aggregate_group<E, DB>(
     event: &E,
     row: RowKind,
     columns: &[crate::ColumnId],
-    encoder: Option<&crate::backend::GroupKeyEncoder<E::Backend>>,
+    encoder: Option<&crate::backend::GroupKeyEncoder<Postgres<E::Version>>>,
     db: &DB,
-) -> Result<AggregateGroup<E::Backend>, DispatchError>
+) -> Result<AggregateGroup<E::Version>, DispatchError>
 where
     E: CdcEvent,
     DB: DatabaseLike,
@@ -1529,17 +1529,17 @@ struct AggregateFoldState<'a, I: IdTypes, E: CdcEvent, DB: DatabaseLike> {
     weight: i64,
     arity: usize,
     db: &'a DB,
-    predicates: &'a PredicateStore<I, E::Backend>,
+    predicates: &'a PredicateStore<I, E::Version>,
     missing_old: &'a HashSet<SubscriptionId>,
     group_key_failed: &'a mut HashSet<SubscriptionId>,
-    net: &'a mut AggregateNet<E::Backend>,
+    net: &'a mut AggregateNet<E::Version>,
 }
 
 /// Fold the delta one aggregate predicate produces for one weighted row,
 /// and record its consumers when the group key cannot be encoded.
 fn fold_predicate_delta<I, E, DB>(
     state: &mut AggregateFoldState<I, E, DB>,
-    pred: &Predicate<E::Backend>,
+    pred: &Predicate<E::Version>,
     consumers: &RoaringBitmap,
 ) -> Result<(), DispatchError>
 where
@@ -1597,17 +1597,17 @@ where
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn compute_agg_deltas<I, E, DB>(
     event: &E,
-    partition: &TablePartition<I, E::Backend>,
-    vm: &mut Vm<E::Backend>,
+    partition: &TablePartition<I, E::Version>,
+    vm: &mut Vm<Postgres<E::Version>>,
     arity: usize,
     db: &DB,
-) -> AggregateComputation<I, E::Backend>
+) -> AggregateComputation<I, E::Version>
 where
     I: IdTypes,
     E: CdcEvent,
     DB: DatabaseLike,
 {
-    let mut net: AggregateNet<E::Backend> = HashMap::new();
+    let mut net: AggregateNet<E::Version> = HashMap::new();
     let snapshot = partition.load_snapshot();
 
     let kind = event.kind();
@@ -1648,7 +1648,7 @@ where
         );
     }
 
-    let mut deltas: Vec<AggregateDelta<E::Backend>> = net
+    let mut deltas: Vec<AggregateDelta<E::Version>> = net
         .into_iter()
         .filter_map(|((subscription, _), (delta, rows, group))| {
             (rows != 0 || delta.as_ref().is_some_and(|delta| !delta.is_zero())).then_some(

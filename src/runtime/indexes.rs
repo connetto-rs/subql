@@ -16,7 +16,7 @@
 use super::ids::PredicateId;
 use super::partition::ColumnProbe;
 use super::range_index::{RangeIndex, RangeKey, RangeProbe};
-use crate::backend::{Backend, CellPresence, Value};
+use crate::backend::{CellPresence, PgVersion, Postgres, Value};
 use crate::compiler::sql_shape::QueryProjection;
 use crate::compiler::{PlannerAtom, PlannerValue};
 use crate::ColumnId;
@@ -39,15 +39,9 @@ pub enum IndexableCell {
 }
 
 impl IndexableCell {
-    /// Convert a `Value<B>` into an `IndexableCell` when its payload has an
-    /// index key.
-    ///
-    /// Delegates to [`PlannerValue::from_value`], which is also what the
-    /// planner files an equality atom with, so a row cell probes with the
-    /// key its predicate was indexed under. Deriving the two separately is
-    /// what left an atom unprobeable and its predicate silently missed.
+    /// Uses the planner's index key representation for a row cell.
     #[must_use]
-    pub fn from_value<B: Backend>(v: &Value<B>) -> Option<Self> {
+    pub fn from_value<V: PgVersion + 'static>(v: &Value<Postgres<V>>) -> Option<Self> {
         PlannerValue::from_value(v).map(|value| Self::from_planner(&value))
     }
 

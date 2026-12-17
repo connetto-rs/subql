@@ -10,8 +10,8 @@
 use super::async_connector::AsyncConnector;
 use super::auto::{reconcile_fence, AutoResolvingEngine, ResolverMode, SnapshotResult};
 use super::connector::ReExecError;
-use crate::backend::{Backend, CdcEvent, Value};
-use crate::compiler::literals::SqlLiteralParse;
+use crate::backend::PgVersion;
+use crate::backend::{CdcEvent, Value};
 use crate::{IdTypes, SubscriptionId};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -47,17 +47,16 @@ impl<X> AsyncMode<X> {
     }
 }
 
-impl<B: Backend, X: AsyncConnector<Backend = B>> ResolverMode<B> for AsyncMode<X> {
+impl<V: PgVersion + 'static, X: AsyncConnector<Version = V>> ResolverMode<V> for AsyncMode<X> {
     type AuthContext = X::AuthContext;
 }
 
 impl<E, I, DB, X> AutoResolvingEngine<E, I, DB, AsyncMode<X>>
 where
     E: CdcEvent + Sync,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
-    X: AsyncConnector<Backend = E::Backend>,
+    X: AsyncConnector<Version = E::Version>,
 {
     /// Cap the number of trigger re-executions that may be in flight
     /// simultaneously across all [`apply`](Self::apply) and
@@ -122,7 +121,7 @@ where
     #[must_use]
     pub const fn take_undelivered(
         &mut self,
-    ) -> Option<super::Dispatched<I, E::Backend, E::Checkpoint>> {
+    ) -> Option<super::Dispatched<I, E::Version, E::Checkpoint>> {
         self.undelivered.take()
     }
 
@@ -146,7 +145,7 @@ where
     pub async fn snapshot(
         &mut self,
         subscription_id: SubscriptionId,
-    ) -> Result<Option<SnapshotResult<E::Backend, X::Checkpoint, I>>, ReExecError<X::Error>> {
+    ) -> Result<Option<SnapshotResult<E::Version, X::Checkpoint, I>>, ReExecError<X::Error>> {
         let Some(context) = self.contexts.get(&subscription_id) else {
             return Ok(None);
         };
@@ -167,7 +166,7 @@ where
             )
             .await?;
             let mut rows: Vec<_> = pages.into_iter().flat_map(|page| page.rows).collect();
-            super::auto::decode_grouped_seed_rows::<E::Backend>(&mut rows, &bootstrap.kinds);
+            super::auto::decode_grouped_seed_rows::<E::Version>(&mut rows, &bootstrap.kinds);
             let mut installed = crate::Install::install(
                 &mut self.inner,
                 subscription_id,
@@ -338,7 +337,7 @@ where
     /// key column the read named. Neither is retryable.
     pub async fn resolve<S>(&mut self, mut sink: S) -> Result<(), ReExecError<X::Error>>
     where
-        S: FnMut(super::ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>) + Send,
+        S: FnMut(super::ReadDelivery<I, E::Version, E::Checkpoint, X::Error>) + Send,
     {
         use futures_util::stream::{FuturesUnordered, StreamExt};
 
@@ -428,7 +427,7 @@ where
     /// queued read's job against a snapshot. Keys are copied, never taken,
     /// so a dropped future loses nothing. A read with nothing to ask is
     /// dequeued with its debounce stamp moved, as if it had been read.
-    fn plan_pending_jobs(&mut self) -> PlannedJobs<I, E::Checkpoint, E::Backend, X::Error> {
+    fn plan_pending_jobs(&mut self) -> PlannedJobs<I, E::Checkpoint, E::Version, X::Error> {
         let snapshot = self.pending_reads.snapshot();
         let mut jobs = Vec::with_capacity(snapshot.len());
         for trigger in snapshot {
@@ -448,14 +447,14 @@ where
     async fn run_one<S>(
         connector: &X,
         shared_sink: &async_lock::Mutex<&mut S>,
-        trigger: super::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
-        job: ResolveJob<E::Backend>,
+        trigger: super::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
+        job: ResolveJob<E::Version>,
         max_page_bytes: usize,
         auth: &X::AuthContext,
         throttle: Option<(Arc<Semaphore>, Arc<AtomicUsize>)>,
-    ) -> ReadOutcome<I, E::Checkpoint, E::Backend, X::Error>
+    ) -> ReadOutcome<I, E::Checkpoint, E::Version, X::Error>
     where
-        S: FnMut(super::ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>) + Send,
+        S: FnMut(super::ReadDelivery<I, E::Version, E::Checkpoint, X::Error>) + Send,
     {
         let _guard = acquire_permit(throttle.as_ref(), trigger.subscription_id).await;
         let answer = match job {
@@ -496,12 +495,12 @@ where
     /// Classify the iteration before installing any subscription's outcomes.
     fn apply_outcomes<S>(
         &mut self,
-        resolved: ReadOutcomes<I, E::Checkpoint, E::Backend, X::Error>,
-        buffered_pages: Vec<super::engine::RowsUpdate<I, E::Backend, E::Checkpoint>>,
+        resolved: ReadOutcomes<I, E::Checkpoint, E::Version, X::Error>,
+        buffered_pages: Vec<super::engine::RowsUpdate<I, E::Version, E::Checkpoint>>,
         sink: &mut S,
     ) -> Result<(), ReExecError<X::Error>>
     where
-        S: FnMut(super::ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>) + Send,
+        S: FnMut(super::ReadDelivery<I, E::Version, E::Checkpoint, X::Error>) + Send,
     {
         let mut stopped = resolved
             .iter()
@@ -573,7 +572,7 @@ where
     /// [`resolve`](Self::resolve) to keep them.
     pub async fn resolve_collect(
         &mut self,
-    ) -> Result<super::ResolvedReads<I, E::Backend, E::Checkpoint, X::Error>, ReExecError<X::Error>>
+    ) -> Result<super::ResolvedReads<I, E::Version, E::Checkpoint, X::Error>, ReExecError<X::Error>>
     {
         let mut collected = super::ResolvedReads::default();
         self.resolve(|delivery| collected.push(delivery)).await?;
@@ -584,12 +583,12 @@ where
     /// reads a grouped install displaced.
     fn apply_answer<S>(
         &mut self,
-        trigger: &super::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
-        answer: Resolved<E::Backend, E::Checkpoint>,
+        trigger: &super::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
+        answer: Resolved<E::Version, E::Checkpoint>,
         sink: &mut S,
     ) -> Result<(), ReExecError<X::Error>>
     where
-        S: FnMut(super::ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>),
+        S: FnMut(super::ReadDelivery<I, E::Version, E::Checkpoint, X::Error>),
     {
         match answer {
             Resolved::Scalar { value, fence } => {
@@ -690,8 +689,8 @@ where
     /// what lets the reads themselves run concurrently.
     fn plan_job(
         &mut self,
-        trigger: &super::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
-    ) -> Result<Option<ResolveJob<E::Backend>>, ReExecError<X::Error>> {
+        trigger: &super::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
+    ) -> Result<Option<ResolveJob<E::Version>>, ReExecError<X::Error>> {
         let subscription_id = trigger.subscription_id;
         if let super::ReExecutionRead::GroupedScalar { group, query, .. } = &trigger.read {
             return Ok(Some(ResolveJob::GroupedScalar {
@@ -758,11 +757,11 @@ where
     )]
     async fn run_job(
         connector: &X,
-        job: ResolveJob<E::Backend>,
+        job: ResolveJob<E::Version>,
         subscription: SubscriptionId,
         max_page_bytes: usize,
         auth: &X::AuthContext,
-    ) -> Result<Resolved<E::Backend, E::Checkpoint>, ReExecError<X::Error>> {
+    ) -> Result<Resolved<E::Version, E::Checkpoint>, ReExecError<X::Error>> {
         match job {
             ResolveJob::Scalar { query, column_kind } => {
                 let (value, fence) = connector
@@ -827,20 +826,20 @@ where
                     ReExecError::Dispatch(crate::DispatchError::VmError(alloc::format!("{e}")))
                 })?;
                 let mut columns = Vec::new();
-                let mut present: KeyedRows<E::Backend> = Vec::new();
+                let mut present: KeyedRows<E::Version> = Vec::new();
                 // Bounded batches, same reason as the sync engine: statement
                 // duration tracks how many keys a statement names, and a
                 // caller's statement timeout applies per statement, so one
                 // unbounded request disables the only read ceiling it has.
                 for batch in super::auto::KeyBatches::new(&keys, max_keys) {
-                    let Some(sql) = scoped.render::<E::Backend>(batch).map_err(|e| {
+                    let Some(sql) = scoped.render::<E::Version>(batch).map_err(|e| {
                         ReExecError::Dispatch(crate::DispatchError::VmError(alloc::format!("{e}")))
                     })?
                     else {
                         continue;
                     };
                     let mut page_sql = sql;
-                    let mut seen_in_batch: super::auto::SeenKeys<E::Backend> =
+                    let mut seen_in_batch: super::auto::SeenKeys<E::Version> =
                         super::auto::SeenKeys::new();
                     loop {
                         let page = connector
@@ -869,7 +868,7 @@ where
                             super::auto::KeyedPage::Answered => break,
                             super::auto::KeyedPage::Resume(remaining) => remaining,
                         };
-                        let Some(next) = scoped.render::<E::Backend>(&remaining).map_err(|e| {
+                        let Some(next) = scoped.render::<E::Version>(&remaining).map_err(|e| {
                             ReExecError::Dispatch(crate::DispatchError::VmError(alloc::format!(
                                 "{e}"
                             )))
@@ -907,14 +906,14 @@ where
     async fn stream_whole<S>(
         connector: &X,
         sink: &async_lock::Mutex<&mut S>,
-        trigger: &super::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
-        query: &super::BoundQuery<E::Backend>,
+        trigger: &super::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
+        query: &super::BoundQuery<E::Version>,
         generation: u64,
         max_page_bytes: usize,
         auth: &X::AuthContext,
     ) -> Result<(), ReExecError<X::Error>>
     where
-        S: FnMut(super::ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>) + Send,
+        S: FnMut(super::ReadDelivery<I, E::Version, E::Checkpoint, X::Error>) + Send,
     {
         let subscription = trigger.subscription_id;
         let cursor = connector
@@ -979,12 +978,12 @@ where
     async fn read_whole_with(
         connector: &X,
         subscription: SubscriptionId,
-        query: &super::BoundQuery<E::Backend>,
+        query: &super::BoundQuery<E::Version>,
         max_page_bytes: usize,
         auth: &X::AuthContext,
     ) -> Result<
         (
-            Vec<ReadPage<E::Backend>>,
+            Vec<ReadPage<E::Version>>,
             Option<<X::Checkpoint as crate::Checkpoint>::Fence>,
         ),
         ReExecError<X::Error>,
@@ -1041,14 +1040,12 @@ impl<E, I, DB, X> crate::AsyncSubscriptionDispatch<I, E>
     for AutoResolvingEngine<E, I, DB, AsyncMode<X>>
 where
     E: CdcEvent + Send + Sync,
-    E::Backend: SqlLiteralParse,
-    <E::Backend as Backend>::Dialect: Send + Sync,
     E::Checkpoint: Send + Sync,
     I: IdTypes,
     I::ConsumerId: Send,
     I::SessionId: Send,
     DB: DatabaseLike + Send + Sync + 'static,
-    X: AsyncConnector<Backend = E::Backend>,
+    X: AsyncConnector<Version = E::Version>,
     X::AuthContext: Send + Sync,
 {
     type Notifications<'engine>

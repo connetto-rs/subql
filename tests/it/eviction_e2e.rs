@@ -28,8 +28,9 @@ use std::time::Duration;
 use diesel::{sql_query, RunQueryDsl};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+
 use subql::{
+    backend::{Pg18, Postgres},
     catalog_helpers, ClockHandle, DefaultIds, EvictionPolicy, ManualClock, RegisterError,
     SubscriptionEngine, SubscriptionRequest, Wal2JsonV2Event,
 };
@@ -58,26 +59,23 @@ fn evict_oldest_drops_subscription_from_dispatch_path() {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let _orders_id = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
     let mut engine: SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(
-            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
-            PostgreSqlDialect {},
-        )
-        .with_max_subscriptions(2, EvictionPolicy::EvictOldest);
+        SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"))
+            .with_max_subscriptions(2, EvictionPolicy::EvictOldest);
 
     let s_oldest = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             10u64,
             "SELECT * FROM orders WHERE id = 1",
         ))
         .expect("oldest");
     let s_keep = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             20u64,
             "SELECT * FROM orders WHERE id = 2",
         ))
         .expect("keep");
     let s_new = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             30u64,
             "SELECT * FROM orders WHERE id = 3",
         ))
@@ -149,21 +147,18 @@ fn evict_least_active_uses_real_wal_dispatch_timestamps() {
     #[allow(clippy::clone_on_ref_ptr)] // explicit dyn-trait unsize coercion
     let handle: ClockHandle = clock.clone();
     let mut engine: SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(
-            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
-            PostgreSqlDialect {},
-        )
-        .with_max_subscriptions(2, EvictionPolicy::EvictLeastActive)
-        .with_activity_clock(handle);
+        SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"))
+            .with_max_subscriptions(2, EvictionPolicy::EvictLeastActive)
+            .with_activity_clock(handle);
 
     let s_a = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             1u64,
             "SELECT * FROM orders WHERE id = 1",
         ))
         .expect("s_a");
     let s_b = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             2u64,
             "SELECT * FROM orders WHERE id = 2",
         ))
@@ -191,7 +186,7 @@ fn evict_least_active_uses_real_wal_dispatch_timestamps() {
 
     // Register s_c -> evicts s_a (lowest last_dispatch_at).
     let s_c = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             3u64,
             "SELECT * FROM orders WHERE id = 3",
         ))
@@ -252,23 +247,20 @@ fn register_batch_cap_eviction_round_trips_through_wal() {
     common::create_slot(&mut setup, &slot);
 
     let mut engine: SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(
-            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
-            PostgreSqlDialect {},
-        )
-        .with_max_subscriptions(2, EvictionPolicy::EvictOldest);
+        SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"))
+            .with_max_subscriptions(2, EvictionPolicy::EvictOldest);
 
     // Pre-fill the cap with two subscriptions. The batch below will evict
     // both of them, one per over-cap entry, leaving only the batch entries
     // live afterwards.
     let pre1 = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             1u64,
             "SELECT * FROM orders WHERE id = 1",
         ))
         .expect("pre1");
     let pre2 = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             2u64,
             "SELECT * FROM orders WHERE id = 2",
         ))
@@ -276,8 +268,8 @@ fn register_batch_cap_eviction_round_trips_through_wal() {
     assert_eq!(engine.subscription_count(), 2);
 
     let results = engine.register_batch(vec![
-        SubscriptionRequest::<DefaultIds, Postgres>::new(3u64, "SELECT * FROM orders WHERE id = 3"),
-        SubscriptionRequest::<DefaultIds, Postgres>::new(4u64, "SELECT * FROM orders WHERE id = 4"),
+        SubscriptionRequest::<DefaultIds, Pg18>::new(3u64, "SELECT * FROM orders WHERE id = 3"),
+        SubscriptionRequest::<DefaultIds, Pg18>::new(4u64, "SELECT * FROM orders WHERE id = 4"),
     ]);
     let r0 = results[0].as_ref().expect("entry 0");
     let r1 = results[1].as_ref().expect("entry 1");
@@ -346,19 +338,16 @@ fn reject_keeps_existing_subscriptions_intact() {
     common::create_slot(&mut setup, &slot);
 
     let mut engine: SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(
-            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
-            PostgreSqlDialect {},
-        )
-        .with_max_subscriptions(1, EvictionPolicy::Reject);
+        SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"))
+            .with_max_subscriptions(1, EvictionPolicy::Reject);
 
     engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
             1u64,
             "SELECT * FROM orders WHERE id = 1",
         ))
         .expect("first fits");
-    match engine.register(SubscriptionRequest::<DefaultIds, Postgres>::new(
+    match engine.register(SubscriptionRequest::<DefaultIds, Pg18>::new(
         2u64,
         "SELECT * FROM orders WHERE id = 2",
     )) {

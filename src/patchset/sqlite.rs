@@ -13,6 +13,7 @@
 //! not know how to do on its own. [`SqliteAdapter`] provides that
 //! resolution from the subql catalog.
 
+use crate::backend::Pg18;
 use alloc::boxed::Box;
 
 use diesel::result::Error as DieselError;
@@ -44,7 +45,7 @@ impl<'db, DB: DatabaseLike> SqliteAdapter<'db, DB> {
     /// yield a table's columns.
     pub fn new(catalog: &'db DB) -> Result<Self, crate::CatalogError> {
         Ok(Self {
-            columns: ColumnIndex::new::<crate::backend::Postgres>(catalog)?,
+            columns: ColumnIndex::new::<Pg18>(catalog)?,
         })
     }
 }

@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, AggregateInstallError, AggregateValueUpdate, DefaultIds,
@@ -13,7 +13,7 @@ use subql::{
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 const SUM: &str = "SELECT SUM(amount) FROM orders WHERE status = 'paid'";
 
-type Event = TestEvent<Postgres, PgLsn>;
+type Event = TestEvent<Pg18, PgLsn>;
 type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 
 /// An engine holding one seeded `SUM` subscription, seeded from the
@@ -21,7 +21,8 @@ type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
 fn seeded(sum: Value<Postgres>, count: i64) -> (Engine, TableId, u64, AggValue) {
     let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
     let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
+
+    let mut engine: Engine = SubscriptionEngine::new(database);
     let subscription = engine
         .register(SubscriptionRequest::new(7, SUM))
         .unwrap()

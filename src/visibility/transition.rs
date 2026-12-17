@@ -265,7 +265,7 @@ pub async fn transitions<P, E, DB, A>(
 ) -> Result<(), TransitionError<P::Error>>
 where
     P: VisibilityPolicy,
-    E: CdcEvent<Backend = P::Backend> + Sync,
+    E: CdcEvent<Version = P::Version> + Sync,
     DB: DatabaseLike,
     A: Answer,
 {
@@ -381,7 +381,7 @@ mod tests {
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::{transitions, Answer, Entry, Transition, TransitionError, Transitions};
-    use crate::backend::{Postgres, Value};
+    use crate::backend::{Pg18, Postgres, Value};
     use crate::testing::{block_on, TestEvent, YieldOnce};
     use crate::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
     use crate::{catalog_helpers, ParserDB, TableId};
@@ -405,7 +405,7 @@ mod tests {
         }
     }
 
-    fn owner_of<R: RowView<Backend = Postgres> + ?Sized>(row: &R) -> Option<i64> {
+    fn owner_of<R: RowView<Version = Pg18> + ?Sized>(row: &R) -> Option<i64> {
         match row.value_at(1) {
             Ok(Value::Int(id)) => Some(id),
             _ => None,
@@ -415,7 +415,7 @@ mod tests {
     impl VisibilityPolicy for OwnerPolicy {
         type Watcher = i64;
         type Error = Unreachable;
-        type Backend = Postgres;
+        type Version = Pg18;
 
         fn may_see<R>(
             &self,
@@ -424,7 +424,7 @@ mod tests {
             verdicts: &mut [Verdict],
         ) -> impl Future<Output = Result<(), Unreachable>> + Send
         where
-            R: RowView<Backend = Postgres> + Sync + ?Sized,
+            R: RowView<Version = Pg18> + Sync + ?Sized,
         {
             let call = self.calls.fetch_add(1, Ordering::Relaxed);
             let owner = owner_of(row);
@@ -449,7 +449,7 @@ mod tests {
             _watcher: &i64,
         ) -> impl Future<Output = Result<Verdict, Unreachable>> + Send
         where
-            R: RowView<Backend = Postgres> + Sync + ?Sized,
+            R: RowView<Version = Pg18> + Sync + ?Sized,
         {
             // A statement before the block keeps this the same shape as
             // the read path: work happens eagerly, the await does not.
@@ -467,7 +467,7 @@ mod tests {
             "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);",
         )
         .unwrap();
-        let docs = catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
+        let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
         (db, docs)
     }
 
@@ -478,7 +478,7 @@ mod tests {
     /// Run one event past `watchers` and read the transitions back.
     fn run(
         policy: &OwnerPolicy,
-        event: &TestEvent<Postgres>,
+        event: &TestEvent<Pg18>,
         db: &ParserDB,
         watchers: &[i64],
     ) -> Result<Vec<Transition>, TransitionError<Unreachable>> {
@@ -489,7 +489,7 @@ mod tests {
     /// vocabulary `A`.
     fn answers<A: Answer>(
         policy: &OwnerPolicy,
-        event: &TestEvent<Postgres>,
+        event: &TestEvent<Pg18>,
         db: &ParserDB,
         watchers: &[i64],
     ) -> Result<Vec<A>, TransitionError<Unreachable>> {
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn a_truncate_is_refused_rather_than_answered() {
         let (db, docs) = catalog();
-        let event = TestEvent::<Postgres>::truncate(docs);
+        let event = TestEvent::<Pg18>::truncate(docs);
         let policy = OwnerPolicy::default();
         assert_eq!(
             run(&policy, &event, &db, &[7]),
@@ -884,7 +884,7 @@ mod tests {
             "CREATE TABLE docs (id INT PRIMARY KEY, owner INT, body TEXT);",
         )
         .unwrap();
-        let docs = catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
+        let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
         let partial = vec![Value::Int(1), Value::Int(7), Value::Missing];
         let after = vec![Value::Int(1), Value::Int(9), Value::Missing];
         let event = TestEvent::update(docs, partial, after).with_pk_columns([0u16]);
@@ -904,7 +904,7 @@ mod tests {
             "CREATE TABLE edges (src INT, dst INT, PRIMARY KEY (src, dst));",
         )
         .unwrap();
-        let edges = catalog_helpers::table_id::<crate::backend::Postgres, _>(&db, "edges").unwrap();
+        let edges = catalog_helpers::table_id::<Postgres, _>(&db, "edges").unwrap();
         let event = TestEvent::delete(edges, vec![Value::Int(1), Value::Int(2)])
             .with_pk_columns([0u16, 1u16]);
         let policy = OwnerPolicy::default();
@@ -940,7 +940,7 @@ mod tests {
     fn an_unmeasurable_table_is_treated_as_key_only() {
         struct Detached;
         impl RowView for Detached {
-            type Backend = Postgres;
+            type Version = Pg18;
             fn table_id(&self) -> TableId {
                 TableId::MAX
             }
@@ -950,7 +950,7 @@ mod tests {
             fn list_at(
                 &self,
                 _: crate::ColumnId,
-            ) -> Result<crate::backend::ArrayCell<Postgres>, crate::ValueError> {
+            ) -> Result<crate::backend::ArrayCell<Pg18>, crate::ValueError> {
                 Ok(crate::backend::ArrayCell::Missing)
             }
         }

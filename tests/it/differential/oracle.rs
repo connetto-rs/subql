@@ -2,8 +2,10 @@
 
 use diesel::{sql_query, RunQueryDsl};
 use sql_traits::structs::ParserDB;
-use subql::backend::Backend;
-use subql::compiler::{SqlLiteralParse, Tri};
+
+use subql::backend::{Pg18, PgVersion};
+use subql::compiler::Tri;
+
 use subql::testing::TestEvent;
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
@@ -53,15 +55,12 @@ pub enum Engine {
 pub trait Oracle {
     /// The subql backend that targets this engine, and the only one whose
     /// answers this oracle judges.
-    type Backend: Backend + SqlLiteralParse;
+    type Version: PgVersion + 'static;
 
     /// Which engine this is, checked against the paired backend so a
     /// mismatched pairing fails rather than reporting a divergence that
     /// is only a mismatch.
     const ENGINE: Engine;
-
-    /// The dialect that backend compiles under.
-    fn dialect() -> <Self::Backend as Backend>::Dialect;
 
     /// Create the table, insert the row, and answer what the predicate
     /// evaluates to over it.
@@ -79,11 +78,11 @@ pub trait Oracle {
 
 /// Which engine a subql backend targets, so a pairing can be checked
 /// rather than assumed.
-fn engine_of<B: Backend + 'static>() -> Engine {
+fn engine_of<V: PgVersion + 'static>() -> Engine {
     use core::any::TypeId;
 
-    let id = TypeId::of::<B>();
-    if id == TypeId::of::<subql::backend::Postgres>() {
+    let id = TypeId::of::<V>();
+    if id == TypeId::of::<Pg18>() {
         Engine::Postgres
     } else {
         panic!("a differential case needs a backend with an engine to compare against")
@@ -135,21 +134,20 @@ impl OracleCase<'_> {
     pub fn registered_and_served<O>(&self) -> bool
     where
         O: Oracle,
-        O::Backend: 'static,
-        <O::Backend as Backend>::Dialect: sqlparser::dialect::Dialect + Default,
+        O::Version: 'static,
     {
         assert_eq!(
-            engine_of::<O::Backend>(),
+            engine_of::<O::Version>(),
             O::ENGINE,
             "an oracle judges only the backend that targets its engine"
         );
         let database = ParserDB::parse(
-            crate::common::parser_dialect::<<O::Backend as Backend>::Dialect>(),
+            &sqlparser::dialect::PostgreSqlDialect {},
             &self.catalog_ddl(),
         )
         .expect("DDL parses");
-        let mut engine: SubscriptionEngine<TestEvent<O::Backend>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, O::dialect());
+        let mut engine: SubscriptionEngine<TestEvent<O::Version>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
         engine
             .register(SubscriptionRequest::new(
                 1u64,
@@ -182,12 +180,9 @@ pub struct PgOracle {
 }
 
 impl Oracle for PgOracle {
-    type Backend = subql::backend::Postgres;
-    const ENGINE: Engine = Engine::Postgres;
+    type Version = Pg18;
 
-    fn dialect() -> sqlparser::dialect::PostgreSqlDialect {
-        sqlparser::dialect::PostgreSqlDialect {}
-    }
+    const ENGINE: Engine = Engine::Postgres;
 
     fn answer(&mut self, case: &OracleCase<'_>) -> OracleVerdict {
         for statement in case.setup() {

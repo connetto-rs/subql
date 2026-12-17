@@ -18,7 +18,7 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 
 use super::TestEvent;
-use crate::backend::{Postgres, Value};
+use crate::backend::{Pg18, Postgres, Value};
 
 /// The seven order-status strings the seeded workload cycles through.
 pub const STATUS_BUCKETS: [&str; 7] = [
@@ -184,9 +184,7 @@ pub const fn realistic_workload_seed(subscription_ix: u64) -> u64 {
     }
 }
 
-/// The `memory_profile` catalog: ten columns, no padding before `orders`
-/// except one placeholder table, so the orders table id stays at 1 (matching
-/// the hardcoded `TestEvent::<Postgres>::insert(1, ...)`).
+/// The `memory_profile` catalog with the `orders` table at ID 1.
 ///
 /// # Panics
 ///
@@ -286,22 +284,23 @@ pub fn order_values(row: &OrderRow, folded: Option<&str>) -> Vec<Value<Postgres>
 
 /// Ten-value insert row matching [`bench_catalog`].
 #[must_use]
-pub fn make_test_event(seed: u64) -> TestEvent<Postgres> {
-    TestEvent::<Postgres>::insert(1, order_values(&order_row(seed), None)).with_pk_columns([0u16])
+pub fn make_test_event(seed: u64) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(1, order_values(&order_row(seed), None)).with_pk_columns([0u16])
 }
 
 /// Eleven-value insert row matching [`bench_catalog_folded`], carrying the
 /// status string through the `folded` column as well.
 #[must_use]
-pub fn make_test_event_folded(seed: u64) -> TestEvent<Postgres> {
+pub fn make_test_event_folded(seed: u64) -> TestEvent<Pg18> {
     let row = order_row(seed);
     let status = row.status;
-    TestEvent::<Postgres>::insert(1, order_values(&row, Some(status))).with_pk_columns([0u16])
+    TestEvent::<Pg18>::insert(1, order_values(&row, Some(status))).with_pk_columns([0u16])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::Postgres;
     use crate::EventKind;
 
     #[test]

@@ -14,7 +14,7 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-use crate::backend::{FloatWidth, IntWidth, NumericWidth, Postgres, Value};
+use crate::backend::{FloatWidth, IntWidth, NumericWidth, Pg18, Postgres, Value};
 use crate::compiler::bytecode::{
     BytecodeProgram, ComparisonRef, Instruction, Quotient, ResultWidth,
 };
@@ -185,9 +185,8 @@ pub fn harness_parse_sql(data: &[u8]) {
     let Ok(sql) = core::str::from_utf8(data) else {
         return;
     };
-    let pg = PostgreSqlDialect {};
 
-    let _ = parse_and_compile::<Postgres, _>(sql, &pg, fuzz_catalog());
+    let _ = parse_and_compile::<Pg18, _>(sql, fuzz_catalog());
 }
 
 /// Generate random bytecode, a row and membership term truths, and evaluate
@@ -265,8 +264,7 @@ pub fn harness_canonicalize(data: &[u8]) {
     let Ok(canonical) = normalize_sql(&sql, &dialect) else {
         return;
     };
-    let Ok((table, written)) = parse_and_compile::<Postgres, _>(&sql, &dialect, fuzz_catalog())
-    else {
+    let Ok((table, written)) = parse_and_compile::<Pg18, _>(&sql, fuzz_catalog()) else {
         return;
     };
     let restated = Parser::new(&dialect)
@@ -275,10 +273,10 @@ pub fn harness_canonicalize(data: &[u8]) {
         .unwrap_or_else(|e| {
             panic!("{canonical}, the canonical form of {sql}, does not parse: {e}")
         });
-    let restated_program =
-        compile_filter::<Postgres, _>(&restated, table, &dialect, fuzz_catalog()).unwrap_or_else(
-            |e| panic!("{canonical}, the canonical form of {sql}, does not compile: {e}"),
-        );
+    let restated_program = compile_filter::<Pg18, _>(&restated, table, fuzz_catalog())
+        .unwrap_or_else(|e| {
+            panic!("{canonical}, the canonical form of {sql}, does not compile: {e}")
+        });
 
     let mut vm = Vm::<Postgres>::new();
     for cells in probe_rows(&written, table) {

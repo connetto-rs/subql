@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 use proptest::collection::vec;
 use proptest::prelude::*;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Value};
 use subql::{row_set_delta, ColumnId, Row};
 
 /// Two-column rows: `(id INT PK, value INT)`. Enough surface to exercise
@@ -47,18 +47,18 @@ const PK_COLS_SINGLE: &[ColumnId] = &[0];
 /// `(a, b)`. Used to verify the function honours multi-column PKs.
 const PK_COLS_COMPOSITE: &[ColumnId] = &[0, 1];
 
-fn single_pk_row(id: i64, value: i64) -> Row<Postgres> {
+fn single_pk_row(id: i64, value: i64) -> Row<Pg18> {
     Arc::from([Value::Int(id), Value::Int(value)])
 }
 
-fn composite_pk_row(a: i64, b: i64, value: i64) -> Row<Postgres> {
+fn composite_pk_row(a: i64, b: i64, value: i64) -> Row<Pg18> {
     Arc::from([Value::Int(a), Value::Int(b), Value::Int(value)])
 }
 
 /// A PK-unique row set generator. `BTreeMap` keys on the PK ints so the
-/// final `Vec<Row<Postgres>>` is guaranteed to have no PK collisions,
+/// final `Vec<Row<Pg18>>` is guaranteed to have no PK collisions,
 /// which is the documented input contract.
-fn arb_single_pk_set() -> impl Strategy<Value = Vec<Row<Postgres>>> {
+fn arb_single_pk_set() -> impl Strategy<Value = Vec<Row<Pg18>>> {
     vec((0i64..16, 0i64..32), 0..16).prop_map(|pairs| {
         let by_pk: BTreeMap<i64, i64> = pairs.into_iter().collect();
         by_pk
@@ -68,7 +68,7 @@ fn arb_single_pk_set() -> impl Strategy<Value = Vec<Row<Postgres>>> {
     })
 }
 
-fn arb_composite_pk_set() -> impl Strategy<Value = Vec<Row<Postgres>>> {
+fn arb_composite_pk_set() -> impl Strategy<Value = Vec<Row<Pg18>>> {
     vec((0i64..4, 0i64..4, 0i64..16), 0..16).prop_map(|tuples| {
         let by_pk: BTreeMap<(i64, i64), i64> =
             tuples.into_iter().map(|(a, b, v)| ((a, b), v)).collect();
@@ -82,7 +82,7 @@ fn arb_composite_pk_set() -> impl Strategy<Value = Vec<Row<Postgres>>> {
 /// Project the PK cells out of `row` as a sortable / hashable tuple. We
 /// know every row in these tests stores `Value::Int` in the PK slot, so
 /// extracting via `Value::Int` is total. Anything else is a test bug.
-fn pk_of(row: &Row<Postgres>, pk_cols: &[ColumnId]) -> Vec<i64> {
+fn pk_of(row: &Row<Pg18>, pk_cols: &[ColumnId]) -> Vec<i64> {
     pk_cols
         .iter()
         .map(|&c| match row.get(c as usize).unwrap() {
@@ -92,7 +92,7 @@ fn pk_of(row: &Row<Postgres>, pk_cols: &[ColumnId]) -> Vec<i64> {
         .collect()
 }
 
-fn cells_eq(a: &Row<Postgres>, b: &Row<Postgres>) -> bool {
+fn cells_eq(a: &Row<Pg18>, b: &Row<Pg18>) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
 }
 
@@ -100,11 +100,11 @@ fn cells_eq(a: &Row<Postgres>, b: &Row<Postgres>) -> bool {
 /// keyed by PK so callers can compare to `next` regardless of bucket
 /// order.
 fn apply_delta(
-    prev: &[Row<Postgres>],
-    delta: &subql::RowSetDelta<Postgres>,
+    prev: &[Row<Pg18>],
+    delta: &subql::RowSetDelta<Pg18>,
     pk_cols: &[ColumnId],
-) -> BTreeMap<Vec<i64>, Row<Postgres>> {
-    let mut out: BTreeMap<Vec<i64>, Row<Postgres>> = prev
+) -> BTreeMap<Vec<i64>, Row<Pg18>> {
+    let mut out: BTreeMap<Vec<i64>, Row<Pg18>> = prev
         .iter()
         .map(|r| (pk_of(r, pk_cols), Arc::clone(r)))
         .collect();
@@ -209,9 +209,9 @@ proptest! {
             prev_pks.intersection(&next_pks).cloned().collect();
         prop_assert!(updated_pks.is_subset(&intersection));
 
-        let prev_by_pk: BTreeMap<Vec<i64>, &Row<Postgres>> =
+        let prev_by_pk: BTreeMap<Vec<i64>, &Row<Pg18>> =
             prev.iter().map(|r| (pk_of(r, PK_COLS_SINGLE), r)).collect();
-        let next_by_pk: BTreeMap<Vec<i64>, &Row<Postgres>> =
+        let next_by_pk: BTreeMap<Vec<i64>, &Row<Pg18>> =
             next.iter().map(|r| (pk_of(r, PK_COLS_SINGLE), r)).collect();
         for pk in &intersection {
             let p = prev_by_pk[pk];
@@ -238,7 +238,8 @@ proptest! {
     ) {
         let delta = row_set_delta(&prev, &next, PK_COLS_SINGLE);
         let rebuilt = apply_delta(&prev, &delta, PK_COLS_SINGLE);
-        let expected: BTreeMap<Vec<i64>, Row<Postgres>> = next
+        let expected: BTreeMap<Vec<i64>, Row<Pg18>> = next
+
             .iter()
             .map(|r| (pk_of(r, PK_COLS_SINGLE), Arc::clone(r)))
             .collect();
@@ -264,7 +265,9 @@ proptest! {
     ) {
         let delta = row_set_delta(&prev, &next, PK_COLS_COMPOSITE);
         let rebuilt = apply_delta(&prev, &delta, PK_COLS_COMPOSITE);
-        let expected: BTreeMap<Vec<i64>, Row<Postgres>> = next
+        let expected: BTreeMap<Vec<i64>, Row<Pg18>> = next
+
+
             .iter()
             .map(|r| (pk_of(r, PK_COLS_COMPOSITE), Arc::clone(r)))
             .collect();

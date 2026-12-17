@@ -6,9 +6,8 @@
 
 use alloc::vec::Vec;
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 
-use crate::backend::Postgres;
+use crate::backend::Pg18;
 use crate::testing::dispatch_fixtures::{
     bench_catalog, make_test_event, realistic_tree_sql, realistic_workload_seed,
 };
@@ -20,10 +19,8 @@ pub fn run_memory_profile(show_progress: bool) {
     println!("======================");
     println!();
 
-    let mut engine = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-        bench_catalog(),
-        PostgreSqlDialect {},
-    );
+    let mut engine =
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(bench_catalog());
 
     println!("Registering 100,000 predicates with realistic tree shapes...");
     if !show_progress {
@@ -43,7 +40,7 @@ pub fn run_memory_profile(show_progress: bool) {
     println!();
     println!("Dispatching 1,000 events from a rotating event corpus...");
 
-    let event_corpus: Vec<TestEvent<Postgres>> = (0_u64..32)
+    let event_corpus: Vec<TestEvent<Pg18>> = (0_u64..32)
         .map(|seed| make_test_event(seed ^ 0x1234_5678_9ABC_DEF0))
         .collect();
     let event_corpus_len_u64 = u64::try_from(event_corpus.len()).unwrap_or(1);

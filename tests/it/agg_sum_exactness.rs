@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Backend, Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, DefaultIds, MaintenanceStopReason, NumericValue, PgLsn,
@@ -24,25 +24,19 @@ const APPROX: usize = 4;
 /// single precision, which is what Phase 9a59536 made the decoder do.
 const TENTH: f64 = 0.100_000_001_490_116_12;
 
-/// A backend on the standard carriers, which is what an aggregate's
-/// running value is written in.
-trait Summing: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
-
-impl<B> Summing for B where B: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
-
 /// One seeded `SUM` subscription over `column`, seeded empty.
-struct Folding<B: Summing> {
-    engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB>,
+struct Folding<V: PgVersion + 'static> {
+    engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB>,
     table: TableId,
     arity: usize,
     lsn: u64,
 }
 
-impl<B: Summing> Folding<B> {
+impl<V: PgVersion + 'static> Folding<V> {
     /// Fold one row whose summed column holds `cell`, and answer the value
     /// the engine now reports, or `None` when it stopped maintaining the
     /// total instead.
-    fn fold(&mut self, at: usize, cell: Value<B>) -> Option<AggValue> {
+    fn fold(&mut self, at: usize, cell: Value<Postgres<V>>) -> Option<AggValue> {
         self.lsn += 10;
         let mut cells = empty_row(self.arity);
         cells[0] = Value::Int(i64::try_from(self.lsn).unwrap());
@@ -63,7 +57,7 @@ impl<B: Summing> Folding<B> {
     /// Why the engine stopped maintaining the total, if it did. A stop
     /// leaves the subscription on a re-read tier, which the transition
     /// reports.
-    fn stop(&mut self, at: usize, cell: Value<B>) -> Option<MaintenanceStopReason> {
+    fn stop(&mut self, at: usize, cell: Value<Postgres<V>>) -> Option<MaintenanceStopReason> {
         self.lsn += 10;
         let mut cells = empty_row(self.arity);
         cells[0] = Value::Int(i64::try_from(self.lsn).unwrap());
@@ -80,21 +74,21 @@ impl<B: Summing> Folding<B> {
     }
 }
 
-fn empty_row<B: Summing>(arity: usize) -> Vec<Value<B>> {
+fn empty_row<V: PgVersion + 'static>(arity: usize) -> Vec<Value<Postgres<V>>> {
     (0..arity).map(|_| Value::Null).collect()
 }
 
 /// Register `SELECT SUM(column)` over `ddl` and seed it empty, so every
 /// number the test sees came from the fold rather than from a seed.
-fn folding<B, D>(ddl: &str, dialect: D, column: &str, arity: usize) -> Folding<B>
+fn folding<V>(ddl: &str, column: &str, arity: usize) -> Folding<V>
 where
-    B: Summing<Dialect = D>,
-    D: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, dialect);
+    let mut engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let subscription = engine
         .register(SubscriptionRequest::new(
             7,
@@ -113,10 +107,10 @@ where
 }
 
 /// Install one seed component row and answer the value it reports.
-fn install<B: Summing>(
-    engine: &mut SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB>,
+fn install<V: PgVersion + 'static>(
+    engine: &mut SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB>,
     subscription: u64,
-    row: Vec<Value<B>>,
+    row: Vec<Value<Postgres<V>>>,
 ) -> Option<AggValue> {
     subql::Install::install(
         engine,
@@ -132,8 +126,8 @@ fn install<B: Summing>(
     .and_then(subql::AggregateValueUpdate::folded_value)
 }
 
-fn pg(column: &str) -> Folding<Postgres> {
-    folding(PG_DDL, PostgreSqlDialect {}, column, 6)
+fn pg(column: &str) -> Folding<Pg18> {
+    folding(PG_DDL, column, 6)
 }
 
 /// A floating total reported as a double.
@@ -230,8 +224,8 @@ fn float_sum_stays_double() {
 #[test]
 fn a_decimal_seed_decodes_exactly() {
     let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Postgres, PgLsn>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18, PgLsn>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(7, "SELECT SUM(exact) FROM t"))
         .unwrap();

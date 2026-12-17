@@ -13,7 +13,7 @@ use arbitrary::{Arbitrary, Unstructured};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 
-use crate::backend::{Postgres, Value};
+use crate::backend::{Pg18, Postgres, Value};
 use crate::runtime::aggregate::AggAccumulator;
 use crate::testing::TestEvent;
 use crate::{
@@ -106,7 +106,7 @@ pub fn agg_catalog() -> ParserDB {
 /// shared by every iteration on the only worker thread. Re-entrancy is
 /// not possible.
 struct AggEngineCell {
-    engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>,
+    engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
     table_id: crate::TableId,
     pk_col: crate::ColumnId,
     /// Every registered aggregate in consumer order, with the id the engine
@@ -121,8 +121,8 @@ impl AggEngineCell {
             .expect("agg_catalog must expose an `orders` table");
         let pk_col = catalog_helpers::column_id::<Postgres, _>(&database, table_id, "id")
             .expect("agg_catalog `orders` must expose an `id` column");
-        let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, PostgreSqlDialect {});
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
         // One consumer per flavor. The four VAR/STDDEV flavors share one
         // kernel and hold identical running numbers, so registering all four
         // catches per-variant routing and hash-collision bugs as well as
@@ -195,8 +195,8 @@ fn rls_agg_catalog() -> ParserDB {
 /// invariant check adds no per-call engine allocation (same reasoning as
 /// [`AggEngineCell`]).
 struct RlsGuardCell {
-    rls_engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>,
-    plain_engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>,
+    rls_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
+    plain_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
     rls_table_id: crate::TableId,
 }
 
@@ -205,8 +205,8 @@ impl RlsGuardCell {
         let rls_db = rls_agg_catalog();
         let rls_table_id = catalog_helpers::table_id::<Postgres, _>(&rls_db, "orders")
             .expect("rls_agg_catalog must expose an `orders` table");
-        let rls_engine = SubscriptionEngine::new(rls_db, PostgreSqlDialect {});
-        let plain_engine = SubscriptionEngine::new(agg_catalog(), PostgreSqlDialect {});
+        let rls_engine = SubscriptionEngine::new(rls_db);
+        let plain_engine = SubscriptionEngine::new(agg_catalog());
         Self {
             rls_engine,
             plain_engine,
@@ -558,7 +558,7 @@ pub fn harness_aggregate_consistency(data: &[u8]) {
             .collect();
 
         for op in ops {
-            let (event, mutated): (Option<TestEvent<Postgres>>, bool) = match op {
+            let (event, mutated): (Option<TestEvent<Pg18>>, bool) = match op {
                 AggOp::Insert { id, amount, status } => {
                     let id = i64::from(id);
                     if virt.contains_key(&id) {
@@ -567,8 +567,8 @@ pub fn harness_aggregate_consistency(data: &[u8]) {
                         let row = VirtRow::from_op(amount, status);
                         let values = agg_row_values(id, &row);
                         virt.insert(id, row);
-                        let event = TestEvent::<Postgres>::insert(table_id, values)
-                            .with_pk_columns([pk_col]);
+                        let event =
+                            TestEvent::<Pg18>::insert(table_id, values).with_pk_columns([pk_col]);
                         (Some(event), true)
                     }
                 }
@@ -581,7 +581,7 @@ pub fn harness_aggregate_consistency(data: &[u8]) {
                     let old_values = agg_row_values(id, &old);
                     let new_values = agg_row_values(id, &new_row);
                     virt.insert(id, new_row);
-                    let event = TestEvent::<Postgres>::update(table_id, old_values, new_values)
+                    let event = TestEvent::<Pg18>::update(table_id, old_values, new_values)
                         .with_pk_columns([pk_col]);
                     (Some(event), true)
                 }
@@ -591,8 +591,8 @@ pub fn harness_aggregate_consistency(data: &[u8]) {
                         continue;
                     };
                     let old_values = agg_row_values(id, &old);
-                    let event = TestEvent::<Postgres>::delete(table_id, old_values)
-                        .with_pk_columns([pk_col]);
+                    let event =
+                        TestEvent::<Pg18>::delete(table_id, old_values).with_pk_columns([pk_col]);
                     (Some(event), true)
                 }
             };

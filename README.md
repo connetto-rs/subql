@@ -20,7 +20,7 @@ With the `diesel-typed` feature, a subscription is a diesel query. Diesel checks
 use diesel::prelude::*;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine};
 
@@ -37,15 +37,15 @@ let catalog = ParserDB::parse(
     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
 )?;
 let orders_id = catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").unwrap();
-let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-    SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    SubscriptionEngine::new(catalog);
 
 engine.register_select_typed::<diesel::pg::Pg, _>(
     42,
     &orders::table.filter(orders::amount.gt(100)),
 )?;
 
-let event = TestEvent::<Postgres>::insert(
+let event = TestEvent::<Pg18>::insert(
     orders_id,
     vec![Value::Int(1), Value::Int(250), Value::String("paid".into())],
 )
@@ -86,7 +86,7 @@ Aggregate subscribers never appear in `consumers()` output, and vice versa. `UPD
 use diesel::prelude::*;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, AggValue, DefaultIds, SubscriptionEngine};
 
@@ -105,8 +105,8 @@ let catalog = ParserDB::parse(
 .expect("the DDL parses");
 let orders_id =
     catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders is cataloged");
-let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-    SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    SubscriptionEngine::new(catalog);
 
 // Live count of active orders, and their running total, both for consumer 42.
 let counted = engine
@@ -147,7 +147,7 @@ subql::Install::install(
 )
 .expect("the sum's numbers land");
 
-let event = TestEvent::<Postgres>::insert(
+let event = TestEvent::<Pg18>::insert(
     orders_id,
     vec![Value::Int(1), Value::Int(250), Value::String("active".into())],
 )
@@ -193,9 +193,10 @@ assert_eq!(
 Column types come from the SQL DDL parsed into `ParserDB`. When a column's type can be determined (e.g. `INT`, `REAL`, `TEXT`), the engine will not fold `SUM` or `AVG` over a non-numeric column (`Bool`, `String`). Such a query still registers, on a tier that re-reads it against the database, and `Registered::not_served_because` carries the reason it is not folded in process.
 
 ```rust
+
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::Postgres;
+use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
@@ -203,8 +204,8 @@ let catalog = ParserDB::parse(
     &PostgreSqlDialect {},
     "CREATE TABLE products (price REAL, name TEXT, id INT PRIMARY KEY);",
 )?;
-let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-    SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    SubscriptionEngine::new(catalog);
 
 // Accepted, price is Float:
 engine.register(SubscriptionRequest::new(

@@ -2,7 +2,7 @@
 //! Test-only fixtures shared across unit tests, doctests, integration
 //! tests, and the benchmark targets.
 //!
-//! [`TestEvent<B>`] is the concrete [`CdcEvent`] tests build to drive
+//! [`TestEvent<V>`] is the concrete [`CdcEvent`] tests build to drive
 //! the engine when no real WAL parser is in the loop. It stays in the
 //! production build (rather than under `#[cfg(test)]`) so doctests and
 //! downstream integration tests can construct it the same way as unit
@@ -12,7 +12,7 @@
 #[doc(hidden)]
 use alloc::vec::Vec;
 
-use crate::backend::{ArrayCell, Backend, CdcEvent, RowKind, Value};
+use crate::backend::{ArrayCell, CdcEvent, PgVersion, Postgres, RowKind, Value};
 use crate::checkpoint::{Checkpoint, NoCheckpoint};
 use crate::{ColumnId, EventKind, TableId};
 use sql_traits::prelude::DatabaseLike;
@@ -38,7 +38,7 @@ pub mod deployment;
 /// * [`RowKind::Pk`] on a `col` not listed in `pk_columns` returns
 ///   [`Value::Missing`], matching the design contract.
 #[derive(Clone, Debug)]
-pub struct TestEvent<B: Backend, C: Checkpoint = NoCheckpoint> {
+pub struct TestEvent<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// Event kind ([`EventKind::Insert`], [`EventKind::Update`],
     /// [`EventKind::Delete`], [`EventKind::Truncate`]).
     pub kind: EventKind,
@@ -51,23 +51,23 @@ pub struct TestEvent<B: Backend, C: Checkpoint = NoCheckpoint> {
     pub changed_columns: Vec<ColumnId>,
     /// Post-image values, index-aligned with [`ColumnId`]. Empty for
     /// delete / truncate.
-    pub new_row: Vec<Value<B>>,
+    pub new_row: Vec<Value<Postgres<V>>>,
     /// Pre-image values, index-aligned with [`ColumnId`]. Empty for
     /// insert / truncate.
-    pub old_row: Vec<Value<B>>,
+    pub old_row: Vec<Value<Postgres<V>>>,
     /// Position in the change stream. `None` unless
     /// [`with_checkpoint`](Self::with_checkpoint) set one, which is what
     /// the default `C = NoCheckpoint` leaves it at.
     pub checkpoint: Option<C>,
 }
 
-impl<B: Backend, C: Checkpoint> TestEvent<B, C> {
+impl<V: PgVersion + 'static, C: Checkpoint> TestEvent<V, C> {
     /// Build an [`EventKind::Insert`] event for `table_id` carrying
     /// `new_row`. `pk_columns` defaults to empty (chain
     /// [`with_pk_columns`](Self::with_pk_columns) when the test needs a
     /// PK view).
     #[must_use]
-    pub const fn insert(table_id: TableId, new_row: Vec<Value<B>>) -> Self {
+    pub const fn insert(table_id: TableId, new_row: Vec<Value<Postgres<V>>>) -> Self {
         Self {
             kind: EventKind::Insert,
             table_id,
@@ -81,7 +81,11 @@ impl<B: Backend, C: Checkpoint> TestEvent<B, C> {
 
     /// Build an [`EventKind::Update`] event for `table_id`.
     #[must_use]
-    pub const fn update(table_id: TableId, old_row: Vec<Value<B>>, new_row: Vec<Value<B>>) -> Self {
+    pub const fn update(
+        table_id: TableId,
+        old_row: Vec<Value<Postgres<V>>>,
+        new_row: Vec<Value<Postgres<V>>>,
+    ) -> Self {
         Self {
             kind: EventKind::Update,
             table_id,
@@ -96,7 +100,7 @@ impl<B: Backend, C: Checkpoint> TestEvent<B, C> {
     /// Build an [`EventKind::Delete`] event for `table_id` carrying
     /// `old_row`.
     #[must_use]
-    pub const fn delete(table_id: TableId, old_row: Vec<Value<B>>) -> Self {
+    pub const fn delete(table_id: TableId, old_row: Vec<Value<Postgres<V>>>) -> Self {
         Self {
             kind: EventKind::Delete,
             table_id,
@@ -147,7 +151,7 @@ impl<B: Backend, C: Checkpoint> TestEvent<B, C> {
         self
     }
 
-    fn read_view(&self, row: RowKind) -> &[Value<B>] {
+    fn read_view(&self, row: RowKind) -> &[Value<Postgres<V>>] {
         match row {
             RowKind::New => &self.new_row,
             RowKind::Old => &self.old_row,
@@ -163,7 +167,7 @@ impl<B: Backend, C: Checkpoint> TestEvent<B, C> {
         }
     }
 
-    fn cell(&self, row: RowKind, col: ColumnId) -> Option<&Value<B>> {
+    fn cell(&self, row: RowKind, col: ColumnId) -> Option<&Value<Postgres<V>>> {
         if row == RowKind::Pk && !self.pk_columns.contains(&col) {
             return None;
         }
@@ -171,8 +175,8 @@ impl<B: Backend, C: Checkpoint> TestEvent<B, C> {
     }
 }
 
-impl<B: Backend, C: Checkpoint> CdcEvent for TestEvent<B, C> {
-    type Backend = B;
+impl<V: PgVersion + 'static, C: Checkpoint> CdcEvent for TestEvent<V, C> {
+    type Version = V;
     type Checkpoint = C;
 
     fn kind(&self) -> EventKind {
@@ -196,7 +200,7 @@ impl<B: Backend, C: Checkpoint> CdcEvent for TestEvent<B, C> {
         _db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<Value<Self::Backend>, crate::ValueError> {
+    ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
         Ok(self.cell(row, col).cloned().unwrap_or(Value::Missing))
     }
 
@@ -207,7 +211,7 @@ impl<B: Backend, C: Checkpoint> CdcEvent for TestEvent<B, C> {
         _db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<alloc::borrow::Cow<'_, Value<Self::Backend>>, crate::ValueError> {
+    ) -> Result<alloc::borrow::Cow<'_, Value<Postgres<Self::Version>>>, crate::ValueError> {
         Ok(self.cell(row, col).map_or(
             alloc::borrow::Cow::Owned(Value::Missing),
             alloc::borrow::Cow::Borrowed,
@@ -220,7 +224,7 @@ impl<B: Backend, C: Checkpoint> CdcEvent for TestEvent<B, C> {
         _db: &DB,
         _row: RowKind,
         _col: ColumnId,
-    ) -> Result<ArrayCell<Self::Backend>, crate::ValueError> {
+    ) -> Result<ArrayCell<Self::Version>, crate::ValueError> {
         Ok(ArrayCell::Missing)
     }
 }

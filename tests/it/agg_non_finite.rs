@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Backend, Postgres, Value};
+use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, DefaultIds, NumericValue, PgLsn, SubscriptionEngine,
@@ -12,34 +12,23 @@ use subql::{
 
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, approx DOUBLE PRECISION)";
 
-/// A backend on the standard carriers.
-trait Folding: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
-
-impl<B> Folding for B where B: Backend<Int = i64, Float = f64> + subql::compiler::SqlLiteralParse {}
-
 /// Register `sql`, seed it empty, then fold `values` in order and answer
 /// the last value the engine reported.
-fn folded<B, D>(
-    ddl: &str,
-    dialect: D,
-    sql: &str,
-    values: &[f64],
-    components: usize,
-) -> Option<AggValue>
+fn folded<V>(ddl: &str, sql: &str, values: &[f64], components: usize) -> Option<AggValue>
 where
-    B: Folding<Dialect = D>,
-    D: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<D>(), ddl).unwrap();
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+
     let table: TableId = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B, PgLsn>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, dialect);
+    let mut engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine.register(SubscriptionRequest::new(7, sql)).unwrap();
     assert!(
         registered.not_served_because.is_none(),
         "this aggregate is served in process, and it was refused"
     );
-    let mut seed: Vec<Value<B>> = (0..components).map(|_| Value::Null).collect();
+    let mut seed: Vec<Value<Postgres<V>>> = (0..components).map(|_| Value::Null).collect();
     if let Some(last) = seed.last_mut() {
         *last = Value::Int(0);
     }
@@ -82,7 +71,7 @@ where
 }
 
 fn pg(sql: &str, values: &[f64], components: usize) -> Option<AggValue> {
-    folded::<Postgres, _>(PG_DDL, PostgreSqlDialect {}, sql, values, components)
+    folded::<Pg18>(PG_DDL, sql, values, components)
 }
 
 /// The headline: an infinity reaches the fold and the total is infinite,
@@ -175,8 +164,8 @@ enum Change {
 fn pg_stream(sql: &str, changes: &[Change], components: usize) -> Option<AggValue> {
     let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
     let table: TableId = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Postgres, PgLsn>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18, PgLsn>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine.register(SubscriptionRequest::new(7, sql)).unwrap();
     assert!(registered.not_served_because.is_none());
     let mut seed: Vec<Value<Postgres>> = (0..components).map(|_| Value::Null).collect();
@@ -451,8 +440,8 @@ fn a_widened_count_counts_a_non_finite_float() {
         "CREATE TABLE t (id INT PRIMARY KEY, region TEXT, approx DOUBLE PRECISION)";
     let database = ParserDB::parse(&PostgreSqlDialect {}, GROUPED_DDL).unwrap();
     let table: TableId = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Postgres, PgLsn>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18, PgLsn>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(
             7u64,
@@ -549,8 +538,8 @@ fn a_seed_keeps_a_non_finite_total() {
         (f64::NEG_INFINITY, f64::NEG_INFINITY),
     ] {
         let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Postgres, PgLsn>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database, PostgreSqlDialect {});
+        let mut engine: SubscriptionEngine<TestEvent<Pg18, PgLsn>, DefaultIds, ParserDB> =
+            SubscriptionEngine::new(database);
         let registered = engine
             .register(SubscriptionRequest::new(7u64, "SELECT SUM(approx) FROM t"))
             .expect("the fold registers");
@@ -580,8 +569,8 @@ fn a_seed_keeps_a_non_finite_total() {
 #[test]
 fn a_seed_keeps_a_nan_total() {
     let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Postgres, PgLsn>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18, PgLsn>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(7u64, "SELECT SUM(approx) FROM t"))
         .expect("the fold registers");

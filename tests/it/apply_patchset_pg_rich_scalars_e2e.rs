@@ -74,7 +74,7 @@ fn apply_patchset_binds_every_rich_scalar_natively() {
 
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+        SubscriptionEngine::new(catalog);
 
     let rich = SimpleTable::new("rich", &COLUMNS, &[0]);
     let inserts = PatchSet::<SimpleTable, String, Vec<u8>>::new().insert(

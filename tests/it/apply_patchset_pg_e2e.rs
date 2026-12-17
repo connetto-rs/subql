@@ -40,7 +40,7 @@ fn apply_patchset_bool_roundtrip_insert_update_delete() {
     // "things.active -> BOOLEAN" for dispatch.
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+        SubscriptionEngine::new(catalog);
     let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
 
     let (inserts, updates, deletes) = common::patchset::bool_roundtrip_ops();
@@ -95,7 +95,7 @@ fn apply_patchset_names_unquoted_mixed_case_identifiers_as_postgres_stores_them(
     sql_query(MIXED).execute(&mut conn).expect("create table");
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, MIXED).expect("parse subql DDL");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+        SubscriptionEngine::new(catalog);
     let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
     let (inserts, _, _) = common::patchset::bool_roundtrip_ops();
 

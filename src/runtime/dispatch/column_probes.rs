@@ -23,7 +23,7 @@ pub(super) fn probe_column_for_index<E: CdcEvent, DB: DatabaseLike>(
     match event.cell_at(db, row, col).as_deref() {
         Ok(Value::Missing) => ColumnProbe::missing(),
         Ok(Value::Null) => ColumnProbe::null(),
-        Ok(v) => ColumnProbe::present(IndexableCell::from_value::<E::Backend>(v)),
+        Ok(v) => ColumnProbe::present(IndexableCell::from_value::<E::Version>(v)),
         Err(_) => ColumnProbe::undecodable(),
     }
 }

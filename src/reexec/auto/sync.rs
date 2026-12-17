@@ -3,9 +3,10 @@
 use super::{
     absorb_keyed_page, decode_grouped_seed_rows, deltas_from, one_grouped_row, reconcile_fence,
     AutoResolvingEngine, CdcEvent, Connector, DatabaseLike, IdTypes, InProcessKind, KeyBatches,
-    KeyedPage, ReExecError, RowDelta, RowsUpdate, SeenKeys, SnapshotResult, SqlLiteralParse,
-    String, SubscriptionId, SyncMode, Value, Vec,
+    KeyedPage, ReExecError, RowDelta, RowsUpdate, SeenKeys, SnapshotResult, String, SubscriptionId,
+    SyncMode, Value, Vec,
 };
+use crate::backend::Postgres;
 
 /// Closes a cursor if the read using it is abandoned by an unwinding panic.
 ///
@@ -32,10 +33,9 @@ impl<X: Connector> Drop for CloseOnUnwind<'_, X> {
 impl<E, I, DB, X> AutoResolvingEngine<E, I, DB, SyncMode<X>>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
-    X: Connector<Backend = E::Backend>,
+    X: Connector<Version = E::Version>,
 {
     /// The connector this engine drives.
     pub const fn connector(&self) -> &X {
@@ -73,7 +73,7 @@ where
     pub fn snapshot(
         &mut self,
         subscription_id: SubscriptionId,
-    ) -> Result<Option<SnapshotResult<E::Backend, X::Checkpoint, I>>, ReExecError<X::Error>> {
+    ) -> Result<Option<SnapshotResult<E::Version, X::Checkpoint, I>>, ReExecError<X::Error>> {
         let Some(context) = self.contexts.get(&subscription_id) else {
             return Ok(None);
         };
@@ -84,7 +84,7 @@ where
         let grouped_bootstrap = context.grouped_bootstrap.clone();
         if let Some(bootstrap) = grouped_bootstrap {
             let (_, mut rows, fence) = self.read_whole(&context.query, subscription_id)?;
-            decode_grouped_seed_rows::<E::Backend>(&mut rows, &bootstrap.kinds);
+            decode_grouped_seed_rows::<E::Version>(&mut rows, &bootstrap.kinds);
             let mut installed = crate::Install::install(
                 &mut self.inner,
                 subscription_id,
@@ -188,12 +188,12 @@ where
     /// in bounded steps even though it is returned whole.
     fn read_whole(
         &self,
-        query: &crate::reexec::BoundQuery<E::Backend>,
+        query: &crate::reexec::BoundQuery<E::Version>,
         subscription_id: SubscriptionId,
     ) -> Result<
         (
             Vec<String>,
-            Vec<Vec<Value<E::Backend>>>,
+            Vec<Vec<Value<Postgres<E::Version>>>>,
             Option<<X::Checkpoint as crate::Checkpoint>::Fence>,
         ),
         ReExecError<X::Error>,
@@ -273,7 +273,7 @@ where
     /// or installation and row-shape errors with the read dropped.
     pub fn resolve<S>(&mut self, mut sink: S) -> Result<(), ReExecError<X::Error>>
     where
-        S: FnMut(crate::reexec::ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>),
+        S: FnMut(crate::reexec::ReadDelivery<I, E::Version, E::Checkpoint, X::Error>),
     {
         self.release_deferred_reads();
         while let Some(trigger) = self.pending_reads.pop_front() {
@@ -314,7 +314,7 @@ where
     pub fn resolve_collect(
         &mut self,
     ) -> Result<
-        crate::reexec::ResolvedReads<I, E::Backend, E::Checkpoint, X::Error>,
+        crate::reexec::ResolvedReads<I, E::Version, E::Checkpoint, X::Error>,
         ReExecError<X::Error>,
     > {
         let mut collected = crate::reexec::ResolvedReads::default();
@@ -325,13 +325,13 @@ where
     /// Reread one term's seed as the subscriber and deliver how its set moved.
     fn resolve_term_seed<S>(
         &mut self,
-        trigger: &crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
+        trigger: &crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
         slot: u16,
-        query: &crate::reexec::BoundQuery<E::Backend>,
+        query: &crate::reexec::BoundQuery<E::Version>,
         sink: &mut S,
     ) -> Result<(), ReExecError<X::Error>>
     where
-        S: FnMut(crate::reexec::ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>),
+        S: FnMut(crate::reexec::ReadDelivery<I, E::Version, E::Checkpoint, X::Error>),
     {
         if !self.contexts.contains_key(&trigger.subscription_id) {
             return Err(ReExecError::Unadopted {
@@ -361,11 +361,11 @@ where
     /// Resolve one queued read and deliver its answers.
     fn resolve_one<S>(
         &mut self,
-        trigger: &crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Backend>,
+        trigger: &crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
         sink: &mut S,
     ) -> Result<(), ReExecError<X::Error>>
     where
-        S: FnMut(crate::reexec::ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>),
+        S: FnMut(crate::reexec::ReadDelivery<I, E::Version, E::Checkpoint, X::Error>),
     {
         if let crate::reexec::ReExecutionRead::GroupedScalar { group, query, .. } = &trigger.read {
             let installed = self.resolve_grouped_scalar(
@@ -471,10 +471,10 @@ where
         &mut self,
         subscription_id: SubscriptionId,
         group: &[u8],
-        query: &crate::reexec::BoundQuery<E::Backend>,
+        query: &crate::reexec::BoundQuery<E::Version>,
         checkpoint: Option<E::Checkpoint>,
     ) -> Result<
-        crate::AggregateMaintenanceOutput<I, E::Backend, E::Checkpoint>,
+        crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>,
         ReExecError<X::Error>,
     > {
         let Some(context) = self.contexts.get(&subscription_id) else {
@@ -517,7 +517,7 @@ where
         subscription_id: SubscriptionId,
         consumer_id: I::ConsumerId,
         checkpoint: Option<&E::Checkpoint>,
-    ) -> Result<Vec<RowDelta<I, E::Backend, E::Checkpoint>>, ReExecError<X::Error>> {
+    ) -> Result<Vec<RowDelta<I, E::Version, E::Checkpoint>>, ReExecError<X::Error>> {
         let keys = self.inner.clone_pending_keys(subscription_id);
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -526,7 +526,10 @@ where
             return Ok(Vec::new());
         };
         let mut columns = Vec::new();
-        let mut present: Vec<(Vec<Value<E::Backend>>, Vec<Value<E::Backend>>)> = Vec::new();
+        let mut present: Vec<(
+            Vec<Value<Postgres<E::Version>>>,
+            Vec<Value<Postgres<E::Version>>>,
+        )> = Vec::new();
         // Asked in bounded batches. Statement duration tracks how many keys a
         // statement names, and a caller's statement timeout applies per
         // statement, so one unbounded request disables the only read ceiling
@@ -574,24 +577,27 @@ where
         subscription_id: SubscriptionId,
         scoped: &mut crate::reexec::plan::ScopedRead,
         key_positions: &[usize],
-        batch: &[Vec<Value<E::Backend>>],
+        batch: &[Vec<Value<Postgres<E::Version>>>],
         columns: &mut Vec<String>,
-        present: &mut Vec<(Vec<Value<E::Backend>>, Vec<Value<E::Backend>>)>,
+        present: &mut Vec<(
+            Vec<Value<Postgres<E::Version>>>,
+            Vec<Value<Postgres<E::Version>>>,
+        )>,
     ) -> Result<(), ReExecError<X::Error>> {
         let context = self
             .contexts
             .get(&subscription_id)
             .expect("a captured query stores its context at register time");
         let render = |scoped: &mut crate::reexec::plan::ScopedRead,
-                      keys: &[Vec<Value<E::Backend>>]| {
-            scoped.render::<E::Backend>(keys).map_err(|e| {
+                      keys: &[Vec<Value<Postgres<E::Version>>>]| {
+            scoped.render::<E::Version>(keys).map_err(|e| {
                 ReExecError::Dispatch(crate::DispatchError::VmError(alloc::format!("{e}")))
             })
         };
         let Some(mut page_sql) = render(scoped, batch)? else {
             return Ok(());
         };
-        let mut seen: SeenKeys<E::Backend> = SeenKeys::new();
+        let mut seen: SeenKeys<E::Version> = SeenKeys::new();
         loop {
             let page = self
                 .mode
@@ -628,10 +634,9 @@ where
 impl<E, I, DB, X> AutoResolvingEngine<E, I, DB, SyncMode<X>>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse,
     I: IdTypes,
     DB: DatabaseLike + 'static,
-    X: Connector<Backend = E::Backend>,
+    X: Connector<Version = E::Version>,
 {
     /// Re-read a captured query in full, delivering each page into `sink` as
     /// it is fetched, so retained memory tracks one page and never the whole
@@ -650,7 +655,7 @@ where
         sink: &mut S,
     ) -> Result<(), ReExecError<X::Error>>
     where
-        S: FnMut(crate::reexec::ReadDelivery<I, E::Backend, E::Checkpoint, X::Error>),
+        S: FnMut(crate::reexec::ReadDelivery<I, E::Version, E::Checkpoint, X::Error>),
     {
         let Some(ctx) = self.contexts.get_mut(&subscription_id) else {
             return Err(ReExecError::Unadopted {

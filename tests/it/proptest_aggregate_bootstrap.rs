@@ -14,7 +14,7 @@
 use proptest::prelude::*;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{AggSpec, AggValue, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
@@ -167,10 +167,10 @@ fn all_specs() -> Vec<(&'static str, AggSpec)> {
 /// with the value it then holds. Nothing has been folded against it, so the
 /// read cannot have raced a change and needs no stream position.
 fn seeded_value(db: &ParserDB, sql: &str, row: &[Value<Postgres>]) -> AggValue {
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db.clone(), PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(db.clone());
     let registered = engine
-        .register(SubscriptionRequest::<DefaultIds, Postgres>::new(1u64, sql))
+        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql))
         .unwrap();
     let updates = subql::Install::install(
         &mut engine,

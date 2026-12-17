@@ -48,8 +48,9 @@ use bigdecimal::BigDecimal;
 #[cfg(feature = "pg-streaming")]
 use diesel::{sql_query, RunQueryDsl};
 use sql_traits::structs::ParserDB;
-use subql::backend::{Backend, CdcEvent, CellPresence, RowKind, Value};
-use subql::compiler::{SqlLiteralParse, Tri};
+use subql::backend::{CdcEvent, CellPresence, RowKind, Value};
+use subql::backend::{PgVersion, Postgres};
+use subql::compiler::Tri;
 use subql::{
     catalog_helpers, AggValue, AggregateSeedInstall, DefaultIds, Install, NumericValue,
     SubscriptionEngine, SubscriptionRequest, Tier,
@@ -62,13 +63,13 @@ use super::oracle::{OracleCase, OracleVerdict};
 /// Every field is an answer to a different question, so a divergence
 /// names the layer it came from instead of just failing.
 #[derive(Debug)]
-pub struct Answers<B: Backend> {
+pub struct Answers<V: PgVersion + 'static> {
     /// What the event says about each column, by name, in schema order.
     pub cells: Vec<(String, CellPresence)>,
     /// The integer column's decoded value, which is the one carrier that
     /// compares exactly against what the server returns without any
     /// formatting in between.
-    pub wide: Option<Value<B>>,
+    pub wide: Option<Value<Postgres<V>>>,
     /// Whether the predicate selected the row.
     pub dispatch: Option<bool>,
     /// What the aggregate folded to, or why it did not.
@@ -102,22 +103,16 @@ pub enum Folded {
 /// exactly one thing.
 pub fn answers_for<E>(
     catalog_ddl: &str,
-    dialect: <E::Backend as Backend>::Dialect,
     predicate: &str,
     aggregate: &str,
     event: &E,
-) -> Answers<E::Backend>
+) -> Answers<E::Version>
 where
     E: CdcEvent,
-    E::Backend: SqlLiteralParse + 'static,
-    <E::Backend as Backend>::Dialect: sqlparser::dialect::Dialect + Default + Clone,
 {
-    let database = ParserDB::parse(
-        crate::common::parser_dialect::<<E::Backend as Backend>::Dialect>(),
-        catalog_ddl,
-    )
-    .expect("the catalog DDL parses");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "t")
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_ddl)
+        .expect("the catalog DDL parses");
+    let table = catalog_helpers::table_id::<Postgres, _>(&database, "t")
         .expect("the table is in the catalog");
 
     let mut cells = Vec::new();
@@ -125,7 +120,7 @@ where
     let arity = catalog_helpers::table_arity(&database, table).expect("the table has an arity");
     for ordinal in 0..arity {
         let column = subql::ColumnId::from(u16::try_from(ordinal).expect("arity fits a u16"));
-        let name = catalog_helpers::column_name::<E::Backend, _>(&database, table, column)
+        let name = catalog_helpers::column_name::<E::Version, _>(&database, table, column)
             .expect("a column in range has a name");
         cells.push((
             name.clone(),
@@ -138,12 +133,8 @@ where
 
     let dispatch = {
         let mut engine: SubscriptionEngine<E, DefaultIds, ParserDB> = SubscriptionEngine::new(
-            ParserDB::parse(
-                crate::common::parser_dialect::<<E::Backend as Backend>::Dialect>(),
-                catalog_ddl,
-            )
-            .expect("parses"),
-            dialect.clone(),
+            ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_ddl)
+                .expect("parses"),
         );
         engine
             .register(SubscriptionRequest::new(
@@ -158,12 +149,8 @@ where
 
     let folded = {
         let mut engine: SubscriptionEngine<E, DefaultIds, ParserDB> = SubscriptionEngine::new(
-            ParserDB::parse(
-                crate::common::parser_dialect::<<E::Backend as Backend>::Dialect>(),
-                catalog_ddl,
-            )
-            .expect("parses"),
-            dialect,
+            ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_ddl)
+                .expect("parses"),
         );
         let registered = engine
             .register(SubscriptionRequest::new(2u64, aggregate))
@@ -180,7 +167,7 @@ where
             Install::install(
                 &mut engine,
                 registered.subscription_id,
-                AggregateSeedInstall::<E::Backend, E::Checkpoint> {
+                AggregateSeedInstall::<E::Version, E::Checkpoint> {
                     rows: vec![Vec::new()],
                     fence: None,
                 },
@@ -285,14 +272,13 @@ impl ServerRow {
 /// A refusal is not compared: when the engine raised there is no answer
 /// to hold subql to, which is the distinction Phase E1 built
 /// [`OracleVerdict`] to keep.
-pub fn assert_agrees<B: Backend>(
-    answers: &Answers<B>,
+pub fn assert_agrees<V: PgVersion + 'static>(
+    answers: &Answers<V>,
     server: &ServerRow,
     verdict: &OracleVerdict,
     case: &OracleCase<'_>,
 ) where
-    B::Int: Copy,
-    i64: From<B::Int>,
+    i64: From<i64>,
 {
     for (name, null) in &server.nulls {
         let presence = answers
@@ -318,8 +304,7 @@ pub fn assert_agrees<B: Backend>(
 
     match (&answers.wide, server.wide) {
         (Some(Value::Int(decoded)), Some(read)) => assert_eq!(
-            i64::from(*decoded),
-            read,
+            *decoded, read,
             "`wide` decoded off the wire is not the integer the server holds"
         ),
         (Some(Value::Null), None) => {}
@@ -384,7 +369,7 @@ mod tests {
     use super::{answers_for, assert_agrees, Answers, Folded, ServerRow};
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::{CellPresence, Postgres, Value};
+    use subql::backend::{CellPresence, Pg18, Postgres, Value};
     use subql::testing::TestEvent;
     use subql::{catalog_helpers, PgLsn};
 
@@ -401,9 +386,9 @@ mod tests {
     #[test]
     fn the_three_answers_come_from_one_event() {
         let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
-        let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "t")
+        let table = catalog_helpers::table_id::<Postgres, _>(&database, "t")
             .expect("the table is in the catalog");
-        let event: TestEvent<Postgres, PgLsn> = TestEvent::insert(
+        let event: TestEvent<Pg18, PgLsn> = TestEvent::insert(
             table,
             vec![
                 Value::Int(1),
@@ -414,13 +399,8 @@ mod tests {
         )
         .with_pk_columns([0u16])
         .with_checkpoint(PgLsn(9));
-        let answers: Answers<Postgres> = answers_for(
-            DDL,
-            PostgreSqlDialect {},
-            "wide > 0",
-            "SELECT SUM(wide) FROM t",
-            &event,
-        );
+        let answers: Answers<Pg18> =
+            answers_for(DDL, "wide > 0", "SELECT SUM(wide) FROM t", &event);
         assert_eq!(
             answers.wide,
             Some(Value::Int(9_007_199_254_740_993)),
@@ -450,7 +430,7 @@ mod tests {
     /// Built by hand rather than streamed, because what is under test
     /// here is the comparison and not the layer: a divergence has to be
     /// caught whichever layer produced it.
-    fn agreeing_pair() -> (Answers<Postgres>, ServerRow) {
+    fn agreeing_pair() -> (Answers<Pg18>, ServerRow) {
         let answers = Answers {
             cells: COLUMNS
                 .iter()
@@ -577,8 +557,9 @@ mod streamed_tests {
     use diesel::{sql_query, RunQueryDsl};
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::{CdcEvent as _, CellPresence, Postgres, RowKind, Value};
+    use subql::backend::{CdcEvent as _, CellPresence, Pg18, Postgres, RowKind, Value};
     use subql::testing::TestEvent;
+
     use subql::{
         catalog_helpers, CdcSource as _, EventKind, PgLsn, PgStreamingCdcSource, PgStreamingConfig,
     };
@@ -695,7 +676,6 @@ mod streamed_tests {
         );
         let answers = answers_for(
             DDL,
-            PostgreSqlDialect {},
             "wide = 9007199254740993",
             "SELECT SUM(wide) FROM t",
             &event,
@@ -741,13 +721,7 @@ mod streamed_tests {
             insert: "INSERT INTO t (id, wide, padded, bulky) VALUES (1, 7, 'ab   ', 'x')",
             predicate,
         });
-        let answers = answers_for(
-            DDL,
-            PostgreSqlDialect {},
-            predicate,
-            "SELECT SUM(wide) FROM t",
-            &event,
-        );
+        let answers = answers_for(DDL, predicate, "SELECT SUM(wide) FROM t", &event);
         assert!(
             answers.dispatch.is_some(),
             "a `char(n)` comparison is served in process, so there is a verdict to compare"
@@ -778,13 +752,7 @@ mod streamed_tests {
             &slot,
             "INSERT INTO t (id, wide, padded, bulky) VALUES (1, 9007199254740993, 'ab', 'x')",
         );
-        let answers = answers_for(
-            DDL,
-            PostgreSqlDialect {},
-            "wide > 0",
-            "SELECT SUM(wide) FROM t",
-            &event,
-        );
+        let answers = answers_for(DDL, "wide > 0", "SELECT SUM(wide) FROM t", &event);
         assert!(
             matches!(&answers.folded, Folded::Value(_)),
             "`SUM(wide)` over a BIGINT column is served and folded in process, got {:?}",
@@ -858,7 +826,7 @@ mod streamed_tests {
         });
 
         let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
-        let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&database, "t")
+        let table = catalog_helpers::table_id::<Postgres, _>(&database, "t")
             .expect("the table is in the catalog");
         let bulky_column = catalog_helpers::column_id::<Postgres, _>(&database, table, "bulky")
             .expect("`bulky` is a column");
@@ -871,7 +839,7 @@ mod streamed_tests {
         );
 
         // the inner layer fills every cell, so it cannot produce Missing
-        let constructed: TestEvent<Postgres, PgLsn> = TestEvent::update(
+        let constructed: TestEvent<Pg18, PgLsn> = TestEvent::update(
             table,
             vec![
                 Value::Int(1),

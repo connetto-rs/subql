@@ -1,6 +1,7 @@
 //! Where a statement's outputs sit in its select list and the type each is
 //! stored as in the replica.
 
+use crate::backend::{Backend, PgVersion, Postgres};
 use alloc::vec::Vec;
 
 use sql_traits::prelude::DatabaseLike;
@@ -15,7 +16,7 @@ use super::columns_read::{
     binding, join_constraint, names, output_name, qualifier, same_column_name, Binding,
 };
 use super::sql_shape::written_column;
-use crate::backend::{Backend, DeclaredType, MeanRule, SumRule};
+use crate::backend::{DeclaredType, MeanRule, SumRule};
 use crate::emit::{column_storage_type, StorageLayout, StorageType};
 use crate::{catalog_helpers, ColumnId, TableId};
 
@@ -37,7 +38,7 @@ struct Output<'s> {
 /// `None` when a select-list column cannot be resolved: a CTE, a set
 /// operation, a derived table or table function, an alias column list, or
 /// a wildcard over a join that merges columns.
-pub fn storage_layout<B: Backend, DB: DatabaseLike>(
+pub fn storage_layout<V: PgVersion + 'static, DB: DatabaseLike>(
     statement: &Statement,
     database: &DB,
     delivers_aggregates: bool,
@@ -51,8 +52,8 @@ pub fn storage_layout<B: Backend, DB: DatabaseLike>(
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
-    let (bindings, merges_columns) = bind::<B, DB>(select, database)?;
-    let resolver = Resolver::<B, DB> {
+    let (bindings, merges_columns) = bind::<V, DB>(select, database)?;
+    let resolver = Resolver::<V, DB> {
         database,
         bindings: &bindings,
         backend: core::marker::PhantomData,
@@ -66,7 +67,7 @@ pub fn storage_layout<B: Backend, DB: DatabaseLike>(
                     return None;
                 }
                 for binding in &bindings {
-                    expand::<B, DB>(&mut outputs, database, binding)?;
+                    expand::<V, DB>(&mut outputs, database, binding)?;
                 }
             }
             SelectItem::QualifiedWildcard(
@@ -76,7 +77,7 @@ pub fn storage_layout<B: Backend, DB: DatabaseLike>(
                 if !plain(options) {
                     return None;
                 }
-                expand::<B, DB>(&mut outputs, database, qualifier::<B>(&bindings, name)?)?;
+                expand::<V, DB>(&mut outputs, database, qualifier::<V>(&bindings, name)?)?;
             }
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(_), _)
             | SelectItem::ExprWithAliases { .. } => return None,
@@ -120,16 +121,16 @@ pub fn storage_layout<B: Backend, DB: DatabaseLike>(
 
 /// The tables `select` reads, in `FROM` order, and whether a join merges
 /// columns so a wildcard lists fewer than every table's.
-fn bind<B: Backend, DB: DatabaseLike>(
+fn bind<V: PgVersion + 'static, DB: DatabaseLike>(
     select: &Select,
     database: &DB,
 ) -> Option<(Vec<Binding>, bool)> {
     let mut bindings = Vec::new();
     let mut merges_columns = false;
     for from in &select.from {
-        bindings.push(binding::<B, DB>(database, &from.relation)?);
+        bindings.push(binding::<V, DB>(database, &from.relation)?);
         for join in &from.joins {
-            bindings.push(binding::<B, DB>(database, &join.relation)?);
+            bindings.push(binding::<V, DB>(database, &join.relation)?);
             match join_constraint(&join.join_operator)? {
                 JoinConstraint::On(_) | JoinConstraint::None => {}
                 JoinConstraint::Using(_)
@@ -152,14 +153,14 @@ const fn plain(options: &WildcardAdditionalOptions) -> bool {
 }
 
 /// Append every column of `binding`'s table, as a wildcard lists them.
-fn expand<B: Backend, DB: DatabaseLike>(
+fn expand<V: PgVersion + 'static, DB: DatabaseLike>(
     outputs: &mut Vec<Output<'_>>,
     database: &DB,
     binding: &Binding,
 ) -> Option<()> {
     for column in 0..binding.arity {
         outputs.push(Output {
-            storage_type: Some(column_storage_type::<B, DB>(
+            storage_type: Some(column_storage_type::<V, DB>(
                 database,
                 binding.table,
                 column,
@@ -173,18 +174,18 @@ fn expand<B: Backend, DB: DatabaseLike>(
 }
 
 /// Resolves expressions of one select against the tables it reads.
-struct Resolver<'d, B, DB> {
+struct Resolver<'d, V, DB> {
     database: &'d DB,
     bindings: &'d [Binding],
-    backend: core::marker::PhantomData<B>,
+    backend: core::marker::PhantomData<V>,
 }
 
-impl<B: Backend, DB: DatabaseLike> Resolver<'_, B, DB> {
+impl<V: PgVersion + 'static, DB: DatabaseLike> Resolver<'_, V, DB> {
     fn output<'s>(&self, expr: &'s Expr, name: Option<&'s Ident>) -> Output<'s> {
         let column = self.column(expr);
         Output {
             storage_type: column.and_then(|(table, column)| {
-                column_storage_type::<B, DB>(self.database, table, column)
+                column_storage_type::<V, DB>(self.database, table, column)
             }),
             column,
             name,
@@ -199,7 +200,7 @@ impl<B: Backend, DB: DatabaseLike> Resolver<'_, B, DB> {
             Expr::Nested(inner) => self.column(inner),
             Expr::Identifier(name) => {
                 let mut found = self.bindings.iter().filter_map(|binding| {
-                    written_column::<B, DB>(self.database, binding.table, name)
+                    written_column::<Postgres<V>, DB>(self.database, binding.table, name)
                         .map(|column| (binding.table, column))
                 });
                 match (found.next(), found.next()) {
@@ -212,23 +213,26 @@ impl<B: Backend, DB: DatabaseLike> Resolver<'_, B, DB> {
                     let binding = self
                         .bindings
                         .iter()
-                        .find(|binding| names::<B>(binding, table))?;
+                        .find(|binding| names::<V>(binding, table))?;
                     Some((
                         binding.table,
-                        written_column::<B, DB>(self.database, binding.table, column)?,
+                        written_column::<Postgres<V>, DB>(self.database, binding.table, column)?,
                     ))
                 }
                 [schema, table, column] => {
                     let target = TargetName::new(&table.value, table.quote_style.is_some())
                         .with_schema(&schema.value, schema.quote_style.is_some());
-                    let table = catalog_helpers::table_id_for_name::<B, DB>(self.database, target)?;
+                    let table = catalog_helpers::table_id_for_name::<Postgres<V>, DB>(
+                        self.database,
+                        target,
+                    )?;
                     self.bindings
                         .iter()
                         .any(|binding| !binding.aliased && binding.table == table)
                         .then_some(())?;
                     Some((
                         table,
-                        written_column::<B, DB>(self.database, table, column)?,
+                        written_column::<Postgres<V>, DB>(self.database, table, column)?,
                     ))
                 }
                 _ => None,
@@ -272,19 +276,20 @@ impl<B: Backend, DB: DatabaseLike> Resolver<'_, B, DB> {
         };
         let declared = || {
             let (table, column) = column?;
-            catalog_helpers::column_scalar_kind::<B, DB>(self.database, table, column)?
+            catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(self.database, table, column)?
                 .declared_type()
         };
         Some(match name.as_str() {
             "count" => Some(StorageType::new(sqlite_diff_rs::WireType::Int)),
             "min" | "max" => column.and_then(|(table, column)| {
-                column_storage_type::<B, DB>(self.database, table, column)
+                column_storage_type::<V, DB>(self.database, table, column)
             }),
-            "sum" => declared().and_then(|declared| sum_type(B::sum_rule(declared))),
+            "sum" => declared()
+                .and_then(|declared| sum_type(<Postgres<V> as Backend>::sum_rule(declared))),
             "avg" => declared().map(|declared| match declared {
                 DeclaredType::Float(_) => StorageType::new(sqlite_diff_rs::WireType::Real),
                 DeclaredType::Interval => StorageType::new(sqlite_diff_rs::WireType::Interval),
-                _ => match B::MEAN {
+                _ => match <Postgres<V> as Backend>::MEAN {
                     MeanRule::Exact => StorageType::new(sqlite_diff_rs::WireType::Decimal),
                     MeanRule::Double => StorageType::new(sqlite_diff_rs::WireType::Real),
                 },
@@ -321,7 +326,7 @@ impl<B: Backend, DB: DatabaseLike> Resolver<'_, B, DB> {
             if let Some(position) = outputs.iter().position(|output| {
                 output
                     .name
-                    .is_some_and(|output| same_column_name::<B>(output, name))
+                    .is_some_and(|output| same_column_name::<V>(output, name))
             }) {
                 return Some(position);
             }
@@ -346,12 +351,12 @@ const fn sum_type(rule: SumRule) -> Option<StorageType> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use crate::backend::{Pg18, PgVersion};
     use sql_traits::structs::ParserDB;
     use sqlite_diff_rs::WireType;
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::storage_layout;
-    use crate::backend::Postgres;
     use crate::emit::{StorageLayout, StorageType};
 
     const DDL: &str = "CREATE TABLE chats (id UUID PRIMARY KEY, title TEXT);
@@ -367,7 +372,7 @@ mod tests {
         let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let statement =
             crate::compiler::sql_shape::parse_single_statement(sql, &PostgreSqlDialect {}).unwrap();
-        storage_layout::<Postgres, _>(&statement, &database, delivers_aggregates)
+        storage_layout::<Pg18, _>(&statement, &database, delivers_aggregates)
     }
 
     #[test]
@@ -439,14 +444,14 @@ mod tests {
     const SPANS: &str =
         "CREATE TABLE spans (id INT PRIMARY KEY, took INTERVAL, ratio DOUBLE PRECISION);";
 
-    fn layout_in<B: crate::backend::Backend>(
+    fn layout_in<V: PgVersion + 'static>(
         dialect: &dyn sqlparser::dialect::Dialect,
         sql: &str,
     ) -> Option<StorageLayout> {
         let database =
             ParserDB::parse(&PostgreSqlDialect {}, &alloc::format!("{DDL}{SPANS}")).unwrap();
         let statement = crate::compiler::sql_shape::parse_single_statement(sql, dialect).unwrap();
-        storage_layout::<B, _>(&statement, &database, true)
+        storage_layout::<V, _>(&statement, &database, true)
     }
 
     #[test]
@@ -477,11 +482,11 @@ mod tests {
         let postgres = PostgreSqlDialect {};
         for (layout, expected) in [
             (
-                layout_in::<Postgres>(&postgres, "SELECT avg(took) FROM spans"),
+                layout_in::<Pg18>(&postgres, "SELECT avg(took) FROM spans"),
                 INTERVAL,
             ),
             (
-                layout_in::<Postgres>(&postgres, "SELECT sum(ratio) FROM spans"),
+                layout_in::<Pg18>(&postgres, "SELECT sum(ratio) FROM spans"),
                 REAL,
             ),
         ] {
@@ -498,7 +503,7 @@ mod tests {
             "SELECT * EXCLUDE (title) FROM chats",
             "SELECT c.* EXCLUDE (title) FROM chats c",
         ] {
-            assert!(layout_in::<Postgres>(&generic, sql).is_none(), "{sql}");
+            assert!(layout_in::<Pg18>(&generic, sql).is_none(), "{sql}");
         }
     }
 }

@@ -4,9 +4,8 @@ use alloc::vec::Vec;
 use hashbrown::{HashMap, HashSet};
 use sql_traits::prelude::DatabaseLike;
 
-use crate::backend::{Backend, CdcEvent, ScalarKindOf, Value, ValueKindOf};
+use crate::backend::{CdcEvent, PgVersion, Postgres, ScalarKindOf, Value, ValueKindOf};
 use crate::catalog_helpers;
-use crate::compiler::literals::SqlLiteralParse;
 use crate::persistence::{
     codec,
     shard::{ShardPayload, TermSeedData},
@@ -20,10 +19,15 @@ use crate::{ColumnId, IdTypes, StorageError, TableId};
 
 use super::{RebuildPayloadError, SubscriptionEngine, TermWatch};
 
-type StoredSeed<B> = (Vec<Value<B>>, Vec<(Value<B>, Vec<Value<B>>)>);
-type DecodedSeeds<I, B> = HashMap<(u128, <I as IdTypes>::ConsumerId, u16), TermSeed<B>>;
+type StoredSeed<V> = (
+    Vec<Value<Postgres<V>>>,
+    Vec<(Value<Postgres<V>>, Vec<Value<Postgres<V>>>)>,
+);
+type DecodedSeeds<I, V> = HashMap<(u128, <I as IdTypes>::ConsumerId, u16), TermSeed<V>>;
 
-fn seed_key<B: Backend>(value: Value<B>) -> Result<TermKey<B>, RebuildPayloadError> {
+fn seed_key<V: PgVersion + 'static>(
+    value: Value<Postgres<V>>,
+) -> Result<TermKey<V>, RebuildPayloadError> {
     match TermLookup::of(value) {
         TermLookup::Key(key) => Ok(key),
         TermLookup::Nobody | TermLookup::Unknown => Err(RebuildPayloadError::Corrupt(
@@ -32,7 +36,7 @@ fn seed_key<B: Backend>(value: Value<B>) -> Result<TermKey<B>, RebuildPayloadErr
     }
 }
 
-fn encode_term_seed<B: Backend>(seed: TermSeed<B>) -> Result<Vec<u8>, StorageError> {
+fn encode_term_seed<V: PgVersion + 'static>(seed: TermSeed<V>) -> Result<Vec<u8>, StorageError> {
     let mut subjects = seed
         .subjects
         .into_iter()
@@ -65,26 +69,29 @@ fn encode_term_seed<B: Backend>(seed: TermSeed<B>) -> Result<Vec<u8>, StorageErr
     codec::serialize(&(subjects, rows))
 }
 
-fn column_kind<B: Backend, DB: DatabaseLike>(
+fn column_kind<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
     table: TableId,
     column: ColumnId,
-) -> Result<ScalarKindOf<B>, RebuildPayloadError> {
-    match catalog_helpers::column_scalar_kind::<B, DB>(database, table, column) {
-        Some(kind) if kind_can_key::<B>(kind) => Ok(kind),
+) -> Result<ScalarKindOf<Postgres<V>>, RebuildPayloadError> {
+    match catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(database, table, column) {
+        Some(kind) if kind_can_key::<V>(kind) => Ok(kind),
         _ => Err(RebuildPayloadError::Corrupt(format!(
             "term column {column} of table {table} has no keyable catalog kind"
         ))),
     }
 }
 
-fn decode_term_seeds<B: Backend, I: IdTypes>(
+fn decode_term_seeds<V: PgVersion + 'static, I: IdTypes>(
     table_id: TableId,
     payload: &ShardPayload<I>,
     term_slots: &HashMap<u128, &[Vec<ColumnId>]>,
     consumer_dict: &ConsumerDictionary<I>,
-    expected_kind: &mut impl FnMut(TableId, ColumnId) -> Result<ValueKindOf<B>, RebuildPayloadError>,
-) -> Result<DecodedSeeds<I, B>, RebuildPayloadError> {
+    expected_kind: &mut impl FnMut(
+        TableId,
+        ColumnId,
+    ) -> Result<ValueKindOf<Postgres<V>>, RebuildPayloadError>,
+) -> Result<DecodedSeeds<I, V>, RebuildPayloadError> {
     let live_pairs: HashSet<(u128, I::ConsumerId)> = payload
         .bindings
         .iter()
@@ -108,14 +115,14 @@ fn decode_term_seeds<B: Backend, I: IdTypes>(
                     "term seed references an unknown predicate or slot".into(),
                 )
             })?;
-        let (subjects, rows): StoredSeed<B> = codec::deserialize(&record.seed)
+        let (subjects, rows): StoredSeed<V> = codec::deserialize(&record.seed)
             .map_err(|error| RebuildPayloadError::Codec(error.to_string()))?;
         let subjects = subjects
             .into_iter()
             .map(seed_key)
             .collect::<Result<Vec<_>, _>>()?;
         let keys = {
-            let claimed: HashSet<&TermKey<B>> = subjects.iter().collect();
+            let claimed: HashSet<&TermKey<V>> = subjects.iter().collect();
             let mut keys = Vec::with_capacity(rows.len());
             for (subject, values) in rows {
                 let subject = seed_key(subject)?;
@@ -173,13 +180,16 @@ fn decode_term_seeds<B: Backend, I: IdTypes>(
     Ok(decoded)
 }
 
-fn rebuild_term_watches<B: Backend, I: IdTypes>(
+fn rebuild_term_watches<V: PgVersion + 'static, I: IdTypes>(
     table_id: TableId,
     payload: &ShardPayload<I>,
-    store: &PredicateStore<I, B>,
+    store: &PredicateStore<I, V>,
     term_slots: &HashMap<u128, &[Vec<ColumnId>]>,
-    decoded: &DecodedSeeds<I, B>,
-    expected_kind: &mut impl FnMut(TableId, ColumnId) -> Result<ValueKindOf<B>, RebuildPayloadError>,
+    decoded: &DecodedSeeds<I, V>,
+    expected_kind: &mut impl FnMut(
+        TableId,
+        ColumnId,
+    ) -> Result<ValueKindOf<Postgres<V>>, RebuildPayloadError>,
 ) -> Result<Vec<TermWatch>, RebuildPayloadError> {
     let mut watches = Vec::new();
     let mut movements: HashMap<(u128, u16), &TermMovement> = HashMap::new();
@@ -257,13 +267,10 @@ fn rebuild_term_watches<B: Backend, I: IdTypes>(
     Ok(watches)
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> SubscriptionEngine<E, I, DB>
-where
-    E::Backend: SqlLiteralParse,
-{
+impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> SubscriptionEngine<E, I, DB> {
     pub(super) fn snapshot_term_seeds(
         table_id: TableId,
-        store: &PredicateStore<I, E::Backend>,
+        store: &PredicateStore<I, E::Version>,
         consumer_dict: &ConsumerDictionary<I>,
     ) -> Result<Vec<TermSeedData<I>>, StorageError> {
         let mut records = Vec::new();
@@ -329,7 +336,7 @@ where
         table_id: TableId,
         payload: &ShardPayload<I>,
         consumer_dict: &ConsumerDictionary<I>,
-        partition: &mut TablePartition<I, E::Backend>,
+        partition: &mut TablePartition<I, E::Version>,
     ) -> Result<Vec<TermWatch>, RebuildPayloadError> {
         let snapshot = partition.load_snapshot();
         let store = &snapshot.predicates;
@@ -338,12 +345,13 @@ where
             .iter()
             .map(|(_, predicate)| (predicate.hash, predicate.bytecode.term_columns.as_slice()))
             .collect();
-        let mut kinds: HashMap<(TableId, ColumnId), ValueKindOf<E::Backend>> = HashMap::new();
+        let mut kinds: HashMap<(TableId, ColumnId), ValueKindOf<Postgres<E::Version>>> =
+            HashMap::new();
         let mut expected_kind = |table, column| {
             if let Some(kind) = kinds.get(&(table, column)) {
                 return Ok(*kind);
             }
-            let kind = column_kind::<E::Backend, _>(&self.database, table, column)?.value_kind();
+            let kind = column_kind::<E::Version, _>(&self.database, table, column)?.value_kind();
             kinds.insert((table, column), kind);
             Ok::<_, RebuildPayloadError>(kind)
         };
@@ -369,7 +377,7 @@ where
 
         let mut ordered = decoded.into_iter().collect::<Vec<_>>();
         ordered.sort_unstable_by_key(|(key, _)| *key);
-        let mut grouped: HashMap<(PredicateId, ConsumerOrdinal), Vec<TermSeed<E::Backend>>> =
+        let mut grouped: HashMap<(PredicateId, ConsumerOrdinal), Vec<TermSeed<E::Version>>> =
             HashMap::new();
         for ((hash, consumer, _), seed) in ordered {
             let predicate = store.find_by_hash(hash).ok_or_else(|| {
@@ -392,7 +400,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::Postgres;
+    use crate::backend::{Pg18, Postgres};
     use crate::compiler::sql_shape::QueryProjection;
     use crate::compiler::{BytecodeProgram, Instruction, PrefilterPlan};
     use crate::persistence::codec;
@@ -406,7 +414,7 @@ mod tests {
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
 
-    type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+    type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
     const ORDERS: TableId = 1;
     const AMOUNT: ColumnId = 1;
@@ -415,7 +423,7 @@ mod tests {
     const CONSUMER: u64 = 7;
 
     fn engine() -> Engine {
-        SubscriptionEngine::new(make_catalog(), PostgreSqlDialect {})
+        SubscriptionEngine::new(make_catalog())
     }
 
     fn unkeyable_amount_engine() -> Engine {
@@ -425,7 +433,7 @@ mod tests {
              CREATE TABLE orders (id INT PRIMARY KEY, amount DOUBLE PRECISION, status TEXT);",
         )
         .expect("the floating-point catalog parses");
-        SubscriptionEngine::new(database, PostgreSqlDialect {})
+        SubscriptionEngine::new(database)
     }
     fn term_program(columns: Vec<Vec<ColumnId>>) -> Vec<u8> {
         codec::serialize(&BytecodeProgram::<Postgres>::with_terms(
@@ -473,8 +481,8 @@ mod tests {
     }
 
     fn seed_bytes(
-        subjects: Vec<TermKey<Postgres>>,
-        rows: Vec<(TermKey<Postgres>, Vec<TermKey<Postgres>>)>,
+        subjects: Vec<TermKey<Pg18>>,
+        rows: Vec<(TermKey<Pg18>, Vec<TermKey<Pg18>>)>,
     ) -> Vec<u8> {
         encode_term_seed(TermSeed { subjects, rows }).expect("the seed encodes")
     }
@@ -723,7 +731,7 @@ mod tests {
              CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
         )
         .expect("both watched tables parse");
-        let mut engine: Engine = SubscriptionEngine::new(database, PostgreSqlDialect {});
+        let mut engine: Engine = SubscriptionEngine::new(database);
         let mut watched = standard_payload();
         watched.predicates[0].term_movements[0].1.member_table = OTHER;
         engine

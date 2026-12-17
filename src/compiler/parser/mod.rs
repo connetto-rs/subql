@@ -1,20 +1,11 @@
-//! SQL parser for subscription predicates.
-//!
-//! Compiles subscription `SELECT` statements into a Backend-generic
-//! [`BytecodeProgram<B>`] the VM interprets against any
-//! `E: CdcEvent<Backend = B>`. Public entry points are parameterised on
-//! `B: Backend + SqlLiteralParse`; the concrete backend supplies both the
-//! [`sqlparser::dialect::Dialect`] used to parse SQL text and the
-//! literal-coercion rules ([`SqlLiteralParse::parse_literal`]) used to
-//! turn AST literals into typed `Value<B>`.
+//! Compiles subscription `SELECT` statements for a PostgreSQL version.
 
 use super::{
-    canonicalize,
-    literals::{hex_upper, SqlLiteralParse},
-    prefilter::build_prefilter_plan,
-    sql_shape, BytecodeProgram, PredicateHash, PrefilterPlan,
+    canonicalize, literals::hex_upper, prefilter::build_prefilter_plan, sql_shape, BytecodeProgram,
+    PredicateHash, PrefilterPlan,
 };
-use crate::backend::{Backend, ScalarText, ScalarTruth, Value};
+use crate::backend::{PgVersion, Postgres};
+use crate::backend::{ScalarText, ScalarTruth, Value};
 use crate::compiler::sql_shape::{AggSpec, QueryProjection};
 use crate::compiler::ColumnsRead;
 use crate::table_resolution::SqlTableName;
@@ -26,18 +17,18 @@ use alloc::vec::Vec;
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::utils::walk::walk_expressions_mut;
 use sqlparser::ast::{Expr, ObjectName, Statement, Value as SqlValue};
-use sqlparser::dialect::Dialect;
+use sqlparser::dialect::{Dialect, PostgreSqlDialect};
 use sqlparser_canonicalize::Canonicalizer;
 
 /// Everything one subscription statement compiles to.
 ///
 /// A struct rather than a tuple because the membership terms are its sixth
 /// member and a six-tuple says nothing about which field is which.
-pub struct CompiledQuery<B: Backend> {
+pub struct CompiledQuery<V: PgVersion + 'static> {
     /// The table the statement reads.
     pub table_id: TableId,
     /// The WHERE clause as bytecode.
-    pub program: BytecodeProgram<B>,
+    pub program: BytecodeProgram<Postgres<V>>,
     /// Canonical WHERE-clause text, which is what predicate sharing keys on.
     pub normalized: String,
     /// Planner metadata for candidate pruning.
@@ -58,38 +49,34 @@ pub struct CompiledQuery<B: Backend> {
 ///
 /// # Arguments
 /// * `sql` — SQL `SELECT` statement with optional WHERE clause.
-/// * `dialect` — the sqlparser dialect for `B`. Callers typically pass
-///   `&<B::Dialect as Default>::default()` or a shared instance.
 /// * `database` — schema catalog for table / column resolution.
 ///
 /// # Errors
 ///
 /// Returns [`RegisterError`] variants for parse, catalog, or literal
 /// coercion failures.
-pub fn parse_and_compile<B, DB>(
+pub fn parse_and_compile<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-) -> Result<(TableId, BytecodeProgram<B>), RegisterError>
+) -> Result<(TableId, BytecodeProgram<Postgres<V>>), RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    let compiled = parse_compile_normalize_and_prefilter(sql, dialect, database)?;
+    let compiled = parse_compile_normalize_and_prefilter(sql, database)?;
     Ok((compiled.table_id, compiled.program))
 }
 
 /// Parse SQL once and produce compiled bytecode plus canonical normalized form.
-pub fn parse_compile_and_normalize<B, DB>(
+pub fn parse_compile_and_normalize<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-) -> Result<(TableId, BytecodeProgram<B>, String), RegisterError>
+) -> Result<(TableId, BytecodeProgram<Postgres<V>>, String), RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    let compiled = parse_compile_normalize_and_prefilter(sql, dialect, database)?;
+    let compiled = parse_compile_normalize_and_prefilter(sql, database)?;
     Ok((compiled.table_id, compiled.program, compiled.normalized))
 }
 
@@ -104,27 +91,26 @@ struct ParsedQuery {
     storage_layout: Option<crate::emit::StorageLayout>,
 }
 
-fn parse_query_front_half<B, DB>(
+fn parse_query_front_half<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-    binds: &[Value<B>],
+    binds: &[Value<Postgres<V>>],
     read_rule: Option<&Expr>,
 ) -> Result<ParsedQuery, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    let stmt = sql_shape::parse_single_statement(sql, dialect as &dyn Dialect)?;
+    let stmt = sql_shape::parse_single_statement(sql, &PostgreSqlDialect {})?;
     let (table_name, where_clause) = sql_shape::extract_single_table_and_where(&stmt)?;
-    let columns_read = ColumnsRead::of::<B, DB>(&stmt, database);
-    let where_clause = resolve_where_placeholders::<B>(where_clause, binds)?;
+    let columns_read = ColumnsRead::of::<V, DB>(&stmt, database);
+    let where_clause = resolve_where_placeholders::<V>(where_clause, binds)?;
     let where_clause = intersect_read_rule(where_clause, read_rule);
-    let table_id = resolve_table_id::<B, DB>(&table_name, database)?;
-    let projection = sql_shape::extract_projection::<B, DB>(&stmt, table_id, database)?;
-    let canonicalizer = Canonicalizer::new(dialect);
+    let table_id = resolve_table_id::<V, DB>(&table_name, database)?;
+    let projection = sql_shape::extract_projection::<V, DB>(&stmt, table_id, database)?;
+    let canonicalizer = Canonicalizer::new(&PostgreSqlDialect {});
     let normalized = canonicalize::normalize_where_clause(where_clause.as_ref(), &canonicalizer)?;
-    let storage_layout = crate::compiler::storage_layout::storage_layout::<B, DB>(
+    let storage_layout = crate::compiler::storage_layout::storage_layout::<V, DB>(
         &stmt,
         database,
         !projection.delivers_rows(),
@@ -156,16 +142,15 @@ fn intersect_read_rule(where_clause: Option<Expr>, read_rule: Option<&Expr>) -> 
 
 /// Parse SQL once and produce compiled bytecode, canonical normalized form,
 /// OR/NOT-aware prefilter plan, and projection kind.
-pub fn parse_compile_normalize_and_prefilter<B, DB>(
+pub fn parse_compile_normalize_and_prefilter<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-) -> Result<CompiledQuery<B>, RegisterError>
+) -> Result<CompiledQuery<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    parse_compile_normalize_and_prefilter_with_binds(sql, dialect, database, &[])
+    parse_compile_normalize_and_prefilter_with_binds(sql, database, &[])
 }
 
 /// Like [`parse_compile_normalize_and_prefilter`], but first resolves `$N`/`?`
@@ -174,53 +159,49 @@ where
 /// Used by the typed diesel API, which renders parameterised SQL plus a
 /// list of typed bind values. With an empty `binds` slice this is
 /// identical to the plain entry point.
-pub fn parse_compile_normalize_and_prefilter_with_binds<B, DB>(
+pub fn parse_compile_normalize_and_prefilter_with_binds<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-    binds: &[Value<B>],
-) -> Result<CompiledQuery<B>, RegisterError>
+    binds: &[Value<Postgres<V>>],
+) -> Result<CompiledQuery<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    compile_bound(sql, dialect, database, binds, None)
+    compile_bound(sql, database, binds, None)
 }
 
 /// Compile bind-resolved query interest intersected with the table's read rule.
 #[cfg(feature = "membership-term")]
-pub(crate) fn parse_compile_normalize_and_prefilter_with_read_rule<B, DB>(
+pub(crate) fn parse_compile_normalize_and_prefilter_with_read_rule<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-    binds: &[Value<B>],
+    binds: &[Value<Postgres<V>>],
     read_rule: &Expr,
-) -> Result<CompiledQuery<B>, RegisterError>
+) -> Result<CompiledQuery<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    compile_bound(sql, dialect, database, binds, Some(read_rule))
+    compile_bound(sql, database, binds, Some(read_rule))
 }
 
 /// Compile bind-resolved query interest, intersected with `read_rule` when
 /// one is given.
-fn compile_bound<B, DB>(
+fn compile_bound<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-    binds: &[Value<B>],
+    binds: &[Value<Postgres<V>>],
     read_rule: Option<&Expr>,
-) -> Result<CompiledQuery<B>, RegisterError>
+) -> Result<CompiledQuery<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    let pq = parse_query_front_half::<B, DB>(sql, dialect, database, binds, read_rule)?;
-    let (program, terms) =
-        compile_where_clause(pq.where_clause.as_ref(), pq.table_id, database, dialect)?;
+    let pq = parse_query_front_half::<V, DB>(sql, database, binds, read_rule)?;
+    let (program, terms) = compile_where_clause(pq.where_clause.as_ref(), pq.table_id, database)?;
     let prefilter_plan =
-        build_prefilter_plan::<B, DB>(pq.where_clause.as_ref(), pq.table_id, database);
+        build_prefilter_plan::<V, DB>(pq.where_clause.as_ref(), pq.table_id, database);
 
     Ok(CompiledQuery {
         table_id: pq.table_id,
@@ -236,54 +217,67 @@ where
 
 /// Hash bind-resolved query interest intersected with the table's read rule.
 #[cfg(all(feature = "membership-term", not(feature = "std")))]
-pub(crate) fn parse_and_resolve_hash_with_read_rule<B, DB>(
+pub(crate) fn parse_and_resolve_hash_with_read_rule<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-    binds: &[Value<B>],
+    binds: &[Value<Postgres<V>>],
     read_rule: &Expr,
 ) -> Result<(TableId, PredicateHash), RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    hash_bound(sql, dialect, database, binds, Some(read_rule))
+    hash_bound(sql, database, binds, Some(read_rule))
 }
 
 /// Compile one statement's WHERE clause, absent clauses included, into
 /// bytecode and the membership terms the clause lifts.
-fn compile_where_clause<B, DB>(
+fn compile_where_clause<V, DB>(
     where_clause: Option<&Expr>,
     table_id: TableId,
     database: &DB,
-    dialect: &B::Dialect,
-) -> Result<(BytecodeProgram<B>, Vec<CompiledTerm>), RegisterError>
+) -> Result<(BytecodeProgram<Postgres<V>>, Vec<CompiledTerm>), RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
     if let Some(expr) = where_clause {
-        let compiled = sql_predicate_vm::compile::<B, DB>(expr, table_id, database, dialect, None)?;
+        let compiled = sql_predicate_vm::compile::<Postgres<V>, DB>(
+            expr,
+            table_id,
+            database,
+            &PostgreSqlDialect {},
+            None,
+        )?;
         Ok((compiled.program, compiled.terms))
     } else {
         // No WHERE clause matches every row.
-        Ok((sql_predicate_vm::compile::always_true::<B>()?, Vec::new()))
+        Ok((
+            sql_predicate_vm::compile::always_true::<Postgres<V>>()?,
+            Vec::new(),
+        ))
     }
 }
 
 /// Compile `filter` as the WHERE clause of a statement over `table_id`.
 #[cfg(feature = "testing")]
-pub(crate) fn compile_filter<B, DB>(
+pub(crate) fn compile_filter<V, DB>(
     filter: &Expr,
     table_id: TableId,
-    dialect: &B::Dialect,
     database: &DB,
-) -> Result<BytecodeProgram<B>, RegisterError>
+) -> Result<BytecodeProgram<Postgres<V>>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    Ok(sql_predicate_vm::compile::<B, DB>(filter, table_id, database, dialect, None)?.program)
+    Ok(sql_predicate_vm::compile::<Postgres<V>, DB>(
+        filter,
+        table_id,
+        database,
+        &PostgreSqlDialect {},
+        None,
+    )?
+    .program)
 }
 
 /// Table identity and WHERE-clause column dependencies for a single-table
@@ -292,12 +286,12 @@ where
 /// Lets callers outside the core compile path (the reexec wrapper) obtain
 /// routing information for queries whose projection the engine does not
 /// support, without re-parsing.
-pub(crate) struct TableAndWhereDeps<B: Backend> {
+pub(crate) struct TableAndWhereDeps<V: PgVersion + 'static> {
     pub table_id: TableId,
     /// The WHERE clause compiled to bytecode, so callers can evaluate row
     /// membership in-process via the VM. A query with no WHERE compiles to
     /// an always-true program (matches every row).
-    pub where_program: BytecodeProgram<B>,
+    pub where_program: BytecodeProgram<Postgres<V>>,
     /// Columns the WHERE clause depends on (mirrors
     /// `where_program.dependency_columns`).
     pub where_dependency_columns: Vec<ColumnId>,
@@ -311,18 +305,16 @@ pub(crate) struct TableAndWhereDeps<B: Backend> {
 /// projection, so it succeeds for queries (e.g. `MIN`/`MAX`) the core engine
 /// rejects. It still enforces the single-table statement shape (no joins,
 /// subqueries, or set operations) and resolves the table against the catalog.
-pub(crate) fn parse_table_and_where_deps<B, DB>(
+pub(crate) fn parse_table_and_where_deps<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-    binds: &[Value<B>],
-) -> Result<TableAndWhereDeps<B>, RegisterError>
+    binds: &[Value<Postgres<V>>],
+) -> Result<TableAndWhereDeps<V>, RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    let (parsed, terms) =
-        parse_table_and_where_terms::<B, DB>(sql, dialect, database, binds, None)?;
+    let (parsed, terms) = parse_table_and_where_terms::<V, DB>(sql, database, binds, None)?;
     // The scalar aggregates this serves share one accumulator, which a term would split per consumer.
     if !terms.is_empty() {
         return Err(RegisterError::MembershipTermRefused(
@@ -336,26 +328,25 @@ where
 }
 
 /// [`parse_table_and_where_deps`] over the WHERE clause intersected with `read_rule` when one is given, answering the membership terms the clause lifts.
-pub(crate) fn parse_table_and_where_terms<B, DB>(
+pub(crate) fn parse_table_and_where_terms<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-    binds: &[Value<B>],
+    binds: &[Value<Postgres<V>>],
     read_rule: Option<&Expr>,
-) -> Result<(TableAndWhereDeps<B>, Vec<CompiledTerm>), RegisterError>
+) -> Result<(TableAndWhereDeps<V>, Vec<CompiledTerm>), RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    let stmt = sql_shape::parse_single_statement(sql, dialect as &dyn Dialect)?;
+    let stmt = sql_shape::parse_single_statement(sql, &PostgreSqlDialect {})?;
     let (table_name, where_clause) = sql_shape::extract_single_table_and_where(&stmt)?;
     let where_clause = intersect_read_rule(
-        resolve_where_placeholders::<B>(where_clause, binds)?,
+        resolve_where_placeholders::<V>(where_clause, binds)?,
         read_rule,
     );
-    let table_id = resolve_table_id::<B, DB>(&table_name, database)?;
+    let table_id = resolve_table_id::<V, DB>(&table_name, database)?;
     let (where_program, terms) =
-        compile_where_clause::<B, DB>(where_clause.as_ref(), table_id, database, dialect)?;
+        compile_where_clause::<V, DB>(where_clause.as_ref(), table_id, database)?;
     let where_dependency_columns = where_program.dependency_columns.clone();
     Ok((
         TableAndWhereDeps {
@@ -368,25 +359,27 @@ where
     ))
 }
 
-fn resolve_table_id<B: Backend, DB: DatabaseLike>(
+fn resolve_table_id<V: PgVersion + 'static, DB: DatabaseLike>(
     table_name: &ObjectName,
     database: &DB,
 ) -> Result<TableId, RegisterError> {
-    SqlTableName::new(table_name)?.resolve::<B, DB>(database)
+    SqlTableName::new(table_name)?.resolve::<V, DB>(database)
 }
 
-/// Convert a resolved bind [`Value<B>`] into a sqlparser literal so
+/// Convert a resolved bind [`Value<Postgres<V>>`] into a sqlparser literal so
 /// placeholder resolution can re-inject it into the AST as if the user
 /// had written the literal inline.
 ///
 /// Handles the scalars commonly bound through placeholders (Int, Float,
 /// String, Bool, Null) plus Bytes, whose canonical `X'...'` hex spelling round
-/// trips through [`SqlLiteralParse::parse_literal`], Interval, whose printed
+/// trips through [`super::literals::SqlLiteralParse::parse_literal`], Interval, whose printed
 /// text reads back field for field, Uuid, as its quoted text, and Decimal, as
 /// a numeral that reads back digit for digit. Every other scalar returns
 /// [`RegisterError::BindResolution`] until a downstream test exercises it and
 /// pins a canonical round-trip format.
-pub(crate) fn value_to_sql_value<B: Backend>(v: &Value<B>) -> Result<SqlValue, RegisterError> {
+pub(crate) fn value_to_sql_value<V: PgVersion + 'static>(
+    v: &Value<Postgres<V>>,
+) -> Result<SqlValue, RegisterError> {
     match v {
         Value::Custom(_) => Err(RegisterError::BindResolution(
             "a bind of a custom type has no SQL literal spelling, so it cannot be re-rendered"
@@ -399,7 +392,7 @@ pub(crate) fn value_to_sql_value<B: Backend>(v: &Value<B>) -> Result<SqlValue, R
         Value::Bool(b) => Ok(SqlValue::Boolean(b.scalar_truth())),
         Value::Int(i) => Ok(SqlValue::Number(format!("{i:?}"), false)),
         Value::Float(f) => Ok(SqlValue::Number(format!("{f:?}"), false)),
-        Value::String(s) => Ok(SqlValue::SingleQuotedString(s.as_ref().to_string())),
+        Value::String(string) => Ok(SqlValue::SingleQuotedString(string.clone())),
         // Uppercase hex matches sqlparser's `X'...'` rendering. The decode
         // leg, `SqlLiteralParse::parse_literal`, accepts either case, so
         // `parse_literal(value_to_sql_value(Bytes(v))) == Bytes(v)`.
@@ -456,9 +449,9 @@ fn placeholder_index(
 /// Written order is what a positional `?` is numbered by, and the derived
 /// visitor walks each node's fields in declaration order, which is the
 /// written order for every shape the compiler serves.
-fn resolve_expr_placeholders<B: Backend>(
+fn resolve_expr_placeholders<V: PgVersion + 'static>(
     expr: &mut Expr,
-    binds: &[Value<B>],
+    binds: &[Value<Postgres<V>>],
     next_positional: &mut usize,
 ) -> Result<(), RegisterError> {
     let mut failure = None;
@@ -490,9 +483,9 @@ fn resolve_expr_placeholders<B: Backend>(
 /// A no-op when `binds` is empty, so plain literal SQL (and the existing
 /// rejection of stray placeholders at compile time) is byte-for-byte
 /// unchanged.
-fn resolve_where_placeholders<B: Backend>(
+fn resolve_where_placeholders<V: PgVersion + 'static>(
     where_clause: Option<Expr>,
-    binds: &[Value<B>],
+    binds: &[Value<Postgres<V>>],
 ) -> Result<Option<Expr>, RegisterError> {
     if binds.is_empty() {
         return Ok(where_clause);
@@ -600,33 +593,31 @@ fn agg_tag(spec: &AggSpec) -> String {
 }
 
 /// Hash query interest after resolving its bind values.
-pub(crate) fn parse_and_resolve_hash_with_binds<B, DB>(
+pub(crate) fn parse_and_resolve_hash_with_binds<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-    binds: &[Value<B>],
+    binds: &[Value<Postgres<V>>],
 ) -> Result<(TableId, PredicateHash), RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    hash_bound(sql, dialect, database, binds, None)
+    hash_bound(sql, database, binds, None)
 }
 
 /// Hash bind-resolved query interest, intersected with `read_rule` when one
 /// is given.
-fn hash_bound<B, DB>(
+fn hash_bound<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
-    binds: &[Value<B>],
+    binds: &[Value<Postgres<V>>],
     read_rule: Option<&Expr>,
 ) -> Result<(TableId, PredicateHash), RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    let pq = parse_query_front_half::<B, DB>(sql, dialect, database, binds, read_rule)?;
+    let pq = parse_query_front_half::<V, DB>(sql, database, binds, read_rule)?;
     let hash_input = projection_hash_input(&pq.normalized, &pq.projection);
     Ok((pq.table_id, canonicalize::hash_sql(&hash_input)))
 }
@@ -635,16 +626,15 @@ where
 /// without compiling bytecode or building a prefilter plan.
 ///
 /// Used by `unregister_query` to find matching predicates by hash.
-pub fn parse_and_resolve_hash<B, DB>(
+pub fn parse_and_resolve_hash<V, DB>(
     sql: &str,
-    dialect: &B::Dialect,
     database: &DB,
 ) -> Result<(TableId, PredicateHash), RegisterError>
 where
-    B: Backend + SqlLiteralParse,
+    V: PgVersion + 'static,
     DB: DatabaseLike,
 {
-    parse_and_resolve_hash_with_binds::<B, DB>(sql, dialect, database, &[])
+    parse_and_resolve_hash_with_binds::<V, DB>(sql, database, &[])
 }
 
 /// Derive the follow-subscription SELECT for an UPDATE statement.
@@ -682,8 +672,9 @@ mod tests {
     //! dialect parses. The broad parser suite is not here yet. The bind tests
     //! pin each bind's spelling against the `SqlLiteralParse::parse_literal`
     //! decode leg.
-    use super::{value_to_sql_value, SqlLiteralParse};
-    use crate::backend::{Backend, Postgres, ScalarFamily, Value};
+    use super::value_to_sql_value;
+    use crate::backend::{Backend, Pg18, PgVersion, Postgres, ScalarFamily, Value};
+    use crate::compiler::literals::SqlLiteralParse;
     use crate::RegisterError;
     use alloc::vec::Vec;
     use sqlparser::ast::Value as SqlValue;
@@ -692,28 +683,34 @@ mod tests {
     /// returns `Bytes(v)` for every byte vector, empty included. Encode
     /// and decode share the `X'...'` hex spelling, so a bytes bind behaves
     /// exactly as an inline hex literal.
-    fn assert_bytes_round_trip<B: Backend + SqlLiteralParse>(bytes: Vec<u8>)
+    fn assert_bytes_round_trip<V: PgVersion + 'static>(bytes: Vec<u8>)
     where
-        B::Bytes: From<Vec<u8>>,
+        <Postgres<V> as Backend>::Bytes: From<Vec<u8>>,
     {
-        let value = Value::<B>::Bytes(B::Bytes::from(bytes.clone()));
+        let value =
+            Value::<Postgres<V>>::Bytes(<Postgres<V> as Backend>::Bytes::from(bytes.clone()));
         let sql = value_to_sql_value(&value).unwrap();
         assert!(matches!(sql, SqlValue::HexStringLiteral(_)));
-        let decoded = B::parse_literal(&sql, ScalarFamily::Bytes.into()).unwrap();
-        assert_eq!(decoded, Value::<B>::Bytes(B::Bytes::from(bytes)));
+        let decoded =
+            <Postgres<V> as SqlLiteralParse>::parse_literal(&sql, ScalarFamily::Bytes.into())
+                .unwrap();
+        assert_eq!(
+            decoded,
+            Value::<Postgres<V>>::Bytes(<Postgres<V> as Backend>::Bytes::from(bytes))
+        );
     }
 
     #[test]
     fn bytes_round_trip_postgres() {
-        assert_bytes_round_trip::<Postgres>(vec![0xde, 0xad, 0xbe, 0xef]);
-        assert_bytes_round_trip::<Postgres>(vec![]);
+        assert_bytes_round_trip::<Pg18>(vec![0xde, 0xad, 0xbe, 0xef]);
+        assert_bytes_round_trip::<Pg18>(vec![]);
     }
 
     /// Exhaustive per-byte guard: every value 0..=255 encodes to two hex
     /// digits and decodes back, so no nibble combination is lost.
     #[test]
     fn bytes_round_trip_all_byte_values() {
-        assert_bytes_round_trip::<Postgres>((0u8..=255).collect());
+        assert_bytes_round_trip::<Pg18>((0u8..=255).collect());
     }
 
     /// A uuid bind spells as the quoted text each backend's `parse_literal`
@@ -735,15 +732,18 @@ mod tests {
     /// scale included, so no bind passes through a float.
     #[test]
     fn decimal_round_trips_exactly_on_every_backend() {
-        fn assert_round_trip<B: Backend + SqlLiteralParse>(text: &str) {
-            let bound =
-                Value::<B>::Decimal(crate::backend::ScalarDecimal::parse_decimal(text).unwrap());
+        fn assert_round_trip<V: PgVersion + 'static>(text: &str) {
+            let bound = Value::<Postgres<V>>::Decimal(
+                crate::backend::ScalarDecimal::parse_decimal(text).unwrap(),
+            );
             let sql = value_to_sql_value(&bound).unwrap();
             assert!(
                 matches!(sql, SqlValue::Number(..)),
                 "{text} spelled {sql:?}"
             );
-            let read = B::parse_literal(&sql, ScalarFamily::Decimal.into()).unwrap();
+            let read =
+                <Postgres<V> as SqlLiteralParse>::parse_literal(&sql, ScalarFamily::Decimal.into())
+                    .unwrap();
             assert_eq!(read, bound, "{text}");
             // The numeral carries the scale, which decimal equality ignores.
             assert_eq!(value_to_sql_value(&read).unwrap(), sql, "{text}");
@@ -756,7 +756,7 @@ mod tests {
             "0.0000000001",
             "1E+30",
         ] {
-            assert_round_trip::<Postgres>(text);
+            assert_round_trip::<Pg18>(text);
         }
     }
 
@@ -816,7 +816,7 @@ mod tests {
             crate::compiler::sql_shape::parse_single_statement(&select, &PostgreSqlDialect {})
                 .unwrap();
         let (_, where_clause) = extract_single_table_and_where(&stmt).unwrap();
-        let resolved = super::resolve_where_placeholders::<Postgres>(
+        let resolved = super::resolve_where_placeholders::<Pg18>(
             where_clause,
             &[
                 Value::String("app.subjects".into()),
@@ -853,7 +853,7 @@ mod tests {
             .unwrap();
         let (table_name, where_clause) =
             crate::compiler::sql_shape::extract_single_table_and_where(&stmt).unwrap();
-        let table_id = super::resolve_table_id::<Postgres, _>(&table_name, &database).unwrap();
+        let table_id = super::resolve_table_id::<Pg18, _>(&table_name, &database).unwrap();
         sql_predicate_vm::compile::<Postgres, _>(
             &where_clause.unwrap(),
             table_id,

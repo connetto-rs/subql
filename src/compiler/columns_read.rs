@@ -1,5 +1,6 @@
 //! Which columns of which tables a statement references.
 
+use crate::backend::{Backend, PgVersion, Postgres};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -16,7 +17,6 @@ use sqlparser::ast::{
 };
 
 use super::sql_shape::{written_column, written_table_name};
-use crate::backend::Backend;
 use crate::{catalog_helpers, ColumnId, TableId};
 
 /// The columns of each table a statement references, which is the set
@@ -58,11 +58,14 @@ impl ColumnsRead {
 
     /// The columns `statement` references, per table, resolved against
     /// `database`.
-    pub(crate) fn of<B: Backend, DB: DatabaseLike>(statement: &Statement, database: &DB) -> Self {
+    pub(crate) fn of<V: PgVersion + 'static, DB: DatabaseLike>(
+        statement: &Statement,
+        database: &DB,
+    ) -> Self {
         let Statement::Query(query) = statement else {
             return Self::default();
         };
-        let mut references = References::<B, DB> {
+        let mut references = References::<V, DB> {
             charges: Charges {
                 database,
                 read: BTreeMap::new(),
@@ -111,10 +114,10 @@ struct Scope {
 
 impl Scope {
     /// Whether an output column of this level is called `name`.
-    fn outputs_name<B: Backend>(&self, name: &Ident) -> bool {
+    fn outputs_name<V: PgVersion + 'static>(&self, name: &Ident) -> bool {
         self.outputs
             .iter()
-            .any(|output| same_column_name::<B>(output, name))
+            .any(|output| same_column_name::<V>(output, name))
     }
 }
 
@@ -123,8 +126,8 @@ impl Scope {
 ///
 /// Breaks on the first reference it cannot resolve, which discards the
 /// whole answer rather than reporting a partial set.
-struct References<'d, B, DB> {
-    charges: Charges<'d, B, DB>,
+struct References<'d, V, DB> {
+    charges: Charges<'d, V, DB>,
     scopes: Vec<Scope>,
     /// Identifiers that name something other than a column: an `ORDER BY`
     /// output name and a field after a dot. Compared by address only.
@@ -132,13 +135,13 @@ struct References<'d, B, DB> {
 }
 
 /// The columns charged so far, per table.
-struct Charges<'d, B, DB> {
+struct Charges<'d, V, DB> {
     database: &'d DB,
     read: BTreeMap<TableId, Vec<ColumnId>>,
-    backend: PhantomData<B>,
+    backend: PhantomData<V>,
 }
 
-impl<B: Backend, DB: DatabaseLike> Charges<'_, B, DB> {
+impl<V: PgVersion + 'static, DB: DatabaseLike> Charges<'_, V, DB> {
     fn charge(&mut self, table: TableId, column: ColumnId) {
         self.read.entry(table).or_default().push(column);
     }
@@ -148,7 +151,9 @@ impl<B: Backend, DB: DatabaseLike> Charges<'_, B, DB> {
     fn charge_every(&mut self, bindings: &[Binding], column: &Ident) -> bool {
         let mut found = false;
         for binding in bindings {
-            if let Some(id) = written_column::<B, DB>(self.database, binding.table, column) {
+            if let Some(id) =
+                written_column::<Postgres<V>, DB>(self.database, binding.table, column)
+            {
                 self.charge(binding.table, id);
                 found = true;
             }
@@ -166,7 +171,7 @@ impl<B: Backend, DB: DatabaseLike> Charges<'_, B, DB> {
 
     /// Bind the table `factor` names into `scope`.
     fn bind(&mut self, scope: &mut Scope, factor: &TableFactor) -> ControlFlow<()> {
-        let Some(binding) = binding::<B, DB>(self.database, factor) else {
+        let Some(binding) = binding::<V, DB>(self.database, factor) else {
             return ControlFlow::Break(());
         };
         self.read.entry(binding.table).or_default();
@@ -221,7 +226,7 @@ impl<B: Backend, DB: DatabaseLike> Charges<'_, B, DB> {
                     SelectItemQualifiedWildcardKind::ObjectName(name),
                     _,
                 ) => {
-                    let Some(binding) = qualifier::<B>(&scope.bindings, name) else {
+                    let Some(binding) = qualifier::<V>(&scope.bindings, name) else {
                         return ControlFlow::Break(());
                     };
                     self.charge_row(binding);
@@ -273,7 +278,7 @@ pub(super) const fn join_constraint(operator: &JoinOperator) -> Option<&JoinCons
 
 /// The binding of the catalog table `factor` names, or `None` when it names
 /// anything a written column name would not resolve against.
-pub(super) fn binding<B: Backend, DB: DatabaseLike>(
+pub(super) fn binding<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
     factor: &TableFactor,
 ) -> Option<Binding> {
@@ -292,8 +297,9 @@ pub(super) fn binding<B: Backend, DB: DatabaseLike>(
     {
         return None;
     }
-    let table = written_table_name(name)
-        .and_then(|target| catalog_helpers::table_id_for_name::<B, DB>(database, target))?;
+    let table = written_table_name(name).and_then(|target| {
+        catalog_helpers::table_id_for_name::<Postgres<V>, DB>(database, target)
+    })?;
     let arity = ColumnId::try_from(catalog_helpers::table_arity(database, table).ok()?).ok()?;
     let own = name.0.last().and_then(ObjectNamePart::as_ident)?;
     let (name, aliased) = alias
@@ -307,7 +313,7 @@ pub(super) fn binding<B: Backend, DB: DatabaseLike>(
     })
 }
 
-impl<B: Backend, DB: DatabaseLike> References<'_, B, DB> {
+impl<V: PgVersion + 'static, DB: DatabaseLike> References<'_, V, DB> {
     /// Resolve an unqualified name: a column of the innermost level that reads
     /// one by that name, else a whole-row reference to a table bound there,
     /// else the same at each enclosing level.
@@ -319,7 +325,7 @@ impl<B: Backend, DB: DatabaseLike> References<'_, B, DB> {
             if let Some(binding) = scope
                 .bindings
                 .iter()
-                .find(|binding| names::<B>(binding, name))
+                .find(|binding| names::<V>(binding, name))
             {
                 self.charges.charge_row(binding);
                 return ControlFlow::Continue(());
@@ -337,7 +343,7 @@ impl<B: Backend, DB: DatabaseLike> References<'_, B, DB> {
                     scope
                         .bindings
                         .iter()
-                        .find(|binding| names::<B>(binding, qualifier))
+                        .find(|binding| names::<V>(binding, qualifier))
                         .map(|binding| binding.table)
                 }) else {
                     return ControlFlow::Break(());
@@ -347,9 +353,10 @@ impl<B: Backend, DB: DatabaseLike> References<'_, B, DB> {
             [schema, name, column] => {
                 let target = TargetName::new(&name.value, name.quote_style.is_some())
                     .with_schema(&schema.value, schema.quote_style.is_some());
-                let Some(table) =
-                    catalog_helpers::table_id_for_name::<B, DB>(self.charges.database, target)
-                else {
+                let Some(table) = catalog_helpers::table_id_for_name::<Postgres<V>, DB>(
+                    self.charges.database,
+                    target,
+                ) else {
                     return ControlFlow::Break(());
                 };
                 let bound = self.scopes.iter().any(|scope| {
@@ -365,7 +372,7 @@ impl<B: Backend, DB: DatabaseLike> References<'_, B, DB> {
             }
             _ => return ControlFlow::Break(()),
         };
-        match written_column::<B, DB>(self.charges.database, table, column) {
+        match written_column::<Postgres<V>, DB>(self.charges.database, table, column) {
             Some(id) => {
                 self.charges.charge(table, id);
                 ControlFlow::Continue(())
@@ -380,7 +387,7 @@ impl<B: Backend, DB: DatabaseLike> References<'_, B, DB> {
             .scopes
             .iter()
             .rev()
-            .find_map(|scope| qualifier::<B>(&scope.bindings, name));
+            .find_map(|scope| qualifier::<V>(&scope.bindings, name));
         match binding {
             Some(binding) => {
                 self.charges.charge_row(binding);
@@ -391,7 +398,7 @@ impl<B: Backend, DB: DatabaseLike> References<'_, B, DB> {
     }
 }
 
-impl<B: Backend, DB: DatabaseLike> Visitor for References<'_, B, DB> {
+impl<V: PgVersion + 'static, DB: DatabaseLike> Visitor for References<'_, V, DB> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
@@ -407,7 +414,7 @@ impl<B: Backend, DB: DatabaseLike> Visitor for References<'_, B, DB> {
             if let OrderByKind::Expressions(exprs) = &order_by.kind {
                 for order in exprs {
                     if let Expr::Identifier(name) = &order.expr {
-                        if scope.outputs_name::<B>(name) {
+                        if scope.outputs_name::<V>(name) {
                             self.not_columns.push(core::ptr::from_ref(&order.expr));
                         }
                     }
@@ -419,10 +426,14 @@ impl<B: Backend, DB: DatabaseLike> Visitor for References<'_, B, DB> {
             for expr in exprs {
                 if let Expr::Identifier(name) = expr {
                     let input = scope.bindings.iter().any(|binding| {
-                        written_column::<B, DB>(self.charges.database, binding.table, name)
-                            .is_some()
+                        written_column::<Postgres<V>, DB>(
+                            self.charges.database,
+                            binding.table,
+                            name,
+                        )
+                        .is_some()
                     });
-                    if !input && scope.outputs_name::<B>(name) {
+                    if !input && scope.outputs_name::<V>(name) {
                         self.not_columns.push(core::ptr::from_ref(expr));
                     }
                 }
@@ -480,12 +491,12 @@ impl<B: Backend, DB: DatabaseLike> Visitor for References<'_, B, DB> {
 }
 
 /// The binding a `name.*` names among `bindings`.
-pub(super) fn qualifier<'b, B: Backend>(
+pub(super) fn qualifier<'b, V: PgVersion + 'static>(
     bindings: &'b [Binding],
     name: &ObjectName,
 ) -> Option<&'b Binding> {
     let ident = single_ident(name)?;
-    bindings.iter().find(|binding| names::<B>(binding, ident))
+    bindings.iter().find(|binding| names::<V>(binding, ident))
 }
 
 /// The one identifier `name` consists of, or [`None`] when it has more parts.
@@ -507,8 +518,8 @@ pub(super) fn output_name(expr: &Expr) -> Option<&Ident> {
 }
 
 /// Whether `written` qualifies a column by `binding`'s name.
-pub(super) fn names<B: Backend>(binding: &Binding, written: &Ident) -> bool {
-    B::WRITTEN_TABLE_NAME_CASE.identifiers_match(
+pub(super) fn names<V: PgVersion + 'static>(binding: &Binding, written: &Ident) -> bool {
+    <Postgres<V> as Backend>::WRITTEN_TABLE_NAME_CASE.identifiers_match(
         &binding.name.value,
         binding.name.quote_style.is_some(),
         &written.value,
@@ -517,8 +528,8 @@ pub(super) fn names<B: Backend>(binding: &Binding, written: &Ident) -> bool {
 }
 
 /// Whether two written column names name one column.
-pub(super) fn same_column_name<B: Backend>(left: &Ident, right: &Ident) -> bool {
-    B::COLUMN_NAME_CASE.identifiers_match(
+pub(super) fn same_column_name<V: PgVersion + 'static>(left: &Ident, right: &Ident) -> bool {
+    <Postgres<V> as Backend>::COLUMN_NAME_CASE.identifiers_match(
         &left.value,
         left.quote_style.is_some(),
         &right.value,
@@ -530,7 +541,7 @@ pub(super) fn same_column_name<B: Backend>(left: &Ident, right: &Ident) -> bool 
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::ColumnsRead;
-    use crate::backend::Postgres;
+    use crate::backend::{Pg18, Postgres};
     use crate::{catalog_helpers, ColumnId};
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::{
@@ -557,7 +568,7 @@ mod tests {
         let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
         let members = catalog_helpers::table_id::<Postgres, _>(&db, "members").unwrap();
         let statements = sqlparser::parser::Parser::parse_sql(dialect, sql).unwrap();
-        let read = ColumnsRead::of::<Postgres, _>(&statements[0], &db);
+        let read = ColumnsRead::of::<Pg18, _>(&statements[0], &db);
         (
             read.get(docs).map(<[ColumnId]>::to_vec),
             read.get(members).map(<[ColumnId]>::to_vec),

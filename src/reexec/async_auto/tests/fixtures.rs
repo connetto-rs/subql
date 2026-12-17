@@ -1,24 +1,25 @@
 //! The mock async connector and engine builder every topic below drives.
 
 use super::*;
+use crate::backend::{Pg18, Postgres};
 
 /// `parking_lot::Mutex`-backed mock so the futures are `Send`.
 pub(super) struct MockAsyncConnector {
     pub(super) values: Mutex<Vec<Value<Postgres>>>,
     pub(super) scalar_failures: Mutex<Vec<Option<MockError>>>,
     pub(super) call_count: Mutex<usize>,
-    pub(super) scalar_queries: Mutex<Vec<crate::reexec::ReadQuery<'static, Postgres>>>,
-    pub(super) page_queries: Mutex<Vec<crate::reexec::ReadQuery<'static, Postgres>>>,
-    pub(super) cursor_queries: Mutex<Vec<crate::reexec::ReadQuery<'static, Postgres>>>,
+    pub(super) scalar_queries: Mutex<Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
+    pub(super) page_queries: Mutex<Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
+    pub(super) cursor_queries: Mutex<Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
     /// When set, the next scalar read suspends once before answering, so
     /// a test can drop a resolve future mid-read.
     pub(super) pend_next_read: Mutex<bool>,
     /// Pages a whole re-read serves, front first. Empty means the mock
     /// holds no cursors and `open_cursor` refuses.
-    pub(super) cursor_pages: Mutex<Vec<crate::reexec::RowPage<Postgres>>>,
+    pub(super) cursor_pages: Mutex<Vec<crate::reexec::RowPage<Pg18>>>,
     /// Pages `read_page` serves, popped from the back like `values`.
     /// Empty keeps the historic refusal, which the scalar tests rely on.
-    pub(super) pages: Mutex<Vec<crate::reexec::RowPage<Postgres>>>,
+    pub(super) pages: Mutex<Vec<crate::reexec::RowPage<Pg18>>>,
     /// Fetch index that suspends once before serving, so a test can drop
     /// a resolve future between pages.
     pub(super) pend_fetch_at: Mutex<Option<usize>>,
@@ -48,7 +49,7 @@ impl MockAsyncConnector {
     pub(super) fn call_count(&self) -> usize {
         *self.call_count.lock()
     }
-    pub(super) fn push_page(&self, page: crate::reexec::RowPage<Postgres>) {
+    pub(super) fn push_page(&self, page: crate::reexec::RowPage<Pg18>) {
         self.pages.lock().push(page);
     }
 }
@@ -68,7 +69,7 @@ impl AsyncConnector for MockAsyncConnector {
     type AuthContext = ();
     type Error = MockError;
     type Checkpoint = NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, error: &Self::Error) -> super::super::super::FailureClass {
         match error {
@@ -79,7 +80,7 @@ impl AsyncConnector for MockAsyncConnector {
 
     fn execute_scalar(
         &self,
-        query: &crate::reexec::ReadQuery<'_, Postgres>,
+        query: &crate::reexec::ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &(),
     ) -> impl Future<
@@ -112,11 +113,11 @@ impl AsyncConnector for MockAsyncConnector {
 
     fn read_page(
         &self,
-        query: &crate::reexec::ReadQuery<'_, Postgres>,
+        query: &crate::reexec::ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &(),
     ) -> impl Future<
-        Output = Result<Snapshot<crate::reexec::RowPage<Postgres>, Self::Checkpoint>, Self::Error>,
+        Output = Result<Snapshot<crate::reexec::RowPage<Pg18>, Self::Checkpoint>, Self::Error>,
     > + Send {
         async move {
             self.page_queries.lock().push(query.clone().into_owned());
@@ -135,7 +136,7 @@ impl AsyncConnector for MockAsyncConnector {
 
     fn open_cursor(
         &self,
-        query: &crate::reexec::ReadQuery<'_, Postgres>,
+        query: &crate::reexec::ReadQuery<'_, Pg18>,
         _auth: &(),
     ) -> impl Future<Output = Result<crate::reexec::CursorId, crate::reexec::CursorError<Self::Error>>>
            + Send {
@@ -153,7 +154,7 @@ impl AsyncConnector for MockAsyncConnector {
         _max_bytes: usize,
     ) -> impl Future<
         Output = Result<
-            Snapshot<crate::reexec::RowPage<Postgres>, Self::Checkpoint>,
+            Snapshot<crate::reexec::RowPage<Pg18>, Self::Checkpoint>,
             crate::reexec::CursorError<Self::Error>,
         >,
     > + Send {
@@ -188,17 +189,13 @@ impl AsyncConnector for MockAsyncConnector {
 pub(super) fn engine_with_values(
     values: Vec<Value<Postgres>>,
 ) -> (
-    AutoResolvingEngine<TestEvent<Postgres>, DefaultIds, ParserDB, AsyncMode<MockAsyncConnector>>,
+    AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, AsyncMode<MockAsyncConnector>>,
     TableId,
 ) {
     let database = catalog();
-    let orders_id =
-        crate::catalog_helpers::table_id::<crate::backend::Postgres, _>(&database, "orders")
-            .expect("orders table exists");
-    let inner = SubscriptionEngine::<TestEvent<Postgres>, DefaultIds, ParserDB>::new(
-        database,
-        PostgreSqlDialect {},
-    );
+    let orders_id = crate::catalog_helpers::table_id::<Postgres, _>(&database, "orders")
+        .expect("orders table exists");
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(database);
     (
         AutoResolvingEngine::new(inner, AsyncMode::new(MockAsyncConnector::new(values))),
         orders_id,

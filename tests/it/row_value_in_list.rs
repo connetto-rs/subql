@@ -3,8 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use sql_traits::structs::ParserDB;
-use subql::backend::{Backend, Postgres, Value};
-use subql::compiler::SqlLiteralParse;
+use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, Tier,
@@ -12,15 +11,14 @@ use subql::{
 
 /// Register `sql` with two `(quantity, status)` rows bound, then insert one
 /// row per pairing of their fields and report which rows matched.
-fn matched_rows<B>(ddl: &str, sql: &str) -> Vec<(i64, &'static str)>
+fn matched_rows<V>(ddl: &str, sql: &str) -> Vec<(i64, &'static str)>
 where
-    B: Backend<Int = i64, String = String> + SqlLiteralParse + 'static,
-    B::Dialect: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<B::Dialect>(), ddl).unwrap();
-    let table = catalog_helpers::table_id::<B, _>(&database, "orders").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, B::Dialect::default());
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+    let table = catalog_helpers::table_id::<Postgres<V>, _>(&database, "orders").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(1u64, sql).binds(vec![
             Value::Int(3),
@@ -38,7 +36,7 @@ where
         .into_iter()
         .enumerate()
     {
-        let event = TestEvent::<B>::insert(
+        let event = TestEvent::<V>::insert(
             table,
             vec![
                 Value::Int(i64::try_from(id).unwrap()),
@@ -57,7 +55,7 @@ where
 #[test]
 fn a_numbered_bind_list_matches_only_its_rows() {
     assert_eq!(
-        matched_rows::<Postgres>(
+        matched_rows::<Pg18>(
             "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
             "SELECT * FROM orders WHERE (quantity, status) IN (($1, $2), ($3, $4))",
         ),
@@ -75,8 +73,8 @@ fn a_list_past_the_depth_limit_matches_in_process() {
     )
     .unwrap();
     let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, sqlparser::dialect::PostgreSqlDialect {});
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     let rows: Vec<String> = (0..200).map(|n| format!("({n}, 's{n}')")).collect();
     let sql = format!(
         "SELECT * FROM orders WHERE (quantity, status) IN ({})",
@@ -89,9 +87,9 @@ fn a_list_past_the_depth_limit_matches_in_process() {
         matches!(registered.tier, Tier::InProcess(_)) && registered.not_served_because.is_none(),
         "a 200-row list is matched in process"
     );
-    let matches = |engine: &mut SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>,
+    let matches = |engine: &mut SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
                    status: &str| {
-        let event = TestEvent::<Postgres>::insert(
+        let event = TestEvent::<Pg18>::insert(
             table,
             vec![Value::Int(1), Value::Int(150), Value::String(status.into())],
         )
@@ -106,14 +104,13 @@ fn a_list_past_the_depth_limit_matches_in_process() {
 }
 
 /// Whether `sql` registers, as a statement subql routes to a database read.
-fn routed<B>(ddl: &str, sql: &str) -> bool
+fn routed<V>(ddl: &str, sql: &str) -> bool
 where
-    B: Backend + SqlLiteralParse + 'static,
-    B::Dialect: sqlparser::dialect::Dialect + Default,
+    V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(crate::common::parser_dialect::<B::Dialect>(), ddl).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<B>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database, B::Dialect::default());
+    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+        SubscriptionEngine::new(database);
     match engine.register(SubscriptionRequest::new(1u64, sql)) {
         Ok(registered) => {
             !matches!(registered.tier, Tier::InProcess(_))
@@ -137,7 +134,7 @@ fn a_list_without_literal_rows_of_its_width_is_routed() {
         "(quantity, status) IN ((interval '1 hour', 'seed'))",
     ] {
         assert!(
-            routed::<Postgres>(ddl, &format!("SELECT * FROM orders WHERE {predicate}")),
+            routed::<Pg18>(ddl, &format!("SELECT * FROM orders WHERE {predicate}")),
             "{predicate}"
         );
     }

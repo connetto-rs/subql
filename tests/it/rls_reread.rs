@@ -7,7 +7,7 @@ use hashbrown::HashMap;
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{
     AsyncConnector, AsyncMode, AutoResolvingEngine, Connector, CursorError, CursorId,
     ReExecutionRead, RowPage, Snapshot, SyncMode,
@@ -22,7 +22,7 @@ use subql::{
 const DDL: &str = "CREATE TABLE notes (id INT PRIMARY KEY, status TEXT); \
                    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;";
 
-type Registry = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Registry = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 #[derive(Default)]
 struct Recording {
@@ -33,7 +33,7 @@ impl Connector for Recording {
     type AuthContext = String;
     type Error = Infallible;
     type Checkpoint = NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -41,7 +41,7 @@ impl Connector for Recording {
 
     fn execute_scalar(
         &self,
-        _query: &subql::reexec::ReadQuery<'_, Postgres>,
+        _query: &subql::reexec::ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &Self::AuthContext,
     ) -> Result<
@@ -56,10 +56,10 @@ impl Connector for Recording {
 
     fn read_page(
         &self,
-        _query: &subql::reexec::ReadQuery<'_, Postgres>,
+        _query: &subql::reexec::ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         auth: &Self::AuthContext,
-    ) -> Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, Self::Error> {
+    ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, Self::Error> {
         self.calls.lock().push(auth.clone());
         Ok(Snapshot {
             value: RowPage {
@@ -86,7 +86,7 @@ struct AggregateRecordingState {
     scalar_runs: HashMap<String, usize>,
     count_runs: HashMap<String, usize>,
     next_cursor: u64,
-    cursors: HashMap<CursorId, RowPage<Postgres>>,
+    cursors: HashMap<CursorId, RowPage<Pg18>>,
 }
 
 impl AggregateRecordingState {
@@ -105,7 +105,7 @@ impl AggregateRecordingState {
 
     fn scalar_answer(
         &mut self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         auth: &str,
     ) -> Value<Postgres> {
         let run = self.scalar_runs.entry(auth.to_string()).or_default();
@@ -129,9 +129,9 @@ impl AggregateRecordingState {
 
     fn page_answer(
         &mut self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         auth: &str,
-    ) -> RowPage<Postgres> {
+    ) -> RowPage<Pg18> {
         self.calls.push((RecordedOperation::Page, auth.to_string()));
         self.bound_calls.push((
             RecordedOperation::Page,
@@ -151,11 +151,7 @@ impl AggregateRecordingState {
         }
     }
 
-    fn open_cursor(
-        &mut self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
-        auth: &str,
-    ) -> CursorId {
+    fn open_cursor(&mut self, query: &subql::reexec::ReadQuery<'_, Pg18>, auth: &str) -> CursorId {
         self.calls
             .push((RecordedOperation::Cursor, auth.to_string()));
         self.bound_calls.push((
@@ -195,10 +191,7 @@ impl AggregateRecordingState {
         cursor
     }
 
-    fn fetch_cursor(
-        &mut self,
-        cursor: CursorId,
-    ) -> Result<RowPage<Postgres>, CursorError<Infallible>> {
+    fn fetch_cursor(&mut self, cursor: CursorId) -> Result<RowPage<Pg18>, CursorError<Infallible>> {
         self.cursors
             .remove(&cursor)
             .ok_or(CursorError::Unknown(cursor))
@@ -232,7 +225,7 @@ impl Connector for AggregateRecording {
     type AuthContext = String;
     type Error = Infallible;
     type Checkpoint = NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -240,7 +233,7 @@ impl Connector for AggregateRecording {
 
     fn execute_scalar(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         auth: &Self::AuthContext,
     ) -> Result<
@@ -255,10 +248,10 @@ impl Connector for AggregateRecording {
 
     fn read_page(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         auth: &Self::AuthContext,
-    ) -> Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, Self::Error> {
+    ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, Self::Error> {
         Ok(Snapshot {
             value: self.state.lock().page_answer(query, auth),
             fence: None,
@@ -267,7 +260,7 @@ impl Connector for AggregateRecording {
 
     fn open_cursor(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         auth: &Self::AuthContext,
     ) -> Result<CursorId, CursorError<Self::Error>> {
         Ok(self.state.lock().open_cursor(query, auth))
@@ -277,7 +270,7 @@ impl Connector for AggregateRecording {
         &self,
         cursor: CursorId,
         _max_bytes: usize,
-    ) -> Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, CursorError<Self::Error>> {
+    ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, CursorError<Self::Error>> {
         Ok(Snapshot {
             value: self.state.lock().fetch_cursor(cursor)?,
             fence: None,
@@ -313,7 +306,7 @@ impl AsyncConnector for AsyncAggregateRecording {
     type AuthContext = String;
     type Error = Infallible;
     type Checkpoint = NoCheckpoint;
-    type Backend = Postgres;
+    type Version = Pg18;
 
     fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
         subql::reexec::FailureClass::Transient
@@ -321,7 +314,7 @@ impl AsyncConnector for AsyncAggregateRecording {
 
     fn execute_scalar(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         auth: &Self::AuthContext,
     ) -> impl core::future::Future<
@@ -339,12 +332,11 @@ impl AsyncConnector for AsyncAggregateRecording {
 
     fn read_page(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         auth: &Self::AuthContext,
-    ) -> impl core::future::Future<
-        Output = Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, Self::Error>,
-    > + Send {
+    ) -> impl core::future::Future<Output = Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, Self::Error>>
+           + Send {
         let answer = Snapshot {
             value: self.state.lock().page_answer(query, auth),
             fence: None,
@@ -354,7 +346,7 @@ impl AsyncConnector for AsyncAggregateRecording {
 
     fn open_cursor(
         &self,
-        query: &subql::reexec::ReadQuery<'_, Postgres>,
+        query: &subql::reexec::ReadQuery<'_, Pg18>,
         auth: &Self::AuthContext,
     ) -> impl core::future::Future<Output = Result<CursorId, CursorError<Self::Error>>> + Send {
         let cursor = self.state.lock().open_cursor(query, auth);
@@ -366,7 +358,7 @@ impl AsyncConnector for AsyncAggregateRecording {
         cursor: CursorId,
         _max_bytes: usize,
     ) -> impl core::future::Future<
-        Output = Result<Snapshot<RowPage<Postgres>, NoCheckpoint>, CursorError<Self::Error>>,
+        Output = Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, CursorError<Self::Error>>,
     > + Send {
         let answer = self
             .state
@@ -387,25 +379,18 @@ impl AsyncConnector for AsyncAggregateRecording {
 
 fn registry() -> (Registry, TableId) {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    let table = catalog_helpers::table_id::<subql::backend::Postgres, _>(&catalog, "notes")
-        .expect("notes resolves");
-    (
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {}),
-        table,
-    )
+    let table =
+        catalog_helpers::table_id::<Postgres, _>(&catalog, "notes").expect("notes resolves");
+    (SubscriptionEngine::new(catalog), table)
 }
 
 const KEYED_SQL: &str = "SELECT * FROM notes WHERE lower(status) = 'paid'";
 const WHOLE_SQL: &str = "SELECT DISTINCT status FROM notes";
 
 type SyncAggregateEngine =
-    AutoResolvingEngine<TestEvent<Postgres>, DefaultIds, ParserDB, SyncMode<AggregateRecording>>;
-type AsyncAggregateEngine = AutoResolvingEngine<
-    TestEvent<Postgres>,
-    DefaultIds,
-    ParserDB,
-    AsyncMode<AsyncAggregateRecording>,
->;
+    AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, SyncMode<AggregateRecording>>;
+type AsyncAggregateEngine =
+    AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, AsyncMode<AsyncAggregateRecording>>;
 
 fn sync_aggregate_engine() -> (SyncAggregateEngine, TableId) {
     let (registry, table) = registry();
@@ -467,9 +452,8 @@ fn assert_sync_scalar_authorization() {
     let (alice, bob) = register_aggregate_pair(&mut engine, "SELECT MIN(id) FROM notes");
     snapshot_pair(&mut engine, alice.subscription_id, bob.subscription_id);
 
-    let event =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
-            .with_pk_columns([0u16]);
+    let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
+        .with_pk_columns([0u16]);
     engine.apply_leaving_reads_queued(&event).expect("apply");
     let mut updates = engine
         .resolve_collect()
@@ -495,9 +479,8 @@ fn assert_sync_grouped_authorization() {
     );
     snapshot_pair(&mut engine, alice.subscription_id, bob.subscription_id);
 
-    let event =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
-            .with_pk_columns([0u16]);
+    let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
+        .with_pk_columns([0u16]);
     engine.apply_leaving_reads_queued(&event).expect("apply");
     let mut updates = engine
         .resolve_collect()
@@ -542,9 +525,8 @@ fn assert_sync_count_authorization() {
     let (alice, bob) = register_aggregate_pair(&mut engine, "SELECT COUNT(*) FROM notes");
     snapshot_pair(&mut engine, alice.subscription_id, bob.subscription_id);
 
-    let event =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
-            .with_pk_columns([0u16]);
+    let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
+        .with_pk_columns([0u16]);
     engine.apply_leaving_reads_queued(&event).expect("apply");
     let mut updates = engine
         .resolve_collect()
@@ -613,9 +595,8 @@ async fn assert_async_scalar_authorization() {
     let (alice, bob) = register_async_aggregate_pair(&mut engine, "SELECT MIN(id) FROM notes");
     snapshot_async_pair(&mut engine, alice.subscription_id, bob.subscription_id).await;
 
-    let event =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
-            .with_pk_columns([0u16]);
+    let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
+        .with_pk_columns([0u16]);
     engine.apply_leaving_reads_queued(&event).expect("apply");
     let mut updates = engine
         .resolve_collect()
@@ -642,9 +623,8 @@ async fn assert_async_grouped_authorization() {
     );
     snapshot_async_pair(&mut engine, alice.subscription_id, bob.subscription_id).await;
 
-    let event =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
-            .with_pk_columns([0u16]);
+    let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
+        .with_pk_columns([0u16]);
     engine.apply_leaving_reads_queued(&event).expect("apply");
     let mut updates = engine
         .resolve_collect()
@@ -690,9 +670,8 @@ async fn assert_async_count_authorization() {
     let (alice, bob) = register_async_aggregate_pair(&mut engine, "SELECT COUNT(*) FROM notes");
     snapshot_async_pair(&mut engine, alice.subscription_id, bob.subscription_id).await;
 
-    let event =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
-            .with_pk_columns([0u16]);
+    let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
+        .with_pk_columns([0u16]);
     engine.apply_leaving_reads_queued(&event).expect("apply");
     let mut updates = engine
         .resolve_collect()
@@ -754,9 +733,8 @@ fn two_consumers_keep_separate_connector_authorization_values() {
         .expect("bob registers");
     assert_ne!(alice.subscription_id, bob.subscription_id);
 
-    let event =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(1), Value::String("paid".into())])
-            .with_pk_columns([0u16]);
+    let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(1), Value::String("paid".into())])
+        .with_pk_columns([0u16]);
     engine.apply_leaving_reads_queued(&event).expect("apply");
     let _output = engine.resolve_collect().expect("both reads resolve");
     assert_eq!(engine.pending_read_count(), 0, "all pending reads resolved");
@@ -944,9 +922,8 @@ fn per_consumer_scalar_extreme_insert_asks_before_revealing_value() {
     )
     .expect("scalar seed installs");
 
-    let event =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
-            .with_pk_columns([0u16]);
+    let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
+        .with_pk_columns([0u16]);
     let output = registry.dispatch(&event).expect("insert dispatches");
     assert!(output.aggregate_updates().is_empty());
     assert_eq!(output.triggers().len(), 1);
@@ -977,7 +954,7 @@ fn per_consumer_grouped_extreme_insert_asks_before_opening_group() {
     .expect("grouped seed installs");
 
     let event =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(3), Value::String("secret".into())])
+        TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("secret".into())])
             .with_pk_columns([0u16]);
     let output = registry.dispatch(&event).expect("insert dispatches");
     assert!(output.aggregate_updates().is_empty());
@@ -1030,7 +1007,7 @@ fn delayed_group_read_recovers_identity_after_state_removal() {
     .expect("empty grouped seed installs");
 
     let first =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(1), Value::String("secret".into())])
+        TestEvent::<Pg18>::insert(table, vec![Value::Int(1), Value::String("secret".into())])
             .with_pk_columns([0u16]);
     let first = registry.dispatch(&first).expect("first insert dispatches");
     let ReExecutionRead::GroupedScalar { group, .. } = &first.triggers()[0].read else {
@@ -1039,7 +1016,7 @@ fn delayed_group_read_recovers_identity_after_state_removal() {
     let group = group.clone();
 
     let second =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(2), Value::String("secret".into())])
+        TestEvent::<Pg18>::insert(table, vec![Value::Int(2), Value::String("secret".into())])
             .with_pk_columns([0u16]);
     let second = registry
         .dispatch(&second)
@@ -1053,7 +1030,7 @@ fn delayed_group_read_recovers_identity_after_state_removal() {
     ));
 
     let deleted =
-        TestEvent::<Postgres>::delete(table, vec![Value::Int(1), Value::String("secret".into())])
+        TestEvent::<Pg18>::delete(table, vec![Value::Int(1), Value::String("secret".into())])
             .with_pk_columns([0u16]);
     let deleted = registry.dispatch(&deleted).expect("delete dispatches");
     assert!(deleted.aggregate_updates().is_empty());
@@ -1110,9 +1087,8 @@ fn zero_row_group_read_removes_original_identity() {
         .clone()
         .expect("grouped update carries identity");
 
-    let event =
-        TestEvent::<Postgres>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
-            .with_pk_columns([0u16]);
+    let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
+        .with_pk_columns([0u16]);
     let output = registry.dispatch(&event).expect("insert dispatches");
     assert!(output.aggregate_updates().is_empty());
     let ReExecutionRead::GroupedScalar { group, .. } = &output.triggers()[0].read else {
@@ -1140,7 +1116,7 @@ fn per_consumer_read_scope_survives_persistence() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_path_buf();
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    let (mut registry, first) = Registry::with_storage(catalog, PostgreSqlDialect {}, path.clone())
+    let (mut registry, first) = Registry::with_storage(catalog, path.clone())
         .expect("open store")
         .into_parts();
     assert_eq!(first.restored, [] as [subql::RestoredRead; 0]);
@@ -1150,7 +1126,7 @@ fn per_consumer_read_scope_survives_persistence() {
     drop(registry);
 
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    let (restored, report) = Registry::with_storage(catalog, PostgreSqlDialect {}, path)
+    let (restored, report) = Registry::with_storage(catalog, path)
         .expect("restore store")
         .into_parts();
     assert!(report.dropped.is_empty(), "{:?}", report.dropped);

@@ -16,9 +16,9 @@
 
 use proptest::prelude::*;
 use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+
 use std::collections::BTreeSet;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::{deployment, TestEvent};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
@@ -33,7 +33,7 @@ const TERM: &str = "SELECT * FROM docs WHERE project_id IN \
 const SUBJECTS: usize = 3;
 const PROJECTS: i64 = 3;
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 /// One caller: the subjects it holds, and the grants it states at registration.
 #[derive(Debug, Clone)]
@@ -56,7 +56,8 @@ fn engine() -> (Engine, TableId, TableId) {
     let docs = catalog_helpers::table_id::<Postgres, _>(&database, "docs").expect("docs");
     let members =
         catalog_helpers::table_id::<Postgres, _>(&database, "project_members").expect("members");
-    let engine = SubscriptionEngine::new(database, PostgreSqlDialect {})
+
+    let engine = SubscriptionEngine::new(database)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, docs, members)
 }

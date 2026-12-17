@@ -3,7 +3,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggregateSeedInstall, DefaultIds, Install, SubscriptionDispatch,
@@ -12,7 +12,7 @@ use subql::{
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
-type Engine = SubscriptionEngine<TestEvent<Postgres>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn catalog() -> ParserDB {
     ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
@@ -28,7 +28,7 @@ fn catalog() -> ParserDB {
 #[test]
 fn dispatching_through_the_trait_folds_an_aggregate() {
     let orders = catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders").expect("orders");
-    let mut engine = Engine::new(catalog(), PostgreSqlDialect {});
+    let mut engine = Engine::new(catalog());
     let counted = engine
         .register(SubscriptionRequest::new(
             9u64,
@@ -45,7 +45,7 @@ fn dispatching_through_the_trait_folds_an_aggregate() {
     )
     .expect("the starting number lands");
 
-    let event = TestEvent::<Postgres>::insert(
+    let event = TestEvent::<Pg18>::insert(
         orders,
         vec![Value::Int(1), Value::Int(250), Value::String("paid".into())],
     )

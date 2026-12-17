@@ -31,16 +31,17 @@ Grouped numeric `HAVING` follows backend literal typing and widening. Integer an
 ## Example
 
 ```rust
+
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, DefaultIds, ReplayAnswer, ReplayDetector, ReplayTable,
     ReplayValue, SubscriptionEngine, SubscriptionRequest,
 };
 
-type Event = TestEvent<Postgres>;
+type Event = TestEvent<Pg18>;
 
 let catalog = ParserDB::parse(
     &PostgreSqlDialect {},
@@ -49,10 +50,10 @@ let catalog = ParserDB::parse(
 .unwrap();
 let table = catalog_helpers::table_id::<Postgres, _>(&catalog, "items").unwrap();
 let engine: SubscriptionEngine<Event, DefaultIds, ParserDB> =
-    SubscriptionEngine::new(catalog.clone(), PostgreSqlDialect {});
+    SubscriptionEngine::new(catalog.clone());
 
 let spec = || SubscriptionRequest::new(1, "SELECT COUNT(*) FROM items WHERE cost > 100");
-let mut detector: ReplayDetector<Postgres> = engine
+let mut detector: ReplayDetector<Pg18> = engine
     .replay_detector(
         &spec(),
         vec![ReplayTable {
@@ -70,7 +71,8 @@ let insert = Event::insert(table, vec![Value::Int(2), Value::Int(400)]).with_pk_
 assert!(detector.apply_transaction(&[insert], &catalog).unwrap());
 
 let bytes = detector.checkpoint().unwrap();
-let restored: ReplayDetector<Postgres> =
+let restored: ReplayDetector<Pg18> =
+
     engine.restore_replay_detector(&spec(), &bytes).unwrap();
 assert_eq!(restored.answer(), detector.answer());
 ```

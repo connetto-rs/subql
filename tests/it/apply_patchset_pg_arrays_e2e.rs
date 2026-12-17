@@ -95,7 +95,7 @@ fn arrays_and_vectors_bind_natively() {
 
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG).expect("parse the catalog");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+        SubscriptionEngine::new(catalog);
     let emb: Vec<u8> = [1.0_f32, -2.5, 3.0]
         .iter()
         .flat_map(|x| x.to_le_bytes())
@@ -167,7 +167,7 @@ fn malformed_arrays_and_vectors_are_refused() {
     }
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG).expect("parse the catalog");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+        SubscriptionEngine::new(catalog);
     let adapter = CustomTypePgAdapter::new(engine.database())
         .expect("the catalog indexes")
         .register("mood", MoodArrays);

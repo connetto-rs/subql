@@ -340,7 +340,7 @@ pub struct TermSeedData<I: IdTypes> {
     pub predicate_hash: u128,
     pub consumer_id: I::ConsumerId,
     pub slot: u16,
-    /// Codec encoding of `(Vec<Value<B>>, Vec<(Value<B>, Vec<Value<B>>)>)`.
+    /// Codec encoding of `(Vec<Value<Postgres<V>>>, Vec<(Value<Postgres<V>>, Vec<Value<Postgres<V>>>)>)`.
     pub seed: Vec<u8>,
 }
 
@@ -495,11 +495,12 @@ mod tests {
         empty_shard_payload, make_catalog, make_divergent_catalog, shard_payload_with_consumers,
     };
     use super::*;
+    use crate::backend::Postgres;
     use crate::{catalog_helpers, DefaultIds};
 
     /// Resolve the single test-fixture table id from a [`ParserDB`].
     fn fixture_table_id(db: &sql_traits::structs::ParserDB) -> TableId {
-        catalog_helpers::table_id::<crate::backend::Postgres, _>(db, "orders")
+        catalog_helpers::table_id::<Postgres, _>(db, "orders")
             .expect("fixture table 'orders' exists")
     }
 

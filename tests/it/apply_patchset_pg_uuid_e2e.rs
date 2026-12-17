@@ -57,7 +57,7 @@ fn apply_patchset_uuid_roundtrip_blob_and_text_clients() {
 
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
     let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog, PostgreSqlDialect {});
+        SubscriptionEngine::new(catalog);
 
     let things = SimpleTable::new("things", &[("id", ""), ("tag", "")], &[0]);
     let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
