@@ -827,7 +827,7 @@ struct ReplayPlan<V: PgVersion + 'static> {
     pks: Vec<Vec<ColumnId>>,
     arity: Vec<usize>,
     term_plans: Vec<TermPlan>,
-    term_subjects: Vec<HashSet<TermKey<V>>>,
+    term_subjects: Vec<HashSet<TermKey>>,
     tier: Tier<V>,
     extreme_comparison: Option<ExtremeComparison<V>>,
 }
@@ -925,7 +925,7 @@ fn extreme_comparison<V: PgVersion + 'static, DB: DatabaseLike>(
 pub struct ReplayDetector<V: PgVersion + 'static> {
     plan: Arc<ReplayPlan<V>>,
     bags: Vec<InputBag<V>>,
-    grants: Arc<Vec<HashSet<Vec<TermKey<V>>>>>,
+    grants: Arc<Vec<HashSet<Vec<TermKey>>>>,
     fold: Option<AggAccumulator>,
     groups: RedBlackTreeMap<Vec<u8>, GroupState<V>>,
     extreme: Option<Value<Postgres<V>>>,
@@ -1710,7 +1710,7 @@ fn check_rows<V: PgVersion + 'static, DB2: DatabaseLike>(
 fn term_subjects<I: IdTypes, V: PgVersion + 'static>(
     spec: &SubscriptionRequest<I, V>,
     plans: &[TermPlan],
-) -> Result<Vec<HashSet<TermKey<V>>>, ReplayError> {
+) -> Result<Vec<HashSet<TermKey>>, ReplayError> {
     plans
         .iter()
         .map(|plan| {
@@ -1732,11 +1732,11 @@ fn term_subjects<I: IdTypes, V: PgVersion + 'static>(
 }
 
 fn grant_sets<V: PgVersion + 'static>(
-    subjects: &[HashSet<TermKey<V>>],
+    subjects: &[HashSet<TermKey>],
     term_plans: &[TermPlan],
     bags: &[InputBag<V>],
     deps: &[TableId],
-) -> Result<Vec<HashSet<Vec<TermKey<V>>>>, ReplayError> {
+) -> Result<Vec<HashSet<Vec<TermKey>>>, ReplayError> {
     term_plans
         .iter()
         .zip(subjects)

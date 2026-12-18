@@ -21,7 +21,7 @@ where
         table: crate::TableId,
         watch: &super::TermWatch,
         rows: Vec<Vec<crate::backend::Value<Postgres<E::Version>>>>,
-    ) -> Result<Vec<crate::term::TermGrant<E::Version>>, String> {
+    ) -> Result<Vec<crate::term::TermGrant>, String> {
         let kind_of = |table, column| {
             crate::catalog_helpers::column_scalar_kind::<Postgres<E::Version>, _>(
                 &self.database,
@@ -86,8 +86,8 @@ where
 fn restated_narrowings<V: PgVersion + 'static>(
     watch: &super::TermWatch,
     subscriptions: &[SubscriptionId],
-    entered: Vec<crate::term::TermRow<V>>,
-    left: Vec<crate::term::TermRow<V>>,
+    entered: Vec<crate::term::TermRow>,
+    left: Vec<crate::term::TermRow>,
 ) -> Vec<crate::TermNarrowing<V>> {
     let mut narrowings = Vec::new();
     for (values, entered) in entered
