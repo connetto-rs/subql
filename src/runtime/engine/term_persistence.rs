@@ -23,11 +23,11 @@ type StoredSeed<V> = (
     Vec<Value<Postgres<V>>>,
     Vec<(Value<Postgres<V>>, Vec<Value<Postgres<V>>>)>,
 );
-type DecodedSeeds<I, V> = HashMap<(u128, <I as IdTypes>::ConsumerId, u16), TermSeed<V>>;
+type DecodedSeeds<I> = HashMap<(u128, <I as IdTypes>::ConsumerId, u16), TermSeed>;
 
 fn seed_key<V: PgVersion + 'static>(
     value: Value<Postgres<V>>,
-) -> Result<TermKey<V>, RebuildPayloadError> {
+) -> Result<TermKey, RebuildPayloadError> {
     match TermLookup::of(value) {
         TermLookup::Key(key) => Ok(key),
         TermLookup::Nobody | TermLookup::Unknown => Err(RebuildPayloadError::Corrupt(
@@ -36,12 +36,12 @@ fn seed_key<V: PgVersion + 'static>(
     }
 }
 
-fn encode_term_seed<V: PgVersion + 'static>(seed: TermSeed<V>) -> Result<Vec<u8>, StorageError> {
+fn encode_term_seed<V: PgVersion + 'static>(seed: TermSeed) -> Result<Vec<u8>, StorageError> {
     let mut subjects = seed
         .subjects
         .into_iter()
         .map(|key| {
-            let value = key.into_value();
+            let value = key.into_value::<V>();
             codec::serialize(&value).map(|bytes| (bytes, value))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -55,10 +55,10 @@ fn encode_term_seed<V: PgVersion + 'static>(seed: TermSeed<V>) -> Result<Vec<u8>
         .into_iter()
         .map(|(subject, values)| {
             let pair = (
-                subject.into_value(),
+                subject.into_value::<V>(),
                 values
                     .into_iter()
-                    .map(TermKey::into_value)
+                    .map(TermKey::into_value::<V>)
                     .collect::<Vec<_>>(),
             );
             codec::serialize(&pair).map(|bytes| (bytes, pair))
@@ -91,7 +91,7 @@ fn decode_term_seeds<V: PgVersion + 'static, I: IdTypes>(
         TableId,
         ColumnId,
     ) -> Result<ValueKindOf<Postgres<V>>, RebuildPayloadError>,
-) -> Result<DecodedSeeds<I, V>, RebuildPayloadError> {
+) -> Result<DecodedSeeds<I>, RebuildPayloadError> {
     let live_pairs: HashSet<(u128, I::ConsumerId)> = payload
         .bindings
         .iter()
@@ -122,7 +122,7 @@ fn decode_term_seeds<V: PgVersion + 'static, I: IdTypes>(
             .map(seed_key)
             .collect::<Result<Vec<_>, _>>()?;
         let keys = {
-            let claimed: HashSet<&TermKey<V>> = subjects.iter().collect();
+            let claimed: HashSet<&TermKey> = subjects.iter().collect();
             let mut keys = Vec::with_capacity(rows.len());
             for (subject, values) in rows {
                 let subject = seed_key(subject)?;
@@ -136,7 +136,7 @@ fn decode_term_seeds<V: PgVersion + 'static, I: IdTypes>(
                     .map(seed_key)
                     .collect::<Result<Vec<_>, _>>()?;
                 for (value, column) in values.iter().zip(columns) {
-                    if value.scalar_kind() != expected_kind(table_id, *column)? {
+                    if value.scalar_kind::<V>() != expected_kind(table_id, *column)? {
                         return Err(RebuildPayloadError::Corrupt(
                             "term seed value disagrees with its column kind".into(),
                         ));
@@ -185,7 +185,7 @@ fn rebuild_term_watches<V: PgVersion + 'static, I: IdTypes>(
     payload: &ShardPayload<I>,
     store: &PredicateStore<I, V>,
     term_slots: &HashMap<u128, &[Vec<ColumnId>]>,
-    decoded: &DecodedSeeds<I, V>,
+    decoded: &DecodedSeeds<I>,
     expected_kind: &mut impl FnMut(
         TableId,
         ColumnId,
@@ -256,7 +256,7 @@ fn rebuild_term_watches<V: PgVersion + 'static, I: IdTypes>(
         if seed
             .subjects
             .iter()
-            .any(|subject| subject.scalar_kind() != expected)
+            .any(|subject| subject.scalar_kind::<V>() != expected)
         {
             return Err(RebuildPayloadError::Corrupt(
                 "term subject disagrees with its column kind".into(),
@@ -289,7 +289,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> SubscriptionEngine<E, I, DB> {
                     predicate_hash: predicate.hash,
                     consumer_id,
                     slot: *slot,
-                    seed: encode_term_seed(seed)?,
+                    seed: encode_term_seed::<E::Version>(seed)?,
                 });
             }
         }
@@ -355,7 +355,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> SubscriptionEngine<E, I, DB> {
             kinds.insert((table, column), kind);
             Ok::<_, RebuildPayloadError>(kind)
         };
-        let decoded = decode_term_seeds(
+        let decoded = decode_term_seeds::<E::Version, I>(
             table_id,
             payload,
             &term_slots,
@@ -377,8 +377,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> SubscriptionEngine<E, I, DB> {
 
         let mut ordered = decoded.into_iter().collect::<Vec<_>>();
         ordered.sort_unstable_by_key(|(key, _)| *key);
-        let mut grouped: HashMap<(PredicateId, ConsumerOrdinal), Vec<TermSeed<E::Version>>> =
-            HashMap::new();
+        let mut grouped: HashMap<(PredicateId, ConsumerOrdinal), Vec<TermSeed>> = HashMap::new();
         for ((hash, consumer, _), seed) in ordered {
             let predicate = store.find_by_hash(hash).ok_or_else(|| {
                 RebuildPayloadError::Corrupt("term seed has no live predicate".into())
@@ -480,11 +479,8 @@ mod tests {
         }
     }
 
-    fn seed_bytes(
-        subjects: Vec<TermKey<Pg18>>,
-        rows: Vec<(TermKey<Pg18>, Vec<TermKey<Pg18>>)>,
-    ) -> Vec<u8> {
-        encode_term_seed(TermSeed { subjects, rows }).expect("the seed encodes")
+    fn seed_bytes(subjects: Vec<TermKey>, rows: Vec<(TermKey, Vec<TermKey>)>) -> Vec<u8> {
+        encode_term_seed::<Pg18>(TermSeed { subjects, rows }).expect("the seed encodes")
     }
 
     fn grant(subject: i64, value: i64) -> Vec<u8> {

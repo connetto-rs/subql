@@ -131,7 +131,7 @@ struct CompiledSpec<I: IdTypes, V: PgVersion + 'static> {
     /// Per term slot, the caller's values the term matches against and the
     /// value rows the subscription states it matches today, each with the
     /// subject granting it. Empty for a filter naming no term.
-    term_seeds: Vec<TermSeed<V>>,
+    term_seeds: Vec<TermSeed>,
     /// The columns of each table the statement references.
     columns_read: crate::ColumnsRead,
     /// Where the statement's outputs sit and the type each is stored as.
@@ -477,26 +477,26 @@ impl TermWatch {
 
 /// One term movement read from a membership event, applied under the
 /// subscribed partition's transaction.
-enum TermAction<V: PgVersion + 'static> {
+enum TermAction {
     /// Move the subscribers claiming `subject` under `values`.
     Move {
-        values: crate::term::TermRow<V>,
-        subject: TermKey<V>,
+        values: crate::term::TermRow,
+        subject: TermKey,
         entered: bool,
     },
     /// Withdraw everything the term admits, as a truncate does.
     Clear,
     /// Reread the seed of the subscribers claiming `subject`, or of every
     /// subscriber holding the term for [`None`].
-    Restate { subject: Option<TermKey<V>> },
+    Restate { subject: Option<TermKey> },
 }
 
 /// One subscription's term seeding, held until its predicate id is final.
-struct PendingSeed<V: PgVersion + 'static> {
+struct PendingSeed {
     table: TableId,
     subscription: SubscriptionId,
     plans: Vec<TermPlan>,
-    seeds: Vec<TermSeed<V>>,
+    seeds: Vec<TermSeed>,
 }
 
 /// The caller's values `plan`'s term matches a record's subject against, in
@@ -504,7 +504,7 @@ struct PendingSeed<V: PgVersion + 'static> {
 fn caller_values<I: IdTypes, V: PgVersion + 'static>(
     spec: &SubscriptionRequest<I, V>,
     plan: &TermPlan,
-) -> Result<Vec<TermKey<V>>, RegisterError> {
+) -> Result<Vec<TermKey>, RegisterError> {
     let what = if plan.moved_by.is_some() {
         "membership subquery"
     } else {
@@ -530,7 +530,7 @@ fn caller_values<I: IdTypes, V: PgVersion + 'static>(
             Ok(alloc::vec![subscriber])
         }
         TermCaller::Subjects => {
-            let mut subjects: Vec<TermKey<V>> = Vec::with_capacity(spec.subjects.len());
+            let mut subjects: Vec<TermKey> = Vec::with_capacity(spec.subjects.len());
             for stated in &spec.subjects {
                 let TermLookup::Key(subject) = TermLookup::of(stated.clone()) else {
                     return Err(RegisterError::MembershipTermRefused(
@@ -1057,8 +1057,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         plans: &[TermPlan],
         table_id: TableId,
         spec: &SubscriptionRequest<I, E::Version>,
-    ) -> Result<Vec<TermSeed<E::Version>>, RegisterError> {
-        let mut seeds: Vec<TermSeed<E::Version>> = terms
+    ) -> Result<Vec<TermSeed>, RegisterError> {
+        let mut seeds: Vec<TermSeed> = terms
             .iter()
             .map(|_| TermSeed {
                 subjects: Vec::new(),
@@ -1093,7 +1093,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             )
             .map(|kind| kind.value_kind());
             for subject in &subjects {
-                let stated = subject.scalar_kind();
+                let stated = subject.scalar_kind::<E::Version>();
                 if named != Some(stated) {
                     return Err(RegisterError::MembershipTermRefused(format!(
                         "a value this subscription names the caller by is of kind {stated:?}, \
@@ -3917,7 +3917,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         // Term seedings, applied after phase 3: the new-predicate path only
         // assigns its predicate id there, so both paths defer rather than one of
         // them seeding early. Empty unless a filter names a membership subquery.
-        let mut pending_seeds: Vec<PendingSeed<E::Version>> = Vec::new();
+        let mut pending_seeds: Vec<PendingSeed> = Vec::new();
 
         for (i, entry) in compiled.into_iter().enumerate() {
             let Some(mut c) = entry else { continue };
@@ -4767,7 +4767,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         // Read every movement first, then apply them grouped by subscribed
         // partition, so one event publishes each partition at most once
         // however many terms it moves.
-        let mut actions: Vec<(TermWatch, TermAction<E::Version>)> = Vec::new();
+        let mut actions: Vec<(TermWatch, TermAction)> = Vec::new();
         for watch in watches {
             if watch.moves_everyone(table_id) {
                 actions.push((watch.clone(), TermAction::Restate { subject: None }));
@@ -4777,7 +4777,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             }
         }
 
-        let mut grouped: Vec<(TableId, Vec<(TermWatch, TermAction<E::Version>)>)> = Vec::new();
+        let mut grouped: Vec<(TableId, Vec<(TermWatch, TermAction)>)> = Vec::new();
         for (watch, action) in actions {
             match grouped
                 .iter_mut()
@@ -4823,7 +4823,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         &self,
         event: &crate::backend::ResolvedEvent<'_, E>,
         watch: TermWatch,
-        actions: &mut Vec<(TermWatch, TermAction<E::Version>)>,
+        actions: &mut Vec<(TermWatch, TermAction)>,
     ) {
         // A member row a restated term gains may be one its member policies hide.
         let restated = watch.restated.is_some();
@@ -4891,7 +4891,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     fn await_term(
         txn: &mut PartitionTxn<'_, I, E::Version>,
         watch: &TermWatch,
-        subject: Option<&TermKey<E::Version>>,
+        subject: Option<&TermKey>,
         checkpoint: Option<&E::Checkpoint>,
         out: &mut Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Version>>,
     ) {
@@ -4906,7 +4906,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     fn seed_rereads(
         store: &super::predicate::PredicateStore<I, E::Version>,
         watch: &TermWatch,
-        subject: Option<&TermKey<E::Version>>,
+        subject: Option<&TermKey>,
         checkpoint: Option<&E::Checkpoint>,
         out: &mut Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Version>>,
     ) -> roaring::RoaringBitmap {
@@ -4994,7 +4994,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         event: &crate::backend::ResolvedEvent<'_, E>,
         watch: &TermWatch,
         row: RowKind,
-    ) -> Option<(crate::term::TermRow<E::Version>, TermKey<E::Version>)> {
+    ) -> Option<(crate::term::TermRow, TermKey)> {
         let mut values = Vec::with_capacity(watch.member_keys.len());
         for &member_key in &watch.member_keys {
             let value = event.value_at(&self.database, row, member_key).ok()?;
@@ -5021,8 +5021,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     fn move_term(
         txn: &mut PartitionTxn<'_, I, E::Version>,
         watch: &TermWatch,
-        values: crate::term::TermRow<E::Version>,
-        subscriber: &TermKey<E::Version>,
+        values: crate::term::TermRow,
+        subscriber: &TermKey,
         entered: bool,
         out: &mut Vec<crate::TermNarrowing<E::Version>>,
     ) {

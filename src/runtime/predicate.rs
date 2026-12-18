@@ -45,8 +45,6 @@ pub struct Predicate<V: PgVersion + 'static> {
     pub updated_at_unix_ms: u64,
 }
 
-// Manual implementations keep trait bounds off the version marker.
-
 impl<V: PgVersion + 'static> Clone for Predicate<V> {
     fn clone(&self) -> Self {
         Self {
@@ -137,13 +135,13 @@ impl<I: IdTypes> Copy for SubscriptionBinding<I> {}
 /// caller because one of them stopped would lose rows the other still reaches,
 /// permanently. The granting subjects are therefore kept, for the ordinals
 /// claiming more than one and no others.
-pub struct TermMembers<V: PgVersion + 'static> {
+pub struct TermMembers {
     /// Which consumer ordinals a compared value row admits, keyed by the
     /// values in the filter's column order (one-wide for a single-column
     /// term).
-    by_value: TermAdmissions<V>,
+    by_value: TermAdmissions,
     /// Which consumer ordinals claim each subscriber identity.
-    by_subscriber: HashTrieMapSync<TermKey<V>, RoaringBitmap>,
+    by_subscriber: HashTrieMapSync<TermKey, RoaringBitmap>,
     /// Ordinals holding at least one claim, so seeding one a second time is
     /// recognised without reading the claim index backwards.
     claimed: RoaringBitmap,
@@ -152,20 +150,19 @@ pub struct TermMembers<V: PgVersion + 'static> {
     several: RoaringBitmap,
     /// Which subjects of a several-subject ordinal grant a value row, keyed by
     /// ordinal first so a withdrawal reaches them through the row it holds.
-    granted_by: HashTrieMapSync<ConsumerOrdinal, TermGrants<V>>,
+    granted_by: HashTrieMapSync<ConsumerOrdinal, TermGrants>,
     /// Ordinals whose member rows may have moved since their set was last
     /// stated, until a reread of their seed restates it.
     awaiting: RoaringBitmap,
 }
 
 /// Which ordinals each compared value row admits.
-pub type TermAdmissions<V> = HashTrieMapSync<TermRow<V>, RoaringBitmap>;
+pub type TermAdmissions = HashTrieMapSync<TermRow, RoaringBitmap>;
 
 /// Which subjects of one ordinal grant each value row it holds.
-pub type TermGrants<V> = HashTrieMapSync<TermRow<V>, Vec<TermKey<V>>>;
+pub type TermGrants = HashTrieMapSync<TermRow, Vec<TermKey>>;
 
-// Manual implementations keep trait bounds off the version marker.
-impl<V: PgVersion + 'static> Clone for TermMembers<V> {
+impl Clone for TermMembers {
     fn clone(&self) -> Self {
         Self {
             by_value: self.by_value.clone(),
@@ -178,7 +175,7 @@ impl<V: PgVersion + 'static> Clone for TermMembers<V> {
     }
 }
 
-impl<V: PgVersion + 'static> core::fmt::Debug for TermMembers<V> {
+impl core::fmt::Debug for TermMembers {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TermMembers")
             .field("by_value", &self.by_value)
@@ -191,7 +188,7 @@ impl<V: PgVersion + 'static> core::fmt::Debug for TermMembers<V> {
     }
 }
 
-impl<V: PgVersion + 'static> Default for TermMembers<V> {
+impl Default for TermMembers {
     fn default() -> Self {
         Self {
             by_value: TermAdmissions::new_sync(),
@@ -204,21 +201,21 @@ impl<V: PgVersion + 'static> Default for TermMembers<V> {
     }
 }
 
-impl<V: PgVersion + 'static> TermMembers<V> {
+impl TermMembers {
     /// The consumer ordinals `values` admit, empty when they admit none.
     #[must_use]
-    pub fn admits(&self, values: &[TermKey<V>]) -> Option<&RoaringBitmap> {
+    pub fn admits(&self, values: &[TermKey]) -> Option<&RoaringBitmap> {
         self.by_value.get(values)
     }
 
     /// The ordinals `values` admit today, ready to be changed and put back.
-    fn admitted(&self, values: &[TermKey<V>]) -> RoaringBitmap {
+    fn admitted(&self, values: &[TermKey]) -> RoaringBitmap {
         self.by_value.get(values).cloned().unwrap_or_default()
     }
 
     /// Record that `ordinal` matches `values` through this term, granted by
     /// `subject`.
-    fn admit(&mut self, subject: &TermKey<V>, values: TermRow<V>, ordinal: ConsumerOrdinal) {
+    fn admit(&mut self, subject: &TermKey, values: TermRow, ordinal: ConsumerOrdinal) {
         if self.several.contains(ordinal.get()) {
             self.grant(ordinal, &values, subject);
         }
@@ -228,7 +225,7 @@ impl<V: PgVersion + 'static> TermMembers<V> {
     }
 
     /// Record that `subject` grants `values` to `ordinal`.
-    fn grant(&mut self, ordinal: ConsumerOrdinal, values: &TermRow<V>, subject: &TermKey<V>) {
+    fn grant(&mut self, ordinal: ConsumerOrdinal, values: &TermRow, subject: &TermKey) {
         let mut rows = self
             .granted_by
             .get(&ordinal)
@@ -248,7 +245,7 @@ impl<V: PgVersion + 'static> TermMembers<V> {
     /// here on. One that claimed a single subject until now was admitted
     /// through that subject and no other, so the rows it already holds are
     /// attributed to it here rather than left for the first withdrawal to take.
-    fn claim(&mut self, subjects: &[TermKey<V>], ordinal: ConsumerOrdinal) {
+    fn claim(&mut self, subjects: &[TermKey], ordinal: ConsumerOrdinal) {
         let held = if self.claimed.contains(ordinal.get()) && !self.several.contains(ordinal.get())
         {
             self.subjects_of(ordinal)
@@ -286,7 +283,7 @@ impl<V: PgVersion + 'static> TermMembers<V> {
     ///
     /// Reads the claim index backwards, which only a second seeding of an
     /// ordinal already claiming one subject needs.
-    fn subjects_of(&self, ordinal: ConsumerOrdinal) -> Vec<TermKey<V>> {
+    fn subjects_of(&self, ordinal: ConsumerOrdinal) -> Vec<TermKey> {
         self.by_subscriber
             .iter()
             .filter(|(_, ordinals)| ordinals.contains(ordinal.get()))
@@ -296,7 +293,7 @@ impl<V: PgVersion + 'static> TermMembers<V> {
 
     /// The consumer ordinals filtering for `subscriber`.
     #[must_use]
-    pub fn claimed_by(&self, subscriber: &TermKey<V>) -> Option<&RoaringBitmap> {
+    pub fn claimed_by(&self, subscriber: &TermKey) -> Option<&RoaringBitmap> {
         self.by_subscriber.get(subscriber)
     }
 
@@ -329,15 +326,15 @@ impl<V: PgVersion + 'static> TermMembers<V> {
     pub fn restate(
         &mut self,
         ordinal: ConsumerOrdinal,
-        rows: &[(TermKey<V>, TermRow<V>)],
+        rows: &[(TermKey, TermRow)],
         settled: bool,
-    ) -> Result<crate::term::TermRestated<V>, TermKey<V>> {
+    ) -> Result<crate::term::TermRestated, TermKey> {
         let subjects = self.subjects_of(ordinal);
         if let Some((unclaimed, _)) = rows.iter().find(|(subject, _)| !subjects.contains(subject)) {
             return Err(unclaimed.clone());
         }
         let only = RoaringBitmap::from_iter([ordinal.get()]);
-        let mut held: Vec<(TermKey<V>, TermRow<V>)> = Vec::new();
+        let mut held: Vec<(TermKey, TermRow)> = Vec::new();
         for (values, admitted) in &self.by_value {
             if !admitted.contains(ordinal.get()) {
                 continue;
@@ -385,8 +382,8 @@ impl<V: PgVersion + 'static> TermMembers<V> {
     /// One seed per ordinal holding a subject claim, pairing its claimed subjects with the value rows it admits today, each row under the subject granting it.
     #[cfg(feature = "std")]
     #[must_use]
-    pub(crate) fn snapshot_seeds(&self) -> Vec<(ConsumerOrdinal, TermSeed<V>)> {
-        let mut seeds: BTreeMap<ConsumerOrdinal, TermSeed<V>> = BTreeMap::new();
+    pub(crate) fn snapshot_seeds(&self) -> Vec<(ConsumerOrdinal, TermSeed)> {
+        let mut seeds: BTreeMap<ConsumerOrdinal, TermSeed> = BTreeMap::new();
         for ordinal in &self.claimed {
             seeds.insert(
                 ConsumerOrdinal::new(ordinal),
@@ -432,8 +429,8 @@ impl<V: PgVersion + 'static> TermMembers<V> {
     /// already.
     pub fn widen(
         &mut self,
-        values: TermRow<V>,
-        subject: &TermKey<V>,
+        values: TermRow,
+        subject: &TermKey,
         ordinals: &RoaringBitmap,
     ) -> RoaringBitmap {
         for ordinal in &(ordinals & &self.several) {
@@ -453,8 +450,8 @@ impl<V: PgVersion + 'static> TermMembers<V> {
     /// still grants it, which is the whole reason the grants are kept.
     pub fn narrow(
         &mut self,
-        values: &[TermKey<V>],
-        subject: &TermKey<V>,
+        values: &[TermKey],
+        subject: &TermKey,
         ordinals: &RoaringBitmap,
     ) -> RoaringBitmap {
         let Some(admitted) = self.by_value.get(values) else {
@@ -495,7 +492,7 @@ impl<V: PgVersion + 'static> TermMembers<V> {
     /// The subscriber claims stay: the subscriptions are still registered and
     /// still filter for the same identities, so a membership row appearing again
     /// moves them back.
-    pub fn clear_admissions(&mut self) -> Vec<(TermRow<V>, RoaringBitmap)> {
+    pub fn clear_admissions(&mut self) -> Vec<(TermRow, RoaringBitmap)> {
         let withdrawn = self
             .by_value
             .iter()
@@ -549,7 +546,7 @@ pub type PredicateMap<V> = HashTrieMapSync<PredicateId, Predicate<V>>;
 
 /// Which subscribers each of a predicate's term slots admits, one shared entry
 /// per slot.
-pub type TermSlots<V> = HashMap<(PredicateId, u16), Arc<TermMembers<V>>>;
+pub type TermSlots = HashMap<(PredicateId, u16), Arc<TermMembers>>;
 
 /// Every index is shared rather than inline.
 ///
@@ -636,7 +633,7 @@ pub struct PredicateStore<I: IdTypes, V: PgVersion + 'static> {
     ///
     /// Each slot is shared on its own, so a membership row touching one term
     /// copies that term's members and leaves every other slot's pointer alone.
-    pub term_members: Arc<TermSlots<V>>,
+    pub term_members: Arc<TermSlots>,
 }
 
 // Manual cloning keeps `Clone` bounds off the version and identity markers.
@@ -711,7 +708,7 @@ impl<I: IdTypes, V: PgVersion + 'static> PredicateStore<I, V> {
         &mut self,
         pred: PredicateId,
         slot: u16,
-    ) -> Option<&mut TermMembers<V>> {
+    ) -> Option<&mut TermMembers> {
         Arc::make_mut(&mut self.term_members)
             .get_mut(&(pred, slot))
             .map(Arc::make_mut)
@@ -1014,8 +1011,8 @@ impl<I: IdTypes, V: PgVersion + 'static> PredicateStore<I, V> {
         pred: PredicateId,
         slot: u16,
         ordinal: ConsumerOrdinal,
-        subjects: &[TermKey<V>],
-        rows: Vec<(TermKey<V>, TermRow<V>)>,
+        subjects: &[TermKey],
+        rows: Vec<(TermKey, TermRow)>,
     ) {
         let members = Arc::make_mut(
             Arc::make_mut(&mut self.term_members)
@@ -1031,7 +1028,7 @@ impl<I: IdTypes, V: PgVersion + 'static> PredicateStore<I, V> {
     /// The subscribers one term admits, or [`None`] when the predicate carries
     /// no term in that slot.
     #[must_use]
-    pub fn term_members(&self, pred: PredicateId, slot: u16) -> Option<&TermMembers<V>> {
+    pub fn term_members(&self, pred: PredicateId, slot: u16) -> Option<&TermMembers> {
         self.term_members.get(&(pred, slot)).map(|slot| &**slot)
     }
 }
@@ -1108,8 +1105,8 @@ mod tests {
 
     #[test]
     fn admitting_one_row_leaves_the_other_sets_where_they_were() {
-        let subject = TermKey::<Pg18>::String("alice".into());
-        let mut members = TermMembers::<Pg18>::default();
+        let subject = TermKey::String("alice".into());
+        let mut members = TermMembers::default();
         let ordinal = ConsumerOrdinal::new(0);
         members.claim(core::slice::from_ref(&subject), ordinal);
         for value in 0..256i64 {
@@ -1529,8 +1526,8 @@ mod tests {
         let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let pred = store.add_predicate(make_predicate(0, 0xAA11));
         let ordinal = ConsumerOrdinal::new(0);
-        let s1 = TermKey::<Pg18>::String("s1".into());
-        let s2 = TermKey::<Pg18>::String("s2".into());
+        let s1 = TermKey::String("s1".into());
+        let s2 = TermKey::String("s2".into());
         let r1 = alloc::vec![TermKey::Int(1)];
         let r2 = alloc::vec![TermKey::Int(2)];
         let r3 = alloc::vec![TermKey::Int(3)];
@@ -1563,7 +1560,7 @@ mod tests {
         assert!(seed.subjects.contains(&s1));
         assert!(seed.subjects.contains(&s2));
         assert_eq!(seed.rows.len(), 3);
-        let grants = |subject: &TermKey<Pg18>, row: &TermRow<Pg18>| {
+        let grants = |subject: &TermKey, row: &TermRow| {
             seed.rows
                 .iter()
                 .any(|(held_subject, held_row)| *held_subject == *subject && *held_row == *row)
@@ -1590,7 +1587,7 @@ mod tests {
         for subject in [&s1, &s2] {
             assert_eq!(after.claimed_by(subject), members.claimed_by(subject));
         }
-        let granted = |members: &TermMembers<Pg18>, row: &TermRow<Pg18>| {
+        let granted = |members: &TermMembers, row: &TermRow| {
             members
                 .granted_by
                 .get(&ordinal)

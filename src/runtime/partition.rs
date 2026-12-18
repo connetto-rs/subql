@@ -324,7 +324,7 @@ impl<I: IdTypes, V: PgVersion + 'static> PartitionTxn<'_, I, V> {
         &mut self,
         pred_id: PredicateId,
         ordinal: ConsumerOrdinal,
-        seeds: &[crate::term::TermSeed<V>],
+        seeds: &[crate::term::TermSeed],
     ) {
         if seeds.is_empty() {
             return;
@@ -349,8 +349,8 @@ impl<I: IdTypes, V: PgVersion + 'static> PartitionTxn<'_, I, V> {
         &mut self,
         pred_id: PredicateId,
         slot: u16,
-        values: crate::term::TermRow<V>,
-        subject: &TermKey<V>,
+        values: crate::term::TermRow,
+        subject: &TermKey,
         ordinals: &RoaringBitmap,
         widen: bool,
     ) -> RoaringBitmap {
@@ -396,9 +396,9 @@ impl<I: IdTypes, V: PgVersion + 'static> PartitionTxn<'_, I, V> {
         pred_id: PredicateId,
         slot: u16,
         ordinal: ConsumerOrdinal,
-        rows: &[(TermKey<V>, crate::term::TermRow<V>)],
+        rows: &[(TermKey, crate::term::TermRow)],
         settled: bool,
-    ) -> Result<crate::term::TermRestated<V>, TermKey<V>> {
+    ) -> Result<crate::term::TermRestated, TermKey> {
         let Some(members) = self.store_mut().term_members_mut(pred_id, slot) else {
             return Ok((Vec::new(), Vec::new()));
         };
@@ -416,7 +416,7 @@ impl<I: IdTypes, V: PgVersion + 'static> PartitionTxn<'_, I, V> {
         &mut self,
         pred_id: PredicateId,
         slot: u16,
-    ) -> Vec<(crate::term::TermRow<V>, RoaringBitmap)> {
+    ) -> Vec<(crate::term::TermRow, RoaringBitmap)> {
         if !self.store().term_members.contains_key(&(pred_id, slot)) {
             return Vec::new();
         }

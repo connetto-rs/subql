@@ -16,9 +16,10 @@
 use crate::backend::{Backend, PgVersion, Postgres};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::hash::{Hash, Hasher};
-use core::mem::discriminant;
 use sql_traits::prelude::DatabaseLike;
+use sql_values::postgres::{
+    PgDate, PgInterval, PgNumeric, PgTime, PgTimestamp, PgTimestampTz, PgUuid,
+};
 use sqlparser::ast::{Expr, InTarget};
 
 use crate::backend::{CustomScalars, ScalarFamily, ScalarKind, ScalarKindOf, Value};
@@ -26,13 +27,13 @@ use crate::{catalog_helpers, ColumnId, RegisterError, TableId};
 
 /// The values one membership term compares, in the filter's column order.
 /// One-wide for the ordinary single-column term.
-pub type TermRow<V> = Vec<TermKey<V>>;
+pub type TermRow = Vec<TermKey>;
 
 /// A value row beside the subject granting it.
-pub type TermGrant<V> = (TermKey<V>, TermRow<V>);
+pub type TermGrant = (TermKey, TermRow);
 
 /// The value rows a restatement admitted and withdrew, in that order.
-pub type TermRestated<V> = (Vec<TermRow<V>>, Vec<TermRow<V>>);
+pub type TermRestated = (Vec<TermRow>, Vec<TermRow>);
 
 pub use sql_predicate_vm::compile::{term_columns, CompiledTerm};
 
@@ -113,12 +114,12 @@ pub struct TermRestatement {
 }
 
 /// What one subscription seeds one term with.
-pub struct TermSeed<V: PgVersion + 'static> {
+pub struct TermSeed {
     /// The caller's values a record's subject is matched against.
-    pub subjects: Vec<TermKey<V>>,
+    pub subjects: Vec<TermKey>,
     /// The value rows the subscription matches today, each under the subject
     /// granting it. A caller comparison seeds itself, one row per value.
-    pub rows: Vec<(TermKey<V>, TermRow<V>)>,
+    pub rows: Vec<(TermKey, TermRow)>,
 }
 
 /// What a caller has to state, and at which kinds, to register one membership
@@ -424,91 +425,38 @@ fn kind<V: PgVersion + 'static, DB: DatabaseLike>(
     )
 }
 
-/// A changed row's link value, in the form the subscriber lookup is keyed by.
-///
-/// Twelve of [`Value`]'s seventeen variants. `Float`, `Json` and `Jsonb` are absent
-/// because their equality is not reflexive, and `Missing` and `Null` are absent
-/// because they are not values (see [`TermLookup`]).
-pub enum TermKey<V: PgVersion + 'static> {
+/// A changed row’s link value used as a subscriber lookup key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TermKey {
     /// [`Backend::Bool`] payload.
-    Bool(<Postgres<V> as Backend>::Bool),
+    Bool(bool),
     /// [`Backend::Int`] payload.
-    Int(<Postgres<V> as Backend>::Int),
+    Int(i64),
     /// [`Backend::String`] payload.
-    String(<Postgres<V> as Backend>::String),
+    String(String),
     /// [`Backend::Bytes`] payload.
-    Bytes(<Postgres<V> as Backend>::Bytes),
+    Bytes(Vec<u8>),
     /// [`Backend::Uuid`] payload.
-    Uuid(<Postgres<V> as Backend>::Uuid),
+    Uuid(PgUuid),
     /// [`Backend::Timestamp`] payload.
-    Timestamp(<Postgres<V> as Backend>::Timestamp),
+    Timestamp(PgTimestamp),
     /// [`Backend::TimestampTz`] payload.
-    TimestampTz(<Postgres<V> as Backend>::TimestampTz),
+    TimestampTz(PgTimestampTz),
     /// [`Backend::Date`] payload.
-    Date(<Postgres<V> as Backend>::Date),
+    Date(PgDate),
     /// [`Backend::Time`] payload.
-    Time(<Postgres<V> as Backend>::Time),
+    Time(PgTime),
     /// [`Backend::Decimal`] payload.
-    Decimal(<Postgres<V> as Backend>::Decimal),
-    /// A custom type's converted value.
-    ///
-    /// Keyed on the value the type's own conversion produced, not on the
-    /// carrier it arrived as, so two spellings meaning the same value match.
-    Custom(<<Postgres<V> as Backend>::Custom as CustomScalars>::Value),
-    /// A PostgreSQL interval, equal and hashed by span, so `1 mon` finds a
-    /// subscriber keyed on `30 days` as PostgreSQL's `=` does.
-    Interval(crate::backend::Interval),
+    Decimal(PgNumeric),
+    /// A PostgreSQL interval keyed by span.
+    Interval(PgInterval),
 }
 
-// Manual implementations avoid bounds on the version marker.
-impl<V: PgVersion + 'static> Clone for TermKey<V> {
-    fn clone(&self) -> Self {
-        match self {
-            &Self::Custom(value) => match value {},
-            Self::Bool(value) => Self::Bool(*value),
-            Self::Int(value) => Self::Int(*value),
-            Self::String(v) => Self::String(v.clone()),
-            Self::Bytes(v) => Self::Bytes(v.clone()),
-            Self::Uuid(value) => Self::Uuid(*value),
-            Self::Timestamp(value) => Self::Timestamp(*value),
-            Self::TimestampTz(value) => Self::TimestampTz(*value),
-            Self::Date(value) => Self::Date(*value),
-            Self::Time(value) => Self::Time(*value),
-            Self::Decimal(v) => Self::Decimal(v.clone()),
-            Self::Interval(v) => Self::Interval(*v),
-        }
-    }
-}
-
-impl<V: PgVersion + 'static> core::fmt::Debug for TermKey<V> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Custom(v) => f.debug_tuple("Custom").field(v).finish(),
-            Self::Bool(v) => f.debug_tuple("Bool").field(v).finish(),
-            Self::Int(v) => f.debug_tuple("Int").field(v).finish(),
-            Self::String(v) => f.debug_tuple("String").field(v).finish(),
-            Self::Bytes(v) => f.debug_tuple("Bytes").field(v).finish(),
-            Self::Uuid(v) => f.debug_tuple("Uuid").field(v).finish(),
-            Self::Timestamp(v) => f.debug_tuple("Timestamp").field(v).finish(),
-            Self::TimestampTz(v) => f.debug_tuple("TimestampTz").field(v).finish(),
-            Self::Date(v) => f.debug_tuple("Date").field(v).finish(),
-            Self::Time(v) => f.debug_tuple("Time").field(v).finish(),
-            Self::Decimal(v) => f.debug_tuple("Decimal").field(v).finish(),
-            Self::Interval(v) => f.debug_tuple("Interval").field(v).finish(),
-        }
-    }
-}
-
-impl<V: PgVersion + 'static> TermKey<V> {
+impl TermKey {
     /// The value this key was read from.
-    ///
-    /// Lossless, since every variant here is a variant of [`Value`]. Used to
-    /// report a value back to the caller, which speaks [`Value`] everywhere
-    /// else and would otherwise have to match a second enum to bind one.
     #[must_use]
-    pub fn into_value(self) -> Value<Postgres<V>> {
+    pub fn into_value<V: PgVersion + 'static>(self) -> Value<Postgres<V>> {
         match self {
-            Self::Custom(v) => Value::Custom(v),
             Self::Bool(v) => Value::Bool(v),
             Self::Int(v) => Value::Int(v),
             Self::String(v) => Value::String(v),
@@ -519,20 +467,16 @@ impl<V: PgVersion + 'static> TermKey<V> {
             Self::Date(v) => Value::Date(v),
             Self::Time(v) => Value::Time(v),
             Self::Decimal(v) => Value::Decimal(v),
-            Self::Interval(v) => Value::Interval(v),
+            Self::Interval(v) => Value::Interval(crate::backend::Interval::from(v)),
         }
     }
 
     /// The kind this key holds.
-    ///
-    /// A caller comparison refuses a subscriber whose kind is not the compared
-    /// column's: the lookup matches by variant before value, so a mismatched
-    /// kind would never find what it stored and the subscription would be
-    /// served dead.
     #[must_use]
-    pub const fn scalar_kind(&self) -> crate::backend::ValueKindOf<Postgres<V>> {
+    pub const fn scalar_kind<V: PgVersion + 'static>(
+        &self,
+    ) -> crate::backend::ValueKindOf<Postgres<V>> {
         match self {
-            &Self::Custom(value) => match value {},
             Self::Bool(_) => crate::backend::ValueKind::Builtin(ScalarFamily::Bool),
             Self::Int(_) => crate::backend::ValueKind::Builtin(ScalarFamily::Int),
             Self::String(_) => crate::backend::ValueKind::Builtin(ScalarFamily::String),
@@ -548,55 +492,13 @@ impl<V: PgVersion + 'static> TermKey<V> {
     }
 }
 
-impl<V: PgVersion + 'static> PartialEq for TermKey<V> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::Int(a), Self::Int(b)) => a == b,
-            (Self::String(a), Self::String(b)) => a == b,
-            (Self::Bytes(a), Self::Bytes(b)) => a == b,
-            (Self::Uuid(a), Self::Uuid(b)) => a == b,
-            (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
-            (Self::TimestampTz(a), Self::TimestampTz(b)) => a == b,
-            (Self::Date(a), Self::Date(b)) => a == b,
-            (Self::Time(a), Self::Time(b)) => a == b,
-            (Self::Decimal(a), Self::Decimal(b)) => a == b,
-            (Self::Interval(a), Self::Interval(b)) => a.span() == b.span(),
-            _ => false,
-        }
-    }
-}
-
-// Sound because every scalar named above is `ScalarKey`, which requires `Eq`.
-impl<V: PgVersion + 'static> Eq for TermKey<V> {}
-
-impl<V: PgVersion + 'static> Hash for TermKey<V> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        discriminant(self).hash(state);
-        match self {
-            Self::Custom(v) => v.hash(state),
-            Self::Bool(v) => v.hash(state),
-            Self::Int(v) => v.hash(state),
-            Self::String(v) => v.hash(state),
-            Self::Bytes(v) => v.hash(state),
-            Self::Uuid(v) => v.hash(state),
-            Self::Timestamp(v) => v.hash(state),
-            Self::TimestampTz(v) => v.hash(state),
-            Self::Date(v) => v.hash(state),
-            Self::Time(v) => v.hash(state),
-            Self::Decimal(v) => v.hash(state),
-            Self::Interval(v) => v.span().hash(state),
-        }
-    }
-}
-
 /// What a changed row's link value says about the subscribers a term admits.
 ///
 /// Three outcomes rather than two, because `Null` and `Missing` mean different
 /// things and collapsing them would turn "cannot say" into "no".
-pub enum TermLookup<V: PgVersion + 'static> {
+pub enum TermLookup {
     /// Look the subscribers up under this key.
-    Key(TermKey<V>),
+    Key(TermKey),
     /// SQL `NULL`. `NULL IN (SELECT ...)` is never true, so the term admits
     /// nobody and the row reaches no subscriber through it.
     Nobody,
@@ -607,7 +509,7 @@ pub enum TermLookup<V: PgVersion + 'static> {
     Unknown,
 }
 
-impl<V: PgVersion + 'static> TermLookup<V> {
+impl TermLookup {
     /// Read a changed row's link value as a lookup.
     ///
     /// A `Float`, `Json` or `Jsonb` value answers [`TermLookup::Unknown`]. It
@@ -615,9 +517,9 @@ impl<V: PgVersion + 'static> TermLookup<V> {
     /// registration, and answering "cannot say" rather than panicking keeps a
     /// registration bug from taking the dispatch loop down with it.
     #[must_use]
-    pub fn of(value: Value<Postgres<V>>) -> Self {
+    pub fn of<V: PgVersion + 'static>(value: Value<Postgres<V>>) -> Self {
         match value {
-            Value::Custom(v) => Self::Key(TermKey::Custom(v)),
+            Value::Custom(v) => match v {},
             Value::Bool(v) => Self::Key(TermKey::Bool(v)),
             Value::Int(v) => Self::Key(TermKey::Int(v)),
             Value::String(v) => Self::Key(TermKey::String(v)),
@@ -628,7 +530,7 @@ impl<V: PgVersion + 'static> TermLookup<V> {
             Value::Date(v) => Self::Key(TermKey::Date(v)),
             Value::Time(v) => Self::Key(TermKey::Time(v)),
             Value::Decimal(v) => Self::Key(TermKey::Decimal(v)),
-            Value::Interval(v) => Self::Key(TermKey::Interval(v)),
+            Value::Interval(v) => Self::Key(TermKey::Interval(v.span())),
             Value::Null => Self::Nobody,
             Value::Missing | Value::Float(_) | Value::Json(_) | Value::Jsonb(_) => Self::Unknown,
         }
@@ -668,14 +570,14 @@ pub fn kind_can_key<V: PgVersion + 'static>(kind: ScalarKindOf<Postgres<V>>) -> 
 #[cfg(test)]
 mod tests {
     use super::{kind_can_key, TermKey, TermLookup};
-    use crate::backend::{Backend, Pg18, PgVersion, Postgres, ScalarFamily, Value};
+    use crate::backend::{Backend, Pg18, Postgres, ScalarFamily, Value};
     use hashbrown::HashMap;
     use sql_values::postgres::{parse_timestamp, parse_timestamp_tz, PgJsonb, PgTime, PgUuid};
 
     /// Both keys must go through the *same* hasher. `DefaultHashBuilder` is
     /// randomly seeded per instance, so hashing each key with its own builder
     /// compares two unrelated numbers and would pass for identical keys.
-    fn hashes_alike<V: PgVersion + 'static>(left: &TermKey<V>, right: &TermKey<V>) -> bool {
+    fn hashes_alike(left: &TermKey, right: &TermKey) -> bool {
         use core::hash::BuildHasher;
         let builder = hashbrown::DefaultHashBuilder::default();
         builder.hash_one(left) == builder.hash_one(right)
@@ -684,7 +586,7 @@ mod tests {
     /// The point of the type: it can key a map, which `Value` cannot.
     #[test]
     fn a_term_key_keys_a_map() {
-        let mut map: HashMap<TermKey<Pg18>, u32> = HashMap::new();
+        let mut map: HashMap<TermKey, u32> = HashMap::new();
         map.insert(TermKey::Int(7), 1);
         map.insert(TermKey::String("proj-7".to_string()), 2);
         assert_eq!(map.get(&TermKey::Int(7)), Some(&1));
@@ -698,8 +600,8 @@ mod tests {
     fn an_interval_term_key_is_found_by_span() {
         let interval =
             |text| crate::backend::Interval::parse(text).expect("PostgreSQL reads this interval");
-        let mut map: HashMap<TermKey<Pg18>, u32> = HashMap::new();
-        map.insert(TermKey::Interval(interval("1 mon")), 1);
+        let mut map: HashMap<TermKey, u32> = HashMap::new();
+        map.insert(TermKey::Interval(interval("1 mon").span()), 1);
         for (value, keyed) in [
             (Value::<Postgres>::Interval(interval("30 days")), true),
             (Value::<Postgres>::Int(7), false),
@@ -710,7 +612,7 @@ mod tests {
                 "an interval row is keyed by its span, and no other kind is"
             );
         }
-        let key = TermKey::Interval(interval("30 days"));
+        let key = TermKey::Interval(interval("30 days").span());
         assert_eq!(map.get(&key), Some(&1));
         let cloned = key.clone();
         assert_eq!(
@@ -720,21 +622,27 @@ mod tests {
         );
         assert!(hashes_alike(
             &key,
-            &TermKey::Interval(interval("720:00:00"))
+            &TermKey::Interval(interval("720:00:00").span())
         ));
         assert_eq!(
-            key.scalar_kind(),
+            key.scalar_kind::<Pg18>(),
             crate::backend::ValueKind::Builtin(ScalarFamily::Interval)
         );
-        assert_eq!(key.into_value(), Value::Interval(interval("30 days")));
-        assert_eq!(map.get(&TermKey::Interval(interval("31 days"))), None);
+        assert_eq!(
+            key.into_value::<Pg18>(),
+            Value::Interval(interval("30 days"))
+        );
+        assert_eq!(
+            map.get(&TermKey::Interval(interval("31 days").span())),
+            None
+        );
     }
 
     /// The same hasher gives the same answer twice, which is what makes the
     /// inequality asserted below mean something.
     #[test]
     fn the_hash_comparison_is_not_vacuous() {
-        let key: TermKey<Pg18> = TermKey::String("same".to_string());
+        let key: TermKey = TermKey::String("same".to_string());
         assert!(
             hashes_alike(&key, &key.clone()),
             "equal keys must hash alike, or the comparison proves nothing"
@@ -824,7 +732,7 @@ mod tests {
             // what the caller-comparison refusal compares against the column.
             if let TermLookup::Key(key) = lookup {
                 assert_eq!(
-                    key.scalar_kind(),
+                    key.scalar_kind::<Pg18>(),
                     kind.into(),
                     "the key changed kind in transit"
                 );
@@ -832,11 +740,7 @@ mod tests {
         }
     }
 
-    /// `TermKey`'s `Eq` is sound only because every scalar it carries is
-    /// [`ScalarKey`], and `Eq` is a marker trait, so `impl Eq for TermKey<V> {}`
-    /// would go on compiling even if that stopped being true. This ties the two
-    /// together: drop `Eq` from `ScalarKey` and this stops compiling, which is
-    /// the only way a type-level claim can be defended.
+    /// Scalar keys support equality and hashing.
     #[test]
     fn scalar_key_still_carries_the_equality_term_key_asserts() {
         fn needs_eq_and_hash<T: Eq + core::hash::Hash>() {}
