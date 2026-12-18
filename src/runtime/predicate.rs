@@ -135,6 +135,7 @@ impl<I: IdTypes> Copy for SubscriptionBinding<I> {}
 /// caller because one of them stopped would lose rows the other still reaches,
 /// permanently. The granting subjects are therefore kept, for the ordinals
 /// claiming more than one and no others.
+#[derive(Clone, Debug)]
 pub struct TermMembers {
     /// Which consumer ordinals a compared value row admits, keyed by the
     /// values in the filter's column order (one-wide for a single-column
@@ -161,32 +162,6 @@ pub type TermAdmissions = HashTrieMapSync<TermRow, RoaringBitmap>;
 
 /// Which subjects of one ordinal grant each value row it holds.
 pub type TermGrants = HashTrieMapSync<TermRow, Vec<TermKey>>;
-
-impl Clone for TermMembers {
-    fn clone(&self) -> Self {
-        Self {
-            by_value: self.by_value.clone(),
-            by_subscriber: self.by_subscriber.clone(),
-            claimed: self.claimed.clone(),
-            several: self.several.clone(),
-            granted_by: self.granted_by.clone(),
-            awaiting: self.awaiting.clone(),
-        }
-    }
-}
-
-impl core::fmt::Debug for TermMembers {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("TermMembers")
-            .field("by_value", &self.by_value)
-            .field("by_subscriber", &self.by_subscriber)
-            .field("claimed", &self.claimed)
-            .field("several", &self.several)
-            .field("granted_by", &self.granted_by)
-            .field("awaiting", &self.awaiting)
-            .finish()
-    }
-}
 
 impl Default for TermMembers {
     fn default() -> Self {
