@@ -319,11 +319,10 @@ pub fn create_pgoutput_slot(conn: &mut PgConnection, name: &str) {
     .expect("create pgoutput slot");
 }
 
-/// The catalog DDL the three Postgres re-execution suites share.
+/// The catalog DDL the two Postgres re-execution suites share.
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
 ))]
 pub const ORDERS_DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
@@ -333,7 +332,6 @@ pub const ORDERS_DDL: &str =
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
 ))]
 pub const ORDERS_PG_DDL: &str = "CREATE TABLE orders (
     id INT PRIMARY KEY,
@@ -349,7 +347,6 @@ pub const ORDERS_PG_DDL: &str = "CREATE TABLE orders (
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
 ))]
 pub fn setup_orders(conn: &mut diesel::PgConnection, seed: &[(i64, f64)], slot: &str) {
     diesel::sql_query(ORDERS_PG_DDL)
@@ -373,7 +370,6 @@ pub fn setup_orders(conn: &mut diesel::PgConnection, seed: &[(i64, f64)], slot: 
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
 ))]
 pub fn orders_insert(id: i64) -> String {
     format!("INSERT INTO orders (id, price, quantity, status) VALUES ({id}, 7.0, 1, 'paid')")
@@ -383,7 +379,6 @@ pub fn orders_insert(id: i64) -> String {
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
 ))]
 pub fn orders_catalog() -> sql_traits::structs::ParserDB {
     sql_traits::structs::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ORDERS_DDL)
@@ -394,7 +389,6 @@ pub fn orders_catalog() -> sql_traits::structs::ParserDB {
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
 ))]
 pub const FAMILY_CELLS: &str = r#"
     CREATE TABLE family_cells (
@@ -418,7 +412,6 @@ pub const FAMILY_CELLS: &str = r#"
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
 ))]
 pub const FAMILY_SCALARS: [(&str, subql::backend::ScalarFamily); 15] =
     {

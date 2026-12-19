@@ -77,8 +77,6 @@ pub use connector::{
 };
 #[cfg(feature = "executor-diesel")]
 pub use connector::{DieselConnector, DieselFailureClass};
-#[cfg(feature = "executor-diesel-postgres-r2d2")]
-pub use connector::{PgR2D2DieselConnector, PgR2D2Error};
 pub use dispatch::{Dispatch, Settled};
 pub(crate) use engine::ReExecEntry;
 pub use engine::{

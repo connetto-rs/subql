@@ -39,7 +39,6 @@ pub mod patchset;
 pub mod postgres_read_failures;
 #[cfg(any(
     feature = "executor-diesel-postgres",
-    feature = "executor-diesel-postgres-r2d2",
     feature = "executor-diesel-async-postgres",
 ))]
 pub mod reexec;
@@ -254,7 +253,6 @@ fn fresh_db_name() -> String {
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
 ))]
 mod parked_reads;
 pub mod pg;
@@ -262,7 +260,6 @@ pub mod pg;
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
-    feature = "executor-diesel-postgres-r2d2",
 ))]
 pub use parked_reads::{park_a_read, PARK};
 #[cfg(any(

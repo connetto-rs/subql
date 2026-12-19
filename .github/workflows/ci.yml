@@ -75,7 +75,7 @@ jobs:
           - name: diesel-typed-sqlite
             args: "--all-targets --features diesel-typed-sqlite"
           # The sync PostgreSQL connector alone, whose tests share helpers
-          # with the async and r2d2 connectors' tests.
+          # with the async connector's tests.
           - name: executor-diesel-postgres
             args: "--all-targets --features executor-diesel-postgres"
           - name: executor-diesel-async-postgres
