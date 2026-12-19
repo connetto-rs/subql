@@ -113,7 +113,7 @@ mod decoder_roundtrip;
 #[cfg(feature = "testing")]
 mod decoder_spelling;
 
-#[cfg(any(feature = "diesel-typed-sqlite", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-sqlite-emu")]
 mod dynamic_row_decode;
 
 mod equality_filter_kinds;
@@ -124,9 +124,6 @@ mod follow_access_rules;
 
 #[cfg(feature = "diesel-typed")]
 mod follow_insert_postgres;
-
-#[cfg(feature = "diesel-typed-sqlite")]
-mod follow_insert_sqlite;
 
 // `follow_row` + emulator integration: PK-scoped follows observe
 // INSERT / DELETE events routed through the pgoutput wire.

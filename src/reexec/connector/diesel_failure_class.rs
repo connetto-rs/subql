@@ -79,7 +79,7 @@ fn postgres_sqlstate_failure_class(sqlstate: Option<&str>) -> FailureClass {
     }
 }
 
-#[cfg(any(feature = "diesel-typed-sqlite", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-sqlite-emu")]
 impl DieselFailureClass for diesel::sqlite::Sqlite {
     fn database_failure_class(information: &dyn DatabaseErrorInformation) -> FailureClass {
         sqlite_result_code_failure_class(information.native_code())
@@ -89,7 +89,7 @@ impl DieselFailureClass for diesel::sqlite::Sqlite {
 /// Transient for `SQLITE_BUSY` and `SQLITE_LOCKED` with any extended code,
 /// permanent for any other result code and for an error diesel raises
 /// without one.
-#[cfg(any(feature = "diesel-typed-sqlite", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-sqlite-emu")]
 fn sqlite_result_code_failure_class(code: Option<i32>) -> FailureClass {
     const SQLITE_BUSY: i32 = 5;
     const SQLITE_LOCKED: i32 = 6;
@@ -108,7 +108,6 @@ fn sqlite_result_code_failure_class(code: Option<i32>) -> FailureClass {
         feature = "executor-diesel-postgres",
         feature = "executor-diesel-async-postgres",
         feature = "pgoutput-binary",
-        feature = "diesel-typed-sqlite",
         feature = "pg-sqlite-emu"
     )
 ))]
@@ -207,7 +206,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "diesel-typed-sqlite", feature = "pg-sqlite-emu"))]
+    #[cfg(feature = "pg-sqlite-emu")]
     #[test]
     fn sqlite_classifies_by_the_primary_result_code() {
         use super::sqlite_result_code_failure_class;

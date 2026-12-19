@@ -31,8 +31,6 @@ type PkReturningInsert<T, U, Op> =
 use sql_traits::prelude::DatabaseLike;
 
 use crate::backend::{CdcEvent, Value};
-#[cfg(feature = "diesel-typed-sqlite")]
-use crate::diesel_decode::owned_sqlite_canonical;
 use crate::diesel_decode::pg_canonical;
 use crate::diesel_decode::RowFieldDecode;
 use crate::{IdTypes, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest};
@@ -56,8 +54,7 @@ impl PgMetadataLookup for NoLookup {
 ///
 /// Generic over the diesel backend `D` that decodes its own binds
 /// ([`BindDecode`]): `Pg` yields `$N` placeholders and decodes the
-/// Postgres binary wire format by type OID, `Sqlite` yields `?`
-/// placeholders and reads its typed bind values directly.
+/// Postgres binary wire format by type OID.
 ///
 /// # Errors
 /// Returns [`RegisterError::UnsupportedSql`] if diesel fails to render
@@ -131,36 +128,6 @@ impl<V: PgVersion + 'static> BindDecode<V> for Pg {
     }
 }
 
-#[cfg(feature = "diesel-typed-sqlite")]
-impl<V: PgVersion + 'static> BindDecode<V> for diesel::sqlite::Sqlite {
-    fn render_sql_and_binds<Q>(
-        query: &Q,
-    ) -> Result<(String, Vec<Value<Postgres<V>>>), RegisterError>
-    where
-        Q: QueryFragment<Self>,
-    {
-        use diesel::query_builder::MoveableBindCollector;
-        use diesel::sqlite::SqliteBindCollector;
-
-        let sql = render_sql::<Self, _>(query, "query")?;
-
-        let mut collector = SqliteBindCollector::default();
-        query
-            .collect_binds(&mut collector, &mut (), &Self)
-            .map_err(|e| {
-                RegisterError::UnsupportedSql(format!("diesel bind collection failed: {e}"))
-            })?;
-        let data = collector.moveable();
-        let mut values = Vec::with_capacity(data.binds().len());
-        for (value, _ty) in data.binds() {
-            values.push(crate::diesel_decode::value_from_canonical::<V>(
-                owned_sqlite_canonical(value),
-            ));
-        }
-        Ok((sql, values))
-    }
-}
-
 /// The SQL dialect emitted by a Diesel query backend.
 pub trait QueryDialect: Backend {
     /// The parser dialect for this backend's rendered SQL.
@@ -170,13 +137,6 @@ pub trait QueryDialect: Backend {
 impl QueryDialect for Pg {
     fn query_dialect() -> &'static dyn sqlparser::dialect::Dialect {
         &sqlparser::dialect::PostgreSqlDialect {}
-    }
-}
-
-#[cfg(feature = "diesel-typed-sqlite")]
-impl QueryDialect for diesel::sqlite::Sqlite {
-    fn query_dialect() -> &'static dyn sqlparser::dialect::Dialect {
-        &sqlparser::dialect::SQLiteDialect {}
     }
 }
 
@@ -597,96 +557,6 @@ mod render_tests {
             .register_follow_update_typed::<Pg, _>(1, &update)
             .expect("typed update follow again");
         assert_eq!(a.subscription_id, b.subscription_id);
-    }
-
-    #[cfg(feature = "diesel-typed-sqlite")]
-    #[test]
-    fn render_select_with_binds_sqlite() {
-        use diesel::sqlite::Sqlite;
-
-        let query = users::table
-            .filter(users::id.eq(5))
-            .filter(users::name.eq("ann"))
-            .filter(users::active.eq(true));
-        let (sql, binds) = render_typed::<Pg18, Sqlite, _>(&query).expect("render sqlite");
-        assert!(sql.contains('?'), "sql: {sql}");
-        // SQLite stores boolean binds as integers.
-        assert_eq!(
-            binds,
-            alloc::vec![
-                Value::<Postgres>::Int(5),
-                Value::String("ann".into()),
-                Value::Int(1)
-            ]
-        );
-    }
-
-    /// A blob bind renders to a `?` placeholder plus a `Value::Bytes`, not
-    /// an inlined literal. Empty blobs round-trip too.
-    #[cfg(feature = "diesel-typed-sqlite")]
-    #[test]
-    fn render_blob_bind_sqlite() {
-        use diesel::sqlite::Sqlite;
-
-        let query = blobs::table.filter(blobs::payload.eq(alloc::vec![1u8, 2, 3]));
-        let (sql, binds) = render_typed::<Pg18, Sqlite, _>(&query).expect("render blob");
-        assert!(sql.contains('?'), "sql: {sql}");
-        // The value rides as a bind, never inlined as a hex literal.
-        assert!(!sql.contains("X'"), "blob must not be inlined: {sql}");
-        assert_eq!(
-            binds,
-            alloc::vec![Value::<Postgres>::Bytes(alloc::vec![1, 2, 3])]
-        );
-
-        let empty = blobs::table.filter(blobs::payload.eq(alloc::vec::Vec::<u8>::new()));
-        let (_, binds) = render_typed::<Pg18, Sqlite, _>(&empty).expect("render empty blob");
-        assert_eq!(binds, alloc::vec![Value::<Postgres>::Bytes(alloc::vec![])]);
-    }
-
-    /// Bind order follows placeholder order: text, then blob, then integer
-    /// come back in exactly that sequence, so a `?` at position N pairs with
-    /// bind N.
-    #[cfg(feature = "diesel-typed-sqlite")]
-    #[test]
-    fn render_blob_bind_order_sqlite() {
-        use diesel::sqlite::Sqlite;
-
-        let query = blobs::table
-            .filter(blobs::name.eq("ann"))
-            .filter(blobs::payload.eq(alloc::vec![0xaau8, 0xbb]))
-            .filter(blobs::id.eq(7));
-        let (_, binds) = render_typed::<Pg18, Sqlite, _>(&query).expect("render ordered");
-        assert_eq!(
-            binds,
-            alloc::vec![
-                Value::<Postgres>::String("ann".into()),
-                Value::Bytes(alloc::vec![0xaa, 0xbb]),
-                Value::Int(7),
-            ]
-        );
-    }
-
-    /// Every owned SQLite storage-class bind decodes.
-    #[cfg(feature = "diesel-typed-sqlite")]
-    #[test]
-    fn owned_sqlite_binds_read_every_variant() {
-        use crate::diesel_decode::{owned_sqlite_canonical, Canonical};
-        use diesel::sqlite::OwnedSqliteBindValue as V;
-
-        let dec = owned_sqlite_canonical;
-        assert_eq!(dec(&V::Null), Canonical::Null);
-        assert_eq!(dec(&V::I32(5)), Canonical::Int(5));
-        assert_eq!(dec(&V::I64(9)), Canonical::Int(9));
-        assert_eq!(dec(&V::F64(1.5)), Canonical::Float(1.5));
-        assert_eq!(dec(&V::String("hi".into())), Canonical::Text("hi".into()));
-        assert_eq!(
-            dec(&V::Binary(alloc::vec![1u8, 2, 3].into())),
-            Canonical::Bytes(alloc::vec![1, 2, 3])
-        );
-        assert_eq!(
-            dec(&V::Binary(alloc::vec::Vec::<u8>::new().into())),
-            Canonical::Bytes(alloc::vec![])
-        );
     }
 
     /// A typed blob predicate matches only rows carrying the bound bytes.
