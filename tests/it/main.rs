@@ -295,13 +295,6 @@ mod interval_postgres_e2e;
 #[cfg(feature = "executor-diesel-async-postgres")]
 mod reexec_postgres_async;
 
-// Docker-backed integration test for PgR2D2DieselConnector (pool-backed
-// PG connector). Run with:
-// cargo nextest run -E 'test(reexec_postgres_r2d2::)' \
-// --features executor-diesel-postgres-r2d2 --run-ignored ignored-only --no-capture
-#[cfg(feature = "executor-diesel-postgres-r2d2")]
-mod reexec_postgres_r2d2;
-
 mod reexec_proptest;
 
 mod reexec_snapshot_parity;

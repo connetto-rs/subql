@@ -164,10 +164,6 @@ pg_walstream = { version = "0.11", default-features = false }
 
 diesel = { version = "2", optional = true }
 
-# Connection-pool dep used by `PgR2D2DieselConnector`. Activated by the
-# `executor-diesel-postgres-r2d2` feature. Ignored otherwise.
-r2d2 = { version = "0.8", optional = true }
-
 # Async re-exec connectors and async patchset apply, with backends chosen by subql's own features.
 # Its `diesel ~2.4.0` requirement is met by the diesel patch, so both share one diesel.
 diesel-async = { version = "0.10", optional = true, default-features = false }
@@ -353,18 +349,6 @@ diesel-typed-sqlite = [
 # `pg_current_wal_lsn()` inside the same transaction as the user query,
 # so the snapshot value and the LSN agree on a single point in the WAL.
 executor-diesel-postgres = ["executor-diesel", "diesel?/postgres", "diesel?/uuid"]
-# Opt-in: ship `PgR2D2DieselConnector`, the pool-backed analogue of
-# `PgDieselConnector`. Wraps `r2d2::Pool<ConnectionManager<PgConnection>>`,
-# is `Send + Sync`, and reads `pg_current_wal_lsn()` inside the same
-# transaction as the user query for LSN-anchored snapshots. Required when
-# the auto-resolving engine dispatches connector calls concurrently or
-# when snapshots may overlap CDC re-executions.
-executor-diesel-postgres-r2d2 = [
-    "executor-diesel-postgres",
-    "dep:r2d2",
-    "dep:parking_lot",
-    "diesel?/r2d2",
-]
 # Opt-in: ship the `patchset::PgAdapter` and the
 # `SubscriptionEngine::apply_patchset` entry point for executing a
 # client-uploaded SQLite session patchset against a Postgres target via

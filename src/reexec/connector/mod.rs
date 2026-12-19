@@ -55,8 +55,6 @@ mod diesel_failure_class;
     feature = "executor-diesel-async-postgres"
 ))]
 mod pg_diesel_connector;
-#[cfg(feature = "executor-diesel-postgres-r2d2")]
-mod pg_r2d2_diesel_connector;
 
 // Public types needed by reexec/mod.rs re-exports and by async_diesel.
 #[cfg(feature = "executor-diesel")]
@@ -73,8 +71,6 @@ pub use diesel_failure_class::DieselFailureClass;
 pub use pg_diesel_connector::PgDieselConnector;
 #[cfg(feature = "executor-diesel-async-postgres")]
 pub use pg_diesel_connector::PgSnapshotFenceRow;
-#[cfg(feature = "executor-diesel-postgres-r2d2")]
-pub use pg_r2d2_diesel_connector::{PgR2D2DieselConnector, PgR2D2Error};
 
 // Helpers that async_diesel and other reexec siblings import directly.
 // pub(super) = visible to reexec and all its submodules.
@@ -835,7 +831,7 @@ mod bound_query_tests {
 #[cfg(all(
     test,
     any(
-        feature = "executor-diesel-postgres-r2d2",
+        feature = "executor-diesel-postgres",
         feature = "executor-diesel-async-postgres"
     )
 ))]

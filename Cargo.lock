@@ -3586,7 +3586,6 @@ dependencies = [
  "postcard",
  "postgres-jsonb-canonical",
  "proptest",
- "r2d2",
  "rlsish",
  "roaring",
  "rpds",

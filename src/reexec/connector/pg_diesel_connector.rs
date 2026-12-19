@@ -126,9 +126,7 @@ impl PgSnapshotFenceRow {
 
 /// The fence of the snapshot the current repeatable-read transaction took.
 #[cfg(feature = "executor-diesel-postgres")]
-pub(super) fn read_fence(
-    conn: &mut diesel::PgConnection,
-) -> diesel::QueryResult<crate::PgSnapshotFence> {
+fn read_fence(conn: &mut diesel::PgConnection) -> diesel::QueryResult<crate::PgSnapshotFence> {
     sql_query(PgSnapshotFenceRow::SQL)
         .get_result::<PgSnapshotFenceRow>(conn)?
         .into_fence()
@@ -136,7 +134,7 @@ pub(super) fn read_fence(
 
 /// Run `body` under `setup` in a read snapshot and report the snapshot's fence.
 #[cfg(feature = "executor-diesel-postgres")]
-pub(super) fn read_in_snapshot<T>(
+fn read_in_snapshot<T>(
     conn: &mut diesel::PgConnection,
     setup: &[String],
     body: impl FnOnce(&mut diesel::PgConnection) -> diesel::QueryResult<T>,
@@ -333,7 +331,7 @@ fn end_cursor_transaction(conn: &mut diesel::PgConnection, commit: bool) {
 /// discarded, so this trades round trips against buffered rows and never
 /// against correctness.
 #[cfg(feature = "executor-diesel-postgres")]
-pub(super) const CURSOR_BATCH: usize = 64;
+const CURSOR_BATCH: usize = 64;
 
 /// One `DECLARE`d cursor apart from the connection it lives on, with its
 /// name, the fence of the snapshot its pages report, and rows already
@@ -344,10 +342,10 @@ pub(super) const CURSOR_BATCH: usize = 64;
 /// returned whole or thrown away, and carrying the remainder into the next
 /// page does neither.
 #[cfg(feature = "executor-diesel-postgres")]
-pub(super) struct PgCursorState {
+struct PgCursorState {
     /// The cursor's `DECLARE`d name, which the per-page `FETCH` and the
     /// closing `CLOSE` are built from.
-    pub(super) name: String,
+    name: String,
     fence: Option<crate::PgSnapshotFence>,
     columns: alloc::vec::Vec<String>,
     leftover: alloc::collections::VecDeque<alloc::vec::Vec<Value<Postgres>>>,
@@ -355,7 +353,7 @@ pub(super) struct PgCursorState {
 
 #[cfg(feature = "executor-diesel-postgres")]
 impl PgCursorState {
-    pub(super) const fn new(name: String, fence: Option<crate::PgSnapshotFence>) -> Self {
+    const fn new(name: String, fence: Option<crate::PgSnapshotFence>) -> Self {
         Self {
             name,
             fence,
@@ -367,12 +365,12 @@ impl PgCursorState {
 
 /// Fill one page from an open cursor, buffering whatever a `FETCH` overshot.
 ///
-/// The sync twin of `PgAsyncDieselConnector::fetch_from`, shared by the r2d2
-/// and the single-connection connectors, and split out for the same reason.
+/// The sync twin of `PgAsyncDieselConnector::fetch_from`, split out for the
+/// same reason.
 /// The caller decides what a failure means for the cursor's registration,
 /// and that decision does not belong inside the read loop.
 #[cfg(feature = "executor-diesel-postgres")]
-pub(super) fn fetch_page_from(
+fn fetch_page_from(
     conn: &mut diesel::PgConnection,
     held: &mut PgCursorState,
     max_bytes: usize,

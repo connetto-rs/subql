@@ -43,7 +43,7 @@ where
 ///
 /// Separates "could not get a connection from the pool" from "the database
 /// rejected the query" so callers can decide whether to back off or
-/// propagate, mirroring [`PgR2D2Error`](super::connector::PgR2D2Error).
+/// propagate.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DieselAsyncError {
