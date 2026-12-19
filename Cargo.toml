@@ -334,15 +334,6 @@ diesel-typed = [
     "diesel?/serde_json",
     "diesel?/i-implement-a-third-party-backend-and-opt-into-breaking-changes",
 ]
-# Opt-in: extend the diesel-typed follow API to SQLite. Adds `FollowRowDecode for
-# Sqlite` plus SQLite RETURNING support. Unlike `diesel-typed` (pure-Rust
-# `postgres_backend`), the SQLite backend pulls `libsqlite3-sys` (a C dependency),
-# so it is a separate opt-in.
-diesel-typed-sqlite = [
-    "diesel-typed",
-    "diesel?/sqlite",
-    "diesel?/returning_clauses_for_sqlite_3_35",
-]
 # Opt-in: ship `PgDieselConnector`, an LSN-aware sync connector built on
 # top of `executor-diesel` + diesel's `postgres` feature. Snapshots taken
 # through this connector carry a `PgLsn` checkpoint read from

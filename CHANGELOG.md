@@ -147,6 +147,7 @@ All notable changes to subql are recorded here. The format follows [Keep a Chang
 
 ### Removed
 
+- The `diesel-typed-sqlite` feature, with `diesel_decode::owned_sqlite_canonical` and the `Sqlite` implementations of `diesel_api::BindDecode` and `diesel_api::QueryDialect`. `render_typed`, `register_select_typed`, `register_follow_update_typed` and `register_follow_insert` take diesel's `Pg` alone.
 - `DieselAsyncError::RowsUnsupported`, which no connector returned. The async diesel connectors re-read rows through `read_page` and, on Postgres, `open_cursor`, and fail only with `Pool` or `Diesel`.
 - `DieselBackend::value_from_i64`, `value_from_f64`, `value_from_string` and `int_cast_type`. A scalar read decodes its column as a row read does, so it no longer casts or spells a value through a fixed SQL type.
 

@@ -80,21 +80,6 @@ pub mod oid {
     pub const JSONB: u32 = 3802;
 }
 
-/// Decode an owned SQLite storage-class bind.
-#[cfg(feature = "diesel-typed-sqlite")]
-#[must_use]
-pub fn owned_sqlite_canonical(value: &diesel::sqlite::OwnedSqliteBindValue) -> Canonical {
-    use diesel::sqlite::OwnedSqliteBindValue as V;
-    match value {
-        V::I32(i) => Canonical::Int(i64::from(*i)),
-        V::I64(i) => Canonical::Int(*i),
-        V::F64(f) => Canonical::Float(*f),
-        V::String(s) => Canonical::Text(s.as_ref().to_string()),
-        V::Binary(b) => Canonical::Bytes(b.to_vec()),
-        V::Null => Canonical::Null,
-    }
-}
-
 /// Decode one Postgres binary-format bind value into a `Value<Postgres>`.
 /// `None` bytes are a SQL NULL.
 ///
@@ -862,7 +847,7 @@ mod tests {
 
     /// SQLite names no enumerated type, so a cell left unresolved stays
     /// refused.
-    #[cfg(feature = "diesel-typed-sqlite")]
+    #[cfg(feature = "pg-sqlite-emu")]
     #[test]
     fn sqlite_resolves_no_cell() {
         use diesel::Connection;
@@ -1079,10 +1064,7 @@ impl RowFieldDecode for Pg {
     }
 }
 
-// The emulator reads rows of runtime-known shape through this too, and it
-// carries only `diesel/sqlite`, so this impl must not require the typed-bind
-// features. It does not: `SqliteValue` and its accessors are exported ungated.
-#[cfg(any(feature = "diesel-typed-sqlite", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-sqlite-emu")]
 impl RowFieldDecode for diesel::sqlite::Sqlite {
     fn field_to_canonical(value: Option<Self::RawValue<'_>>) -> Result<Canonical, RegisterError> {
         use diesel::sqlite::SqliteType;
