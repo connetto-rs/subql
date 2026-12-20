@@ -965,7 +965,8 @@ fn a_row_missing_a_column_the_loop_back_binds_is_refused() {
     });
 }
 
-/// `notes_shout` reads `shout`, which PostgreSQL generates from `title`.
+/// `notes_shout` reads `shout`, which PostgreSQL generates from `title`, and
+/// `body`, which an insert may leave to its default.
 fn shouts_schema(role: &str) -> String {
     format!(
         "CREATE ROLE {role};
@@ -973,34 +974,41 @@ fn shouts_schema(role: &str) -> String {
            id INT PRIMARY KEY,
            title TEXT NOT NULL,
            shout TEXT GENERATED ALWAYS AS (upper(title)) STORED,
-           body TEXT NOT NULL
+           body TEXT NOT NULL DEFAULT 'body'
          );
-         GRANT SELECT, UPDATE ON notes TO {role};
+         GRANT SELECT, INSERT, UPDATE ON notes TO {role};
          ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY notes_shout ON notes USING (shout = 'X');"
+         CREATE POLICY notes_shout ON notes USING (shout = 'X' AND body = 'body');"
     )
 }
 
-/// A `notes` row titled `title` as a write carries it, with `shout` in its
-/// generated column and `body` in its last.
+/// The `notes` row `id` titled `title` as a write carries it, with `shout`
+/// in its generated column and `body` in its last.
 fn shout_event(
     notes: TableId,
+    id: i32,
     title: &str,
     shout: Value<Postgres>,
     body: Value<Postgres>,
 ) -> TestEvent<Pg18> {
     TestEvent::<Pg18>::insert(
         notes,
-        vec![Value::Int(1), Value::String(title.into()), shout, body],
+        vec![
+            Value::Int(id.into()),
+            Value::String(title.into()),
+            shout,
+            body,
+        ],
     )
     .with_pk_columns([0u16])
 }
 
-/// A write's resulting row carries no generated column, which the gate
-/// computes from the others as PostgreSQL does on write.
+/// A write's resulting row carries neither its generated columns nor the
+/// columns an insert leaves to their defaults, which the gate fills as
+/// PostgreSQL does on write.
 #[test]
 #[ignore = "requires Docker; run with --ignored"]
-fn an_update_is_checked_on_the_generated_columns_it_results_in() {
+fn a_write_is_checked_on_the_columns_postgres_fills_in() {
     common::assert_docker_available();
     let server = common::stock_pg_database(18);
     let role = format!("shouter_{}", server.name());
@@ -1014,14 +1022,16 @@ fn an_update_is_checked_on_the_generated_columns_it_results_in() {
         Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
     let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
     let titles = ["x", "y"];
-    let postgres: Vec<bool> = titles
-        .iter()
-        .map(|title| {
-            let statement = format!("UPDATE notes SET title = '{title}' WHERE id = 1");
-            applied(&mut pg, &role, "alice", &statement)
-        })
+    let statements = titles.iter().flat_map(|title| {
+        [
+            format!("UPDATE notes SET title = '{title}' WHERE id = 1"),
+            format!("INSERT INTO notes (id, title) VALUES (2, '{title}')"),
+        ]
+    });
+    let postgres: Vec<bool> = statements
+        .map(|statement| applied(&mut pg, &role, "alice", &statement))
         .collect();
-    assert_eq!(postgres, [true, false]);
+    assert_eq!(postgres, [true, true, false, false]);
 
     common::multi_thread_rt().block_on(async {
         let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
@@ -1032,12 +1042,12 @@ fn an_update_is_checked_on_the_generated_columns_it_results_in() {
         .expect("the policies walk");
         let watcher = reading(&role, "alice");
         let body = || Value::String("body".into());
-        let existing = shout_event(notes, "x", Value::String("X".into()), body());
+        let existing = shout_event(notes, 1, "x", Value::String("X".into()), body());
         let old = EventRow::current(&existing, &*database).expect("a post-image");
         let mut verdicts = Vec::new();
         for title in titles {
-            let resulting = shout_event(notes, title, Value::Missing, body());
-            let new = EventRow::current(&resulting, &*database).expect("a post-image");
+            let updated = shout_event(notes, 1, title, Value::Missing, body());
+            let new = EventRow::current(&updated, &*database).expect("a post-image");
             let write = RowWrite::Update {
                 old: &old,
                 new: &new,
@@ -1046,8 +1056,16 @@ fn an_update_is_checked_on_the_generated_columns_it_results_in() {
             };
             verdicts
                 .push(looped.may_write(write, &watcher).await.expect("judged") == Verdict::Allow);
+            let inserted = shout_event(notes, 2, title, Value::Missing, Value::Missing);
+            let new = EventRow::current(&inserted, &*database).expect("a post-image");
+            let write = RowWrite::Insert {
+                new: &new,
+                assigned: &[0, 1],
+            };
+            verdicts
+                .push(looped.may_write(write, &watcher).await.expect("judged") == Verdict::Allow);
         }
-        assert_eq!(verdicts, postgres, "alice updates as PostgreSQL checks her");
+        assert_eq!(verdicts, postgres, "alice writes as PostgreSQL checks her");
     });
 }
 
@@ -1066,9 +1084,9 @@ fn a_write_row_missing_a_column_the_gate_binds_is_refused() {
             (Value::String("X".into()), Value::Missing, "body"),
         ];
         for (existing_shout, resulting_body, missing) in cases {
-            let existing = shout_event(notes, "x", existing_shout, body());
+            let existing = shout_event(notes, 1, "x", existing_shout, body());
             let old = EventRow::current(&existing, &*database).expect("a post-image");
-            let resulting = shout_event(notes, "x", Value::Missing, resulting_body);
+            let resulting = shout_event(notes, 1, "x", Value::Missing, resulting_body);
             let new = EventRow::current(&resulting, &*database).expect("a post-image");
             let write = RowWrite::Update {
                 old: &old,

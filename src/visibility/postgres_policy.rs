@@ -15,7 +15,7 @@ use rlsish::{Answer, Request, Residual, ResidualGate, SetResidual};
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::Deployment;
 
-use super::judging::{JudgeError, Question, Rules, WriteJudgement};
+use super::judging::{JudgeError, Question, Rules, UndecidedWrite, WriteJudgement};
 use super::{PolicyReach, Reader, RowView, RowWrite, Verdict, VisibilityPolicy};
 use crate::backend::{Pg18, PgVersion};
 use crate::reexec::DieselAsyncError;
@@ -575,7 +575,7 @@ where
                     .table(undecided.table_id)
                     .map_err(JudgeError::from)?;
                 let literals = Literals {
-                    existing: Some(self.rules.row_literal(table, &undecided.image, false)?),
+                    existing: Some(self.rules.row_literal(table, &undecided.image, None)?),
                     resulting: None,
                 };
                 Ok(Some((undecided.table_id, groups, literals)))
@@ -604,33 +604,32 @@ where
             .write(write, watcher)
             .map_err(PostgresPolicyError::from)
             .and_then(|judgement| {
-                let undecided = match judgement {
+                let UndecidedWrite {
+                    table_id,
+                    question,
+                    existing,
+                    resulting,
+                } = match judgement {
                     WriteJudgement::Decided(verdict) => return Ok(Err(verdict)),
                     WriteJudgement::Undecided(undecided) => undecided,
                 };
                 let mut verdict = [Verdict::Deny];
-                let groups = self.group(
-                    undecided.table_id,
-                    [(0, request, undecided.question)],
-                    &mut verdict,
-                )?;
+                let groups =
+                    self.group(table_id, [(0, request, question.clone())], &mut verdict)?;
                 if groups.is_empty() {
                     return Ok(Err(verdict[0]));
                 }
-                let table = self
-                    .rules
-                    .table(undecided.table_id)
-                    .map_err(JudgeError::from)?;
-                let literal = |image: Option<&rlsish::Image>, resulting| {
+                let table = self.rules.table(table_id).map_err(JudgeError::from)?;
+                let literal = |image: Option<&rlsish::Image>, written| {
                     image
-                        .map(|image| self.rules.row_literal(table, image, resulting))
+                        .map(|image| self.rules.row_literal(table, image, written))
                         .transpose()
                 };
                 let literals = Literals {
-                    existing: literal(undecided.existing.as_ref(), false)?,
-                    resulting: literal(undecided.resulting.as_ref(), true)?,
+                    existing: literal(existing.as_ref(), None)?,
+                    resulting: literal(resulting.as_ref(), Some(&question))?,
                 };
-                Ok(Ok((undecided.table_id, groups, literals)))
+                Ok(Ok((table_id, groups, literals)))
             });
         async move {
             match prepared? {
