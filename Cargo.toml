@@ -102,7 +102,7 @@ sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main", default-features = false, features = ["decimal", "serde"] }
 
 # The predicate bytecode compiler and VM, with each engine's value comparison rules.
-sql-predicate-vm = { git = "https://github.com/connetto-rs/sql-predicate-vm", branch = "main", default-features = false }
+sql-predicate-vm = { git = "https://github.com/connetto-rs/sql-predicate-vm", rev = "9ed5841", default-features = false }
 
 # Compressed bitmaps for predicate/user sets. 0.11.4 is the first release whose `RoaringBitmap` is `Eq`.
 roaring = "0.11.4"
@@ -174,7 +174,7 @@ wal2json-events = { version = "0.1.0", default-features = false }
 
 # Row-level security judged per row, as the visibility policies, read rules
 # and membership terms read it.
-rlsish = { git = "https://github.com/connetto-rs/rlsish", branch = "main", default-features = false }
+rlsish = { git = "https://github.com/connetto-rs/rlsish", rev = "ae984dfa63d93483a3f5816d469fb149268e4a76", default-features = false }
 
 # Future-combinator helpers (FuturesUnordered + StreamExt) used by the
 # async auto-resolving engine to dispatch deduplicated triggers
