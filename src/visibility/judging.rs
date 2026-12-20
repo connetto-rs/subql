@@ -237,7 +237,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         row: &R,
         watchers: &[W],
         verdicts: &mut [Verdict],
-    ) -> Result<UndecidedReads, JudgeError>
+    ) -> Result<UndecidedReads<'_, DB::Table>, JudgeError>
     where
         R: RowView<Version = V> + ?Sized,
         V: PgVersion + 'static,
@@ -271,6 +271,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         }
         Ok(UndecidedReads {
             table_id,
+            table,
             image,
             questions: undecided,
         })
@@ -281,7 +282,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         &self,
         write: RowWrite<'_, R>,
         watcher: &W,
-    ) -> Result<WriteJudgement, JudgeError>
+    ) -> Result<WriteJudgement<'_, DB::Table>, JudgeError>
     where
         R: RowView<Version = V> + ?Sized,
         V: PgVersion + 'static,
@@ -338,6 +339,7 @@ impl<DB: DatabaseLike> Rules<DB> {
             }
             Answer::Undecided => WriteJudgement::Undecided(UndecidedWrite {
                 table_id,
+                table,
                 question,
                 existing,
                 resulting,
@@ -430,8 +432,8 @@ impl<DB: DatabaseLike> Rules<DB> {
     }
 }
 
-/// The watchers of one row `rlsish` left undecided, each by its position and
-/// the question it asked.
+/// The watchers of one row of `table` `rlsish` left undecided, each by its
+/// position and the question it asked.
 #[cfg_attr(
     not(feature = "visibility-postgres"),
     expect(
@@ -439,8 +441,9 @@ impl<DB: DatabaseLike> Rules<DB> {
         reason = "only the PostgreSQL seam asks PostgreSQL about undecided rows"
     )
 )]
-pub struct UndecidedReads {
+pub struct UndecidedReads<'r, T> {
     pub(crate) table_id: TableId,
+    pub(crate) table: &'r T,
     pub(crate) image: Image,
     pub(crate) questions: Vec<(usize, Question)>,
 }
@@ -453,14 +456,15 @@ pub struct UndecidedReads {
         reason = "only the PostgreSQL seam asks PostgreSQL about undecided writes"
     )
 )]
-pub enum WriteJudgement {
+pub enum WriteJudgement<'r, T> {
     /// `rlsish` settled it.
     Decided(Verdict),
     /// Only PostgreSQL can settle it.
-    Undecided(UndecidedWrite),
+    Undecided(UndecidedWrite<'r, T>),
 }
 
-/// A write `rlsish` left undecided, with the row versions it reads.
+/// A write to `table` `rlsish` left undecided, with the row versions it
+/// reads.
 #[cfg_attr(
     not(feature = "visibility-postgres"),
     expect(
@@ -468,8 +472,9 @@ pub enum WriteJudgement {
         reason = "only the PostgreSQL seam asks PostgreSQL about undecided writes"
     )
 )]
-pub struct UndecidedWrite {
+pub struct UndecidedWrite<'r, T> {
     pub(crate) table_id: TableId,
+    pub(crate) table: &'r T,
     pub(crate) question: Question,
     pub(crate) existing: Option<Image>,
     pub(crate) resulting: Option<Image>,
