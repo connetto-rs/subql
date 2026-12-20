@@ -982,16 +982,16 @@ fn shouts_schema(role: &str) -> String {
 }
 
 /// A `notes` row titled `title` as a write carries it, with `shout` in its
-/// generated column.
-fn shout_event(notes: TableId, title: &str, shout: Value<Postgres>) -> TestEvent<Pg18> {
+/// generated column and `body` in its last.
+fn shout_event(
+    notes: TableId,
+    title: &str,
+    shout: Value<Postgres>,
+    body: Value<Postgres>,
+) -> TestEvent<Pg18> {
     TestEvent::<Pg18>::insert(
         notes,
-        vec![
-            Value::Int(1),
-            Value::String(title.into()),
-            shout,
-            Value::String("body".into()),
-        ],
+        vec![Value::Int(1), Value::String(title.into()), shout, body],
     )
     .with_pk_columns([0u16])
 }
@@ -1031,11 +1031,12 @@ fn an_update_is_checked_on_the_generated_columns_it_results_in() {
         )
         .expect("the policies walk");
         let watcher = reading(&role, "alice");
-        let existing = shout_event(notes, "x", Value::String("X".into()));
+        let body = || Value::String("body".into());
+        let existing = shout_event(notes, "x", Value::String("X".into()), body());
         let old = EventRow::current(&existing, &*database).expect("a post-image");
         let mut verdicts = Vec::new();
         for title in titles {
-            let resulting = shout_event(notes, title, Value::Missing);
+            let resulting = shout_event(notes, title, Value::Missing, body());
             let new = EventRow::current(&resulting, &*database).expect("a post-image");
             let write = RowWrite::Update {
                 old: &old,
@@ -1051,33 +1052,41 @@ fn an_update_is_checked_on_the_generated_columns_it_results_in() {
 }
 
 /// The existing row is read as stored, so it carries every column, the
-/// generated ones included.
+/// generated ones included, and the resulting row carries every column the
+/// gate does not generate.
 #[test]
-fn an_existing_row_missing_a_generated_column_is_refused() {
+fn a_write_row_missing_a_column_the_gate_binds_is_refused() {
     let role = "shouter";
     common::multi_thread_rt().block_on(async {
         let (database, policy) = unreachable_policy(&shouts_schema(role), role);
         let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
-        let existing = shout_event(notes, "x", Value::Missing);
-        let old = EventRow::current(&existing, &*database).expect("a post-image");
-        let resulting = shout_event(notes, "x", Value::Missing);
-        let new = EventRow::current(&resulting, &*database).expect("a post-image");
-        let write = RowWrite::Update {
-            old: &old,
-            new: &new,
-            assigned: &[1],
-            read: &[0],
-        };
-        let judged = policy.may_write(write, &reading(role, "alice")).await;
-        assert!(
-            matches!(
-                &judged,
-                Err(PostgresPolicyError::Judge(JudgeError::Judge(
-                    subql::rlsish::Error::MissingColumn(column)
-                ))) if column == "shout"
-            ),
-            "got {judged:?}"
-        );
+        let body = || Value::String("body".into());
+        let cases = [
+            (Value::Missing, body(), "shout"),
+            (Value::String("X".into()), Value::Missing, "body"),
+        ];
+        for (existing_shout, resulting_body, missing) in cases {
+            let existing = shout_event(notes, "x", existing_shout, body());
+            let old = EventRow::current(&existing, &*database).expect("a post-image");
+            let resulting = shout_event(notes, "x", Value::Missing, resulting_body);
+            let new = EventRow::current(&resulting, &*database).expect("a post-image");
+            let write = RowWrite::Update {
+                old: &old,
+                new: &new,
+                assigned: &[1],
+                read: &[0],
+            };
+            let judged = policy.may_write(write, &reading(role, "alice")).await;
+            assert!(
+                matches!(
+                    &judged,
+                    Err(PostgresPolicyError::Judge(JudgeError::Judge(
+                        subql::rlsish::Error::MissingColumn(column)
+                    ))) if column == missing
+                ),
+                "{missing}: got {judged:?}"
+            );
+        }
     });
 }
 
