@@ -2,11 +2,9 @@
 //!
 //! Logical decoding sends whole transactions in commit order, each framed by
 //! a begin that names its commit position and a commit. [`TransactionOrder`]
-//! is the frame both Postgres readers keep, pgoutput and wal2json v2, and it
+//! is the frame the `pgoutput` reader keeps, and it
 //! refuses a stream whose frames are out of place, since a row it cannot
 //! place in a transaction has no position.
-
-use alloc::string::String;
 
 use crate::PgLsn;
 
@@ -38,13 +36,13 @@ pub enum TransactionOrderError {
 
 /// The open transaction, if any, and how many row events it has placed.
 ///
-/// `K` is what the begin says about the commit. pgoutput keys on
-/// `([`PgLsn`], [`PgXid`](crate::PgXid))`, and wal2json on an optional one, since its begin
-/// names both only under `include-lsn` and `include-xids`.
+/// `K` identifies the commit by its `PgLsn` and `PgXid`.
+#[cfg(any(test, feature = "pg-streaming"))]
 pub struct TransactionOrder<K> {
     open: Option<(K, u64)>,
 }
 
+#[cfg(any(test, feature = "pg-streaming"))]
 impl<K: Copy> TransactionOrder<K> {
     pub const fn new() -> Self {
         Self { open: None }

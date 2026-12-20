@@ -19,7 +19,6 @@ use crate::backend::Value;
 use crate::backend::{Pg18, Postgres};
 use crate::testing::TestEvent;
 use crate::TableId;
-use alloc::vec::Vec;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 
@@ -111,7 +110,7 @@ pub(super) fn catalog() -> ParserDB {
 /// Column positions: `id` 0, `price` 1, `quantity` 2, `status` 3. Tests
 /// name them by index when declaring which columns an event changed.
 pub(super) fn row(id: i64, price: f64) -> Vec<Value<Postgres>> {
-    alloc::vec![
+    std::vec![
         Value::Int(id),
         Value::Float(price),
         Value::Int(1),

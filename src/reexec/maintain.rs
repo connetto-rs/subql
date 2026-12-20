@@ -14,12 +14,10 @@ use crate::compiler::sql_shape::ScalarAggKind;
 use crate::compiler::value_cmp::{compare_ordered_values, values_equal};
 use crate::compiler::{BytecodeProgram, Possible, Tri, Vm};
 use crate::{Checkpoint, ColumnId, EventKind};
-use alloc::string::ToString;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::cmp::Ordering;
 use hashbrown::HashMap;
 use sql_traits::prelude::DatabaseLike;
+use std::sync::Arc;
 
 /// Outcome of feeding one CDC event to a maintained query.
 #[derive(Debug, Clone, PartialEq)]
@@ -1381,7 +1379,7 @@ enum RowEffect {
 pub enum QueryRuntime<V: PgVersion + 'static, C: Checkpoint = crate::NoCheckpoint> {
     Partial(MinMaxQuery<V, C>),
     /// Grouped extrema with a checkpoint-aware seed window.
-    Grouped(alloc::boxed::Box<GroupedMinMaxQuery<V, C>>),
+    Grouped(std::boxed::Box<GroupedMinMaxQuery<V, C>>),
     /// Re-read in full on any relevant change, holding nothing.
     Total(TotalQuery),
     /// Ask only about the rows that changed.

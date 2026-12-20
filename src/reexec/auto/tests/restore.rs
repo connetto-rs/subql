@@ -46,7 +46,7 @@ fn an_adopted_answer_resolves_through_the_connector() {
         .expect("orders table exists");
     let mut engine = AutoResolvingEngine::adopt(
         restored,
-        SyncMode(MockConnector::new(alloc::vec![Value::Float(7.0)])),
+        SyncMode(MockConnector::new(std::vec![Value::Float(7.0)])),
         |_| (),
         |_| (),
     );
@@ -89,7 +89,7 @@ fn an_unadopted_answer_refuses_its_read() {
         .expect("orders table exists");
     let mut engine = AutoResolvingEngine::new(
         inner,
-        SyncMode(MockConnector::new(alloc::vec![Value::Float(7.0)])),
+        SyncMode(MockConnector::new(std::vec![Value::Float(7.0)])),
     );
 
     let settled = engine
@@ -151,7 +151,7 @@ fn an_adopted_in_process_filter_reads_when_the_stream_cannot_answer() {
 
     let mut engine = AutoResolvingEngine::adopt(
         restored,
-        SyncMode(MockConnector::new(alloc::vec![])),
+        SyncMode(MockConnector::new(std::vec![])),
         |_| (),
         |_| (),
     );
@@ -160,8 +160,8 @@ fn an_adopted_in_process_filter_reads_when_the_stream_cannot_answer() {
         .cursor_pages
         .borrow_mut()
         .push(crate::reexec::RowPage {
-            columns: alloc::vec![String::from("id"), String::from("status")],
-            rows: alloc::vec![alloc::vec![Value::Int(1), Value::String("paid".into())]],
+            columns: std::vec![String::from("id"), String::from("status")],
+            rows: std::vec![std::vec![Value::Int(1), Value::String("paid".into())]],
             more: false,
         });
 
@@ -230,7 +230,7 @@ fn adoption_keeps_the_session_an_answer_belongs_to() {
 
     let mut engine = AutoResolvingEngine::adopt(
         restored,
-        SyncMode(MockConnector::new(alloc::vec![])),
+        SyncMode(MockConnector::new(std::vec![])),
         |_| (),
         |_| (),
     );

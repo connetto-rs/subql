@@ -16,7 +16,6 @@ use crate::{
     },
     ConsumerNotifications, DispatchError, EventKind, IdTypes, SubscriptionId,
 };
-use alloc::vec::Vec;
 use hashbrown::{HashMap, HashSet};
 use roaring::RoaringBitmap;
 use sql_traits::prelude::DatabaseLike;
@@ -302,7 +301,7 @@ where
         .collect();
 
     let awaiting = awaiting_slots(pred, store, facts.len());
-    let mut truths = alloc::vec![Possible::ANY; facts.len()];
+    let mut truths = std::vec![Possible::ANY; facts.len()];
     let mut matched = RoaringBitmap::new();
     // The subscribers some assignment was refused for, and the cause. Every
     // refusal in one predicate has the same cause: the arithmetic is the
@@ -1692,7 +1691,6 @@ where
 #[cfg(test)]
 mod transition_tests {
     use super::{split_transition, Matched, Slot};
-    use alloc::vec::Vec;
     use roaring::RoaringBitmap;
 
     fn bits(ordinals: &[u32]) -> RoaringBitmap {

@@ -3,20 +3,17 @@
 use super::ids::{ConsumerOrdinal, PredicateHash, PredicateId};
 use super::indexes::IndexableAtom;
 use crate::backend::{PgVersion, Postgres};
-#[cfg(feature = "std")]
 use crate::term::TermSeed;
 use crate::term::{TermKey, TermRow};
 use crate::{
     compiler::{sql_shape::QueryProjection, BytecodeProgram, PrefilterPlan},
     ColumnId, IdTypes, SubscriptionId, SubscriptionScope,
 };
-#[cfg(feature = "std")]
-use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use hashbrown::{HashMap, HashSet};
 use roaring::RoaringBitmap;
 use rpds::{HashTrieMapSync, RedBlackTreeSetSync};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Compiled predicate and metadata for PostgreSQL version `V`.
 pub struct Predicate<V: PgVersion + 'static> {
@@ -248,7 +245,7 @@ impl TermMembers {
         let mut backfilled = TermGrants::new_sync();
         for (values, admitted) in &self.by_value {
             if admitted.contains(ordinal.get()) {
-                backfilled.insert_mut(values.clone(), alloc::vec![granted.clone()]);
+                backfilled.insert_mut(values.clone(), std::vec![granted.clone()]);
             }
         }
         self.granted_by.insert_mut(ordinal, backfilled);
@@ -355,7 +352,6 @@ impl TermMembers {
     }
 
     /// One seed per ordinal holding a subject claim, pairing its claimed subjects with the value rows it admits today, each row under the subject granting it.
-    #[cfg(feature = "std")]
     #[must_use]
     pub(crate) fn snapshot_seeds(&self) -> Vec<(ConsumerOrdinal, TermSeed)> {
         let mut seeds: BTreeMap<ConsumerOrdinal, TermSeed> = BTreeMap::new();
@@ -1085,11 +1081,11 @@ mod tests {
         let ordinal = ConsumerOrdinal::new(0);
         members.claim(core::slice::from_ref(&subject), ordinal);
         for value in 0..256i64 {
-            members.admit(&subject, alloc::vec![TermKey::Int(value)], ordinal);
+            members.admit(&subject, std::vec![TermKey::Int(value)], ordinal);
         }
 
         let before = members.clone();
-        members.admit(&subject, alloc::vec![TermKey::Int(1_000)], ordinal);
+        members.admit(&subject, std::vec![TermKey::Int(1_000)], ordinal);
 
         let moved = (0..256i64)
             .filter(|value| {
@@ -1496,23 +1492,22 @@ mod tests {
 
     /// A seed snapshot taken after one subject's grant of a row is withdrawn re-seeds the state the withdrawal left, and an ordinal claiming no subject still records an empty seed.
     #[test]
-    #[cfg(feature = "std")]
     fn snapshot_seeds_roundtrips_the_state_a_withdrawal_leaves() {
         let mut store = PredicateStore::<DefaultIds, Pg18>::new();
         let pred = store.add_predicate(make_predicate(0, 0xAA11));
         let ordinal = ConsumerOrdinal::new(0);
         let s1 = TermKey::String("s1".into());
         let s2 = TermKey::String("s2".into());
-        let r1 = alloc::vec![TermKey::Int(1)];
-        let r2 = alloc::vec![TermKey::Int(2)];
-        let r3 = alloc::vec![TermKey::Int(3)];
+        let r1 = std::vec![TermKey::Int(1)];
+        let r2 = std::vec![TermKey::Int(2)];
+        let r3 = std::vec![TermKey::Int(3)];
 
         store.seed_term(
             pred,
             0,
             ordinal,
             &[s1.clone(), s2.clone()],
-            alloc::vec![
+            std::vec![
                 (s1.clone(), r1.clone()),
                 (s2.clone(), r1.clone()),
                 (s1.clone(), r2.clone()),

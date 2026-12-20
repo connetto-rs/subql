@@ -10,10 +10,6 @@
 //! move the dhat profile numbers, so the arity split is pinned by the tests
 //! below rather than assumed.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 

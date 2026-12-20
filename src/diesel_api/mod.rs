@@ -9,9 +9,6 @@
 //!
 //! PostgreSQL binds decode from binary wire bytes, and SQLite storage binds retain their storage classes.
 use crate::backend::{PgVersion, Postgres};
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 
 use diesel::backend::Backend;
 use diesel::connection::{DefaultLoadingMode, LoadConnection};
@@ -226,7 +223,7 @@ where
         consumer_id: I::ConsumerId,
         insert: InsertStatement<T, U, Op>,
         conn: &mut C,
-    ) -> Result<alloc::vec::Vec<Registered<E::Version>>, FollowInsertError>
+    ) -> Result<std::vec::Vec<Registered<E::Version>>, FollowInsertError>
     where
         C: LoadConnection<DefaultLoadingMode>,
         C::Backend: RowFieldDecode
@@ -242,13 +239,13 @@ where
 
         let insert = insert.returning(T::default().primary_key());
 
-        let rows: alloc::vec::Vec<alloc::vec::Vec<Value<Postgres<E::Version>>>> = {
+        let rows: std::vec::Vec<std::vec::Vec<Value<Postgres<E::Version>>>> = {
             let cursor = conn.load(insert)?;
-            let mut out = alloc::vec::Vec::new();
+            let mut out = std::vec::Vec::new();
             for row in cursor {
                 let row = row?;
                 let n = row.field_count();
-                let mut values = alloc::vec::Vec::with_capacity(n);
+                let mut values = std::vec::Vec::with_capacity(n);
                 for i in 0..n {
                     let value = match row.get(i) {
                         Some(field) => crate::diesel_decode::value_from_canonical::<E::Version>(
@@ -264,7 +261,7 @@ where
             out
         };
 
-        let mut results = alloc::vec::Vec::with_capacity(rows.len());
+        let mut results = std::vec::Vec::with_capacity(rows.len());
         for pk in rows {
             results.push(
                 self.follow_row_of(consumer_id, table, pk)
@@ -294,7 +291,7 @@ macro_rules! term_columns_tuple {
     ($($column:ident),+) => {
         impl<$($column: diesel::Column),+> TermColumns for ($($column,)+) {
             fn names() -> Vec<String> {
-                alloc::vec![$($column::NAME.to_string()),+]
+                std::vec![$($column::NAME.to_string()),+]
             }
         }
     };
@@ -438,7 +435,7 @@ mod render_tests {
         let amount = BigDecimal::from_str("1234.5678").unwrap();
         let doc = serde_json::json!({"a": 1});
         let docb = serde_json::json!({"b": [true, null]});
-        let raw = alloc::vec![0_u8, 1, 2, 255];
+        let raw = std::vec![0_u8, 1, 2, 255];
 
         let query = readings::table
             .filter(readings::at.eq(at))
@@ -453,7 +450,7 @@ mod render_tests {
         let (_sql, binds) = render_typed::<Pg18, Pg, _>(&query).expect("render");
         assert_eq!(
             binds,
-            alloc::vec![
+            std::vec![
                 Value::<Postgres>::Timestamp(
                     parse_timestamp("2026-08-22 13:45:06.123456").unwrap()
                 ),
@@ -483,7 +480,7 @@ mod render_tests {
         .expect("render");
         assert_eq!(
             encoded.1,
-            alloc::vec![Value::<Postgres>::Decimal(
+            std::vec![Value::<Postgres>::Decimal(
                 sql_values::postgres::PgNumeric::parse("-0.5").unwrap()
             )]
         );
@@ -499,7 +496,7 @@ mod render_tests {
         assert!(sql.contains("$1"), "sql: {sql}");
         assert_eq!(
             binds,
-            alloc::vec![
+            std::vec![
                 Value::Int(5),
                 Value::String("ann".into()),
                 Value::Bool(true)
@@ -575,7 +572,7 @@ mod render_tests {
             .expect("blobs table");
         let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
 
-        let bytes = alloc::vec![0xde, 0xad, 0xbe, 0xef];
+        let bytes = std::vec![0xde, 0xad, 0xbe, 0xef];
         let query = blobs::table.filter(blobs::payload.eq(bytes.clone()));
         engine
             .register_select_typed::<Pg, _>(1, &query)
@@ -583,14 +580,14 @@ mod render_tests {
 
         let hit = TestEvent::<Pg18>::insert(
             table_id,
-            alloc::vec![Value::Int(1), Value::Null, Value::Bytes(bytes)],
+            std::vec![Value::Int(1), Value::Null, Value::Bytes(bytes)],
         )
         .with_pk_columns([0u16]);
         let notif = engine.consumers(&hit).expect("dispatch hit");
         assert_eq!(notif.inserted(), &[1u64]);
         let miss = TestEvent::<Pg18>::insert(
             table_id,
-            alloc::vec![Value::Int(2), Value::Null, Value::Bytes(alloc::vec![0x00])],
+            std::vec![Value::Int(2), Value::Null, Value::Bytes(std::vec![0x00])],
         )
         .with_pk_columns([0u16]);
         let notif = engine.consumers(&miss).expect("dispatch miss");
@@ -616,7 +613,7 @@ mod render_tests {
             .expect("blobs table");
         let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
 
-        let bytes = alloc::vec![0xcau8, 0xfe];
+        let bytes = std::vec![0xcau8, 0xfe];
         let update = diesel::update(blobs::table.filter(blobs::payload.eq(bytes.clone())))
             .set(blobs::name.eq("x"));
         engine
@@ -625,7 +622,7 @@ mod render_tests {
 
         let hit = TestEvent::<Pg18>::insert(
             table_id,
-            alloc::vec![
+            std::vec![
                 Value::Int(1),
                 Value::String("y".into()),
                 Value::Bytes(bytes)
@@ -636,10 +633,10 @@ mod render_tests {
         assert_eq!(notif.inserted(), &[1u64]);
         let miss = TestEvent::<Pg18>::insert(
             table_id,
-            alloc::vec![
+            std::vec![
                 Value::Int(2),
                 Value::String("y".into()),
-                Value::Bytes(alloc::vec![0x00])
+                Value::Bytes(std::vec![0x00])
             ],
         )
         .with_pk_columns([0u16]);

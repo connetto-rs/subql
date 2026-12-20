@@ -1,6 +1,5 @@
 use super::{EvaluationFailure, IdTypes, UnansweredCell};
 use crate::checkpoint::{Checkpoint, NoCheckpoint};
-use alloc::vec::Vec;
 
 /// One consumer's view-relative row transitions, per-subscription diagnostics and event checkpoint.
 pub struct ConsumerMatch<I: IdTypes, C: Checkpoint = NoCheckpoint> {

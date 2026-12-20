@@ -15,14 +15,12 @@ use crate::compiler::sql_shape::{
 };
 use crate::compiler::BytecodeProgram;
 use crate::{ColumnId, RegisterError, TableId};
-use alloc::string::{String, ToString};
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use sql_traits::prelude::{ColumnLike, DatabaseLike, TableLike};
 use sqlparser::ast::{
     BinaryOperator, Expr, Ident, InTarget, ObjectName, OrderBy, Select, SelectItem, SetExpr,
     Statement, TableFactor,
 };
+use std::sync::Arc;
 
 /// Column alias the re-execution query projects its scalar result under, so the
 /// executor can load it back by a stable name.
@@ -39,13 +37,13 @@ pub enum QueryPlan<V: PgVersion + 'static> {
     /// with a database re-query only on extreme removal.
     Partial(MinMaxPlan<V>),
     /// Grouped extrema maintained in memory with reads scoped to one group.
-    GroupedPartial(alloc::boxed::Box<GroupedMinMaxPlan<V>>),
+    GroupedPartial(std::boxed::Box<GroupedMinMaxPlan<V>>),
     /// A query nothing in process can maintain, re-read in full whenever a
     /// table it reads changes.
     Total(TotalPlan<V>),
     /// A filter over one table, maintained by asking the database only about
     /// the rows that changed.
-    Keyed(alloc::boxed::Box<KeyedPlan>),
+    Keyed(std::boxed::Box<KeyedPlan>),
 }
 
 /// Plan for a query served by re-reading it whole.
@@ -154,7 +152,7 @@ where
         Err(error) => error,
     };
     total_plan::<V, DB>(query, database).map_err(|total| {
-        RegisterError::UnsupportedSql(alloc::format!(
+        RegisterError::UnsupportedSql(std::format!(
             "no read tier serves this statement: grouped extreme said \
              \"{grouped}\", scalar said \"{scalar}\", keyed said \"{keyed}\", \
              whole re-read said \"{total}\""
@@ -334,7 +332,7 @@ where
         crate::catalog_helpers::column_name::<V, DB>(database, parsed.table_id, projection.column)
             .ok_or_else(|| RegisterError::UnknownColumn {
                 table_id: parsed.table_id,
-                column: alloc::format!("column {}", projection.column),
+                column: std::format!("column {}", projection.column),
             })?;
     let agg_ident =
         crate::compiler::quoted_ident(&sqlparser::dialect::PostgreSqlDialect {}, &agg_name);
@@ -367,7 +365,7 @@ where
             dependency_columns.push(column);
         }
     }
-    Ok(QueryPlan::GroupedPartial(alloc::boxed::Box::new(
+    Ok(QueryPlan::GroupedPartial(std::boxed::Box::new(
         GroupedMinMaxPlan {
             table_id: parsed.table_id,
             kind: projection.kind,
@@ -412,7 +410,7 @@ where
         let name = crate::catalog_helpers::column_name::<V, DB>(database, table_id, *column)
             .ok_or_else(|| RegisterError::UnknownColumn {
                 table_id,
-                column: alloc::format!("column {column}"),
+                column: std::format!("column {column}"),
             })?;
         kinds.push(kind);
         idents.push(crate::compiler::quoted_ident(
@@ -480,7 +478,7 @@ fn render_grouped_scalar_bootstrap_query<V: PgVersion + 'static>(
     }
     let _ = write!(selected, "{function}({agg_ident}) AS c0, COUNT(*) AS c1");
     let template = crate::compiler::sql_shape::parse_single_statement(
-        &alloc::format!("SELECT {selected}"),
+        &std::format!("SELECT {selected}"),
         &sqlparser::dialect::PostgreSqlDialect {},
     )?;
     let Statement::Query(template_query) = template else {
@@ -512,7 +510,7 @@ fn grouped_scalar_read_projection(
         ScalarAggKind::Max => "MAX",
     };
     let template = crate::compiler::sql_shape::parse_single_statement(
-        &alloc::format!("SELECT {function}({agg_ident}) AS {REEXEC_VALUE_ALIAS}, COUNT(*) AS c1"),
+        &std::format!("SELECT {function}({agg_ident}) AS {REEXEC_VALUE_ALIAS}, COUNT(*) AS c1"),
         &sqlparser::dialect::PostgreSqlDialect {},
     )?;
     let Statement::Query(query) = template else {
@@ -559,31 +557,31 @@ pub fn render_grouped_scalar_read<V: PgVersion + 'static>(
     for (ident, value) in plan.group_idents.iter().zip(group_values) {
         let predicate = if value.is_null() {
             Expr::IsNull {
-                expr: alloc::boxed::Box::new(Expr::Identifier(ident.clone())),
+                expr: std::boxed::Box::new(Expr::Identifier(ident.clone())),
                 syntax: IsNullSyntax::IsNull,
             }
         } else {
             let placeholder = match plan.bind_placeholder {
                 crate::compiler::BindPlaceholder::Numbered => {
-                    let placeholder = alloc::format!("${}", binds.len() + 1);
+                    let placeholder = std::format!("${}", binds.len() + 1);
                     binds.push(value.clone());
                     placeholder
                 }
                 crate::compiler::BindPlaceholder::Positional => "?".to_string(),
             };
             Expr::BinaryOp {
-                left: alloc::boxed::Box::new(Expr::Identifier(ident.clone())),
+                left: std::boxed::Box::new(Expr::Identifier(ident.clone())),
                 op: BinaryOperator::Eq,
-                right: alloc::boxed::Box::new(Expr::Value(
+                right: std::boxed::Box::new(Expr::Value(
                     SqlValue::Placeholder(placeholder).with_empty_span(),
                 )),
             }
         };
         scoped = Some(match scoped {
             Some(left) => Expr::BinaryOp {
-                left: alloc::boxed::Box::new(left),
+                left: std::boxed::Box::new(left),
                 op: BinaryOperator::And,
-                right: alloc::boxed::Box::new(predicate),
+                right: std::boxed::Box::new(predicate),
             },
             None => predicate,
         });
@@ -599,9 +597,9 @@ pub fn render_grouped_scalar_read<V: PgVersion + 'static>(
     let scoped = scoped.expect("a grouped plan has at least one group column");
     select.selection = Some(match select.selection.take() {
         Some(existing) => Expr::BinaryOp {
-            left: alloc::boxed::Box::new(Expr::Nested(alloc::boxed::Box::new(existing))),
+            left: std::boxed::Box::new(Expr::Nested(std::boxed::Box::new(existing))),
             op: BinaryOperator::And,
-            right: alloc::boxed::Box::new(scoped),
+            right: std::boxed::Box::new(scoped),
         },
         None => scoped,
     });
@@ -779,7 +777,7 @@ where
     for column in &key_columns {
         let kind = crate::catalog_helpers::column_scalar_family(database, table, *column);
         if !key_kind_has_literal_spelling(kind) {
-            return Err(RegisterError::UnsupportedSql(alloc::format!(
+            return Err(RegisterError::UnsupportedSql(std::format!(
                 "a keyed read renders its key as a SQL literal, and {kind:?} has no literal \
                  spelling, so this query cannot be scoped to its changed rows"
             )));
@@ -814,7 +812,7 @@ where
     // The rewrite keeps key positions valid, so its result goes unused.
     expand_wildcard_projection::<V, DB>(select, database, table)?;
 
-    Ok(QueryPlan::Keyed(alloc::boxed::Box::new(KeyedPlan {
+    Ok(QueryPlan::Keyed(std::boxed::Box::new(KeyedPlan {
         table,
         key_positions,
         key_idents,
@@ -1032,9 +1030,9 @@ impl ScopedRead {
         select.selection = Some(caller_filter.map_or_else(
             || key_predicate(plan),
             |existing| Expr::BinaryOp {
-                left: alloc::boxed::Box::new(Expr::Nested(alloc::boxed::Box::new(existing))),
+                left: std::boxed::Box::new(Expr::Nested(std::boxed::Box::new(existing))),
                 op: BinaryOperator::And,
-                right: alloc::boxed::Box::new(key_predicate(plan)),
+                right: std::boxed::Box::new(key_predicate(plan)),
             },
         ));
         Ok(Self {
@@ -1061,7 +1059,7 @@ impl ScopedRead {
         }
         let keys = self.key_list_for(keys)?;
         *self.key_list() = keys;
-        Ok(Some(alloc::format!("{}", self.statement)))
+        Ok(Some(std::format!("{}", self.statement)))
     }
 
     fn key_list_for<V: PgVersion + 'static>(
@@ -1071,7 +1069,7 @@ impl ScopedRead {
         let mut list = Vec::with_capacity(keys.len());
         for key in keys {
             if key.len() != self.key_columns {
-                return Err(RegisterError::UnsupportedSql(alloc::format!(
+                return Err(RegisterError::UnsupportedSql(std::format!(
                     "a changed row carried {} key value(s) for a {}-column key",
                     key.len(),
                     self.key_columns
@@ -1152,7 +1150,7 @@ fn key_predicate(plan: &KeyedPlan) -> Expr {
         )
     };
     Expr::In {
-        expr: alloc::boxed::Box::new(key_expr),
+        expr: std::boxed::Box::new(key_expr),
         target: InTarget::List(Vec::new()),
         negated: false,
         global: false,
@@ -1181,12 +1179,12 @@ mod scoped_read_tests {
                 .map(|c| sqlparser::ast::Ident::new(*c))
                 .collect(),
             statement,
-            dependency_columns: alloc::vec![0],
+            dependency_columns: std::vec![0],
         }
     }
 
     /// One render of `plan` over `keys`.
-    fn render(plan: &KeyedPlan, keys: &[alloc::vec::Vec<Value<Postgres>>]) -> Option<String> {
+    fn render(plan: &KeyedPlan, keys: &[std::vec::Vec<Value<Postgres>>]) -> Option<String> {
         ScopedRead::new(plan).unwrap().render::<Pg18>(keys).unwrap()
     }
 
@@ -1197,7 +1195,7 @@ mod scoped_read_tests {
         let plan = plan_keyed("SELECT * FROM t WHERE lower(name) = 'x'", &["id"]);
         let sql = render(
             &plan,
-            &alloc::vec![alloc::vec![Value::Int(7)], alloc::vec![Value::Int(9)]],
+            &std::vec![std::vec![Value::Int(7)], std::vec![Value::Int(9)]],
         )
         .unwrap();
         assert!(sql.contains("lower(name) = 'x'"), "filter kept: {sql}");
@@ -1211,7 +1209,7 @@ mod scoped_read_tests {
     #[test]
     fn an_or_filter_is_bracketed_so_the_keys_narrow_rather_than_widen() {
         let plan = plan_keyed("SELECT * FROM t WHERE a = 1 OR b = 2", &["id"]);
-        let sql = render(&plan, &alloc::vec![alloc::vec![Value::Int(1)]]).unwrap();
+        let sql = render(&plan, &std::vec![std::vec![Value::Int(1)]]).unwrap();
         assert!(
             sql.contains("(a = 1 OR b = 2) AND id IN (1)"),
             "the filter must be bracketed: {sql}"
@@ -1222,7 +1220,7 @@ mod scoped_read_tests {
     #[test]
     fn a_query_with_no_filter_is_restricted_by_the_keys_alone() {
         let plan = plan_keyed("SELECT * FROM t", &["id"]);
-        let sql = render(&plan, &alloc::vec![alloc::vec![Value::Int(3)]]).unwrap();
+        let sql = render(&plan, &std::vec![std::vec![Value::Int(3)]]).unwrap();
         assert!(sql.ends_with("WHERE id IN (3)"), "{sql}");
     }
 
@@ -1233,9 +1231,9 @@ mod scoped_read_tests {
         let plan = plan_keyed("SELECT * FROM t", &["country", "code"]);
         let sql = render(
             &plan,
-            &alloc::vec![
-                alloc::vec![Value::String("it".into()), Value::Int(1)],
-                alloc::vec![Value::String("fr".into()), Value::Int(2)],
+            &std::vec![
+                std::vec![Value::String("it".into()), Value::Int(1)],
+                std::vec![Value::String("fr".into()), Value::Int(2)],
             ],
         )
         .unwrap();
@@ -1253,9 +1251,7 @@ mod scoped_read_tests {
         let plan = plan_keyed("SELECT * FROM t", &["name"]);
         let sql = render(
             &plan,
-            &alloc::vec![alloc::vec![Value::String(
-                "o'brien'; DROP TABLE t --".into()
-            )]],
+            &std::vec![std::vec![Value::String("o'brien'; DROP TABLE t --".into())]],
         )
         .unwrap();
         assert!(
@@ -1286,7 +1282,7 @@ mod scoped_read_tests {
         let plan = plan_keyed("SELECT * FROM t", &["id"]);
         assert!(ScopedRead::new(&plan)
             .unwrap()
-            .render::<Pg18>(&alloc::vec![alloc::vec![Value::Missing]])
+            .render::<Pg18>(&std::vec![std::vec![Value::Missing]])
             .is_err());
     }
 
@@ -1297,7 +1293,7 @@ mod scoped_read_tests {
         let plan = plan_keyed("SELECT * FROM t", &["country", "code"]);
         assert!(ScopedRead::new(&plan)
             .unwrap()
-            .render::<Pg18>(&alloc::vec![alloc::vec![Value::Int(1)]])
+            .render::<Pg18>(&std::vec![std::vec![Value::Int(1)]])
             .is_err());
     }
 
@@ -1309,11 +1305,11 @@ mod scoped_read_tests {
         let mut scoped = ScopedRead::new(&plan).unwrap();
 
         let first = scoped
-            .render::<Pg18>(&alloc::vec![alloc::vec![Value::Int(7)]])
+            .render::<Pg18>(&std::vec![std::vec![Value::Int(7)]])
             .unwrap()
             .unwrap();
         let second = scoped
-            .render::<Pg18>(&alloc::vec![alloc::vec![Value::Int(9)]])
+            .render::<Pg18>(&std::vec![std::vec![Value::Int(9)]])
             .unwrap()
             .unwrap();
 
@@ -1396,11 +1392,8 @@ mod quoted_table_tests {
         CREATE TABLE "Reports" (id INT PRIMARY KEY, title TEXT);"#;
 
     fn plan(sql: &str, database: &ParserDB) -> QueryPlan<Pg18> {
-        build_plan::<Pg18, _>(
-            &BoundQuery::new(sql.into(), alloc::vec::Vec::new()),
-            database,
-        )
-        .expect("a read tier serves the statement")
+        build_plan::<Pg18, _>(&BoundQuery::new(sql.into(), std::vec::Vec::new()), database)
+            .expect("a read tier serves the statement")
     }
 
     #[test]

@@ -1,10 +1,7 @@
 //! Error types for subql
 
 use crate::TableId;
-#[cfg(feature = "std")]
 use crate::{persistence::shard::ShardFingerprintEnvelope, MergeJobId};
-use alloc::boxed::Box;
-use alloc::string::String;
 use thiserror::Error;
 
 /// Errors returned by [`crate::SubscriptionEngine::advance_cursor`].
@@ -258,7 +255,6 @@ pub enum RegisterError {
 
 impl From<sql_predicate_vm::CompileError> for RegisterError {
     fn from(error: sql_predicate_vm::CompileError) -> Self {
-        use alloc::string::ToString;
         use sql_predicate_vm::CompileError;
         match error {
             CompileError::UnsupportedSql(message) => Self::UnsupportedSql(message),
@@ -274,7 +270,7 @@ impl From<sql_predicate_vm::CompileError> for RegisterError {
                 constant,
             } => Self::RefusedByEngine {
                 engine,
-                reason: alloc::format!("SQLSTATE {sqlstate} folding {constant}"),
+                reason: std::format!("SQLSTATE {sqlstate} folding {constant}"),
             },
             CompileError::UnknownColumn { table_id, column } => {
                 Self::UnknownColumn { table_id, column }
@@ -316,7 +312,7 @@ pub enum ValueError {
         /// Column ordinal whose carried cell was refused.
         column: crate::ColumnId,
         /// The custom type that refused it, as it prints.
-        custom: alloc::string::String,
+        custom: std::string::String,
     },
     /// A pgoutput cell whose format byte disagrees with the format its
     /// column's type fixes for the stream.
@@ -427,7 +423,6 @@ pub enum DispatchError {
 }
 
 /// Errors during persistence operations
-#[cfg(feature = "std")]
 #[derive(Error, Clone, Debug)]
 #[non_exhaustive]
 pub enum StorageError {
@@ -473,18 +468,16 @@ pub enum StorageError {
 /// Swapping a merged shard into the live partition cannot be undone, and
 /// the job is gone from the manager once it is, so a later failure must
 /// not take the earlier reports with it.
-#[cfg(feature = "std")]
 #[derive(Clone, Debug, Error)]
 #[error("{source} after swapping in {} merges", .applied.len())]
 pub struct MergeDrainError {
     /// Merges swapped in before the failure, in job order.
-    pub applied: alloc::vec::Vec<crate::MergeReport>,
+    pub applied: std::vec::Vec<crate::MergeReport>,
     /// What stopped the drain.
     pub source: MergeError,
 }
 
 /// Errors during merge operations
-#[cfg(feature = "std")]
 #[derive(Error, Clone, Debug)]
 #[non_exhaustive]
 pub enum MergeError {

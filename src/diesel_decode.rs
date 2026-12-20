@@ -16,8 +16,6 @@
 use crate::backend::Value;
 use crate::backend::{PgVersion, Postgres};
 use crate::RegisterError;
-use alloc::format;
-use alloc::string::{String, ToString};
 #[cfg(any(
     feature = "diesel-typed",
     feature = "executor-diesel-postgres",
@@ -146,7 +144,7 @@ fn pg_builtin_canonical(b: &[u8], type_oid: u32) -> Result<Option<Canonical>, Re
         oid::UUID => Canonical::Uuid(pg_from_sql::<sql_types::Uuid, uuid::Uuid>(
             b, type_oid, "uuid",
         )?),
-        oid::BYTEA => Canonical::Bytes(pg_from_sql::<sql_types::Binary, alloc::vec::Vec<u8>>(
+        oid::BYTEA => Canonical::Bytes(pg_from_sql::<sql_types::Binary, std::vec::Vec<u8>>(
             b, type_oid, "bytea",
         )?),
         oid::TIMESTAMP => {
@@ -262,13 +260,13 @@ pub(crate) fn diesel_numeric(
 #[derive(Clone, Debug, PartialEq)]
 pub struct DynamicRow<V: PgVersion + 'static> {
     /// Column names as the database reported them, in projection order.
-    pub columns: alloc::vec::Vec<String>,
+    pub columns: std::vec::Vec<String>,
     /// Column values, in the same order as [`Self::columns`].
-    pub values: alloc::vec::Vec<Value<Postgres<V>>>,
+    pub values: std::vec::Vec<Value<Postgres<V>>>,
     /// The cells of a type no builtin decoder reads, each
     /// [`Value::Missing`] in [`Self::values`] until [`resolve_rows`]
     /// reads it.
-    pub unresolved: alloc::vec::Vec<UnresolvedCell>,
+    pub unresolved: std::vec::Vec<UnresolvedCell>,
 }
 
 /// A non-NULL cell of a type the connection names only by its OID, a
@@ -280,7 +278,7 @@ pub struct UnresolvedCell {
     /// The OID the database reported for the cell's type.
     pub type_oid: u32,
     /// The cell's binary form.
-    pub bytes: alloc::vec::Vec<u8>,
+    pub bytes: std::vec::Vec<u8>,
 }
 
 /// One read field, or the cell a catalog lookup has to resolve.
@@ -293,7 +291,7 @@ pub enum FieldRead {
         /// The OID the database reported for the field's type.
         type_oid: u32,
         /// The field's binary form.
-        bytes: alloc::vec::Vec<u8>,
+        bytes: std::vec::Vec<u8>,
     },
 }
 
@@ -309,7 +307,7 @@ pub fn resolve_rows<V: PgVersion + 'static>(
 ) -> diesel::QueryResult<()> {
     for row in rows {
         row.resolve(enumerated).map_err(|error| {
-            diesel::result::Error::DeserializationError(alloc::boxed::Box::new(error))
+            diesel::result::Error::DeserializationError(std::boxed::Box::new(error))
         })?;
     }
     Ok(())
@@ -317,8 +315,8 @@ pub fn resolve_rows<V: PgVersion + 'static>(
 
 /// The type OIDs of the unresolved cells of `rows`, each once.
 #[must_use]
-pub fn unresolved_oids<V: PgVersion + 'static>(rows: &[DynamicRow<V>]) -> alloc::vec::Vec<u32> {
-    let oids: alloc::collections::BTreeSet<u32> = rows
+pub fn unresolved_oids<V: PgVersion + 'static>(rows: &[DynamicRow<V>]) -> std::vec::Vec<u32> {
+    let oids: std::collections::BTreeSet<u32> = rows
         .iter()
         .flat_map(|row| row.unresolved.iter().map(|cell| cell.type_oid))
         .collect();
@@ -350,7 +348,7 @@ mod pg_catalog {
 ))]
 #[must_use]
 pub fn enumerated_types_query(
-    oids: alloc::vec::Vec<u32>,
+    oids: std::vec::Vec<u32>,
 ) -> pg_catalog::pg_type::BoxedQuery<'static, Pg, diesel::sql_types::Oid> {
     use diesel::{ExpressionMethods, QueryDsl};
     use pg_catalog::pg_type;
@@ -395,12 +393,12 @@ where
         use diesel::row::{Field, Row};
 
         let count = row.field_count();
-        let mut columns = alloc::vec::Vec::with_capacity(count);
-        let mut values = alloc::vec::Vec::with_capacity(count);
-        let mut unresolved = alloc::vec::Vec::new();
+        let mut columns = std::vec::Vec::with_capacity(count);
+        let mut values = std::vec::Vec::with_capacity(count);
+        let mut unresolved = std::vec::Vec::new();
         for index in 0..count {
             let field = Row::get(row, index).ok_or_else(|| {
-                alloc::boxed::Box::<dyn core::error::Error + Send + Sync>::from(alloc::format!(
+                std::boxed::Box::<dyn core::error::Error + Send + Sync>::from(std::format!(
                     "row reported {count} fields but field {index} is absent"
                 ))
             })?;
@@ -408,9 +406,7 @@ where
             // Reading is the connection's job, spelling is the declared
             // backend's, which is what lets the two differ.
             let read = DB::read_field(field.value()).map_err(|e| {
-                alloc::boxed::Box::<dyn core::error::Error + Send + Sync>::from(alloc::format!(
-                    "{e}"
-                ))
+                std::boxed::Box::<dyn core::error::Error + Send + Sync>::from(std::format!("{e}"))
             })?;
             match read {
                 FieldRead::Read(canonical) => {
@@ -694,9 +690,9 @@ mod tests {
 
     fn unresolved_row<V: PgVersion + 'static>(bytes: &[u8]) -> DynamicRow<V> {
         DynamicRow {
-            columns: alloc::vec!["role".into()],
-            values: alloc::vec![Value::Missing],
-            unresolved: alloc::vec![UnresolvedCell {
+            columns: std::vec!["role".into()],
+            values: std::vec![Value::Missing],
+            unresolved: std::vec![UnresolvedCell {
                 index: 0,
                 type_oid: 70_000,
                 bytes: bytes.to_vec(),
@@ -788,7 +784,7 @@ pub enum Canonical {
     /// Text.
     Text(String),
     /// Raw bytes.
-    Bytes(alloc::vec::Vec<u8>),
+    Bytes(std::vec::Vec<u8>),
     /// A UUID.
     Uuid(uuid::Uuid),
     /// A timestamp with no zone, over PostgreSQL's range, the widest an
@@ -841,18 +837,17 @@ pub trait RowFieldDecode: Backend {
     /// The connection's error when the catalog read fails.
     fn enumerated_types<C>(
         _connection: &mut C,
-        _oids: alloc::vec::Vec<u32>,
-    ) -> diesel::QueryResult<alloc::vec::Vec<u32>>
+        _oids: std::vec::Vec<u32>,
+    ) -> diesel::QueryResult<std::vec::Vec<u32>>
     where
         C: diesel::connection::LoadConnection<Backend = Self>,
     {
-        Ok(alloc::vec::Vec::new())
+        Ok(std::vec::Vec::new())
     }
 }
 
 /// Convert a canonical field to its PostgreSQL value.
 pub(crate) fn value_from_canonical<V: PgVersion + 'static>(value: Canonical) -> Value<Postgres<V>> {
-    use alloc::string::ToString;
     use sql_values::postgres::{PgJsonb, PgUuid};
     match value {
         Canonical::Bool(b) => Value::Bool(b),
@@ -903,8 +898,8 @@ impl RowFieldDecode for Pg {
 
     fn enumerated_types<C>(
         connection: &mut C,
-        oids: alloc::vec::Vec<u32>,
-    ) -> diesel::QueryResult<alloc::vec::Vec<u32>>
+        oids: std::vec::Vec<u32>,
+    ) -> diesel::QueryResult<std::vec::Vec<u32>>
     where
         C: diesel::connection::LoadConnection<Backend = Self>,
     {

@@ -2,17 +2,21 @@
 //!
 //! Covers the paths a wire event actually walks: resolving a column name from
 //! its ordinal, deriving an UPDATE's changed columns from two full row images,
-//! and dispatching a wal2json event through the engine.
+//! and dispatching a `pgoutput` event through the engine.
 #![allow(clippy::unwrap_used)]
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use pg_walstream::{
+    encode_message, ColumnData, ColumnInfo, LogicalReplicationMessage, Lsn, PgOutputDecoder,
+    TupleData,
+};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use std::fmt::Write as _;
 use std::hint::black_box;
 use subql::backend::{CdcEvent, Pg18, Postgres};
-use subql::wal::{parse_wal2json_v1, ChangeV1, Wal2JsonV2Event, Wal2JsonV2Reader};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
+use subql::{PgChangeEvent, PgCommitPosition, PgLsn, PgXid};
 
 const WIDTH: usize = 40;
 
@@ -26,61 +30,48 @@ fn wide_catalog() -> ParserDB {
     ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("bench DDL parses")
 }
 
-/// A wal2json v2 UPDATE carrying both full images, with `changed` cells moved.
-fn v2_update(changed: usize) -> Wal2JsonV2Event {
-    let cells = |shift: i64| {
-        (0..WIDTH)
-            .map(|column| {
-                let moved = i64::from(column < changed) * shift;
-                format!(
-                    "{{\"name\":\"c{column}\",\"type\":\"integer\",\"value\":{}}}",
-                    i64::try_from(column).unwrap_or(0) + moved
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",")
+/// A `pgoutput` update carrying full images with `changed` cells moved.
+fn pgoutput_update(changed: usize) -> PgChangeEvent {
+    let columns = (0..WIDTH)
+        .map(|column| ColumnInfo::new(1, format!("c{column}"), 23, -1))
+        .collect();
+    let tuple = |shift: i64| {
+        TupleData::new(
+            (0..WIDTH)
+                .map(|column| {
+                    let moved = i64::from(column < changed) * shift;
+                    ColumnData::text(
+                        (i64::try_from(column).unwrap_or(0) + moved)
+                            .to_string()
+                            .into_bytes(),
+                    )
+                })
+                .collect(),
+        )
     };
-    let json = format!(
-        "{{\"action\":\"U\",\"schema\":\"public\",\"table\":\"wide\",\
-          \"columns\":[{}],\"identity\":[{}]}}",
-        cells(1000),
-        cells(0)
-    );
-    let mut reader = Wal2JsonV2Reader::new();
-    reader
-        .parse(br#"{"action":"B"}"#)
-        .expect("bench begin parses");
-    reader
-        .parse(json.as_bytes())
-        .expect("bench JSON parses")
-        .expect("an update is a row event")
-}
-
-/// The v1 spelling of [`v2_update`].
-fn v1_update(changed: usize) -> ChangeV1 {
-    let names = (0..WIDTH)
-        .map(|column| format!("\"c{column}\""))
-        .collect::<Vec<_>>()
-        .join(",");
-    let types = ["\"integer\""].repeat(WIDTH).join(",");
-    let values = |shift: i64| {
-        (0..WIDTH)
-            .map(|column| {
-                let moved = i64::from(column < changed) * shift;
-                (i64::try_from(column).unwrap_or(0) + moved).to_string()
-            })
-            .collect::<Vec<_>>()
-            .join(",")
+    let mut decoder = PgOutputDecoder::with_protocol_version(1);
+    let mut decode = |message: &LogicalReplicationMessage| {
+        let mut buffer = bytes::BytesMut::new();
+        encode_message(message, 1, &mut buffer);
+        decoder
+            .decode_message(buffer, Lsn::new(1))
+            .expect("bench message decodes")
     };
-    let json = format!(
-        "{{\"change\":[{{\"kind\":\"update\",\"schema\":\"public\",\"table\":\"wide\",\
-          \"columnnames\":[{names}],\"columntypes\":[{types}],\"columnvalues\":[{}],\
-          \"oldkeys\":{{\"keynames\":[{names}],\"keytypes\":[{types}],\"keyvalues\":[{}]}}}}]}}",
-        values(1000),
-        values(0)
-    );
-    let mut parsed = parse_wal2json_v1(json.as_bytes()).expect("bench JSON parses");
-    parsed.remove(0)
+    decode(&LogicalReplicationMessage::Relation {
+        relation_id: 16_384,
+        namespace: "public".into(),
+        relation_name: "wide".into(),
+        replica_identity: b'f',
+        columns,
+    });
+    let change = decode(&LogicalReplicationMessage::Update {
+        relation_id: 16_384,
+        old_tuple: Some(tuple(0)),
+        new_tuple: tuple(1000),
+        key_type: Some('O'),
+    })
+    .expect("an update is a change");
+    PgChangeEvent::new(change, PgCommitPosition::new(PgLsn(1), PgXid(1), 1))
 }
 
 /// Resolving every column name of a wide table by ordinal.
@@ -103,25 +94,20 @@ fn changed_columns_benchmark(c: &mut Criterion) {
     let db = wide_catalog();
     let mut group = c.benchmark_group("wire_changed_columns");
     for changed in [1usize, WIDTH] {
-        let v2 = v2_update(changed);
-        group.bench_with_input(BenchmarkId::new("v2", changed), &changed, |b, _| {
-            b.iter(|| black_box(v2.changed_columns(&db)));
-        });
-        let v1 = v1_update(changed);
-        group.bench_with_input(BenchmarkId::new("v1", changed), &changed, |b, _| {
-            b.iter(|| black_box(v1.changed_columns(&db)));
+        let event = pgoutput_update(changed);
+        group.bench_with_input(BenchmarkId::new("pgoutput", changed), &changed, |b, _| {
+            b.iter(|| black_box(event.changed_columns(&db)));
         });
     }
     group.finish();
 }
 
-/// Dispatching a wal2json event through an engine holding `predicates`
-/// subscriptions on the wide table.
+/// Dispatch a `pgoutput` event across subscriptions on the wide table.
 fn wire_dispatch_benchmark(c: &mut Criterion) {
     let mut group = c.benchmark_group("wire_dispatch");
     for predicates in [1usize, 16] {
         let db = wide_catalog();
-        let mut engine: SubscriptionEngine<Wal2JsonV2Event, DefaultIds, ParserDB> =
+        let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
             SubscriptionEngine::new(db);
         for subscription in 0..predicates {
             engine
@@ -131,9 +117,9 @@ fn wire_dispatch_benchmark(c: &mut Criterion) {
                 ))
                 .expect("bench subscription registers");
         }
-        let event = v2_update(WIDTH / 2);
+        let event = pgoutput_update(WIDTH / 2);
         group.bench_with_input(
-            BenchmarkId::new("v2_update", predicates),
+            BenchmarkId::new("pgoutput_update", predicates),
             &predicates,
             |b, _| {
                 b.iter(|| black_box(engine.dispatch(&event).expect("bench event dispatches")));

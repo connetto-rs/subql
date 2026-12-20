@@ -12,10 +12,9 @@
 //! and leaves every other node shared.
 
 use super::ids::PredicateId;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::cmp::Ordering;
 use roaring::RoaringBitmap;
+use std::sync::Arc;
 
 /// Range index key, ordered by lower bound.
 ///
@@ -370,7 +369,6 @@ impl Iterator for RangeIter<'_> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     /// The probe the runtime uses, over integers only, which is all these
     /// tests need.

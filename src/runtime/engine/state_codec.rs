@@ -1,8 +1,5 @@
 //! Strict `CBOR` encoding for portable replay state.
 
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use ciborium::de;
 use ciborium::ser;
 

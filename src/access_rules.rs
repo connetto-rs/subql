@@ -7,9 +7,9 @@
 //! given under the served catalog's id.
 
 use crate::backend::{Backend, PgVersion, Postgres};
-use alloc::sync::Arc;
 use hashbrown::HashMap;
 use sql_traits::prelude::DatabaseLike;
+use std::sync::Arc;
 
 use crate::{catalog_helpers, CatalogError, TableId};
 
@@ -18,7 +18,6 @@ use crate::term_compile::TermShape;
 #[cfg(feature = "membership-term")]
 use crate::RegisterError;
 #[cfg(feature = "membership-term")]
-use alloc::string::ToString;
 #[cfg(feature = "membership-term")]
 use rlsish::Request;
 #[cfg(feature = "membership-term")]
@@ -275,7 +274,7 @@ impl<DB: DatabaseLike> AccessRules<'_, DB> {
 #[cfg(all(test, feature = "membership-term"))]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use alloc::sync::Arc;
+    use std::sync::Arc;
 
     use super::{Followed, FollowedRules};
     use crate::backend::{Pg18, Postgres};

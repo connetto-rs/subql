@@ -3,8 +3,8 @@
 use super::{
     absorb_keyed_page, decode_grouped_seed_rows, deltas_from, one_grouped_row, reconcile_fence,
     AutoResolvingEngine, CdcEvent, Connector, DatabaseLike, IdTypes, InProcessKind, KeyBatches,
-    KeyedPage, ReExecError, RowDelta, RowsUpdate, SeenKeys, SnapshotResult, String, SubscriptionId,
-    SyncMode, Value, Vec,
+    KeyedPage, ReExecError, RowDelta, RowsUpdate, SeenKeys, SnapshotResult, SubscriptionId,
+    SyncMode, Value,
 };
 use crate::backend::Postgres;
 
@@ -542,7 +542,7 @@ where
         // and the retry asks again, which is the cost of an all-or-nothing
         // result.
         let mut scoped = crate::reexec::plan::ScopedRead::new(plan).map_err(|e| {
-            ReExecError::Dispatch(crate::DispatchError::VmError(alloc::format!("{e}")))
+            ReExecError::Dispatch(crate::DispatchError::VmError(std::format!("{e}")))
         })?;
         for batch in KeyBatches::new(&keys, self.max_keys_per_read) {
             self.read_one_batch(
@@ -591,7 +591,7 @@ where
         let render = |scoped: &mut crate::reexec::plan::ScopedRead,
                       keys: &[Vec<Value<Postgres<E::Version>>>]| {
             scoped.render::<E::Version>(keys).map_err(|e| {
-                ReExecError::Dispatch(crate::DispatchError::VmError(alloc::format!("{e}")))
+                ReExecError::Dispatch(crate::DispatchError::VmError(std::format!("{e}")))
             })
         };
         let Some(mut page_sql) = render(scoped, batch)? else {

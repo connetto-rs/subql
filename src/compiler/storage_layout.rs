@@ -2,7 +2,6 @@
 //! stored as in the replica.
 
 use crate::backend::{Backend, PgVersion, Postgres};
-use alloc::vec::Vec;
 
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::TargetName;
@@ -449,7 +448,7 @@ mod tests {
         sql: &str,
     ) -> Option<StorageLayout> {
         let database =
-            ParserDB::parse(&PostgreSqlDialect {}, &alloc::format!("{DDL}{SPANS}")).unwrap();
+            ParserDB::parse(&PostgreSqlDialect {}, &std::format!("{DDL}{SPANS}")).unwrap();
         let statement = crate::compiler::sql_shape::parse_single_statement(sql, dialect).unwrap();
         storage_layout::<V, _>(&statement, &database, true)
     }

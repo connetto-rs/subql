@@ -5,7 +5,7 @@ use super::*;
 
 #[test]
 fn grouped_debounce_is_scoped_by_group_key_async() {
-    let clock = alloc::sync::Arc::new(crate::ManualClock::new(0));
+    let clock = std::sync::Arc::new(crate::ManualClock::new(0));
     let engine_clock: crate::ClockHandle = clock;
     let (engine, _) = engine_with_values(Vec::new());
     let mut engine = engine

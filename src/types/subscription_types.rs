@@ -5,13 +5,10 @@ use super::generic_id_types::{IdTypes, SubscriptionId, SubscriptionScope};
 use crate::backend::{Pg18, PgVersion, Postgres};
 use crate::backend::{ScalarFamily, Value, ValueKind, ValueKindOf};
 use crate::checkpoint::{Checkpoint, NoCheckpoint};
-use alloc::string::String;
-use alloc::vec::Vec;
 
 /// Serde for [`SubscriptionRequest::request`], since `rlsish` derives none.
 mod stated_request {
-    use alloc::collections::BTreeMap;
-    use alloc::string::String;
+    use std::collections::BTreeMap;
 
     #[derive(serde::Serialize, serde::Deserialize)]
     #[serde(remote = "rlsish::Request")]
@@ -71,7 +68,7 @@ pub struct SubscriptionRequest<I: IdTypes, V: PgVersion + 'static = Pg18> {
     /// SQL plus these values.
     ///
     /// Binds use the observed PostgreSQL version.
-    pub(crate) binds: alloc::vec::Vec<Value<Postgres<V>>>,
+    pub(crate) binds: std::vec::Vec<Value<Postgres<V>>>,
     /// The one value a term naming the caller's identity admits.
     ///
     /// Required by a filter carrying one, written
@@ -96,7 +93,7 @@ pub struct SubscriptionRequest<I: IdTypes, V: PgVersion + 'static = Pg18> {
     /// what the filter admits.
     ///
     /// An empty set admits no rows.
-    pub(crate) subjects: alloc::vec::Vec<Value<Postgres<V>>>,
+    pub(crate) subjects: std::vec::Vec<Value<Postgres<V>>>,
     /// The role and session settings this subscriber reads as, which settle
     /// the subscribed table's read rule and the read rules of a membership
     /// table a term reads through.
@@ -122,7 +119,7 @@ pub struct SubscriptionRequest<I: IdTypes, V: PgVersion + 'static = Pg18> {
     /// to it, with no row to withdraw values whose membership never existed.
     pub(crate) term_values: StatedTermValues<V>,
     /// Columns whose UPDATE a column subset reports although no projected cell moved.
-    pub(crate) tracked_columns: alloc::vec::Vec<String>,
+    pub(crate) tracked_columns: std::vec::Vec<String>,
 }
 
 impl<I: IdTypes, V: PgVersion + 'static> Clone for SubscriptionRequest<I, V> {
@@ -146,10 +143,10 @@ impl<I: IdTypes, V: PgVersion + 'static> Clone for SubscriptionRequest<I, V> {
 /// rows, each one the subject granting it and the values following the names'
 /// order.
 pub type StatedTermValues<V> =
-    alloc::vec::Vec<(alloc::vec::Vec<String>, alloc::vec::Vec<StatedTermRow<V>>)>;
+    std::vec::Vec<(std::vec::Vec<String>, std::vec::Vec<StatedTermRow<V>>)>;
 
 /// A subject and its stated membership values.
-pub type StatedTermRow<V> = (Value<Postgres<V>>, alloc::vec::Vec<Value<Postgres<V>>>);
+pub type StatedTermRow<V> = (Value<Postgres<V>>, std::vec::Vec<Value<Postgres<V>>>);
 
 impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     /// Create a new subscription request with default scope (`Durable`)
@@ -160,12 +157,12 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
             scope: SubscriptionScope::Durable,
             sql: sql.into(),
             updated_at_unix_ms: 0,
-            binds: alloc::vec::Vec::new(),
+            binds: std::vec::Vec::new(),
             subscriber: None,
-            subjects: alloc::vec::Vec::new(),
+            subjects: std::vec::Vec::new(),
             request: None,
-            term_values: alloc::vec::Vec::new(),
-            tracked_columns: alloc::vec::Vec::new(),
+            term_values: std::vec::Vec::new(),
+            tracked_columns: std::vec::Vec::new(),
         }
     }
 
@@ -188,7 +185,7 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     /// SQL, in placeholder order (default: none). Used by the typed
     /// diesel API.
     #[must_use]
-    pub fn binds(mut self, binds: alloc::vec::Vec<Value<Postgres<V>>>) -> Self {
+    pub fn binds(mut self, binds: std::vec::Vec<Value<Postgres<V>>>) -> Self {
         self.binds = binds;
         self
     }
@@ -286,8 +283,8 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     #[must_use]
     pub fn term_values<C: Into<String>>(
         mut self,
-        columns: alloc::vec::Vec<C>,
-        rows: alloc::vec::Vec<StatedTermRow<V>>,
+        columns: std::vec::Vec<C>,
+        rows: std::vec::Vec<StatedTermRow<V>>,
     ) -> Self {
         self.term_values
             .push((columns.into_iter().map(Into::into).collect(), rows));
@@ -1268,7 +1265,6 @@ impl<V: PgVersion + 'static> Served<V> {
 }
 
 /// Durability policy for registration writes when storage is enabled.
-#[cfg(feature = "std")]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DurabilityMode {
@@ -1610,7 +1606,6 @@ pub enum DropReason {
 }
 
 /// Report from background merge operation
-#[cfg(feature = "std")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeReport {
     /// Number of input shards merged
@@ -1629,7 +1624,7 @@ pub struct MergeReport {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use crate::backend::Pg18;
-    use alloc::collections::BTreeMap;
+    use std::collections::BTreeMap;
 
     use super::SubscriptionRequest;
     use crate::DefaultIds;

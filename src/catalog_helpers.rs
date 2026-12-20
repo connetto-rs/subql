@@ -13,9 +13,6 @@
 //! [`column_scalar_kind`], [`column_comparison`], [`table_has_rls`].
 
 use crate::backend::{Backend, PgVersion, Postgres};
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec::Vec;
 use sql_traits::{
     prelude::{ColumnLike, DataTypeLike, DatabaseLike, TableLike},
     structs::{FingerprintError, SchemaFingerprint, TargetName},
@@ -146,7 +143,7 @@ pub(crate) fn quoted_column_names<DB: DatabaseLike>(
 fn quoted_name<C: ColumnLike>(column: &C) -> String {
     let stored = sql_traits::structs::IdentifierCase::AsWritten
         .compared_form(column.column_name(), column.column_name_is_quoted());
-    alloc::format!("\"{}\"", stored.replace('"', "\"\""))
+    std::format!("\"{}\"", stored.replace('"', "\"\""))
 }
 
 /// The name the database stores for `table_id`, unqualified, or [`None`]
@@ -177,16 +174,16 @@ pub fn table_name<V: PgVersion + 'static, DB: DatabaseLike>(
 pub struct StoredTableName<'a> {
     /// The schema the table was declared in, or [`None`] for a table declared
     /// without one, which resides in the default schema.
-    pub schema: Option<alloc::borrow::Cow<'a, str>>,
+    pub schema: Option<std::borrow::Cow<'a, str>>,
     /// The table's own name.
-    pub name: alloc::borrow::Cow<'a, str>,
+    pub name: std::borrow::Cow<'a, str>,
 }
 
 impl StoredTableName<'_> {
     /// The same name holding its own strings.
     #[must_use]
     pub fn into_owned(self) -> StoredTableName<'static> {
-        use alloc::borrow::Cow;
+        use std::borrow::Cow;
 
         StoredTableName {
             schema: self.schema.map(|schema| Cow::Owned(schema.into_owned())),
@@ -237,8 +234,8 @@ pub(crate) fn stored_table_name<V: PgVersion + 'static, DB: DatabaseLike>(
 pub(crate) fn stored_name_of<V: PgVersion + 'static, T: TableLike>(
     table: &T,
 ) -> StoredTableName<'_> {
-    use alloc::borrow::Cow;
     use sql_traits::structs::IdentifierCase;
+    use std::borrow::Cow;
 
     match <Postgres<V> as Backend>::WRITTEN_TABLE_NAME_CASE {
         IdentifierCase::AsWritten => StoredTableName {
@@ -369,13 +366,13 @@ pub fn column_name<V: PgVersion + 'static, DB: DatabaseLike>(
 /// The name the database stores for `column`, as [`column_name`] answers it.
 pub(crate) fn stored_column_name<V: PgVersion + 'static, C: ColumnLike>(
     column: &C,
-) -> alloc::borrow::Cow<'_, str> {
+) -> std::borrow::Cow<'_, str> {
     use sql_traits::structs::IdentifierCase;
 
     match <Postgres<V> as Backend>::COLUMN_NAME_CASE {
         IdentifierCase::AsWritten => column.stored_column_name(),
         IdentifierCase::Folded | IdentifierCase::Exact => {
-            alloc::borrow::Cow::Borrowed(column.column_name())
+            std::borrow::Cow::Borrowed(column.column_name())
         }
     }
 }
@@ -645,7 +642,6 @@ pub(crate) fn rls_of<DB: DatabaseLike>(
 mod tests {
     use super::*;
     use crate::backend::{Pg18, Postgres, ScalarFamily};
-    use alloc::string::ToString;
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::GenericDialect;
 
@@ -1028,7 +1024,7 @@ mod tests {
         .expect("DDL parses");
         let tid = table_id::<Postgres, _>(&db, "lots").expect("lots exists");
 
-        assert_eq!(primary_key_columns(&db, tid), Ok(alloc::vec![2, 0]));
+        assert_eq!(primary_key_columns(&db, tid), Ok(std::vec![2, 0]));
     }
     /// A table id the catalog does not know is a typed refusal on every
     /// metadata helper, never a silent empty or false answer.

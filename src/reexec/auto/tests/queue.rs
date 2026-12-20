@@ -8,7 +8,7 @@ use crate::backend::Pg18;
 
 #[test]
 fn permanent_read_failure_stops_only_its_subscription() {
-    let (mut engine, table) = engine_with_values(alloc::vec![Value::Float(7.0)]);
+    let (mut engine, table) = engine_with_values(std::vec![Value::Float(7.0)]);
     let stopped = engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT DISTINCT status FROM orders"),
@@ -40,7 +40,7 @@ fn permanent_read_failure_stops_only_its_subscription() {
 
 #[test]
 fn permanent_connector_failure_continues_the_drain() {
-    let (mut engine, table) = engine_with_values(alloc::vec![Value::Float(7.0)]);
+    let (mut engine, table) = engine_with_values(std::vec![Value::Float(7.0)]);
     let stopped = crate::reexec::test_fixtures::bootstrap_scalar_query(
         &mut engine,
         1u64,
@@ -78,7 +78,7 @@ fn permanent_connector_failure_continues_the_drain() {
 
 #[test]
 fn transient_connector_failure_retries_without_stopping_subscriptions() {
-    let (mut engine, table) = engine_with_values(alloc::vec![]);
+    let (mut engine, table) = engine_with_values(std::vec![]);
     crate::reexec::test_fixtures::bootstrap_scalar_query(
         &mut engine,
         1u64,
@@ -111,7 +111,7 @@ fn transient_connector_failure_retries_without_stopping_subscriptions() {
 /// event, and not the number ever queued.
 #[test]
 fn a_dispatch_reports_the_reads_it_queued() {
-    let (mut engine, table) = engine_with_values(alloc::vec![]);
+    let (mut engine, table) = engine_with_values(std::vec![]);
     engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT DISTINCT status FROM orders"),
@@ -130,8 +130,8 @@ fn a_dispatch_reports_the_reads_it_queued() {
         .cursor_pages
         .borrow_mut()
         .push(crate::reexec::RowPage {
-            columns: alloc::vec![String::from("status")],
-            rows: alloc::vec![alloc::vec![Value::String("paid".into())]],
+            columns: std::vec![String::from("status")],
+            rows: std::vec![std::vec![Value::String("paid".into())]],
             more: false,
         });
     assert_eq!(
@@ -175,8 +175,8 @@ fn a_dispatch_reports_the_reads_it_queued() {
         .cursor_pages
         .borrow_mut()
         .push(crate::reexec::RowPage {
-            columns: alloc::vec![String::from("quantity")],
-            rows: alloc::vec![alloc::vec![Value::Int(1)]],
+            columns: std::vec![String::from("quantity")],
+            rows: std::vec![std::vec![Value::Int(1)]],
             more: false,
         });
     engine.resolve_collect().expect("the reads run");
@@ -203,7 +203,7 @@ fn the_sink_drain_hands_back_notifications_and_delivers_reads() {
 }
 
 fn assert_dispatch_deliveries(use_sink: bool) {
-    let (mut e, tid) = engine_with_values(alloc::vec![Value::Float(7.0)]);
+    let (mut e, tid) = engine_with_values(std::vec![Value::Float(7.0)]);
     let min_id = crate::reexec::test_fixtures::bootstrap_scalar_query(
         &mut e,
         1u64,
@@ -258,7 +258,7 @@ fn assert_dispatch_deliveries(use_sink: bool) {
 fn applied_burst_coalesces_repeated_triggers() {
     // Connector serves a single value, which is what we expect since
     // the trigger should be deduplicated to one call.
-    let (mut e, tid) = engine_with_values(alloc::vec![Value::Float(99.0)]);
+    let (mut e, tid) = engine_with_values(std::vec![Value::Float(99.0)]);
     // Bootstrap: extreme is 5.0.
     crate::reexec::test_fixtures::bootstrap_scalar_query(
         &mut e,
@@ -269,13 +269,13 @@ fn applied_burst_coalesces_repeated_triggers() {
 
     // Three DELETEs of the current extreme. Each one in isolation
     // would emit a trigger, the batch should collapse them.
-    let events = alloc::vec![
+    let events = std::vec![
         delete_event(tid, 1, 5.0),
         delete_event(tid, 2, 5.0),
         delete_event(tid, 3, 5.0),
     ];
 
-    let per_event: alloc::vec::Vec<_> = events
+    let per_event: std::vec::Vec<_> = events
         .iter()
         .map(|ev| e.apply_leaving_reads_queued(ev).unwrap())
         .collect();
@@ -300,7 +300,7 @@ fn applied_burst_coalesces_repeated_triggers() {
 #[test]
 fn applied_burst_error_surfaces_from_resolve() {
     // Empty value queue: connector errors on first call.
-    let (mut e, tid) = engine_with_values(alloc::vec![]);
+    let (mut e, tid) = engine_with_values(std::vec![]);
     crate::reexec::test_fixtures::bootstrap_scalar_query(
         &mut e,
         1u64,
@@ -308,7 +308,7 @@ fn applied_burst_error_surfaces_from_resolve() {
         5.0,
     );
 
-    let events = alloc::vec![delete_event(tid, 1, 5.0)];
+    let events = std::vec![delete_event(tid, 1, 5.0)];
     for ev in &events {
         e.apply_leaving_reads_queued(ev).unwrap();
     }
@@ -331,7 +331,7 @@ fn applied_burst_keeps_distinct_queries_apart() {
     // (popped first) for one and 22.0 (popped second) for the other.
     // MockConnector pops from the back, so push values in reverse:
     // first pop = 22.0, second pop = 11.0.
-    let (mut e, tid) = engine_with_values(alloc::vec![Value::Float(22.0), Value::Float(11.0)]);
+    let (mut e, tid) = engine_with_values(std::vec![Value::Float(22.0), Value::Float(11.0)]);
     let qid1 = crate::reexec::test_fixtures::register_scalar_query(
         &mut e,
         1u64,
@@ -364,14 +364,14 @@ fn applied_burst_keeps_distinct_queries_apart() {
     )
     .is_ok());
 
-    let events = alloc::vec![delete_event(tid, 1, 7.0)];
+    let events = std::vec![delete_event(tid, 1, 7.0)];
     for ev in &events {
         e.apply_leaving_reads_queued(ev).unwrap();
     }
     let resolve_outcome = e.resolve_collect().unwrap();
     assert_eq!(e.connector().call_count(), 2, "one call per distinct query");
     assert_eq!(resolve_outcome.scalar_updates.len(), 2);
-    let qids: alloc::collections::BTreeSet<_> = resolve_outcome
+    let qids: std::collections::BTreeSet<_> = resolve_outcome
         .scalar_updates
         .iter()
         .map(|u| u.subscription_id)
@@ -541,7 +541,7 @@ fn key_removal_reclaims_queue_storage() {
 /// dedup is what the deleted batch entry point implemented separately.
 #[test]
 fn burst_of_displacements_costs_one_read() {
-    let (mut e, tid) = engine_with_values(alloc::vec![Value::Float(9.0)]);
+    let (mut e, tid) = engine_with_values(std::vec![Value::Float(9.0)]);
     let qid = e
         .register(
             SubscriptionRequest::new(1u64, "SELECT MIN(price) FROM orders"),

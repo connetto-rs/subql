@@ -8,7 +8,7 @@ use crate::backend::Pg18;
 
 #[test]
 fn unregister_drops_auth_context() {
-    let (mut e, _tid) = engine_with_values(alloc::vec![]);
+    let (mut e, _tid) = engine_with_values(std::vec![]);
     let qid = crate::reexec::test_fixtures::register_scalar_query(
         &mut e,
         1u64,
@@ -22,7 +22,7 @@ fn unregister_drops_auth_context() {
 
 #[test]
 fn unregister_subscription_resolves_either_registry() {
-    let (mut e, _tid) = engine_with_values(alloc::vec![]);
+    let (mut e, _tid) = engine_with_values(std::vec![]);
     // Captured re-execution query: lands in the read registry with a context.
     let captured = crate::reexec::test_fixtures::register_scalar_query(
         &mut e,
@@ -60,7 +60,7 @@ fn unregister_subscription_resolves_either_registry() {
 
 #[test]
 fn unregister_subscription_drops_the_resolve_context() {
-    let (mut e, tid) = engine_with_values(alloc::vec![Value::Float(7.0)]);
+    let (mut e, tid) = engine_with_values(std::vec![Value::Float(7.0)]);
     let captured = crate::reexec::test_fixtures::register_scalar_query(
         &mut e,
         1u64,
@@ -95,7 +95,7 @@ fn unregister_subscription_drops_the_resolve_context() {
 /// missing resolve context.
 #[test]
 fn unregister_subscription_drops_the_queued_read() {
-    let (mut e, tid) = engine_with_values(alloc::vec![Value::Float(5.0)]);
+    let (mut e, tid) = engine_with_values(std::vec![Value::Float(5.0)]);
     let captured = crate::reexec::test_fixtures::register_scalar_query(
         &mut e,
         1u64,
@@ -136,7 +136,7 @@ fn unregister_subscription_drops_the_queued_read() {
 /// every subscription it carried.
 #[test]
 fn unregister_session_drops_the_queued_reads() {
-    let (mut e, tid) = engine_with_values(alloc::vec![Value::Float(5.0)]);
+    let (mut e, tid) = engine_with_values(std::vec![Value::Float(5.0)]);
     let session = 9u64;
     // Not the shared scaffold: this one registers into a session scope,
     // which is the whole subject of the test.
@@ -196,7 +196,7 @@ fn unregister_session_drops_the_queued_reads() {
 #[test]
 fn unregistering_by_statement_drops_the_queued_read() {
     const SQL: &str = "SELECT * FROM orders WHERE status = 'paid'";
-    let (mut e, tid) = engine_with_values(alloc::vec![]);
+    let (mut e, tid) = engine_with_values(std::vec![]);
     e.register(SubscriptionRequest::new(1u64, SQL), ())
         .expect("the filter is served in process");
 
@@ -208,8 +208,8 @@ fn unregistering_by_statement_drops_the_queued_read() {
         .with_pk_columns([0u16])
         .with_changed_columns([1u16]);
     e.connector().push_page(crate::reexec::RowPage {
-        columns: alloc::vec![String::from("id"), String::from("status")],
-        rows: alloc::vec![alloc::vec![Value::Int(1), Value::String("paid".into())]],
+        columns: std::vec![String::from("id"), String::from("status")],
+        rows: std::vec![std::vec![Value::Int(1), Value::String("paid".into())]],
         more: false,
     });
     e.apply_leaving_reads_queued(&event)
@@ -244,7 +244,7 @@ fn unregistering_by_statement_drops_the_queued_read() {
 /// next read refused instead of run.
 #[test]
 fn every_registered_kind_is_held_by_one_registry() {
-    let (mut e, _tid) = engine_with_values(alloc::vec![]);
+    let (mut e, _tid) = engine_with_values(std::vec![]);
     for (consumer, sql) in [
         (1u64, "SELECT * FROM orders WHERE status = 'paid'"),
         (2u64, "SELECT COUNT(*) FROM orders WHERE status = 'paid'"),

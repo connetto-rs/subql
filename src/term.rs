@@ -14,8 +14,6 @@
 //! [`ScalarCore`]: crate::backend::ScalarCore
 
 use crate::backend::{Backend, PgVersion, Postgres};
-use alloc::string::String;
-use alloc::vec::Vec;
 use sql_traits::prelude::DatabaseLike;
 use sql_values::postgres::{
     PgDate, PgInterval, PgNumeric, PgTime, PgTimestamp, PgTimestampTz, PgUuid,
@@ -387,7 +385,7 @@ fn name<V: PgVersion + 'static, DB: DatabaseLike>(
     column: ColumnId,
 ) -> Result<String, RegisterError> {
     catalog_helpers::column_name::<V, DB>(database, table, column).ok_or_else(|| {
-        RegisterError::MembershipTermRefused(alloc::format!(
+        RegisterError::MembershipTermRefused(std::format!(
             "column {column} of table {table} is not in the catalog under a name, {CANNOT_SAY}"
         ))
     })
@@ -407,7 +405,7 @@ const fn carrier_of<V: PgVersion + 'static>(kind: ScalarKindOf<Postgres<V>>) -> 
 
 /// The custom type a kind names, as it prints, or `None` for a builtin.
 fn custom_name<V: PgVersion + 'static>(kind: ScalarKindOf<Postgres<V>>) -> Option<String> {
-    kind.custom().map(|custom| alloc::format!("{custom:?}"))
+    kind.custom().map(|custom| std::format!("{custom:?}"))
 }
 
 /// A column's scalar kind, or the refusal for one the catalog cannot type.
@@ -418,7 +416,7 @@ fn kind<V: PgVersion + 'static, DB: DatabaseLike>(
 ) -> Result<ScalarKindOf<Postgres<V>>, RegisterError> {
     catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(database, table, column).ok_or_else(
         || {
-            RegisterError::MembershipTermRefused(alloc::format!(
+            RegisterError::MembershipTermRefused(std::format!(
                 "column {column} of table {table} holds a SQL type SubQL cannot read, {CANNOT_SAY}"
             ))
         },

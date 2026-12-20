@@ -81,22 +81,22 @@ pub(super) use diesel_backend::boxed_postgres_read_query_owned;
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(bound = "", transparent)]
 pub struct BoundQuery<V: PgVersion + 'static> {
-    inner: alloc::sync::Arc<BoundQueryInner<V>>,
+    inner: std::sync::Arc<BoundQueryInner<V>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(bound = "")]
 struct BoundQueryInner<V: PgVersion + 'static> {
-    sql: alloc::string::String,
-    binds: alloc::vec::Vec<Value<Postgres<V>>>,
+    sql: std::string::String,
+    binds: std::vec::Vec<Value<Postgres<V>>>,
 }
 
 impl<V: PgVersion + 'static> BoundQuery<V> {
     /// Creates an owned bound query.
     #[must_use]
-    pub fn new(sql: alloc::string::String, binds: alloc::vec::Vec<Value<Postgres<V>>>) -> Self {
+    pub fn new(sql: std::string::String, binds: std::vec::Vec<Value<Postgres<V>>>) -> Self {
         Self {
-            inner: alloc::sync::Arc::new(BoundQueryInner { sql, binds }),
+            inner: std::sync::Arc::new(BoundQueryInner { sql, binds }),
         }
     }
 
@@ -122,7 +122,7 @@ impl<V: PgVersion + 'static> BoundQuery<V> {
 impl<V: PgVersion + 'static> Clone for BoundQuery<V> {
     fn clone(&self) -> Self {
         Self {
-            inner: alloc::sync::Arc::clone(&self.inner),
+            inner: std::sync::Arc::clone(&self.inner),
         }
     }
 }
@@ -138,27 +138,24 @@ impl<V: PgVersion + 'static> core::fmt::Debug for BoundQuery<V> {
 
 impl<V: PgVersion + 'static> PartialEq for BoundQuery<V> {
     fn eq(&self, other: &Self) -> bool {
-        alloc::sync::Arc::ptr_eq(&self.inner, &other.inner)
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
             || (self.inner.sql == other.inner.sql && self.inner.binds == other.inner.binds)
     }
 }
 
 /// SQL and typed binds passed to every connector read.
 pub struct ReadQuery<'a, V: PgVersion + 'static> {
-    sql: alloc::borrow::Cow<'a, str>,
-    binds: alloc::borrow::Cow<'a, [Value<Postgres<V>>]>,
+    sql: std::borrow::Cow<'a, str>,
+    binds: std::borrow::Cow<'a, [Value<Postgres<V>>]>,
 }
 
 impl<'a, V: PgVersion + 'static> ReadQuery<'a, V> {
     /// Creates an owned query.
     #[must_use]
-    pub const fn owned(
-        sql: alloc::string::String,
-        binds: alloc::vec::Vec<Value<Postgres<V>>>,
-    ) -> Self {
+    pub const fn owned(sql: std::string::String, binds: std::vec::Vec<Value<Postgres<V>>>) -> Self {
         Self {
-            sql: alloc::borrow::Cow::Owned(sql),
-            binds: alloc::borrow::Cow::Owned(binds),
+            sql: std::borrow::Cow::Owned(sql),
+            binds: std::borrow::Cow::Owned(binds),
         }
     }
 
@@ -166,8 +163,8 @@ impl<'a, V: PgVersion + 'static> ReadQuery<'a, V> {
     #[must_use]
     pub const fn borrowed(sql: &'a str, binds: &'a [Value<Postgres<V>>]) -> Self {
         Self {
-            sql: alloc::borrow::Cow::Borrowed(sql),
-            binds: alloc::borrow::Cow::Borrowed(binds),
+            sql: std::borrow::Cow::Borrowed(sql),
+            binds: std::borrow::Cow::Borrowed(binds),
         }
     }
 
@@ -252,9 +249,9 @@ pub struct RowPage<V: PgVersion + 'static> {
     /// A captured query's projection can be an expression or an alias that no
     /// catalog describes, so the names travel with the rows rather than being
     /// looked up.
-    pub columns: alloc::vec::Vec<alloc::string::String>,
+    pub columns: std::vec::Vec<std::string::String>,
     /// Rows, each in [`Self::columns`] order.
-    pub rows: alloc::vec::Vec<alloc::vec::Vec<Value<Postgres<V>>>>,
+    pub rows: std::vec::Vec<std::vec::Vec<Value<Postgres<V>>>>,
     /// Whether the budget stopped the read before the result ended.
     ///
     /// `false` means this page is the last one. It is the connector's answer
@@ -289,13 +286,13 @@ impl<V: PgVersion + 'static> RowPage<V> {
 #[cfg(feature = "executor-diesel")]
 pub(super) struct HeldCursors<V: PgVersion + 'static, K: Checkpoint> {
     next: core::cell::Cell<u64>,
-    open: core::cell::RefCell<alloc::collections::BTreeMap<CursorId, HeldCursor<V, K>>>,
+    open: core::cell::RefCell<std::collections::BTreeMap<CursorId, HeldCursor<V, K>>>,
 }
 
 #[cfg(feature = "executor-diesel")]
 struct HeldCursor<V: PgVersion + 'static, K: Checkpoint> {
-    columns: alloc::vec::Vec<alloc::string::String>,
-    rows: alloc::collections::VecDeque<alloc::vec::Vec<Value<Postgres<V>>>>,
+    columns: std::vec::Vec<std::string::String>,
+    rows: std::collections::VecDeque<std::vec::Vec<Value<Postgres<V>>>>,
     fence: Option<K::Fence>,
 }
 
@@ -304,7 +301,7 @@ impl<V: PgVersion + 'static, K: Checkpoint> HeldCursors<V, K> {
     pub(super) const fn new() -> Self {
         Self {
             next: core::cell::Cell::new(0),
-            open: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
+            open: core::cell::RefCell::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -335,7 +332,7 @@ impl<V: PgVersion + 'static, K: Checkpoint> HeldCursors<V, K> {
     ) -> Result<Snapshot<RowPage<V>, K>, CursorError<E>> {
         let mut open = self.open.borrow_mut();
         let held = open.get_mut(&cursor).ok_or(CursorError::Unknown(cursor))?;
-        let mut rows = alloc::vec::Vec::new();
+        let mut rows = std::vec::Vec::new();
         let mut spent = 0_usize;
         while let Some(row) = held.rows.front() {
             let cost = RowPage::<V>::row_bytes_of(row);
@@ -593,7 +590,7 @@ pub trait Connector {
         auth: &Self::AuthContext,
     ) -> Result<
         (
-            alloc::vec::Vec<Value<Postgres<Self::Version>>>,
+            std::vec::Vec<Value<Postgres<Self::Version>>>,
             Option<<Self::Checkpoint as Checkpoint>::Fence>,
         ),
         ScalarRowError<Self::Error>,
@@ -618,13 +615,13 @@ pub trait Connector {
 /// value that runs no SQL setup at all.
 pub trait SessionSetup {
     /// Statements to run, in order, at the start of each read transaction.
-    fn setup_statements(&self) -> &[alloc::string::String];
+    fn setup_statements(&self) -> &[std::string::String];
 }
 
 /// The empty setup: the default every shipped connector carries, byte for byte
 /// the behaviour before the seam existed.
 impl SessionSetup for () {
-    fn setup_statements(&self) -> &[alloc::string::String] {
+    fn setup_statements(&self) -> &[std::string::String] {
         &[]
     }
 }
@@ -648,7 +645,7 @@ pub(super) const PG_READ_SNAPSHOT: &str =
 /// `set_config('request.jwt', ...)`). The typed DSL cannot express these, so
 /// `sql_query` is correct here.
 #[cfg(feature = "executor-diesel")]
-fn run_setup_statements<C>(conn: &mut C, statements: &[alloc::string::String]) -> QueryResult<()>
+fn run_setup_statements<C>(conn: &mut C, statements: &[std::string::String]) -> QueryResult<()>
 where
     C: Connection,
     for<'q> SqlQuery: diesel::query_dsl::methods::ExecuteDsl<C, C::Backend>,
@@ -776,8 +773,8 @@ pub enum ScalarRowError<E> {
     feature = "executor-diesel-async-postgres"
 ))]
 pub(super) fn drain_cursor_buffer<V: PgVersion + 'static>(
-    leftover: &mut alloc::collections::VecDeque<alloc::vec::Vec<Value<Postgres<V>>>>,
-    rows: &mut alloc::vec::Vec<alloc::vec::Vec<Value<Postgres<V>>>>,
+    leftover: &mut std::collections::VecDeque<std::vec::Vec<Value<Postgres<V>>>>,
+    rows: &mut std::vec::Vec<std::vec::Vec<Value<Postgres<V>>>>,
     spent: &mut usize,
     max_bytes: usize,
 ) -> bool {
@@ -800,7 +797,7 @@ mod bound_query_tests {
     use super::BoundQuery;
     use crate::backend::Pg18;
     use crate::backend::Value;
-    use alloc::sync::Arc;
+    use std::sync::Arc;
 
     #[test]
     fn bound_query_exposes_owned_and_borrowed_views() {
@@ -839,9 +836,7 @@ mod cursor_page_tests {
     use super::{drain_cursor_buffer, RowPage};
     use crate::backend::Value;
     use crate::backend::{Pg18, Postgres};
-    use alloc::collections::VecDeque;
-    use alloc::vec;
-    use alloc::vec::Vec;
+    use std::collections::VecDeque;
 
     fn row_of(value: Value<Postgres>) -> Vec<Value<Postgres>> {
         vec![value]
@@ -904,9 +899,8 @@ mod cursor_page_tests {
 #[cfg(all(test, feature = "executor-diesel"))]
 mod session_setup_tests {
     use super::run_setup_statements;
-    use alloc::string::{String, ToString as _};
-    use alloc::vec::Vec;
     use diesel::{sql_query, Connection as _, QueryableByName, RunQueryDsl as _, SqliteConnection};
+    use std::string::{String, ToString as _};
 
     #[derive(QueryableByName)]
     struct Marker {

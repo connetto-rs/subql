@@ -84,13 +84,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_wal_json_postparse"
-path = "fuzz_targets/fuzz_wal_json_postparse.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "fuzz_aggregate_consistency"
 path = "fuzz_targets/fuzz_aggregate_consistency.rs"
 test = false

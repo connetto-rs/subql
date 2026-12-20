@@ -9,7 +9,11 @@
 
 SQL subscription dispatch engine for Change Data Capture fanout.
 
-`subql` dispatches CDC row events to consumers based on SQL `WHERE` subscriptions. Predicates compile once. Equivalent SQL is deduplicated across subscribers, then hybrid indexes (equality, range, `IS NULL`, and a fallback set) prune candidates before the VM evaluates. The VM honors SQL three-valued logic (`TRUE`, `FALSE`, `UNKNOWN`) and routes session-bound and durable subscriptions through one path. With the `std` feature, predicate state persists to durable shards with background merge. WAL input is pluggable: `PgOutput`, `wal2json` v1 and v2, and Debezium parsers feed the same path, including table-level `TRUNCATE`. Streaming aggregates cover `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, and the variance/standard-deviation family (`VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`). Any SQL `sqlparser` accepts (multiple dialects) works as a predicate.
+`subql` dispatches CDC row events to consumers based on SQL `WHERE` subscriptions. Predicates compile once. Equivalent SQL is deduplicated across subscribers, then hybrid indexes (equality, range, `IS NULL`, and a fallback set) prune candidates before the VM evaluates.
+
+The VM honors SQL three-valued logic (`TRUE`, `FALSE`, `UNKNOWN`) and routes session-bound and durable subscriptions through one path. Predicate state persists to durable shards with background merge. `PgOutput` feeds the dispatch path, including table-level `TRUNCATE`.
+
+Streaming aggregates cover `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, and the variance/standard-deviation family (`VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`). Any SQL `sqlparser` accepts (multiple dialects) works as a predicate.
 
 ## Quick Start
 

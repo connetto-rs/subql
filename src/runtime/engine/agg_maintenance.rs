@@ -6,7 +6,7 @@
 use super::{
     catalog_helpers, AggregateRegistration, CdcEvent, DatabaseLike, DispatchError, EventKind,
     IdTypes, RereadRegistration, SubscriptionEngine, SubscriptionId, SubscriptionRequest,
-    SubscriptionScope, TableId, ToString, Value, Vec,
+    SubscriptionScope, TableId, Value,
 };
 use crate::backend::{Backend, Postgres};
 
@@ -326,7 +326,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         // A stopped subscription is ended before any other stop can claim it,
         // and takes the delta it folded with it.
         let stopped = computation.stopped;
-        let stopped_ids: alloc::collections::BTreeSet<SubscriptionId> =
+        let stopped_ids: std::collections::BTreeSet<SubscriptionId> =
             stopped.iter().map(|entry| entry.subscription_id).collect();
         for entry in &stopped {
             self.unregister_subscription(entry.subscription_id);

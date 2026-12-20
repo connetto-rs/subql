@@ -19,11 +19,9 @@ use crate::SubscriptionRequest;
 use crate::{
     IdTypes, RegisterError, Registered, SubscriptionId, SubscriptionScope, Tier, UnregisterReport,
 };
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::time::Duration;
 use hashbrown::HashMap;
+use std::sync::Arc;
 
 /// Default byte budget for one page of a re-read captured query.
 ///
@@ -195,7 +193,6 @@ where
     /// Inspect [`Restored::reads`](crate::Restored::reads) first for the
     /// answers that could not come back. They are gone by the time this
     /// returns.
-    #[cfg(feature = "std")]
     pub fn adopt<F, G>(
         restored: crate::Restored<E, I, DB>,
         mode: M,
@@ -426,13 +423,11 @@ where
 
     /// Choose whether a failed write fails the registration, per
     /// [`SubscriptionEngine::set_durability_mode`](crate::SubscriptionEngine::set_durability_mode).
-    #[cfg(feature = "std")]
     pub const fn set_durability_mode(&mut self, mode: crate::DurabilityMode) {
         self.inner.set_durability_mode(mode);
     }
 
     /// Whether a failed write fails the registration.
-    #[cfg(feature = "std")]
     #[must_use]
     pub const fn durability_mode(&self) -> crate::DurabilityMode {
         self.inner.durability_mode()
@@ -445,7 +440,6 @@ where
     ///
     /// [`StorageError`](crate::StorageError) when the shard or the reads file
     /// cannot be written.
-    #[cfg(feature = "std")]
     pub fn snapshot_table(&self, table_id: crate::TableId) -> Result<(), crate::StorageError> {
         self.inner.snapshot_table(table_id)
     }

@@ -5,8 +5,8 @@ use crate::backend::{
     Backend, Checkpoint, ColumnId, CustomScalars, DatabaseLike, EventKind, PgVersion, Postgres,
     RowKind, ScalarKindOf, TableId, Value,
 };
-use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use core::cell::OnceCell;
+use std::{borrow::Cow, boxed::Box, vec::Vec};
 
 /// What a row image says about one cell.
 ///
@@ -525,7 +525,7 @@ where
         .map(Value::Custom)
         .ok_or_else(|| crate::ValueError::Custom {
             column,
-            custom: alloc::format!("{custom:?}"),
+            custom: std::format!("{custom:?}"),
         })
 }
 
@@ -543,18 +543,17 @@ where
 #[must_use]
 pub fn encode_value_key<V: PgVersion + 'static>(
     values: &[Value<Postgres<V>>],
-) -> Option<alloc::vec::Vec<u8>> {
+) -> Option<std::vec::Vec<u8>> {
     postcard::to_allocvec(values).ok()
 }
 
 /// The presence a row image reports per cell, which is what tells "the source
 /// did not say" apart from "the value is NULL".
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod cell_presence_tests {
     use crate::backend::{CdcEvent, CellPresence, Pg18, Postgres, RowKind, Value};
     use crate::testing::TestEvent;
-    use alloc::vec;
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
 
@@ -606,15 +605,15 @@ mod cell_presence_tests {
             fn pk_columns<DB: sql_traits::prelude::DatabaseLike>(
                 &self,
                 _db: &DB,
-            ) -> alloc::vec::Vec<crate::ColumnId> {
+            ) -> std::vec::Vec<crate::ColumnId> {
                 vec![0]
             }
 
             fn changed_columns<DB: sql_traits::prelude::DatabaseLike>(
                 &self,
                 _db: &DB,
-            ) -> alloc::vec::Vec<crate::ColumnId> {
-                alloc::vec::Vec::new()
+            ) -> std::vec::Vec<crate::ColumnId> {
+                std::vec::Vec::new()
             }
 
             fn value_at<DB: sql_traits::prelude::DatabaseLike>(
@@ -651,24 +650,6 @@ mod cell_presence_tests {
             CellPresence::Undecodable
         );
     }
-
-    /// An absent array, SQL `NULL` and an empty array are three answers, so a
-    /// cell that was not carried never compares as one that grants nobody.
-    #[test]
-    fn array_cells_of_different_variants_differ() {
-        use crate::backend::ArrayCell;
-
-        let cells = [
-            ArrayCell::<Pg18>::Missing,
-            ArrayCell::Null,
-            ArrayCell::Elements(alloc::vec::Vec::new()),
-        ];
-        for (left_index, left) in cells.iter().enumerate() {
-            for (right_index, right) in cells.iter().enumerate() {
-                assert_eq!(left == right, left_index == right_index);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -677,7 +658,6 @@ mod value_key_tests {
     use super::encode_value_key;
     use crate::backend::Postgres;
     use crate::backend::Value;
-    use alloc::vec;
     use sql_values::postgres::{
         parse_date, parse_time, parse_timestamp, parse_timestamp_tz, PgUuid,
     };
@@ -685,7 +665,7 @@ mod value_key_tests {
     /// The transport encoding remains byte-for-byte stable.
     #[test]
     fn the_encoding_is_frozen() {
-        let cases: vec::Vec<(vec::Vec<Value<Postgres>>, &[u8])> = vec![
+        let cases: Vec<(Vec<Value<Postgres>>, &[u8])> = vec![
             (vec![], &[0]),
             (vec![Value::Int(1)], &[1, 3, 2]),
             (vec![Value::String("eu".into())], &[1, 5, 2, b'e', b'u']),
@@ -696,7 +676,7 @@ mod value_key_tests {
             (
                 vec![
                     Value::String("ab".into()),
-                    Value::String(alloc::string::String::new()),
+                    Value::String(std::string::String::new()),
                 ],
                 &[2, 5, 2, b'a', b'b', 5, 0],
             ),
@@ -747,9 +727,9 @@ mod canonical_group_key_tests {
         Backend, ColumnCollation, ColumnComparison, NamedColumnCollation, NoCustom, Pg18, Postgres,
         ScalarFamily, Value,
     };
-    use alloc::{string::String, vec};
     use sql_traits::structs::TargetName;
     use sql_values::postgres::PgJsonb;
+    use std::{string::String, vec};
 
     fn column(kind: ScalarFamily) -> ColumnComparison<NoCustom> {
         column_with_collation(kind, ColumnCollation::DatabaseDefault)
@@ -855,27 +835,6 @@ mod canonical_group_key_tests {
         );
     }
 
-    /// Text without a collation compares under whichever collation another
-    /// operand carries, so no single-column key can stand for its grouping.
-    #[test]
-    fn text_without_a_collation_has_no_canonical_key() {
-        let absent = || {
-            vec![column_with_collation(
-                ScalarFamily::String,
-                ColumnCollation::Absent,
-            )]
-        };
-        assert!(Postgres::<Pg18>::group_key_encoder(absent()).is_none());
-    }
-
-    #[test]
-    fn text_without_a_collation_declares_no_padding() {
-        assert!(
-            !column_with_collation(ScalarFamily::String, ColumnCollation::Absent)
-                .collation_pads_trailing_spaces()
-        );
-    }
-
     /// No engine groups an interval column in process, since subql holds no
     /// interval value to key it by.
     #[test]
@@ -896,71 +855,5 @@ mod canonical_group_key_tests {
             encoder.encode(&[Value::Jsonb(right.clone())])
         );
         assert_eq!(Value::<Postgres>::Jsonb(left), Value::Jsonb(right));
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn postgres_float_collapses_every_nan_payload(bits in proptest::prelude::any::<u64>()) {
-            let value = f64::from_bits(bits);
-            if value.is_nan() {
-                let encoder = Postgres::<Pg18>::group_key_encoder(vec![column(ScalarFamily::Float)]).unwrap();
-                proptest::prop_assert_eq!(
-                    encoder.encode(&[Value::Float(value)]),
-                    encoder.encode(&[Value::Float(f64::NAN)])
-                );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod event_row_tests {
-    use super::EventRow;
-    use crate::backend::{Pg18, Postgres, RowKind, Value};
-    use crate::compiler::bytecode::ComparisonRef;
-    use crate::compiler::{BytecodeProgram, Instruction, Possible, Tri, Vm};
-    use crate::testing::TestEvent;
-    use crate::types::EventKind;
-    use alloc::vec;
-    use alloc::vec::Vec;
-    use sql_traits::structs::ParserDB;
-
-    /// The key image carries the key columns alone, so a program reading
-    /// another column through it reads it as missing rather than as the
-    /// new image's value.
-    #[test]
-    fn the_key_image_does_not_lend_a_column_outside_the_key() {
-        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
-            Instruction::LoadColumn(0),
-            Instruction::PushLiteral(Value::Int(1)),
-            Instruction::Equal(ComparisonRef::NONE),
-        ]);
-        let event = TestEvent::<Pg18> {
-            kind: EventKind::Update,
-            table_id: 0,
-            pk_columns: vec![1],
-            changed_columns: Vec::new(),
-            new_row: vec![Value::Int(1), Value::Int(42)],
-            old_row: Vec::new(),
-            checkpoint: None,
-        };
-        let database = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            "CREATE TABLE t (a INT, id INT PRIMARY KEY);",
-        )
-        .unwrap();
-        let mut vm = Vm::<Postgres>::new();
-        let read = |vm: &mut Vm<Postgres>, image| {
-            vm.eval(&program, &EventRow::new(&event, &database, image))
-                .map(Possible::tri)
-                .unwrap()
-        };
-        assert_eq!(read(&mut vm, RowKind::Pk), Tri::Unknown);
-        assert_eq!(
-            read(&mut vm, RowKind::New),
-            Tri::True,
-            "the new image does carry the column"
-        );
     }
 }

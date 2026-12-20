@@ -20,10 +20,10 @@ use crate::backend::{CellPresence, PgVersion, Postgres, Value};
 use crate::compiler::sql_shape::QueryProjection;
 use crate::compiler::{PlannerAtom, PlannerValue};
 use crate::ColumnId;
-use alloc::sync::Arc;
 use hashbrown::HashMap;
 use roaring::RoaringBitmap;
 use rpds::HashTrieMapSync;
+use std::sync::Arc;
 
 /// Indexable cell value (excludes NULL/Missing)
 ///

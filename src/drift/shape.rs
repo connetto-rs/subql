@@ -11,10 +11,6 @@
 //! replica identity, since a `CREATE TABLE` never declares one.
 
 use crate::backend::{PgVersion, Postgres};
-use alloc::boxed::Box;
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 
 use sql_traits::prelude::SqlparserDialect;
 use sql_traits::prelude::{ColumnLike, DatabaseLike, ExpressionScope, SemanticProofs, TableLike};
@@ -568,7 +564,6 @@ mod tests {
     use crate::backend::Pg18;
     use crate::drift::test_shape::shape_of;
     use crate::drift::verdict::{judge, Incompatibility, Verdict};
-    use alloc::format;
     use sql_traits::structs::ParserDB;
     use sql_traits::traits::ParserDialect;
     use sqlparser::dialect::{DatabricksDialect, PostgreSqlDialect};
@@ -820,9 +815,9 @@ mod tests {
             assert_eq!(
                 judge(&lowercase, Some(live)),
                 Verdict::Incompatible {
-                    reasons: alloc::vec![Incompatibility::ColumnCollationUndetermined {
+                    reasons: std::vec![Incompatibility::ColumnCollationUndetermined {
                         column: "v".into(),
-                        field: alloc::vec![CollationPathStep::Named("label".into())],
+                        field: std::vec![CollationPathStep::Named("label".into())],
                         catalog: lowercase.columns[0].data_type.fields[0].collation.clone(),
                         live: live.columns[0].data_type.fields[0].collation.clone(),
                     }],
@@ -847,9 +842,9 @@ mod tests {
         assert_eq!(
             judge(&catalog, Some(&collated)),
             Verdict::Incompatible {
-                reasons: alloc::vec![Incompatibility::ColumnCollationChanged {
+                reasons: std::vec![Incompatibility::ColumnCollationChanged {
                     column: "v".into(),
-                    field: alloc::vec![CollationPathStep::Named("right_side".into())],
+                    field: std::vec![CollationPathStep::Named("right_side".into())],
                     catalog: catalog.columns[0].data_type.fields[1].collation.clone(),
                     live: collated.columns[0].data_type.fields[1].collation.clone(),
                 }],
@@ -884,7 +879,7 @@ mod tests {
         assert_eq!(reasons.len(), 2);
         assert!(
             matches!(&reasons[0], Incompatibility::ColumnCollationChanged { field, .. }
-            if field == &alloc::vec![
+            if field == &std::vec![
                 CollationPathStep::Named("first".into()),
                 CollationPathStep::ArrayElement,
                 CollationPathStep::Named("label".into()),
@@ -892,7 +887,7 @@ mod tests {
         );
         assert!(
             matches!(&reasons[1], Incompatibility::ColumnCollationUndetermined { field, .. }
-            if field == &alloc::vec![CollationPathStep::Named("last".into())])
+            if field == &std::vec![CollationPathStep::Named("last".into())])
         );
     }
 
@@ -939,7 +934,7 @@ mod tests {
                 Verdict::Unchanged
             } else {
                 Verdict::Incompatible {
-                    reasons: alloc::vec![Incompatibility::ColumnCollationChanged {
+                    reasons: std::vec![Incompatibility::ColumnCollationChanged {
                         column: "v".into(),
                         field: Vec::new(),
                         catalog: catalog.columns[0].collation.clone(),
@@ -994,7 +989,7 @@ mod tests {
         );
         assert!(
             matches!(&reasons[1], Incompatibility::ColumnCollationChanged { field, .. }
-            if field == &alloc::vec![CollationPathStep::Named("label".into())])
+            if field == &std::vec![CollationPathStep::Named("label".into())])
         );
     }
 

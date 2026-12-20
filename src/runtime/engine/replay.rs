@@ -1,11 +1,9 @@
 #![doc = include_str!("../../../REPLAY_STATE.md")]
 
-use alloc::{
+use std::{
     borrow::Cow,
     collections::{btree_map::Entry, BTreeMap},
-    string::{String, ToString},
     sync::Arc,
-    vec::Vec,
 };
 
 use core::{

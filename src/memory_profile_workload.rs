@@ -4,7 +4,6 @@
 #![allow(clippy::unwrap_used, clippy::unreadable_literal)]
 #![allow(clippy::print_stdout, clippy::unnecessary_cast)]
 
-use alloc::vec::Vec;
 use sql_traits::structs::ParserDB;
 
 use crate::backend::Pg18;

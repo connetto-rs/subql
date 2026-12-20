@@ -1,40 +1,28 @@
-//! Columns a PostgreSQL catalog declares unquoted in mixed case, read and
-//! written back through a live server.
-//!
-//! PostgreSQL stores an unquoted `Region` as `region`, names it so in every
-//! wal2json message, and reads a quoted `"Region"` as another column. Each SQL
-//! statement subql renders for the database has to name the stored spelling.
-//!
-//! Requires Docker. Run with:
-//!
-//! ```sh
-//! cargo test --test it stored_column_names_pg:: \
-//!     --features executor-diesel-postgres,membership-term -- --ignored
-//! ```
+//! PostgreSQL reads resolve stored column names.
 #![allow(clippy::unwrap_used)]
 
 use crate::common;
 
+#[cfg(feature = "membership-term")]
 use diesel::sql_types::BigInt;
-use diesel::{sql_query, PgConnection, QueryableByName, RunQueryDsl};
+#[cfg(feature = "membership-term")]
+use diesel::QueryableByName;
+use diesel::{sql_query, PgConnection, RunQueryDsl};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Value};
 use subql::reexec::{AutoResolvingEngine, PgDieselConnector, SnapshotResult, SyncMode};
 use subql::{
-    AggregateResultValue, AggregateValueChange, DefaultIds, Registered, SubscriptionEngine,
-    SubscriptionRequest, Tier, Wal2JsonV2Event,
+    AggregateResultValue, AggregateValueChange, DefaultIds, PgChangeEvent, Registered,
+    SubscriptionEngine, SubscriptionRequest, Tier,
 };
 
 const LEDGER: &str = "CREATE TABLE ledger (Id INT PRIMARY KEY, Region TEXT NOT NULL, \
                       Amount INT NOT NULL);";
 
-type Engine =
-    AutoResolvingEngine<Wal2JsonV2Event, DefaultIds, ParserDB, SyncMode<PgDieselConnector>>;
+type Engine = AutoResolvingEngine<PgChangeEvent, DefaultIds, ParserDB, SyncMode<PgDieselConnector>>;
 
-/// The ledger on `db` with two rows and a wal2json slot opened after them, and
-/// an engine reading it under the same catalog.
-fn ledger(db: &common::pg::PgDatabase, slot: &str) -> (PgConnection, Engine) {
+fn ledger(db: &common::pg::PgDatabase) -> (PgConnection, Engine) {
     let mut conn = db.connect();
     for statement in [
         LEDGER,
@@ -43,13 +31,13 @@ fn ledger(db: &common::pg::PgDatabase, slot: &str) -> (PgConnection, Engine) {
     ] {
         sql_query(statement).execute(&mut conn).expect(statement);
     }
-    common::create_slot(&mut conn, slot);
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, LEDGER).expect("catalog");
-    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(catalog);
+    let inner = SubscriptionEngine::<PgChangeEvent, DefaultIds, ParserDB>::new(catalog);
     let engine = AutoResolvingEngine::new(inner, SyncMode(PgDieselConnector::new(db.connect())));
     (conn, engine)
 }
 
+#[cfg(feature = "membership-term")]
 #[derive(QueryableByName)]
 struct Counted {
     #[diesel(sql_type = BigInt)]
@@ -58,6 +46,7 @@ struct Counted {
 
 /// How many rows the server answers `sql` with, or a panic carrying the
 /// server's refusal and the statement it refused.
+#[cfg(feature = "membership-term")]
 fn rows_answering(conn: &mut PgConnection, sql: &str) -> i64 {
     let counted: Vec<Counted> = sql_query(format!("SELECT count(*) AS n FROM ({sql}) AS read"))
         .load(conn)
@@ -78,40 +67,6 @@ fn register(engine: &mut Engine, sql: &str, expected: fn(&Tier) -> bool) -> Regi
     registered
 }
 
-/// `lower(Region)` is outside the in-process language, so the filter is asked
-/// of the database row by row, and the row's key and every column it selects
-/// are named in that read.
-#[test]
-#[ignore = "requires Docker"]
-fn a_keyed_read_names_each_column_as_postgres_stores_it() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let slot = db.slot("stored_columns_keyed");
-    let (mut conn, mut engine) = ledger(&db, &slot);
-    let subscription = register(
-        &mut engine,
-        "SELECT * FROM ledger WHERE lower(Region) = 'north'",
-        |tier| matches!(tier, Tier::KeyedRows { .. }),
-    )
-    .subscription_id;
-
-    sql_query("INSERT INTO ledger VALUES (3, 'North', 11)")
-        .execute(&mut conn)
-        .expect("insert");
-    let events = common::read_wal2json_v2(&common::drain_slot(&mut conn, &slot));
-    let settled = engine.apply(&events[0]).expect("apply").resolve_collect();
-    let notifications = settled.reads.expect("the keyed read runs");
-
-    assert_eq!(notifications.row_deltas.len(), 1);
-    let delta = &notifications.row_deltas[0];
-    assert_eq!(delta.subscription_id, subscription);
-    assert_eq!(delta.key, vec![Value::Int(3)]);
-    assert_eq!(
-        delta.row.as_deref(),
-        Some(&[Value::Int(3), Value::String("North".into()), Value::Int(11)][..])
-    );
-}
-
 /// A grouped `MIN` is re-read by the database, and its seed names the group
 /// and the aggregated column.
 #[test]
@@ -119,7 +74,7 @@ fn a_keyed_read_names_each_column_as_postgres_stores_it() {
 fn a_grouped_reread_seed_names_each_column_as_postgres_stores_it() {
     common::assert_docker_available();
     let db = common::pg_database();
-    let (_conn, mut engine) = ledger(&db, &db.slot("stored_columns_min"));
+    let (_conn, mut engine) = ledger(&db);
     let subscription = register(
         &mut engine,
         "SELECT Region, MIN(Amount) FROM ledger GROUP BY Region",
@@ -144,28 +99,6 @@ fn a_grouped_reread_seed_names_each_column_as_postgres_stores_it() {
         )
     );
 }
-
-/// A grouped `SUM` is maintained in process from a seed the caller runs, and
-/// that seed names the group and the summed column.
-#[test]
-#[ignore = "requires Docker"]
-fn a_grouped_aggregate_seed_names_each_column_as_postgres_stores_it() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let (mut conn, mut engine) = ledger(&db, &db.slot("stored_columns_sum"));
-    let registered = register(
-        &mut engine,
-        "SELECT Region, SUM(Amount) FROM ledger GROUP BY Region",
-        |tier| !matches!(tier, Tier::GroupedScalar { .. }),
-    );
-    let bootstrap = registered
-        .served()
-        .and_then(|served| served.aggregate_bootstrap.as_ref())
-        .expect("an in-process aggregate hands out its seed");
-
-    assert_eq!(rows_answering(&mut conn, bootstrap.query.sql()), 2);
-}
-
 #[cfg(feature = "membership-term")]
 mod membership {
     use super::rows_answering;

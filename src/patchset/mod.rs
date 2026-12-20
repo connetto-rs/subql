@@ -1,7 +1,5 @@
 //! Apply SQLite session patchsets to PostgreSQL or SQLite storage through Diesel adapters.
 
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::hash::Hash;
 
 use diesel::backend::Backend;

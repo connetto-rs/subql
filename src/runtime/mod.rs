@@ -11,7 +11,6 @@ pub mod predicate;
 pub mod range_index;
 
 pub use dispatch::MatchedConsumers;
-#[cfg(feature = "std")]
 pub use engine::Restored;
 pub use engine::SubscriptionEngine;
 

@@ -14,7 +14,6 @@ use super::{
 };
 use crate::backend::{Pg18, Postgres};
 use crate::backend::{ScalarFamily, Value};
-use alloc::vec::Vec;
 use core::future::Future;
 use diesel::sql_query;
 use diesel_async::pooled_connection::bb8::Pool;
@@ -79,7 +78,7 @@ type PgAsyncTxn =
 enum CursorSlot {
     /// Nobody is reading it. Boxed so an idle slot does not make every
     /// `Reading` slot carry a cursor's worth of space.
-    Idle(alloc::boxed::Box<PgAsyncCursor>),
+    Idle(std::boxed::Box<PgAsyncCursor>),
     /// A read holds it. `close_asked` records a close that arrived meanwhile,
     /// which the read honours when it finishes, since the caller was already
     /// told the close succeeded.
@@ -116,10 +115,10 @@ struct PgAsyncCursor {
         'static,
         diesel_async::AsyncPgConnection,
     >,
-    name: alloc::string::String,
+    name: std::string::String,
     fence: Option<crate::PgSnapshotFence>,
-    columns: alloc::vec::Vec<alloc::string::String>,
-    leftover: alloc::collections::VecDeque<alloc::vec::Vec<Value<Postgres>>>,
+    columns: std::vec::Vec<std::string::String>,
+    leftover: std::collections::VecDeque<std::vec::Vec<Value<Postgres>>>,
 }
 
 #[cfg(feature = "executor-diesel-async-postgres")]
@@ -171,7 +170,7 @@ impl<S> PgAsyncDieselConnector<S> {
     /// connection inside a transaction that the pool would then have to discard.
     async fn end_cursor(held: &mut PgAsyncCursor) -> diesel::QueryResult<()> {
         let closed = async {
-            sql_query(alloc::format!("CLOSE {}", held.name))
+            sql_query(std::format!("CLOSE {}", held.name))
                 .execute(&mut *held.conn)
                 .await?;
             PgAsyncTxn::commit_transaction(&mut *held.conn).await
@@ -193,7 +192,7 @@ impl<S> PgAsyncDieselConnector<S> {
         max_bytes: usize,
         batch: usize,
     ) -> diesel::QueryResult<Snapshot<RowPage<Pg18>, crate::PgCommitPosition>> {
-        let mut rows: alloc::vec::Vec<alloc::vec::Vec<Value<Postgres>>> = alloc::vec::Vec::new();
+        let mut rows: std::vec::Vec<std::vec::Vec<Value<Postgres>>> = std::vec::Vec::new();
         let mut spent = 0_usize;
         loop {
             if drain_cursor_buffer(&mut held.leftover, &mut rows, &mut spent, max_bytes) {
@@ -209,7 +208,7 @@ impl<S> PgAsyncDieselConnector<S> {
             // `FETCH FORWARD` is a cursor command with no typed DSL equivalent.
             let page = load_page_postgres_async(
                 &mut held.conn,
-                &ReadQuery::without_binds(&alloc::format!(
+                &ReadQuery::without_binds(&std::format!(
                     "FETCH FORWARD {batch} FROM {}",
                     held.name
                 )),
@@ -255,7 +254,7 @@ async fn read_fence(
 #[cfg(feature = "executor-diesel-async-postgres")]
 async fn begin_read_snapshot(
     conn: &mut diesel_async::AsyncPgConnection,
-    setup: &[alloc::string::String],
+    setup: &[std::string::String],
 ) -> diesel::QueryResult<crate::PgSnapshotFence> {
     sql_query(PG_READ_SNAPSHOT).execute(&mut *conn).await?;
     let fence = read_fence(conn).await?;
@@ -358,7 +357,7 @@ impl<S: SessionSetup + Send + Sync> AsyncConnector for PgAsyncDieselConnector<S>
                 self.next_cursor
                     .fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             );
-            let name = alloc::format!("subql_cursor_{}", id.0);
+            let name = std::format!("subql_cursor_{}", id.0);
 
             let opened = async {
                 // Through diesel's transaction manager, never a raw `BEGIN`.
@@ -373,7 +372,7 @@ impl<S: SessionSetup + Send + Sync> AsyncConnector for PgAsyncDieselConnector<S>
                 // is read here to report it.
                 let fence = begin_read_snapshot(&mut conn, auth.setup_statements()).await?;
                 let declaration = ReadQuery::owned(
-                    alloc::format!("DECLARE {name} NO SCROLL CURSOR FOR {}", query.sql()),
+                    std::format!("DECLARE {name} NO SCROLL CURSOR FOR {}", query.sql()),
                     query.binds().to_vec(),
                 );
                 boxed_postgres_read_query_owned(&declaration)?
@@ -396,12 +395,12 @@ impl<S: SessionSetup + Send + Sync> AsyncConnector for PgAsyncDieselConnector<S>
 
             self.cursors.lock().insert(
                 id,
-                CursorSlot::Idle(alloc::boxed::Box::new(PgAsyncCursor {
+                CursorSlot::Idle(std::boxed::Box::new(PgAsyncCursor {
                     conn,
                     name,
                     fence,
-                    columns: alloc::vec::Vec::new(),
-                    leftover: alloc::collections::VecDeque::new(),
+                    columns: std::vec::Vec::new(),
+                    leftover: std::collections::VecDeque::new(),
                 })),
             );
             Ok(id)

@@ -1,10 +1,6 @@
-#![cfg_attr(not(feature = "std"), no_std)]
 #![doc = include_str!("../README.md")]
 
 // Lint configuration is in [lints] section of Cargo.toml
-
-#[macro_use]
-extern crate alloc;
 
 // Re-export public API
 pub use compiler::vm::refusal::EvaluationRefusal;
@@ -15,7 +11,6 @@ pub use drift::{
     judge, refusal_reasons, CollationPathStep, Incompatibility, NoRefusals, Publication,
     PublishedChange, RefusalView, ReplicaIdentity, TableRules, TableShape, Verdict,
 };
-#[cfg(feature = "std")]
 pub use drift::{
     read_live_rules, DriftGuard, DriftGuardError, DriftSignal, DriftTableSignal, InlineLiveReader,
     LiveCatalog, LiveLoad, LiveRules, LiveShapeReader, LiveTable, RefusedTables, RulesFollowing,
@@ -36,19 +31,16 @@ pub use runtime::engine::durable::{
 pub use runtime::engine::replay::{
     ReplayAnswer, ReplayDetector, ReplayError, ReplayTable, ReplayValue,
 };
-#[cfg(feature = "std")]
 pub use runtime::Restored;
 pub use runtime::SubscriptionEngine;
 pub use types::*;
-pub use wal::{
-    parse_wal2json_v1, ChangeEvent, ChangeV1, MessageV2, PgCellFormat, PgChangeEvent, PgCommit,
-    PgRelation, PgRelationColumn, TransactionOrderError, Wal2JsonV2Event, Wal2JsonV2Reader,
-    WalParseError,
-};
 #[cfg(feature = "pg-streaming")]
 pub use wal::{BinaryUnavailable, PgTypeRegistry, PgTypeRegistryError, UnsendableColumn};
-#[cfg(feature = "std")]
 pub use wal::{BoundedCdcSource, CdcSource, SourceItem, SourceItemOf};
+pub use wal::{
+    ChangeEvent, PgCellFormat, PgChangeEvent, PgCommit, PgRelation, PgRelationColumn,
+    TransactionOrderError, WalParseError,
+};
 #[cfg(feature = "pg-streaming")]
 pub use wal::{
     ClusterIdentity, PgStreamingCdcSource, PgStreamingConfig, PgStreamingError, TimelineSwitch,
@@ -61,7 +53,6 @@ pub use checkpoint::{
     Checkpoint, NoCheckpoint, OpaqueCheckpoint, PgCommitPosition, PgLsn, PgSnapshotFence, PgXid,
     Seen,
 };
-#[cfg(feature = "std")]
 pub use clock::StdClock;
 #[cfg(feature = "pg-streaming")]
 pub use clock::TokioTimer;
@@ -84,7 +75,6 @@ pub mod catalog_helpers;
 pub mod checkpoint;
 pub mod clock;
 pub mod compiler;
-#[cfg(feature = "std")]
 pub mod config;
 pub mod drift;
 pub mod emit;
@@ -95,7 +85,6 @@ pub mod testing;
 pub mod memory_profile_workload;
 #[cfg(any(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite"))]
 pub mod patchset;
-#[cfg(feature = "std")]
 pub mod persistence;
 #[cfg(feature = "pg-streaming")]
 pub mod polling;

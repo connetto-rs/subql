@@ -1,5 +1,3 @@
-use alloc::vec::Vec;
-
 /// One authorization answer.
 ///
 /// Two states only. "Could not determine" is not a verdict: it is a

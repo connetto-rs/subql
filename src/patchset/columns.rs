@@ -6,11 +6,8 @@
 //! answers every lookup with one hash lookup and one slice index.
 
 use crate::backend::{Backend, PgVersion, Postgres};
-use alloc::borrow::Cow;
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::hash::{BuildHasher as _, Hasher as _};
+use std::borrow::Cow;
 
 use diesel::result::Error as DieselError;
 use sql_traits::prelude::{DatabaseLike, TableLike};
@@ -132,7 +129,7 @@ fn name_hash(hasher: &hashbrown::DefaultHashBuilder, name: &str) -> u64 {
 /// carries a `Result` and refuses explicitly instead of binding a default
 /// into a statement that is already wrong.
 pub fn unknown_column_error(table_name: &str, column_index: usize) -> DieselError {
-    refusal(alloc::format!(
+    refusal(std::format!(
         "column {column_index} of table {table_name} is not in the catalog"
     ))
 }
@@ -143,7 +140,7 @@ pub fn unknown_column_error(table_name: &str, column_index: usize) -> DieselErro
 /// refused.
 #[cfg(any(test, feature = "apply-patchset-postgres"))]
 pub fn bind_error(column: &str, expected: &str, got: &str) -> DieselError {
-    refusal(alloc::format!(
+    refusal(std::format!(
         "column `{column}` expects {expected}, got {got}"
     ))
 }
@@ -200,12 +197,11 @@ enum BindRefusal {
 mod tests {
     use super::{bind_error, shape_of, unknown_column_error, ColumnIndex};
     use crate::backend::Pg18;
-    use alloc::string::{String, ToString as _};
-    use alloc::vec::Vec;
     use sql_traits::prelude::{ColumnLike, DatabaseLike, TableLike as _};
     use sql_traits::structs::ParserDB;
     use sqlite_diff_rs::Value;
     use sqlparser::dialect::PostgreSqlDialect;
+    use std::string::{String, ToString as _};
 
     /// Every adapter refuses a mismatched cell with the same sentence, naming
     /// the column, the shape it takes and the shape it got.

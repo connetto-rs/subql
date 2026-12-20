@@ -6,8 +6,7 @@
 //! consumers, by snapshot refresh code, and by any caller that needs to
 //! turn a re-execution result into CDC-like deltas.
 
-use alloc::sync::Arc;
-use alloc::vec::Vec;
+use std::sync::Arc;
 
 use hashbrown::HashMap;
 

@@ -2,7 +2,6 @@
 //! and the readers that turn it into the guard's [`LiveShapeReader`].
 
 use crate::backend::PgVersion;
-use alloc::vec::Vec;
 
 use sql_traits::errors::LookupError;
 use sql_traits::prelude::DatabaseLike;
@@ -212,12 +211,11 @@ where
 mod tests {
     use super::*;
     use crate::backend::Pg18;
-    use alloc::collections::VecDeque;
-    use alloc::string::String;
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
     use sql_traits::structs::{IdentifierCase, ParserDB};
     use sqlparser::dialect::PostgreSqlDialect;
+    use std::collections::VecDeque;
 
     use crate::testing::block_on;
 

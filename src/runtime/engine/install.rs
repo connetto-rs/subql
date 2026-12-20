@@ -1,8 +1,7 @@
 //! [`crate::Install`] implementations: how each read tier's database result
 //! enters the engine.
-use super::{CdcEvent, DatabaseLike, IdTypes, SubscriptionEngine, SubscriptionId, Vec};
+use super::{CdcEvent, DatabaseLike, IdTypes, SubscriptionEngine, SubscriptionId};
 use crate::backend::{PgVersion, Postgres};
-use alloc::string::String;
 
 impl<E, I, DB> SubscriptionEngine<E, I, DB>
 where
@@ -36,7 +35,7 @@ where
         let mut decoded = Vec::with_capacity(rows.len());
         'rows: for row in rows {
             if row.len() != kinds.len() {
-                return Err(alloc::format!(
+                return Err(std::format!(
                     "it carries {got} cells where the subject and {columns} compared values \
                      were expected",
                     got = row.len(),
@@ -550,8 +549,8 @@ where
         }
         let crate::KeyedRowsInstall { columns, deltas } = input;
         // One shared allocation for every carried row, one for the removals.
-        let columns: alloc::sync::Arc<[String]> = columns.into();
-        let removed: alloc::sync::Arc<[String]> = alloc::sync::Arc::from(Vec::new());
+        let columns: std::sync::Arc<[String]> = columns.into();
+        let removed: std::sync::Arc<[String]> = std::sync::Arc::from(Vec::new());
         Ok(deltas
             .into_iter()
             .map(|delta| {
@@ -561,9 +560,9 @@ where
                     consumer_id: entry.consumer_id,
                     key: delta.key,
                     columns: if has_row {
-                        alloc::sync::Arc::clone(&columns)
+                        std::sync::Arc::clone(&columns)
                     } else {
-                        alloc::sync::Arc::clone(&removed)
+                        std::sync::Arc::clone(&removed)
                     },
                     row: delta.row,
                     checkpoint: delta.checkpoint,

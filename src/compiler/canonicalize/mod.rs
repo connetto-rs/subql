@@ -4,8 +4,6 @@
 //! calls and maps that crate's error onto [`RegisterError`].
 
 use crate::RegisterError;
-use alloc::format;
-use alloc::string::{String, ToString};
 use sqlparser::ast::Expr;
 use sqlparser::dialect::Dialect;
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer};

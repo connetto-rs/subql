@@ -1,7 +1,3 @@
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-
 /// Escape a string for embedding as a single-quoted SQL literal.
 pub(super) fn sql_string_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
@@ -43,7 +39,6 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{hex_decode, render_lsn, sql_string_literal};
-    use alloc::vec::Vec;
 
     #[test]
     fn hex_decode_round_trip() {

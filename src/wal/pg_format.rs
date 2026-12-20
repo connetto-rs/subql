@@ -25,10 +25,8 @@ pub use registry::{
 
 #[cfg(feature = "pg-streaming")]
 mod registry {
-    use alloc::collections::BTreeMap;
-    use alloc::string::String;
-    use alloc::sync::Arc;
-    use alloc::vec::Vec;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use pg_walstream::RelationColumn;
 
@@ -101,7 +99,7 @@ mod registry {
         /// Raised by the server's send call while streaming, naming only the
         /// type, as for a column added after the source connected.
         #[error("the server cannot send a published value in binary: {0}")]
-        MidStream(alloc::boxed::Box<pg_walstream::ServerError>),
+        MidStream(std::boxed::Box<pg_walstream::ServerError>),
     }
 
     impl BinaryUnavailable {
@@ -114,7 +112,7 @@ mod registry {
                 .filter(|server| {
                     server.code == Some(pg_walstream::sqlstate::pg::UNDEFINED_FUNCTION)
                 })
-                .map(|server| Self::MidStream(alloc::boxed::Box::new(server.clone())))
+                .map(|server| Self::MidStream(std::boxed::Box::new(server.clone())))
         }
     }
 
@@ -214,8 +212,6 @@ mod registry {
             range_subtype: &str,
             fields: &str,
         ) -> Result<Self, PgTypeRegistryError> {
-            use alloc::string::ToString;
-
             let read_oid = |column, text: &str| {
                 text.parse::<u32>()
                     .map_err(|_| PgTypeRegistryError::MalformedColumn {
@@ -273,7 +269,7 @@ mod registry {
             if !self.sends_binary(oid) {
                 return None;
             }
-            let mut seen = alloc::collections::BTreeSet::from([oid]);
+            let mut seen = std::collections::BTreeSet::from([oid]);
             let mut pending = vec![oid];
             while let Some(current) = pending.pop() {
                 let Some(shape) = self.types.get(&current) else {
@@ -302,8 +298,6 @@ mod registry {
             column: &str,
             type_oid: u32,
         ) -> Option<UnsendableColumn> {
-            use alloc::string::ToString;
-
             self.unsendable_within(type_oid)
                 .map(|unsendable_type_oid| UnsendableColumn {
                     schema: schema.to_string(),

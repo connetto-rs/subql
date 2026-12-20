@@ -14,7 +14,6 @@
 //! resolution from the subql catalog.
 
 use crate::backend::Pg18;
-use alloc::boxed::Box;
 
 use diesel::result::Error as DieselError;
 use diesel::sqlite::Sqlite;
@@ -78,8 +77,6 @@ where
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use alloc::string::{String, ToString};
-    use alloc::vec::Vec;
 
     use diesel::sqlite::Sqlite;
     use sql_traits::structs::ParserDB;

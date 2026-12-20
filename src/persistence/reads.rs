@@ -14,8 +14,6 @@
 //! judges every answer on its own tables rather than refusing the whole file
 //! because one unrelated table changed.
 
-use alloc::string::String;
-use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{PgVersion, Postgres};
@@ -35,7 +33,7 @@ const HEADER_LEN: usize = 15;
 const MAX_PAYLOAD_LEN: u64 = 64 * 1024 * 1024;
 
 mod bound_query_wire {
-    use super::{PgVersion, Postgres, String, Vec};
+    use super::{PgVersion, Postgres};
     use crate::backend::Backend;
     use crate::backend::Value;
     use serde::ser::{Error as _, SerializeSeq};
@@ -288,7 +286,7 @@ pub fn serialize<I: IdTypes, V: PgVersion + 'static>(
     payload: &ReadsPayload<I, V>,
 ) -> Result<Vec<u8>, StorageError> {
     let body = crate::persistence::codec::serialize(payload)
-        .map_err(|e| StorageError::Codec(alloc::format!("reads serialize failed: {e}")))?;
+        .map_err(|e| StorageError::Codec(std::format!("reads serialize failed: {e}")))?;
     let mut bytes = Vec::with_capacity(HEADER_LEN + body.len());
     bytes.extend_from_slice(&MAGIC);
     bytes.extend_from_slice(&VERSION.to_be_bytes());
@@ -318,7 +316,7 @@ pub fn deserialize<I: IdTypes, V: PgVersion + 'static>(
     }
     let version = u16::from_be_bytes([bytes[5], bytes[6]]);
     if version != VERSION {
-        return Err(StorageError::Corrupt(alloc::format!(
+        return Err(StorageError::Corrupt(std::format!(
             "reads file version {version}, this build writes {VERSION}"
         )));
     }
@@ -326,7 +324,7 @@ pub fn deserialize<I: IdTypes, V: PgVersion + 'static>(
         bytes[11], bytes[12], bytes[13], bytes[14],
     ]));
     if body_len > MAX_PAYLOAD_LEN {
-        return Err(StorageError::Corrupt(alloc::format!(
+        return Err(StorageError::Corrupt(std::format!(
             "reads file claims {body_len} bytes of payload"
         )));
     }
@@ -337,7 +335,7 @@ pub fn deserialize<I: IdTypes, V: PgVersion + 'static>(
             StorageError::Corrupt(String::from("reads file payload length does not match"))
         })?;
     crate::persistence::codec::deserialize(body)
-        .map_err(|e| StorageError::Codec(alloc::format!("reads deserialize failed: {e}")))
+        .map_err(|e| StorageError::Codec(std::format!("reads deserialize failed: {e}")))
 }
 
 #[cfg(test)]
@@ -351,12 +349,12 @@ mod tests {
     };
 
     fn payload() -> ReadsPayload<DefaultIds, Pg18> {
-        payload_with_binds(alloc::vec![Value::Float(5.0)])
+        payload_with_binds(std::vec![Value::Float(5.0)])
     }
 
     fn payload_with_binds(binds: Vec<Value<Postgres>>) -> ReadsPayload<DefaultIds, Pg18> {
         ReadsPayload {
-            in_process: alloc::vec![InProcessEntry::<DefaultIds, Pg18> {
+            in_process: std::vec![InProcessEntry::<DefaultIds, Pg18> {
                 subscription_id: 8,
                 consumer_id: 4,
                 scope: crate::SubscriptionScope::Durable,
@@ -366,7 +364,7 @@ mod tests {
                 ),
                 database_reads_per_consumer: true,
             }],
-            entries: alloc::vec![ReadEntry::<DefaultIds, Pg18> {
+            entries: std::vec![ReadEntry::<DefaultIds, Pg18> {
                 subscription_id: 7,
                 consumer_id: 3,
                 scope: crate::SubscriptionScope::Durable,
@@ -374,7 +372,7 @@ mod tests {
                     String::from("SELECT MIN(price) FROM orders"),
                     binds,
                 ),
-                tables: alloc::vec![(
+                tables: std::vec![(
                     1,
                     ShardFingerprintEnvelope {
                         algorithm_id: 1,
@@ -504,14 +502,14 @@ mod tests {
 
     fn every_builtin_bind() -> Vec<Value<Postgres>> {
         let timestamp = parse_timestamp("2026-01-02 03:04:05.678901").expect("valid timestamp");
-        alloc::vec![
+        std::vec![
             Value::Missing,
             Value::Null,
             Value::Bool(true),
             Value::Int(-42),
             Value::Float(-12.5),
             Value::String(String::from("fixed string")),
-            Value::Bytes(alloc::vec![0, 1, 127, 255]),
+            Value::Bytes(std::vec![0, 1, 127, 255]),
             Value::Uuid(PgUuid::parse("550e8400-e29b-41d4-a716-446655440000").expect("valid UUID"),),
             Value::Timestamp(timestamp),
             Value::TimestampTz(
@@ -577,7 +575,7 @@ mod tests {
         bytes[5..7].copy_from_slice(&99u16.to_be_bytes());
         let refused = deserialize::<DefaultIds, Pg18>(&bytes).expect_err("version is checked");
         assert!(
-            alloc::format!("{refused}").contains("version 99"),
+            std::format!("{refused}").contains("version 99"),
             "the refusal names the version it found, got {refused}"
         );
     }
@@ -610,7 +608,7 @@ mod tests {
     fn an_entry_written_before_the_read_mode_field_is_refused() {
         let old = ReadsPayloadWithoutReadMode::<DefaultIds, Pg18> {
             entries: Vec::new(),
-            in_process: alloc::vec![InProcessEntryWithoutReadMode::<DefaultIds, Pg18> {
+            in_process: std::vec![InProcessEntryWithoutReadMode::<DefaultIds, Pg18> {
                 subscription_id: 8,
                 consumer_id: 4,
                 scope: crate::SubscriptionScope::Durable,
@@ -632,7 +630,7 @@ mod tests {
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(&body);
         let refused = deserialize::<DefaultIds, Pg18>(&bytes).expect_err("the version is checked");
-        let message = alloc::format!("{refused}");
+        let message = std::format!("{refused}");
         assert!(
             message.contains("version 5"),
             "the refusal names the version it found, got {message}"
@@ -648,7 +646,7 @@ mod tests {
         let bytes = serialize(&payload()).expect("serialize");
         let refused = deserialize::<DefaultIds, Pg18>(&bytes[..bytes.len() - 3])
             .expect_err("length is checked");
-        assert!(alloc::format!("{refused}").contains("length"), "{refused}");
+        assert!(std::format!("{refused}").contains("length"), "{refused}");
     }
 
     /// The header check refuses one byte short and admits exactly enough.
@@ -663,14 +661,14 @@ mod tests {
         let short = deserialize::<DefaultIds, Pg18>(&bytes[..HEADER_LEN - 1])
             .expect_err("a byte short of a header is not a file");
         assert!(
-            alloc::format!("{short}").contains("shorter than its header"),
+            std::format!("{short}").contains("shorter than its header"),
             "{short}"
         );
 
         let header_only = deserialize::<DefaultIds, Pg18>(&bytes[..HEADER_LEN])
             .expect_err("a header claiming a body it does not carry");
         assert!(
-            !alloc::format!("{header_only}").contains("shorter than its header"),
+            !std::format!("{header_only}").contains("shorter than its header"),
             "a file exactly a header long is past that check, got {header_only}"
         );
     }
@@ -690,13 +688,13 @@ mod tests {
         write_len(&mut bytes, u64::from(u32::MAX));
         let over = deserialize::<DefaultIds, Pg18>(&bytes)
             .expect_err("a claim past the ceiling is refused");
-        assert!(alloc::format!("{over}").contains("claims"), "{over}");
+        assert!(std::format!("{over}").contains("claims"), "{over}");
 
         write_len(&mut bytes, MAX_PAYLOAD_LEN);
         let on_it = deserialize::<DefaultIds, Pg18>(&bytes)
             .expect_err("the body does not match that claim");
         assert!(
-            !alloc::format!("{on_it}").contains("claims"),
+            !std::format!("{on_it}").contains("claims"),
             "a claim of exactly the ceiling is not past it, got {on_it}"
         );
     }

@@ -1,13 +1,10 @@
 //! PostgreSQL array cells as the server writes them, read into their
 //! elements.
 //!
-//! An array travels as `array_out`'s text on a text stream and in wal2json,
-//! and as `array_send`'s bytes on a binary pgoutput stream. Either way the
+//! An array travels as `array_out` text or `array_send` bytes in `pgoutput`.
+//! Either way the
 //! elements are visited in row-major order, the order `UNNEST` yields them, so
 //! a multidimensional value reads as its flattened elements.
-
-use alloc::string::String;
-use alloc::vec::Vec;
 
 use super::pg_type::text_to_pg_value_by_kind;
 use crate::backend::{decode_cell, ArrayCell, Pg18, Postgres, ScalarKindOf, Value};
@@ -418,8 +415,6 @@ pub fn array_send(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use alloc::string::{String, ToString};
-    use alloc::vec::Vec;
 
     use super::text_array_elements;
     use crate::ValueError;
@@ -550,7 +545,6 @@ mod tests {
 
     #[cfg(feature = "pg-streaming")]
     mod binary {
-        use alloc::vec::Vec;
 
         use super::super::{array_send, binary_array_elements};
         use crate::ValueError;
@@ -582,7 +576,7 @@ mod tests {
                 read(&bytes).unwrap(),
                 (
                     25,
-                    alloc::vec![
+                    std::vec![
                         Some(b"a".to_vec()),
                         None,
                         Some(Vec::new()),

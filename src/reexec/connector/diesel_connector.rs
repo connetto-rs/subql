@@ -11,7 +11,6 @@ use super::{
 use crate::backend::Pg18;
 use crate::backend::{PgVersion, Postgres};
 use crate::backend::{ScalarFamily, Value};
-use alloc::boxed::Box;
 use core::cell::RefCell;
 use diesel::query_builder::{BoxedSqlQuery, SqlQuery};
 use diesel::query_dsl::LoadQuery;
@@ -108,7 +107,7 @@ pub(super) fn load_scalar_row<C, V>(
     conn: &mut C,
     query: &ReadQuery<'_, V>,
     kinds: &[ScalarFamily],
-) -> QueryResult<alloc::vec::Vec<Value<Postgres<V>>>>
+) -> QueryResult<std::vec::Vec<Value<Postgres<V>>>>
 where
     C: diesel::connection::LoadConnection,
     C::Backend: super::ScalarSqlBackend + crate::diesel_decode::RowFieldDecode,
@@ -255,7 +254,7 @@ where
         auth: &S,
     ) -> Result<
         (
-            alloc::vec::Vec<Value<Postgres<V>>>,
+            std::vec::Vec<Value<Postgres<V>>>,
             Option<<Self::Checkpoint as crate::Checkpoint>::Fence>,
         ),
         ScalarRowError<Self::Error>,
@@ -339,13 +338,13 @@ fn collect_page<'conn, C, V, Q>(
     conn: &'conn mut C,
     query: Q,
     max_bytes: usize,
-) -> QueryResult<(alloc::vec::Vec<crate::diesel_decode::DynamicRow<V>>, bool)>
+) -> QueryResult<(std::vec::Vec<crate::diesel_decode::DynamicRow<V>>, bool)>
 where
     C: diesel::connection::LoadConnection<diesel::connection::DefaultLoadingMode>,
     V: PgVersion + 'static,
     Q: LoadQuery<'conn, C, crate::diesel_decode::DynamicRow<V>>,
 {
-    let mut rows = alloc::vec::Vec::new();
+    let mut rows = std::vec::Vec::new();
     let mut spent = 0_usize;
     let iter = diesel::query_dsl::LoadQuery::<'conn, C, crate::diesel_decode::DynamicRow<V>>::internal_load(
         query,
@@ -371,10 +370,10 @@ where
 /// The page `rows` make, named by the first row's columns.
 #[cfg(feature = "executor-diesel")]
 fn page_of<V: PgVersion + 'static>(
-    rows: alloc::vec::Vec<crate::diesel_decode::DynamicRow<V>>,
+    rows: std::vec::Vec<crate::diesel_decode::DynamicRow<V>>,
     more: bool,
 ) -> RowPage<V> {
-    let mut columns = alloc::vec::Vec::new();
+    let mut columns = std::vec::Vec::new();
     let rows = rows
         .into_iter()
         .map(|row| {

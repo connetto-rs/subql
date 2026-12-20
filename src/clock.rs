@@ -12,11 +12,11 @@
 //! only when the test calls [`ManualClock::advance`]. `TokioTimer`, under
 //! the `pg-streaming` feature, reads and sleeps on tokio's clock.
 
-use alloc::sync::Arc;
 use core::future::{poll_fn, Future};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 use core::time::Duration;
+use std::sync::Arc;
 
 /// Monotonic time source.
 ///
@@ -27,7 +27,7 @@ use core::time::Duration;
 ///
 /// `Send + Sync` so the trait works in both single-threaded sync engines
 /// and multi-threaded async runtimes. Subql stores clocks behind
-/// [`Arc<dyn Clock>`](alloc::sync::Arc) so the same clock can be shared
+/// [`Arc<dyn Clock>`](std::sync::Arc) so the same clock can be shared
 /// across multiple engines without ownership games.
 pub trait Clock: Send + Sync {
     /// Current monotonic position in microseconds from this clock's
@@ -36,13 +36,11 @@ pub trait Clock: Send + Sync {
 }
 
 /// Default clock for `std` builds: reads `std::time::Instant`.
-#[cfg(feature = "std")]
 #[derive(Debug)]
 pub struct StdClock {
     origin: std::time::Instant,
 }
 
-#[cfg(feature = "std")]
 impl StdClock {
     /// Construct a clock anchored at "now" of the calling thread.
     #[must_use]
@@ -53,14 +51,12 @@ impl StdClock {
     }
 }
 
-#[cfg(feature = "std")]
 impl Default for StdClock {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(feature = "std")]
 impl Clock for StdClock {
     fn now_micros(&self) -> u64 {
         let elapsed = std::time::Instant::now().saturating_duration_since(self.origin);

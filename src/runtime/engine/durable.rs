@@ -9,13 +9,10 @@ use super::{CdcEvent, DatabaseLike, IdTypes, SubscriptionEngine};
 use crate::access_rules::FollowedRules;
 use crate::backend::{PgVersion, Postgres};
 use crate::{Checkpoint, SubscriptionRequest, SubscriptionScope, TableId};
-use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
-use alloc::string::{String, ToString};
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use rpds::RedBlackTreeMapSync;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const VERSION: u32 = 2;
 

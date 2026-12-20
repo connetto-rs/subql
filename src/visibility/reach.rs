@@ -1,11 +1,9 @@
 //! The index behind [`PolicyReach`](super::PolicyReach) for the policies
 //! judging PostgreSQL row-level security through `rlsish`.
 
-use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::ops::ControlFlow;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rlsish::{Read, Rule, Settings, Statement};
 use sql_traits::prelude::DatabaseLike;
@@ -268,8 +266,6 @@ fn own_columns<DB: DatabaseLike>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use alloc::vec;
-    use alloc::vec::Vec;
 
     use sql_traits::structs::{Deployment, ParserDB, SessionSetting, SettingValue};
     use sqlparser::ast::DataType;
@@ -283,8 +279,8 @@ mod tests {
     use crate::visibility::served::ServedIds;
     use crate::visibility::{EventRow, LocalPolicy, PolicyReach};
     use crate::{catalog_helpers, ColumnId, TableId};
-    use alloc::collections::BTreeMap;
-    use alloc::sync::Arc;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     const SCHEMA: &str = "CREATE ROLE app;
         CREATE TABLE members (doc INT, member TEXT);
@@ -529,7 +525,7 @@ mod tests {
         let database = Arc::new(
             ParserDB::parse(
                 &PostgreSqlDialect {},
-                &alloc::format!(
+                &std::format!(
                     "CREATE ROLE app;
                  CREATE TABLE docs (id INT PRIMARY KEY, owner UUID);
                  GRANT {grant} TO app;
@@ -584,7 +580,7 @@ mod tests {
             "FOR UPDATE USING",
             "FOR DELETE USING",
         ] {
-            let policies = alloc::format!(
+            let policies = std::format!(
                 "CREATE POLICY reading ON docs FOR SELECT USING (true);
                  CREATE POLICY writing ON docs {write}
                      (owner = current_setting('app.user_id', true)::uuid);"

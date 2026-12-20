@@ -11,7 +11,6 @@
 use crate::backend::{ArrayCell, PgVersion, Postgres, RowKind, Value};
 use crate::types::{ColumnId, EventKind, TableId};
 use crate::Checkpoint;
-use alloc::vec::Vec;
 use sql_traits::prelude::DatabaseLike;
 
 /// One CDC wire format, read against an already-resolved table.
@@ -109,7 +108,7 @@ macro_rules! wire_cdc_event {
             fn pk_columns<DB: sql_traits::prelude::DatabaseLike>(
                 &self,
                 db: &DB,
-            ) -> alloc::vec::Vec<$crate::types::ColumnId> {
+            ) -> std::vec::Vec<$crate::types::ColumnId> {
                 let table_id = $crate::wal::wire_event::WireEvent::wire_table_id(self, db);
                 $crate::wal::wire_event::WireEvent::wire_pk_columns(self, db, table_id)
             }
@@ -118,14 +117,14 @@ macro_rules! wire_cdc_event {
                 &self,
                 db: &DB,
                 table_id: $crate::types::TableId,
-            ) -> alloc::vec::Vec<$crate::types::ColumnId> {
+            ) -> std::vec::Vec<$crate::types::ColumnId> {
                 $crate::wal::wire_event::WireEvent::wire_pk_columns(self, db, table_id)
             }
 
             fn changed_columns<DB: sql_traits::prelude::DatabaseLike>(
                 &self,
                 db: &DB,
-            ) -> alloc::vec::Vec<$crate::types::ColumnId> {
+            ) -> std::vec::Vec<$crate::types::ColumnId> {
                 let table_id = $crate::wal::wire_event::WireEvent::wire_table_id(self, db);
                 $crate::wal::wire_event::WireEvent::wire_changed_columns(self, db, table_id)
             }
@@ -134,7 +133,7 @@ macro_rules! wire_cdc_event {
                 &self,
                 db: &DB,
                 table_id: $crate::types::TableId,
-            ) -> alloc::vec::Vec<$crate::types::ColumnId> {
+            ) -> std::vec::Vec<$crate::types::ColumnId> {
                 $crate::wal::wire_event::WireEvent::wire_changed_columns(self, db, table_id)
             }
 

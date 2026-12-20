@@ -21,9 +21,7 @@ pub const PG_COMMAND: [&str; 11] = [
     "-c",
     "max_connections=400",
     "-c",
-    // PostgreSQL 16.15 made this an allow-list that replaces rather
-    // than extends, so the two shipped plugins are repeated.
-    "output_plugin_libraries=pgoutput,test_decoding,wal2json",
+    "output_plugin_libraries=pgoutput,test_decoding",
 ];
 
 fn pg_request() -> ContainerRequest<GenericImage> {
@@ -144,6 +142,7 @@ impl PgDatabase {
 
     /// A replication slot name for this database. Slot names are cluster
     /// wide, so `base` is prefixed with the database name.
+    #[cfg(any(feature = "pg-streaming", feature = "pgoutput-emit"))]
     pub fn slot(&self, base: &str) -> String {
         format!("{}_{base}", self.name)
     }
@@ -208,17 +207,6 @@ pub fn postgres_allows(pg: &mut PgConnection, role: &str, sql: &str) -> bool {
     }
 }
 
-/// Create a logical replication slot driven by `wal2json`. Name it through
-/// [`PgDatabase::slot`].
-pub fn create_slot(conn: &mut PgConnection, name: &str) {
-    // Replication administration, which the query DSL does not express.
-    diesel::sql_query(format!(
-        "SELECT pg_create_logical_replication_slot('{name}', 'wal2json')"
-    ))
-    .execute(conn)
-    .expect("create logical replication slot");
-}
-
 /// Drop a replication slot, waiting out a walsender that still holds it.
 ///
 /// A streaming source releases its slot when its replication connection
@@ -242,57 +230,9 @@ fn try_drop_slot(conn: &mut PgConnection, name: &str) -> QueryResult<()> {
 }
 
 /// Drop a replication slot, waiting out a walsender that still holds it.
+#[cfg(feature = "pg-streaming")]
 pub fn drop_slot(conn: &mut PgConnection, name: &str) {
     try_drop_slot(conn, name).unwrap_or_else(|err| panic!("drop replication slot {name}: {err}"));
-}
-
-/// Drain every queued WAL change from the named slot as wal2json v2 JSON
-/// strings, in commit order. The options match what
-/// [`subql::Wal2JsonV2Reader`] expects: `format-version=2` with its
-/// transaction boundaries, `include-pk=true`, and `include-lsn=true` with
-/// `include-xids=true` so each begin names the commit position and the
-/// transaction the reader places its rows at.
-pub fn drain_slot(conn: &mut PgConnection, name: &str) -> Vec<String> {
-    #[derive(diesel::QueryableByName)]
-    struct Row {
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        data: String,
-    }
-    // Set-returning replication function, which the query DSL does not express.
-    let rows: Vec<Row> = diesel::sql_query(format!(
-        "SELECT data FROM pg_logical_slot_get_changes(\
-            '{name}', NULL, NULL, \
-            'format-version', '2', \
-            'include-pk', 'true', \
-            'include-lsn', 'true', \
-            'include-xids', 'true'\
-        )"
-    ))
-    .load(conn)
-    .expect("pg_logical_slot_get_changes");
-    rows.into_iter().map(|r| r.data).collect()
-}
-
-/// The row events a drained wal2json v2 stream carries, placed in commit order.
-pub fn read_wal2json_v2(messages: &[String]) -> Vec<subql::Wal2JsonV2Event> {
-    let mut reader = subql::Wal2JsonV2Reader::new();
-    messages
-        .iter()
-        .filter_map(|message| reader.parse(message.as_bytes()).expect("wal2json parse"))
-        .collect()
-}
-
-/// `row` framed as the only row of a wal2json v2 transaction.
-#[cfg(any(
-    feature = "executor-diesel-postgres",
-    feature = "executor-diesel-async-postgres"
-))]
-pub fn in_transaction(row: &str) -> Vec<String> {
-    vec![
-        r#"{"action":"B"}"#.into(),
-        row.into(),
-        r#"{"action":"C"}"#.into(),
-    ]
 }
 
 /// Create a Postgres `PUBLICATION` over a single table. Required before
@@ -319,14 +259,6 @@ pub fn create_pgoutput_slot(conn: &mut PgConnection, name: &str) {
     .expect("create pgoutput slot");
 }
 
-/// The catalog DDL the two Postgres re-execution suites share.
-#[cfg(any(
-    feature = "executor-diesel-postgres",
-    feature = "executor-diesel-async-postgres",
-))]
-pub const ORDERS_DDL: &str =
-    "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);";
-
 /// The server-side DDL. `DOUBLE PRECISION` is the canonical 8-byte float, so
 /// the `Nullable<Double>` row type in `DieselConnector` decodes cleanly.
 #[cfg(any(
@@ -340,15 +272,12 @@ pub const ORDERS_PG_DDL: &str = "CREATE TABLE orders (
     status TEXT
 )";
 
-/// DDL, `REPLICA IDENTITY FULL`, seed rows, replication slot.
-///
-/// The seeds are inserted before the slot is created, so their WAL records
-/// never reach it and a test observes only its own DML.
+/// Create and seed the `orders` table.
 #[cfg(any(
     feature = "executor-diesel-postgres",
     feature = "executor-diesel-async-postgres",
 ))]
-pub fn setup_orders(conn: &mut diesel::PgConnection, seed: &[(i64, f64)], slot: &str) {
+pub fn setup_orders(conn: &mut diesel::PgConnection, seed: &[(i64, f64)]) {
     diesel::sql_query(ORDERS_PG_DDL)
         .execute(conn)
         .expect("CREATE TABLE");
@@ -363,7 +292,6 @@ pub fn setup_orders(conn: &mut diesel::PgConnection, seed: &[(i64, f64)], slot: 
         .execute(conn)
         .expect("seed insert");
     }
-    super::create_slot(conn, slot);
 }
 
 /// One more row, for a commit that lands while a read is parked.
@@ -373,16 +301,6 @@ pub fn setup_orders(conn: &mut diesel::PgConnection, seed: &[(i64, f64)], slot: 
 ))]
 pub fn orders_insert(id: i64) -> String {
     format!("INSERT INTO orders (id, price, quantity, status) VALUES ({id}, 7.0, 1, 'paid')")
-}
-
-/// The in-process catalog the engine and the parser share.
-#[cfg(any(
-    feature = "executor-diesel-postgres",
-    feature = "executor-diesel-async-postgres",
-))]
-pub fn orders_catalog() -> sql_traits::structs::ParserDB {
-    sql_traits::structs::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ORDERS_DDL)
-        .expect("parse DDL")
 }
 
 /// Two rows holding one column of every scalar family a re-read answers in.

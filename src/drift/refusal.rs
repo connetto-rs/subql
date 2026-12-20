@@ -8,8 +8,6 @@
 //! the guard's shared handle, [`RefusedTables`](crate::drift::guard::RefusedTables),
 //! is behind `std` with the guard.
 
-use alloc::vec::Vec;
-
 use super::verdict::Incompatibility;
 
 /// A view of the tables a [`crate::DriftGuard`] has refused, which the

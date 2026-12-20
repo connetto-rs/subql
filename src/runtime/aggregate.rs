@@ -10,8 +10,6 @@ use crate::checkpoint::{Checkpoint, ReadFence, Seen, UnseenLog};
 use crate::compiler::AggSpec;
 use crate::reexec::maintain::LatestFence;
 use crate::{AggValue, AggregateInstallError, IdTypes, SubscriptionId};
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::str::FromStr;
 use hashbrown::HashMap;
 

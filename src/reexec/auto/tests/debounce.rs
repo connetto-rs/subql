@@ -16,9 +16,9 @@ use crate::backend::Pg18;
 )]
 #[test]
 fn a_debounced_unanswered_read_is_reported() {
-    let clock = alloc::sync::Arc::new(crate::ManualClock::new(0));
+    let clock = std::sync::Arc::new(crate::ManualClock::new(0));
     let engine_clock: crate::ClockHandle = clock.clone();
-    let (e0, tid) = engine_with_values(alloc::vec![]);
+    let (e0, tid) = engine_with_values(std::vec![]);
     let mut engine = e0
         .with_clock(engine_clock)
         .with_debounce_per_query(core::time::Duration::from_millis(100));
@@ -44,8 +44,8 @@ fn a_debounced_unanswered_read_is_reported() {
         .cursor_pages
         .borrow_mut()
         .push(crate::reexec::RowPage {
-            columns: alloc::vec![String::from("id"), String::from("status")],
-            rows: alloc::vec![alloc::vec![Value::Int(1), Value::String("paid".into())]],
+            columns: std::vec![String::from("id"), String::from("status")],
+            rows: std::vec![std::vec![Value::Int(1), Value::String("paid".into())]],
             more: false,
         });
     let first = engine
@@ -83,12 +83,12 @@ fn a_debounced_unanswered_read_is_reported() {
 // need an already-coerced source. Allow the clippy lint here.
 #[allow(clippy::clone_on_ref_ptr)]
 fn debounce_skips_within_window_and_fires_after() {
-    let clock = alloc::sync::Arc::new(crate::ManualClock::new(0));
+    let clock = std::sync::Arc::new(crate::ManualClock::new(0));
     let engine_clock: crate::ClockHandle = clock.clone();
     // Two values in the connector queue: one for the first re-exec,
     // one for the post-window re-exec. The "within window" re-exec
     // is debounced and never reaches the connector.
-    let (e0, tid) = engine_with_values(alloc::vec![Value::Float(20.0), Value::Float(7.0)]);
+    let (e0, tid) = engine_with_values(std::vec![Value::Float(20.0), Value::Float(7.0)]);
     let mut e = e0
         .with_clock(engine_clock)
         .with_debounce_per_query(core::time::Duration::from_millis(100));
@@ -166,7 +166,7 @@ fn debounce_skips_within_window_and_fires_after() {
 /// triggers fire as normal.
 #[test]
 fn debounce_without_clock_is_a_noop() {
-    let (e0, tid) = engine_with_values(alloc::vec![Value::Float(9.0), Value::Float(7.0)]);
+    let (e0, tid) = engine_with_values(std::vec![Value::Float(9.0), Value::Float(7.0)]);
     let mut e = e0.with_debounce_per_query(core::time::Duration::from_hours(1));
 
     crate::reexec::test_fixtures::bootstrap_scalar_query(
@@ -194,7 +194,7 @@ fn debounce_without_clock_is_a_noop() {
 
 #[test]
 fn grouped_debounce_is_scoped_by_group_key() {
-    let clock = alloc::sync::Arc::new(crate::ManualClock::new(0));
+    let clock = std::sync::Arc::new(crate::ManualClock::new(0));
     let engine_clock: crate::ClockHandle = clock;
     let (engine, _) = engine_with_values(Vec::new());
     let mut engine = engine
@@ -223,9 +223,9 @@ fn grouped_debounce_is_scoped_by_group_key() {
 /// never gets a read at all.
 #[test]
 fn a_read_exactly_one_window_later_is_not_skipped() {
-    let clock = alloc::sync::Arc::new(crate::ManualClock::new(0));
-    let engine_clock: crate::ClockHandle = alloc::sync::Arc::<crate::ManualClock>::clone(&clock);
-    let (engine, _tid) = engine_with_values(alloc::vec![]);
+    let clock = std::sync::Arc::new(crate::ManualClock::new(0));
+    let engine_clock: crate::ClockHandle = std::sync::Arc::<crate::ManualClock>::clone(&clock);
+    let (engine, _tid) = engine_with_values(std::vec![]);
     let mut engine = engine
         .with_clock(engine_clock)
         .with_debounce_per_query(core::time::Duration::from_secs(1));
@@ -251,12 +251,12 @@ fn a_read_exactly_one_window_later_is_not_skipped() {
 /// their floor rather than the caller's zero.
 #[test]
 fn a_zero_budget_clamps_to_one() {
-    let (engine, _tid) = engine_with_values(alloc::vec![]);
+    let (engine, _tid) = engine_with_values(std::vec![]);
     let engine = engine.with_max_keys_per_read(0).with_max_page_bytes(0);
     assert_eq!(engine.max_keys_per_read, 1, "zero keys means one at a time");
     assert_eq!(engine.max_page_bytes, 1, "and zero bytes means one row");
 
-    let (other, _tid) = engine_with_values(alloc::vec![]);
+    let (other, _tid) = engine_with_values(std::vec![]);
     let other = other.with_max_keys_per_read(9).with_max_page_bytes(4096);
     assert_eq!(
         other.max_keys_per_read, 9,
@@ -268,7 +268,7 @@ fn a_zero_budget_clamps_to_one() {
 /// The count of captured queries follows the registry.
 #[test]
 fn the_reexec_query_count_follows_the_registry() {
-    let (mut engine, _tid) = engine_with_values(alloc::vec![]);
+    let (mut engine, _tid) = engine_with_values(std::vec![]);
     assert_eq!(engine.reexec_query_count(), 0, "nothing is captured yet");
     crate::reexec::test_fixtures::register_scalar_query(
         &mut engine,

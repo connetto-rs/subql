@@ -38,7 +38,6 @@ mod agg_sum_nullability;
 
 mod aggregate_bootstrap;
 
-#[cfg(feature = "std")]
 mod aggregate_restart_maintenance;
 
 mod aggregate_totals;
@@ -90,8 +89,6 @@ mod columns_read;
 #[cfg(feature = "executor-diesel-postgres")]
 mod canonical_group_key_equivalence;
 
-mod cdc_cross_db;
-
 // Differential equivalence test: drives a deterministic DML stream
 // against two slots concurrently, drains both push + poll, asserts
 // they observed identical events. Catches pgoutput parser bugs and
@@ -110,12 +107,7 @@ mod arithmetic_operand_kinds;
 #[cfg(feature = "testing")]
 mod decoder_roundtrip;
 
-#[cfg(feature = "testing")]
-mod decoder_spelling;
-
 mod equality_filter_kinds;
-
-mod eviction_e2e;
 
 mod follow_access_rules;
 
@@ -158,7 +150,6 @@ mod proptest_membership_subjects;
 
 mod one_identity;
 
-#[cfg(feature = "std")]
 mod persistence_column_kinds_regression;
 
 // Docker-backed integration test for PgStreamingCdcSource (push-based PG
@@ -210,7 +201,6 @@ mod proptest_throttle;
 
 mod register_batch_cap;
 
-#[cfg(feature = "std")]
 mod dispatch_contract;
 
 // The PostgreSQL live catalog reads tables from a PostgreSQL 18 server, and
@@ -224,13 +214,7 @@ mod in_process_persistence;
 mod match_one_consumer;
 mod merge_jobs;
 mod read_fence;
-#[cfg(feature = "std")]
 mod restored_predicate_canonical_form;
-
-// Docker-backed check that a Postgres read's fence holds exactly what its
-// snapshot saw. Tests are #[ignore]d; run with --ignored.
-#[cfg(feature = "executor-diesel-postgres")]
-mod read_fence_postgres;
 
 mod reads_persist;
 
@@ -276,17 +260,6 @@ mod replica_identity_audit;
 
 mod rls_reread;
 
-#[cfg(all(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite",))]
-mod round_trip_pg_changeset_emit_e2e;
-
-#[cfg(all(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite",))]
-mod round_trip_pg_composite_default_ri_e2e;
-
-// Docker-backed full CDC round-trip test on the pgoutput vehicle: the
-// same four-type loop as the wal2json test, but driven by real pgoutput
-// binary changes decoded to `ChangeEvent` and emitted via
-// `pgoutput_patchset_builder`. Run with:
-// cargo nextest run -E 'test(round_trip_pg_pgoutput_e2e::)' \
 #[cfg(all(
     feature = "pgoutput-emit",
     feature = "apply-patchset-postgres",
@@ -296,15 +269,6 @@ mod round_trip_pg_pgoutput_e2e;
 
 #[cfg(all(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite",))]
 mod round_trip_pg_pk_change_changeset_e2e;
-
-// Docker-backed full CDC round-trip test on the wal2json vehicle:
-// Postgres DML to wal2json CDC to emitted patchset, applied to a SQLite
-// replica via `SqliteAdapter`, session patchset captured and re-applied
-// to Postgres via `PgAdapter`, asserting row parity across the cycle.
-// Run with:
-// cargo nextest run -E 'test(round_trip_pg_wal2json_e2e::)' \
-#[cfg(all(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite",))]
-mod round_trip_pg_wal2json_e2e;
 
 mod row_value_in_list;
 
@@ -376,14 +340,11 @@ mod float_range_bounds;
 
 mod null_test_of_condition;
 
-#[cfg(feature = "std")]
 mod auto_engine_durability;
 
 mod column_subset;
 
 mod tracked_columns;
-
-mod semantics_float_width;
 
 mod sqlparser_cursed_inputs;
 

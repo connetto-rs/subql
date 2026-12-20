@@ -11,11 +11,8 @@
 //! slot's `confirmed_flush_lsn` moves to the end of each commit the
 //! consumer has acknowledged, and no further.
 
-use alloc::boxed::Box;
-use alloc::collections::VecDeque;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::time::Duration;
+use std::collections::VecDeque;
 
 use pg_walstream::error::ReplicationError;
 use pg_walstream::{

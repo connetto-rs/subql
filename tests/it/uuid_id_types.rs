@@ -126,7 +126,6 @@ fn uuid_session_scope_unregister() {
 /// serialized into a shard and read back by a fresh engine. This exercises the
 /// `#[serde(bound = "")]` / postcard path that the manual `IdTypes` impls exist
 /// to support.
-#[cfg(feature = "std")]
 #[test]
 fn uuid_consumer_ids_survive_snapshot_restore() {
     let dir = tempfile::tempdir().expect("tempdir");

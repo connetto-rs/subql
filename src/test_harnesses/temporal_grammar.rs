@@ -1,11 +1,6 @@
 //! Generated filters over PostgreSQL's date, time and interval arithmetic.
 //!
 
-use alloc::boxed::Box;
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use arbitrary::Unstructured;
 use sql_traits::structs::ParserDB;
 use sql_values::postgres::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};

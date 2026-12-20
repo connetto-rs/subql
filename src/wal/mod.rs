@@ -7,10 +7,8 @@ mod pg_format;
 mod pg_streaming;
 pub(crate) mod pg_type;
 pub(crate) mod shared_helpers;
-#[cfg(feature = "std")]
 mod streaming;
 mod transaction_order;
-mod wal2json;
 pub(crate) mod wire_event;
 
 #[cfg(feature = "pg-streaming")]
@@ -26,7 +24,6 @@ pub use pg_walstream::ChangeEvent;
 pub(crate) use shared_helpers::{changed_columns_by_name, resolve_table};
 #[cfg(feature = "pg-streaming")]
 pub(crate) use streaming::ExitFlagGuard;
-#[cfg(feature = "std")]
 pub use streaming::{BoundedCdcSource, CdcSource, SourceItem, SourceItemOf};
 /// What a Postgres source yields, a row change, the table definition a
 /// relation message states, or the commit ending its transaction.
@@ -36,11 +33,8 @@ pub use pg_format::PgCellFormat;
 #[cfg(feature = "pg-streaming")]
 pub use pg_format::{BinaryUnavailable, PgTypeRegistry, PgTypeRegistryError, UnsendableColumn};
 pub use transaction_order::TransactionOrderError;
-pub use wal2json::{parse_wal2json_v1, Wal2JsonV2Event, Wal2JsonV2Reader};
-pub use wal2json_events::{ChangeV1, MessageV2};
 
 use crate::TableId;
-use alloc::string::String;
 use thiserror::Error;
 
 /// Errors that can occur during WAL message parsing.
