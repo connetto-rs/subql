@@ -383,14 +383,27 @@ impl<DB: DatabaseLike> Rules<DB> {
         )
     }
 
-    /// `image` as a residual gate binds it to `$1`.
+    /// `image` as a residual gate binds it to `$1`, the row `written` leaves
+    /// behind, whose omitted and generated columns the gate fills, or the
+    /// existing row where `written` is absent.
     #[cfg(feature = "visibility-postgres")]
     pub(crate) fn row_literal(
         &self,
         table: &DB::Table,
         image: &Image,
+        written: Option<&Question>,
     ) -> Result<String, rlsish::Error> {
-        rlsish::ResidualGate::row(&*self.database, table, image)
+        let Some(question) = written else {
+            return rlsish::ResidualGate::row(&*self.database, table, image, None);
+        };
+        let reads: Vec<&str> = question.reads.iter().map(String::as_str).collect();
+        let sets: Vec<&str> = question.sets.iter().map(String::as_str).collect();
+        rlsish::ResidualGate::row(
+            &*self.database,
+            table,
+            image,
+            Some(question.statement(&reads, &sets)),
+        )
     }
 
     /// What `question` does to the row whose versions are `existing` and

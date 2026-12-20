@@ -965,6 +965,149 @@ fn a_row_missing_a_column_the_loop_back_binds_is_refused() {
     });
 }
 
+/// `notes_shout` reads `shout`, which PostgreSQL generates from `title`, and
+/// `body`, which an insert may leave to its default.
+fn shouts_schema(role: &str) -> String {
+    format!(
+        "CREATE ROLE {role};
+         CREATE TABLE notes(
+           id INT PRIMARY KEY,
+           title TEXT NOT NULL,
+           shout TEXT GENERATED ALWAYS AS (upper(title)) STORED,
+           body TEXT NOT NULL DEFAULT 'body'
+         );
+         GRANT SELECT, INSERT, UPDATE ON notes TO {role};
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY notes_shout ON notes USING (shout = 'X' AND body = 'body');"
+    )
+}
+
+/// The `notes` row `id` titled `title` as a write carries it, with `shout`
+/// in its generated column and `body` in its last.
+fn shout_event(
+    notes: TableId,
+    id: i32,
+    title: &str,
+    shout: Value<Postgres>,
+    body: Value<Postgres>,
+) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(
+        notes,
+        vec![
+            Value::Int(id.into()),
+            Value::String(title.into()),
+            shout,
+            body,
+        ],
+    )
+    .with_pk_columns([0u16])
+}
+
+/// A write's resulting row carries neither its generated columns nor the
+/// columns an insert leaves to their defaults, which the gate fills as
+/// PostgreSQL does on write.
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn a_write_is_checked_on_the_columns_postgres_fills_in() {
+    common::assert_docker_available();
+    let server = common::stock_pg_database(18);
+    let role = format!("shouter_{}", server.name());
+    let ddl = shouts_schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&format!(
+        "{ddl} INSERT INTO notes VALUES (1, 'x', DEFAULT, 'body');"
+    ))
+    .expect("the schema and row load");
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
+    let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
+    let titles = ["x", "y"];
+    let statements = titles.iter().flat_map(|title| {
+        [
+            format!("UPDATE notes SET title = '{title}' WHERE id = 1"),
+            format!("INSERT INTO notes (id, title) VALUES (2, '{title}')"),
+        ]
+    });
+    let postgres: Vec<bool> = statements
+        .map(|statement| applied(&mut pg, &role, "alice", &statement))
+        .collect();
+    assert_eq!(postgres, [true, true, false, false]);
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        )
+        .expect("the policies walk");
+        let watcher = reading(&role, "alice");
+        let body = || Value::String("body".into());
+        let existing = shout_event(notes, 1, "x", Value::String("X".into()), body());
+        let old = EventRow::current(&existing, &*database).expect("a post-image");
+        let mut verdicts = Vec::new();
+        for title in titles {
+            let updated = shout_event(notes, 1, title, Value::Missing, body());
+            let new = EventRow::current(&updated, &*database).expect("a post-image");
+            let write = RowWrite::Update {
+                old: &old,
+                new: &new,
+                assigned: &[1],
+                read: &[0],
+            };
+            verdicts
+                .push(looped.may_write(write, &watcher).await.expect("judged") == Verdict::Allow);
+            let inserted = shout_event(notes, 2, title, Value::Missing, Value::Missing);
+            let new = EventRow::current(&inserted, &*database).expect("a post-image");
+            let write = RowWrite::Insert {
+                new: &new,
+                assigned: &[0, 1],
+            };
+            verdicts
+                .push(looped.may_write(write, &watcher).await.expect("judged") == Verdict::Allow);
+        }
+        assert_eq!(verdicts, postgres, "alice writes as PostgreSQL checks her");
+    });
+}
+
+/// The existing row is read as stored, so it carries every column, the
+/// generated ones included, and the resulting row carries every column the
+/// gate does not generate.
+#[test]
+fn a_write_row_missing_a_column_the_gate_binds_is_refused() {
+    let role = "shouter";
+    common::multi_thread_rt().block_on(async {
+        let (database, policy) = unreachable_policy(&shouts_schema(role), role);
+        let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
+        let body = || Value::String("body".into());
+        let cases = [
+            (Value::Missing, body(), "shout"),
+            (Value::String("X".into()), Value::Missing, "body"),
+        ];
+        for (existing_shout, resulting_body, missing) in cases {
+            let existing = shout_event(notes, 1, "x", existing_shout, body());
+            let old = EventRow::current(&existing, &*database).expect("a post-image");
+            let resulting = shout_event(notes, 1, "x", Value::Missing, resulting_body);
+            let new = EventRow::current(&resulting, &*database).expect("a post-image");
+            let write = RowWrite::Update {
+                old: &old,
+                new: &new,
+                assigned: &[1],
+                read: &[0],
+            };
+            let judged = policy.may_write(write, &reading(role, "alice")).await;
+            assert!(
+                matches!(
+                    &judged,
+                    Err(PostgresPolicyError::Judge(JudgeError::Judge(
+                        subql::rlsish::Error::MissingColumn(column)
+                    ))) if column == missing
+                ),
+                "{missing}: got {judged:?}"
+            );
+        }
+    });
+}
+
 /// `boards_team` reads `crews`, whose own policy reads `app.user_id`, so
 /// PostgreSQL reads the setting on its own and the watchers of one statement
 /// share its value.
