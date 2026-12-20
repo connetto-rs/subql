@@ -383,14 +383,16 @@ impl<DB: DatabaseLike> Rules<DB> {
         )
     }
 
-    /// `image` as a residual gate binds it to `$1`.
+    /// `image` as a residual gate binds it to `$1`, the write's resulting
+    /// row when `resulting`, whose generated columns the gate computes.
     #[cfg(feature = "visibility-postgres")]
     pub(crate) fn row_literal(
         &self,
         table: &DB::Table,
         image: &Image,
+        resulting: bool,
     ) -> Result<String, rlsish::Error> {
-        rlsish::ResidualGate::row(&*self.database, table, image)
+        rlsish::ResidualGate::row(&*self.database, table, image, resulting)
     }
 
     /// What `question` does to the row whose versions are `existing` and

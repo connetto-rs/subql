@@ -965,6 +965,122 @@ fn a_row_missing_a_column_the_loop_back_binds_is_refused() {
     });
 }
 
+/// `notes_shout` reads `shout`, which PostgreSQL generates from `title`.
+fn shouts_schema(role: &str) -> String {
+    format!(
+        "CREATE ROLE {role};
+         CREATE TABLE notes(
+           id INT PRIMARY KEY,
+           title TEXT NOT NULL,
+           shout TEXT GENERATED ALWAYS AS (upper(title)) STORED,
+           body TEXT NOT NULL
+         );
+         GRANT SELECT, UPDATE ON notes TO {role};
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY notes_shout ON notes USING (shout = 'X');"
+    )
+}
+
+/// A `notes` row titled `title` as a write carries it, with `shout` in its
+/// generated column.
+fn shout_event(notes: TableId, title: &str, shout: Value<Postgres>) -> TestEvent<Pg18> {
+    TestEvent::<Pg18>::insert(
+        notes,
+        vec![
+            Value::Int(1),
+            Value::String(title.into()),
+            shout,
+            Value::String("body".into()),
+        ],
+    )
+    .with_pk_columns([0u16])
+}
+
+/// A write's resulting row carries no generated column, which the gate
+/// computes from the others as PostgreSQL does on write.
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn an_update_is_checked_on_the_generated_columns_it_results_in() {
+    common::assert_docker_available();
+    let server = common::stock_pg_database(18);
+    let role = format!("shouter_{}", server.name());
+    let ddl = shouts_schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&format!(
+        "{ddl} INSERT INTO notes VALUES (1, 'x', DEFAULT, 'body');"
+    ))
+    .expect("the schema and row load");
+    let database =
+        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
+    let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
+    let titles = ["x", "y"];
+    let postgres: Vec<bool> = titles
+        .iter()
+        .map(|title| {
+            let statement = format!("UPDATE notes SET title = '{title}' WHERE id = 1");
+            applied(&mut pg, &role, "alice", &statement)
+        })
+        .collect();
+    assert_eq!(postgres, [true, false]);
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        )
+        .expect("the policies walk");
+        let watcher = reading(&role, "alice");
+        let existing = shout_event(notes, "x", Value::String("X".into()));
+        let old = EventRow::current(&existing, &*database).expect("a post-image");
+        let mut verdicts = Vec::new();
+        for title in titles {
+            let resulting = shout_event(notes, title, Value::Missing);
+            let new = EventRow::current(&resulting, &*database).expect("a post-image");
+            let write = RowWrite::Update {
+                old: &old,
+                new: &new,
+                assigned: &[1],
+                read: &[0],
+            };
+            verdicts
+                .push(looped.may_write(write, &watcher).await.expect("judged") == Verdict::Allow);
+        }
+        assert_eq!(verdicts, postgres, "alice updates as PostgreSQL checks her");
+    });
+}
+
+/// The existing row is read as stored, so it carries every column, the
+/// generated ones included.
+#[test]
+fn an_existing_row_missing_a_generated_column_is_refused() {
+    let role = "shouter";
+    common::multi_thread_rt().block_on(async {
+        let (database, policy) = unreachable_policy(&shouts_schema(role), role);
+        let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
+        let existing = shout_event(notes, "x", Value::Missing);
+        let old = EventRow::current(&existing, &*database).expect("a post-image");
+        let resulting = shout_event(notes, "x", Value::Missing);
+        let new = EventRow::current(&resulting, &*database).expect("a post-image");
+        let write = RowWrite::Update {
+            old: &old,
+            new: &new,
+            assigned: &[1],
+            read: &[0],
+        };
+        let judged = policy.may_write(write, &reading(role, "alice")).await;
+        assert!(
+            matches!(
+                &judged,
+                Err(PostgresPolicyError::Judge(JudgeError::Judge(
+                    subql::rlsish::Error::MissingColumn(column)
+                ))) if column == "shout"
+            ),
+            "got {judged:?}"
+        );
+    });
+}
+
 /// `boards_team` reads `crews`, whose own policy reads `app.user_id`, so
 /// PostgreSQL reads the setting on its own and the watchers of one statement
 /// share its value.

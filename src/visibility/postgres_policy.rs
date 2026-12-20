@@ -575,7 +575,7 @@ where
                     .table(undecided.table_id)
                     .map_err(JudgeError::from)?;
                 let literals = Literals {
-                    existing: Some(self.rules.row_literal(table, &undecided.image)?),
+                    existing: Some(self.rules.row_literal(table, &undecided.image, false)?),
                     resulting: None,
                 };
                 Ok(Some((undecided.table_id, groups, literals)))
@@ -621,14 +621,14 @@ where
                     .rules
                     .table(undecided.table_id)
                     .map_err(JudgeError::from)?;
-                let literal = |image: Option<&rlsish::Image>| {
+                let literal = |image: Option<&rlsish::Image>, resulting| {
                     image
-                        .map(|image| self.rules.row_literal(table, image))
+                        .map(|image| self.rules.row_literal(table, image, resulting))
                         .transpose()
                 };
                 let literals = Literals {
-                    existing: literal(undecided.existing.as_ref())?,
-                    resulting: literal(undecided.resulting.as_ref())?,
+                    existing: literal(undecided.existing.as_ref(), false)?,
+                    resulting: literal(undecided.resulting.as_ref(), true)?,
                 };
                 Ok(Ok((undecided.table_id, groups, literals)))
             });
