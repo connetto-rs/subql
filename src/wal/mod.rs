@@ -16,7 +16,7 @@ pub(crate) mod wire_event;
 #[cfg(feature = "pg-streaming")]
 pub(crate) use change_event::ReleaseQueue;
 pub use change_event::{PgChangeEvent, PgCommit, PgRelation, PgRelationColumn};
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 pub(crate) use change_event::{PgOutputOrder, PgRowItem};
 #[cfg(feature = "pg-streaming")]
 pub use pg_streaming::{
@@ -30,10 +30,10 @@ pub(crate) use streaming::ExitFlagGuard;
 pub use streaming::{BoundedCdcSource, CdcSource, SourceItem, SourceItemOf};
 /// What a Postgres source yields, a row change, the table definition a
 /// relation message states, or the commit ending its transaction.
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 pub(crate) type PgSourceItem = SourceItem<PgChangeEvent, PgCommit, PgRelation>;
 pub use pg_format::PgCellFormat;
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 pub use pg_format::{BinaryUnavailable, PgTypeRegistry, PgTypeRegistryError, UnsendableColumn};
 pub use transaction_order::TransactionOrderError;
 pub use wal2json::{parse_wal2json_v1, Wal2JsonV2Event, Wal2JsonV2Reader};

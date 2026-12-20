@@ -6738,6 +6738,34 @@ mod tests {
         assert!(event.resolved_value_at_calls.get() > 0);
     }
 
+    #[test]
+    fn a_delete_closes_the_follow_of_its_own_row_alone() {
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
+        let table_id =
+            catalog_helpers::table_id::<Postgres, _>(&db, "orders").expect("orders exists");
+        let mut engine: Engine = SubscriptionEngine::new(db);
+        engine
+            .follow_row(1, "orders", vec![Value::Int(1)])
+            .expect("the row follow registers");
+        let delete = |id: i64| {
+            TestEvent::delete(
+                table_id,
+                vec![
+                    Value::Int(id),
+                    Value::Int(250),
+                    Value::String("paid".into()),
+                ],
+            )
+            .with_pk_columns([0u16])
+        };
+
+        engine.dispatch(&delete(2)).expect("the event dispatches");
+        assert_eq!(engine.subscription_count(), 1);
+
+        engine.dispatch(&delete(1)).expect("the event dispatches");
+        assert_eq!(engine.subscription_count(), 0);
+    }
+
     fn cap1_evict_oldest() -> Engine {
         let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         SubscriptionEngine::new(db).with_max_subscriptions(1, EvictionPolicy::EvictOldest)

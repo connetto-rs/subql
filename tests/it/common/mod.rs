@@ -277,7 +277,7 @@ pub use pg::{create_slot, drain_slot, drop_slot, pg_database, read_wal2json_v2};
 
 /// Everything a dispatch decided about one pgoutput event, as text two
 /// streams' engines can be compared by.
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 pub fn decisions(
     engine: &mut SubscriptionEngine<subql::PgChangeEvent, DefaultIds, ParserDB>,
     event: &subql::PgChangeEvent,

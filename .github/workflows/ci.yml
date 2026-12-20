@@ -68,8 +68,6 @@ jobs:
           # diesel connector it builds on must compile without `std` too.
           - name: apply-patchset-postgres-no-std
             args: "--lib --no-default-features --features apply-patchset-postgres"
-          - name: pg-sqlite-emu
-            args: "--all-targets --features pg-sqlite-emu"
           - name: apply-patchset-sqlite
             args: "--all-targets --features apply-patchset-sqlite"
           # The sync PostgreSQL connector alone, whose tests share helpers

@@ -37,6 +37,4 @@ allow-git = [
     "https://github.com/apache/datafusion-sqlparser-rs",
     # The diesel-rs branch of the table-valued functions of #5441 and the stack on it, which pg2sqlite registers.
     "https://github.com/diesel-rs/diesel",
-    # pg2sqlite, the PG-DDL -> SQLite-DDL translator behind `pg-sqlite-emu`.
-    "https://github.com/connetto-rs/pg2sqlite",
 ]

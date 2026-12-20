@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-subql = { path = "..", features = ["testing", "pg-sqlite-emu", "executor-diesel"] }
+subql = { path = "..", features = ["testing", "executor-diesel"] }
 
 # Standalone workspace - kept out of the parent on purpose. The root
 # workspace has `lto = true` on its release profile, and cargo-fuzz
@@ -34,12 +34,9 @@ pg_walstream = { git = "https://github.com/isdaniel/pg-walstream", branch = "mai
 # is gone from both manifests.
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
-sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
-# Mirrors the root's diesel, so the `SqliteConnection` here is the one pg2sqlite and diesel-sqlite-session see.
 diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 sqlstate = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 sqlite-diff-rs = { git = "https://github.com/connetto-rs/sqlite-diff-rs", branch = "main" }
-diesel-dynamic-schema = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 
 [profile.release]
 debug = 1
@@ -82,13 +79,6 @@ bench = false
 [[bin]]
 name = "fuzz_pgoutput"
 path = "fuzz_targets/fuzz_pgoutput.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fuzz_sqlite_pgoutput_e2e"
-path = "fuzz_targets/fuzz_sqlite_pgoutput_e2e.rs"
 test = false
 doc = false
 bench = false

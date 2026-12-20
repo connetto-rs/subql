@@ -17,30 +17,30 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 use pg_walstream::RelationColumn;
 use pg_walstream::{ChangeEvent, ColumnValue, EventType, ReplicaIdentity, RowData};
 use sql_traits::prelude::DatabaseLike;
 
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 use super::pg_array::binary_array_elements;
 use super::pg_array::text_array_cell;
 use super::pg_format::PgCellFormat;
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 use super::pg_format::{ColumnPlan, PgRelationFormat};
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 use super::pg_type::binary_to_pg_value_by_kind;
 use super::pg_type::text_to_pg_value_by_kind;
 use super::resolve_table;
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 use super::transaction_order::{TransactionOrder, TransactionOrderError};
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 use super::PgSourceItem;
 use crate::backend::{ArrayCell, Pg18, Postgres, RowKind, Value};
 use crate::catalog_helpers;
 use crate::types::{ColumnId, EventKind, TableId};
 use crate::wal::wire_event::{wire_cdc_event, WireEvent};
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 use crate::PgXid;
 use crate::{PgCommitPosition, PgLsn};
 
@@ -54,7 +54,7 @@ pub struct PgChangeEvent {
     change: ChangeEvent,
     position: PgCommitPosition,
     /// The column plans of a binary stream's relation, `None` on a text stream.
-    #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+    #[cfg(feature = "pg-streaming")]
     format: Option<Arc<PgRelationFormat>>,
 }
 
@@ -68,13 +68,13 @@ impl PgChangeEvent {
         Self {
             change,
             position,
-            #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+            #[cfg(feature = "pg-streaming")]
             format: None,
         }
     }
 
     /// The row change `change` at `position`, read by `format`'s column plans.
-    #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+    #[cfg(feature = "pg-streaming")]
     const fn on_binary_stream(
         change: ChangeEvent,
         position: PgCommitPosition,
@@ -88,7 +88,7 @@ impl PgChangeEvent {
     }
 
     /// The plan of column `name`, or `None` on a text stream.
-    #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+    #[cfg(feature = "pg-streaming")]
     fn plan(&self, name: &str) -> Option<ColumnPlan> {
         self.format.as_ref().map(|format| format.column(name))
     }
@@ -100,7 +100,7 @@ impl PgChangeEvent {
     ///
     /// [`crate::ValueError::UnresolvedFormat`] when the stream does not
     /// know the column's format.
-    #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+    #[cfg(feature = "pg-streaming")]
     fn binary_reader(&self, col: ColumnId, name: &str) -> Result<Option<u32>, crate::ValueError> {
         match self.plan(name) {
             None | Some(ColumnPlan::Text) => Ok(None),
@@ -122,7 +122,7 @@ impl PgChangeEvent {
     /// [`crate::ValueError::UnresolvedFormat`] for an element type the stream
     /// does not know, and the error [`crate::backend::decode_cell`] gives for
     /// an element that is not a value of `element`.
-    #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+    #[cfg(feature = "pg-streaming")]
     fn binary_array_cell(
         &self,
         col: ColumnId,
@@ -410,7 +410,7 @@ impl ReleaseQueue {
 /// A `Relation` message becomes a relation item at the place it decodes,
 /// type, origin and logical messages yield nothing. Streaming and two-phase
 /// messages are refused, since the sources decode protocol 1 without either.
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 pub struct PgOutputOrder {
     order: TransactionOrder<(PgLsn, PgXid)>,
     /// The column plans of a binary stream, `None` on a text stream.
@@ -418,14 +418,14 @@ pub struct PgOutputOrder {
 }
 
 /// What a binary stream knows about how each announced relation is sent.
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 struct BinaryStream {
     registry: Arc<super::pg_format::PgTypeRegistry>,
     relations: alloc::collections::BTreeMap<u32, Arc<PgRelationFormat>>,
     unannounced: Arc<PgRelationFormat>,
 }
 
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 impl PgOutputOrder {
     /// The order of a text-format stream.
     pub const fn new() -> Self {
@@ -447,12 +447,6 @@ impl PgOutputOrder {
                 relations: alloc::collections::BTreeMap::new(),
             }),
         }
-    }
-
-    /// Drop the open transaction, keeping what the stream announced.
-    #[cfg(feature = "pg-sqlite-emu")]
-    pub const fn abandon_transaction(&mut self) {
-        self.order = TransactionOrder::new();
     }
 
     /// `change` at `position`, carrying its relation's column plans on a
@@ -583,7 +577,7 @@ impl PgOutputOrder {
 
 /// The item a `Relation` message becomes, built from the fields the
 /// `EventType::Relation` arm destructures.
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 fn relation_item(
     lsn: PgLsn,
     relation_id: u32,
@@ -616,7 +610,7 @@ fn relation_item(
 /// row event at its position or a table relation. Commits come back from
 /// [`PgOutputOrder::apply`] instead, so a buffer of these holds no commit.
 #[derive(Debug)]
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 #[expect(
     clippy::large_enum_variant,
     reason = "`Event` holds the decoder's row, which a box would allocate per item"
@@ -628,7 +622,7 @@ pub enum PgRowItem {
     Relation(PgRelation),
 }
 
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 impl From<PgRowItem> for PgSourceItem {
     fn from(item: PgRowItem) -> Self {
         match item {
@@ -778,7 +772,7 @@ impl WireEvent for PgChangeEvent {
             Some(ColumnValue::Null) if is_padding(&self.change, row, &name) => Ok(Value::Missing),
             Some(ColumnValue::Null) => Ok(Value::Null),
             Some(ColumnValue::Text(bytes)) => {
-                #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+                #[cfg(feature = "pg-streaming")]
                 if self.binary_reader(col, &name)?.is_some() {
                     return Err(crate::ValueError::CellFormat {
                         column: col,
@@ -810,7 +804,7 @@ impl WireEvent for PgChangeEvent {
                 )
             }
             Some(ColumnValue::Binary(bytes)) => {
-                #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+                #[cfg(feature = "pg-streaming")]
                 if let Some(reader_oid) = self.binary_reader(col, &name)? {
                     return catalog_helpers::column_scalar_kind::<Postgres, DB>(db, table_id, col)
                         .map_or(Ok(Value::Missing), |kind| {
@@ -819,7 +813,7 @@ impl WireEvent for PgChangeEvent {
                             })
                         });
                 }
-                #[cfg(not(any(feature = "pg-streaming", feature = "pg-sqlite-emu")))]
+                #[cfg(not(feature = "pg-streaming"))]
                 let _ = bytes;
                 Err(crate::ValueError::CellFormat {
                     column: col,
@@ -857,7 +851,7 @@ impl WireEvent for PgChangeEvent {
             }
             Some(ColumnValue::Null) => Ok(ArrayCell::Null),
             Some(ColumnValue::Text(bytes)) => {
-                #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+                #[cfg(feature = "pg-streaming")]
                 if self.binary_reader(col, &name)?.is_some() {
                     return Err(crate::ValueError::CellFormat {
                         column: col,
@@ -869,11 +863,11 @@ impl WireEvent for PgChangeEvent {
                 text_array_cell(col, element, text)
             }
             Some(ColumnValue::Binary(bytes)) => {
-                #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+                #[cfg(feature = "pg-streaming")]
                 if self.binary_reader(col, &name)?.is_some() {
                     return self.binary_array_cell(col, element, bytes);
                 }
-                #[cfg(not(any(feature = "pg-streaming", feature = "pg-sqlite-emu")))]
+                #[cfg(not(feature = "pg-streaming"))]
                 let _ = bytes;
                 Err(crate::ValueError::CellFormat {
                     column: col,
@@ -1299,7 +1293,7 @@ mod tests {
         assert_eq!(ev.value_at(&db, RowKind::New, 1).unwrap(), Value::Missing);
     }
 
-    #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+    #[cfg(feature = "pg-streaming")]
     mod order {
         use super::super::{PgChangeEvent, PgCommit, PgOutputOrder, PgRelationColumn, PgRowItem};
         use crate::wal::{PgSourceItem, SourceItem, TransactionOrderError};
@@ -1755,6 +1749,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, any(feature = "pg-streaming", feature = "pg-sqlite-emu")))]
+#[cfg(all(test, feature = "pg-streaming"))]
 #[allow(clippy::unwrap_used)]
 mod binary_tests;

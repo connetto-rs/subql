@@ -717,7 +717,7 @@ pub fn catalog(engine: Engine) -> ParserDB {
     ParserDB::parse(dialect, ddl(engine)).expect("the case table parses")
 }
 
-#[cfg(any(feature = "executor-diesel", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "executor-diesel")]
 diesel::table! {
     /// The generated predicate table.
     t (id) {
@@ -730,7 +730,7 @@ diesel::table! {
     }
 }
 
-#[cfg(any(feature = "executor-diesel", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "executor-diesel")]
 impl Row {
     /// The row's typed insert values under key `1`.
     #[must_use]

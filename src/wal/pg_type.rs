@@ -5,7 +5,7 @@ use alloc::string::ToString;
 
 use sql_values::postgres::{PgJsonb, PgUuid};
 
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 use crate::backend::Pg18;
 
 use crate::backend::{
@@ -69,7 +69,7 @@ pub fn text_to_pg_value_by_kind(text: &str, kind: DeclaredType) -> Value<Postgre
 /// Read a binary pgoutput cell sent by type `reader_oid` as the type the
 /// column declares, or [`Value::Missing`] when the bytes are not a value of
 /// that type, matching what [`text_to_pg_value_by_kind`] answers for text.
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 pub(super) fn binary_to_pg_value_by_kind(
     bytes: &[u8],
     reader_oid: u32,
@@ -516,7 +516,7 @@ mod tests {
 
     /// A binary temporal cell holding what `chrono` cannot, an infinity,
     /// 24:00:00 or a year past 262142, reads as its text does.
-    #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+    #[cfg(feature = "pg-streaming")]
     #[test]
     fn a_binary_temporal_cell_reads_as_its_text_does() {
         use crate::diesel_decode::oid;

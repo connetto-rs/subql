@@ -53,7 +53,6 @@ jobs:
           set -euo pipefail
           cargo check --workspace --all-targets --locked
           cargo check --lib --no-default-features --locked
-          cargo check --workspace --all-targets --locked --features pg-sqlite-emu
           cargo check --workspace --all-targets --locked --features apply-patchset-sqlite
           cargo check --workspace --all-targets --locked --features executor-diesel-postgres
           cargo check --workspace --all-targets --locked --features executor-diesel-async-postgres

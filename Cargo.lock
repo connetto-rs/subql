@@ -907,14 +907,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "diesel-dynamic-schema"
-version = "0.3.0"
-source = "git+https://github.com/diesel-rs/diesel?branch=upstream%2Fsqlite-table-function-registration#20551e446bcbdb0b615408d8f2d88000c686dd9d"
-dependencies = [
- "diesel",
-]
-
-[[package]]
 name = "diesel-sqlite-session"
 version = "0.1.0"
 source = "git+https://github.com/connetto-rs/diesel-sqlite-session#b92a8101c6a0b13696d5bc52badfec538582e279"
@@ -2303,32 +2295,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "pg2sqlite"
-version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#92e137b67147d1c8f5300dbfdb6c4bbc7a20170a"
-dependencies = [
- "diesel",
- "pg2sqlite-runtime",
- "sql-traits",
- "sql-values",
- "sqlparser",
- "sqlparser-expr-eval",
- "sqlparser-plpgsql",
- "sqlstate",
- "thiserror",
-]
-
-[[package]]
-name = "pg2sqlite-runtime"
-version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg2sqlite?branch=main#92e137b67147d1c8f5300dbfdb6c4bbc7a20170a"
-dependencies = [
- "diesel",
- "diesel-dynamic-schema",
- "sql-values",
-]
-
-[[package]]
 name = "pg_diesel"
 version = "0.1.0"
 source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#5ac1f6bb61b7439dbb6584334adc937b388481fe"
@@ -3574,13 +3540,11 @@ dependencies = [
  "dhat",
  "diesel",
  "diesel-async",
- "diesel-dynamic-schema",
  "diesel-sqlite-session",
  "futures-util",
  "hashbrown 0.16.1",
  "lz4",
  "parking_lot 0.12.5",
- "pg2sqlite",
  "pg_diesel",
  "pg_walstream",
  "postcard",

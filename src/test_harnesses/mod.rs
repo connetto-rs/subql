@@ -34,8 +34,6 @@ pub use harness_functions::{
     fuzz_catalog, harness_canonicalize, harness_codec_decode, harness_deserialize_shard,
     harness_parse_sql, harness_vm_eval, harness_wal_json_postparse,
 };
-#[cfg(feature = "pg-sqlite-emu")]
-pub use snapshot_restore::harness_sqlite_pgoutput_e2e;
 pub use snapshot_restore::{harness_pgoutput, harness_snapshot_restore_roundtrip};
 
 /// A fresh directory for a harness's store, removed when dropped.
@@ -317,15 +315,6 @@ mod regression_tests {
         replay_crashes(
             "fuzz_snapshot_restore_roundtrip",
             harness_snapshot_restore_roundtrip,
-        );
-    }
-
-    #[cfg(feature = "pg-sqlite-emu")]
-    #[test]
-    fn regression_fuzz_sqlite_pgoutput_e2e() {
-        replay_crashes(
-            "fuzz_sqlite_pgoutput_e2e",
-            super::harness_sqlite_pgoutput_e2e,
         );
     }
 
