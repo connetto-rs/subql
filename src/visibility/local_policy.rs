@@ -1,6 +1,6 @@
-use alloc::sync::Arc;
 use core::future::Future;
 use core::marker::PhantomData;
+use std::sync::Arc;
 
 use rlsish::Request;
 use sql_traits::prelude::DatabaseLike;
@@ -25,9 +25,8 @@ use crate::{ColumnId, TableId};
 /// # Examples
 ///
 /// ```
-/// # extern crate alloc;
-/// use alloc::collections::BTreeMap;
-/// use alloc::sync::Arc;
+/// use std::collections::BTreeMap;
+/// use std::sync::Arc;
 ///
 /// use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
 /// use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};

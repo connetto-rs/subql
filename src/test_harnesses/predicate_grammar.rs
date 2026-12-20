@@ -12,10 +12,6 @@
 //! what this is for.
 
 use crate::backend::{PgVersion, Postgres};
-use alloc::boxed::Box;
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
 
 use arbitrary::{Arbitrary as _, Unstructured};
 use sql_traits::structs::ParserDB;
@@ -107,7 +103,7 @@ impl Row {
         V: PgVersion + 'static,
     {
         let or_null = |value: Option<Value<Postgres<V>>>| value.unwrap_or(Value::Null);
-        alloc::vec![
+        std::vec![
             Value::Int(i64::from(id)),
             or_null(self.a.map(Value::Int)),
             or_null(self.b.map(Value::Int)),

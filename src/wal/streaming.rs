@@ -190,7 +190,7 @@ pub trait BoundedCdcSource: CdcSource {
 /// the two loops must agree on the store: if one of them stopped
 /// publishing the exit, its source would report a dead task as live.
 #[cfg(feature = "pg-streaming")]
-pub struct ExitFlagGuard(pub alloc::sync::Arc<core::sync::atomic::AtomicBool>);
+pub struct ExitFlagGuard(pub std::sync::Arc<core::sync::atomic::AtomicBool>);
 
 #[cfg(feature = "pg-streaming")]
 impl Drop for ExitFlagGuard {
@@ -258,8 +258,8 @@ mod tests {
 #[cfg(all(test, feature = "pg-streaming"))]
 mod exit_flag_guard_tests {
     use super::ExitFlagGuard;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     /// The two source loops report task liveness only through this flag, so
     /// a guard that forgot to publish on drop would let a source report a

@@ -1,11 +1,9 @@
 //! Which columns of which tables a statement references.
 
 use crate::backend::{Backend, PgVersion, Postgres};
-use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::ops::ControlFlow;
+use std::collections::BTreeMap;
 
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::TargetName;
@@ -561,8 +559,8 @@ mod tests {
         dialect: &dyn Dialect,
         sql: &str,
     ) -> (
-        Option<alloc::vec::Vec<ColumnId>>,
-        Option<alloc::vec::Vec<ColumnId>>,
+        Option<std::vec::Vec<ColumnId>>,
+        Option<std::vec::Vec<ColumnId>>,
     ) {
         let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
@@ -578,8 +576,8 @@ mod tests {
     fn pg(
         sql: &str,
     ) -> (
-        Option<alloc::vec::Vec<ColumnId>>,
-        Option<alloc::vec::Vec<ColumnId>>,
+        Option<std::vec::Vec<ColumnId>>,
+        Option<std::vec::Vec<ColumnId>>,
     ) {
         read(&PostgreSqlDialect {}, sql)
     }
@@ -611,7 +609,7 @@ mod tests {
         );
         assert_eq!(
             pg("SELECT d.* FROM docs d JOIN members m ON m.doc_id = d.id"),
-            (Some(EVERY_DOC.to_vec()), Some(alloc::vec![0]))
+            (Some(EVERY_DOC.to_vec()), Some(std::vec![0]))
         );
     }
 
@@ -633,16 +631,16 @@ mod tests {
             (&GenericDialect {}, "LEFT ANTI JOIN"),
             (&GenericDialect {}, "RIGHT ANTI JOIN"),
         ] {
-            let sql = alloc::format!("SELECT d.title FROM docs d {join} members m {on}");
+            let sql = std::format!("SELECT d.title FROM docs d {join} members m {on}");
             assert_eq!(
                 read(dialect, &sql),
-                (Some(alloc::vec![0, 1]), Some(alloc::vec![0])),
+                (Some(std::vec![0, 1]), Some(std::vec![0])),
                 "{sql}"
             );
         }
         assert_eq!(
             pg("SELECT d.title FROM docs d CROSS JOIN members m WHERE m.doc_id = d.id"),
-            (Some(alloc::vec![0, 1]), Some(alloc::vec![0]))
+            (Some(std::vec![0, 1]), Some(std::vec![0]))
         );
         assert_eq!(
             read(
@@ -650,7 +648,7 @@ mod tests {
                 "SELECT d.title FROM docs d ASOF JOIN members m \
                  MATCH_CONDITION (d.id >= m.doc_id) ON m.user_id = d.owner"
             ),
-            (Some(alloc::vec![0, 1, 3]), Some(alloc::vec![0, 1]))
+            (Some(std::vec![0, 1, 3]), Some(std::vec![0, 1]))
         );
     }
 
@@ -658,7 +656,7 @@ mod tests {
     fn a_schema_qualified_column_names_an_unaliased_table() {
         assert_eq!(
             pg("SELECT public.docs.title FROM docs"),
-            (Some(alloc::vec![1]), None)
+            (Some(std::vec![1]), None)
         );
         assert_eq!(pg("SELECT public.docs.title FROM docs d"), (None, None));
         assert_eq!(pg("SELECT nowhere.docs.title FROM docs"), (None, None));
@@ -668,7 +666,7 @@ mod tests {
     fn a_field_after_a_dot_is_not_a_column() {
         assert_eq!(
             pg("SELECT id FROM docs WHERE (title).owner = 'x'"),
-            (Some(alloc::vec![0, 1]), None)
+            (Some(std::vec![0, 1]), None)
         );
     }
 
@@ -679,7 +677,7 @@ mod tests {
                 &GenericDialect {},
                 "SELECT title AS (body, owner) FROM docs ORDER BY body"
             ),
-            (Some(alloc::vec![1]), None)
+            (Some(std::vec![1]), None)
         );
     }
 
@@ -687,17 +685,17 @@ mod tests {
     fn an_output_name_stands_in_for_a_column_only_where_postgresql_reads_it_so() {
         assert_eq!(
             pg("SELECT title AS body FROM docs ORDER BY body"),
-            (Some(alloc::vec![1]), None),
+            (Some(std::vec![1]), None),
             "ORDER BY reads the output column"
         );
         assert_eq!(
             pg("SELECT count(*) AS body FROM docs GROUP BY body"),
-            (Some(alloc::vec![2]), None),
+            (Some(std::vec![2]), None),
             "GROUP BY reads the input column of that name"
         );
         assert_eq!(
             pg("SELECT upper(title) AS heading FROM docs GROUP BY heading"),
-            (Some(alloc::vec![1]), None),
+            (Some(std::vec![1]), None),
             "GROUP BY falls back to the output column"
         );
         assert_eq!(
@@ -713,32 +711,32 @@ mod tests {
             (
                 &PostgreSqlDialect {} as &dyn Dialect,
                 "SELECT id FROM docs ORDER BY lower(title)",
-                alloc::vec![0, 1],
+                std::vec![0, 1],
             ),
             (
                 &DuckDbDialect {},
                 "SELECT id FROM docs ORDER BY ALL",
-                alloc::vec![0],
+                std::vec![0],
             ),
             (
                 &PostgreSqlDialect {},
                 "SELECT count(*) FROM docs GROUP BY lower(title)",
-                alloc::vec![1],
+                std::vec![1],
             ),
             (
                 &GenericDialect {},
                 "SELECT title, count(*) FROM docs GROUP BY ALL",
-                alloc::vec![1],
+                std::vec![1],
             ),
             (
                 &PostgreSqlDialect {},
                 "SELECT current_timestamp, id FROM docs",
-                alloc::vec![0],
+                std::vec![0],
             ),
             (
                 &PostgreSqlDialect {},
                 "SELECT id FROM docs WHERE (title)[1] = 'x'",
-                alloc::vec![0, 1],
+                std::vec![0, 1],
             ),
         ] {
             assert_eq!(read(dialect, sql), (Some(docs), None), "{sql}");

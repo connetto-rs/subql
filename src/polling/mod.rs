@@ -42,11 +42,9 @@
 //!
 //! [`CdcSource`]: crate::CdcSource
 
-use alloc::format;
-use alloc::string::String;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
+use std::sync::Arc;
 
 use pg_walstream::error::ReplicationError;
 use pg_walstream::PgReplicationConnection;

@@ -9,10 +9,8 @@
     clippy::unwrap_used,
     reason = "a fixture the test cannot read fails it"
 )]
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::string::{String, ToString};
-use alloc::sync::Arc;
-use alloc::vec::Vec;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rlsish::{Image, Read, Request, Settings, Statement};
 use sql_traits::parity::{fixtures, Case};

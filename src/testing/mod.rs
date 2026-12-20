@@ -10,8 +10,6 @@
 //! compiled keeps every test path unified.
 
 #[doc(hidden)]
-use alloc::vec::Vec;
-
 use crate::backend::{ArrayCell, CdcEvent, PgVersion, Postgres, RowKind, Value};
 use crate::checkpoint::{Checkpoint, NoCheckpoint};
 use crate::{ColumnId, EventKind, TableId};
@@ -211,10 +209,10 @@ impl<V: PgVersion + 'static, C: Checkpoint> CdcEvent for TestEvent<V, C> {
         _db: &DB,
         row: RowKind,
         col: ColumnId,
-    ) -> Result<alloc::borrow::Cow<'_, Value<Postgres<Self::Version>>>, crate::ValueError> {
+    ) -> Result<std::borrow::Cow<'_, Value<Postgres<Self::Version>>>, crate::ValueError> {
         Ok(self.cell(row, col).map_or(
-            alloc::borrow::Cow::Owned(Value::Missing),
-            alloc::borrow::Cow::Borrowed,
+            std::borrow::Cow::Owned(Value::Missing),
+            std::borrow::Cow::Borrowed,
         ))
     }
 

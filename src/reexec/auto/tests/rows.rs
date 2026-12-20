@@ -7,21 +7,21 @@ use super::*;
 
 #[test]
 fn cursor_state_is_reachable_through_the_wrapper() {
-    let (mut e, _tid) = engine_with_values(alloc::vec![]);
+    let (mut e, _tid) = engine_with_values(std::vec![]);
     let session = 1u64;
     let sub = 7u64;
-    let cp = crate::OpaqueCheckpoint(alloc::vec![1, 2, 3]);
+    let cp = crate::OpaqueCheckpoint(std::vec![1, 2, 3]);
     assert_eq!(e.advance_cursor(session, sub, cp.clone()), Ok(None));
     assert_eq!(e.cursor_for(session, sub), Some(&cp));
     // force_set bypasses the monotonic rule and returns the previous value.
-    let older = crate::OpaqueCheckpoint(alloc::vec![0]);
+    let older = crate::OpaqueCheckpoint(std::vec![0]);
     assert_eq!(e.force_set_cursor(session, sub, older.clone()), Some(cp));
     assert_eq!(e.cursor_for(session, sub), Some(&older));
     let listed: Vec<_> = e
         .cursors_for_session(session)
         .map(|(s, c)| (s, c.clone()))
         .collect();
-    assert_eq!(listed, alloc::vec![(sub, older.clone())]);
+    assert_eq!(listed, std::vec![(sub, older.clone())]);
     assert_eq!(e.drop_cursor(session, sub), Some(older));
     assert_eq!(e.cursor_for(session, sub), None);
 }
@@ -30,7 +30,7 @@ fn cursor_state_is_reachable_through_the_wrapper() {
 fn match_rows_replays_without_reading_or_folding() {
     // One value, for the single live re-execution below. match_rows reads
     // nothing, so it must never consume it.
-    let (mut e, tid) = engine_with_values(alloc::vec![Value::Float(7.0)]);
+    let (mut e, tid) = engine_with_values(std::vec![Value::Float(7.0)]);
     // Captured MIN: a delete of its extreme is a read on the live path, and
     // the connector call that read needs is the guard that match_rows stays
     // off the resolving path.
@@ -86,7 +86,7 @@ fn match_rows_replays_without_reading_or_folding() {
 
 #[test]
 fn matches_consumer_replays_one_consumer_without_reading_or_folding() {
-    let (mut e, tid) = engine_with_values(alloc::vec![Value::Float(7.0)]);
+    let (mut e, tid) = engine_with_values(std::vec![Value::Float(7.0)]);
     let min_id = crate::reexec::test_fixtures::register_scalar_query(
         &mut e,
         1u64,
@@ -150,7 +150,7 @@ fn matches_consumer_replays_one_consumer_without_reading_or_folding() {
 
 #[test]
 fn describe_terms_is_reachable_through_the_wrapper() {
-    let (e, _tid) = engine_with_values(alloc::vec![]);
+    let (e, _tid) = engine_with_values(std::vec![]);
     // A filter naming no membership subquery describes as empty.
     let plain = e
         .describe_terms(&SubscriptionRequest::new(
@@ -173,7 +173,7 @@ fn describe_terms_is_reachable_through_the_wrapper() {
 
 #[test]
 fn ordered_row_query_folds_in_process() {
-    let (mut e, tid) = engine_with_values(alloc::vec![]);
+    let (mut e, tid) = engine_with_values(std::vec![]);
     match e
         .register(
             SubscriptionRequest::new(1u64, "SELECT * FROM orders ORDER BY price"),
@@ -205,7 +205,7 @@ fn ordered_row_query_folds_in_process() {
 fn ordered_row_query_with_a_window_stays_a_read_tier() {
     // A window changes membership, so ordering plus LIMIT/OFFSET stays a
     // whole-answer read tier rather than an in-process row list.
-    let (mut e, _tid) = engine_with_values(alloc::vec![]);
+    let (mut e, _tid) = engine_with_values(std::vec![]);
     for sql in [
         "SELECT * FROM orders ORDER BY price LIMIT 3",
         "SELECT * FROM orders ORDER BY price OFFSET 5",
@@ -223,7 +223,7 @@ fn ordered_row_query_with_a_window_stays_a_read_tier() {
 /// retained memory tracks one page rather than the whole answer.
 #[test]
 fn pages_reach_the_sink_before_the_next_fetch() {
-    let (mut e, tid) = engine_with_values(alloc::vec![]);
+    let (mut e, tid) = engine_with_values(std::vec![]);
     e.register(
         SubscriptionRequest::new(1u64, "SELECT DISTINCT status FROM orders"),
         (),
@@ -231,13 +231,13 @@ fn pages_reach_the_sink_before_the_next_fetch() {
     .expect("whole read registers");
     e.connector().cursor_pages.borrow_mut().extend([
         crate::reexec::RowPage {
-            columns: alloc::vec![String::from("status")],
-            rows: alloc::vec![alloc::vec![Value::String("paid".into())]],
+            columns: std::vec![String::from("status")],
+            rows: std::vec![std::vec![Value::String("paid".into())]],
             more: true,
         },
         crate::reexec::RowPage {
-            columns: alloc::vec![String::from("status")],
-            rows: alloc::vec![alloc::vec![Value::String("void".into())]],
+            columns: std::vec![String::from("status")],
+            rows: std::vec![std::vec![Value::String("void".into())]],
             more: false,
         },
     ]);
@@ -245,7 +245,7 @@ fn pages_reach_the_sink_before_the_next_fetch() {
         .unwrap();
     assert_eq!(e.pending_read_count(), 1);
 
-    let log = alloc::rc::Rc::clone(&e.connector().log);
+    let log = std::rc::Rc::clone(&e.connector().log);
     e.resolve(|delivery| {
         if matches!(delivery, crate::reexec::ReadDelivery::Rows(_)) {
             log.borrow_mut().push("deliver");
@@ -272,7 +272,7 @@ fn pages_reach_the_sink_before_the_next_fetch() {
 /// generation is the signal to discard it.
 #[test]
 fn sync_whole_read_bumps_the_generation_like_the_async_path() {
-    let (mut e, tid) = engine_with_values(alloc::vec![]);
+    let (mut e, tid) = engine_with_values(std::vec![]);
     e.register(
         SubscriptionRequest::new(1u64, "SELECT DISTINCT status FROM orders"),
         (),
@@ -280,13 +280,13 @@ fn sync_whole_read_bumps_the_generation_like_the_async_path() {
     .expect("whole read registers");
     e.connector().cursor_pages.borrow_mut().extend([
         crate::reexec::RowPage {
-            columns: alloc::vec![String::from("status")],
-            rows: alloc::vec![alloc::vec![Value::String("paid".into())]],
+            columns: std::vec![String::from("status")],
+            rows: std::vec![std::vec![Value::String("paid".into())]],
             more: true,
         },
         crate::reexec::RowPage {
-            columns: alloc::vec![String::from("status")],
-            rows: alloc::vec![alloc::vec![Value::String("void".into())]],
+            columns: std::vec![String::from("status")],
+            rows: std::vec![std::vec![Value::String("void".into())]],
             more: false,
         },
     ]);
@@ -296,9 +296,9 @@ fn sync_whole_read_bumps_the_generation_like_the_async_path() {
     // The second fetch raises, so one partial page was delivered and
     // the generation it carried has no final page.
     *e.connector().fail_fetch_at.borrow_mut() = Some(1);
-    let partial = alloc::rc::Rc::new(RefCell::new(alloc::vec::Vec::new()));
+    let partial = std::rc::Rc::new(RefCell::new(std::vec::Vec::new()));
     {
-        let partial = alloc::rc::Rc::clone(&partial);
+        let partial = std::rc::Rc::clone(&partial);
         let outcome = e.resolve(move |delivery| {
             if let crate::reexec::ReadDelivery::Rows(page) = delivery {
                 partial.borrow_mut().push(page.generation);
@@ -314,8 +314,8 @@ fn sync_whole_read_bumps_the_generation_like_the_async_path() {
         .cursor_pages
         .borrow_mut()
         .push(crate::reexec::RowPage {
-            columns: alloc::vec![String::from("status")],
-            rows: alloc::vec![alloc::vec![Value::String("paid".into())]],
+            columns: std::vec![String::from("status")],
+            rows: std::vec![std::vec![Value::String("paid".into())]],
             more: false,
         });
     let settled = e

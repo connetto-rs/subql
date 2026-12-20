@@ -82,13 +82,11 @@ mod tests {
     use crate::backend::{CdcEvent, Pg18, Postgres, RowKind, Value};
     use crate::testing::{block_on, TestEvent, YieldOnce};
     use crate::{catalog_helpers, TableId};
-    use alloc::sync::Arc;
-    use alloc::vec;
-    use alloc::vec::Vec;
     use core::future::Future;
     use pg_walstream::{ChangeEvent, ColumnValue, EventType, Lsn, RowData};
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
+    use std::sync::Arc;
 
     /// `change` as the first row of transaction 3, committing at `0x10`.
     fn positioned(change: ChangeEvent) -> crate::PgChangeEvent {

@@ -89,20 +89,19 @@ required-features = ["testing"]
 # `visitor` provides the derived AST walk. The capture classifier needs every
 # table a statement reads, and a table it missed would be a table whose changes
 # never trigger the query, so totality by derivation beats a hand-rolled walk.
-sqlparser = { version = "0.64", default-features = false, features = ["visitor"] }
+sqlparser = { version = "0.64", default-features = false, features = ["std", "visitor"] }
 
 # Generic SQL schema traits + canonical SchemaFingerprint (FINGERPRINT_SPEC).
-# `default-features = false` follows sql-traits' own gating. The `std`
-# feature is propagated below. `serde` derives the names and collation facts
-# a compiled program persists, which is why subql carries no copy of them.
-# `canonicalize` proves the casts and constants PostgreSQL's deparse of a
-# `CHECK` writes, so a declared `CHECK` and the server's read as one.
-sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["serde", "canonicalize"] }
+# `serde` derives the names and collation facts a compiled program persists,
+# which is why subql carries no copy of them. `canonicalize` proves the casts
+# and constants PostgreSQL's deparse of a `CHECK` writes, so a declared
+# `CHECK` and the server's read as one.
+sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["std", "serde", "canonicalize"] }
 
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main", default-features = false, features = ["decimal", "serde"] }
 
 # The predicate bytecode compiler and VM, with each engine's value comparison rules.
-sql-predicate-vm = { git = "https://github.com/connetto-rs/sql-predicate-vm", rev = "9ed5841", default-features = false }
+sql-predicate-vm = { git = "https://github.com/connetto-rs/sql-predicate-vm", rev = "9ed5841", default-features = false, features = ["std"] }
 
 # Compressed bitmaps for predicate/user sets. 0.11.4 is the first release whose `RoaringBitmap` is `Eq`.
 roaring = "0.11.4"
@@ -113,42 +112,34 @@ slab = "0.4"
 # Atomic pointer swap for immutable snapshots
 arc-swap = "1.7"
 
-# Fast hashing. `hashbrown` is no_std-friendly and ships its own default
-# hasher (foldhash) via the `default-hasher` feature — no direct ahash dep
-# required.
-hashbrown = { version = "0.16", default-features = false, features = ["default-hasher", "serde", "inline-more", "allocator-api2"] }
+# Fast hashing through hashbrown's own default hasher (foldhash).
+hashbrown = { version = "0.16", features = ["serde"] }
 
 # Persistent maps keep snapshot mutations local to the changed paths.
 rpds = { version = "1.2", default-features = false, features = ["serde"] }
 
-sqlparser-canonicalize = { git = "https://github.com/connetto-rs/sqlparser-canonicalize", branch = "main", default-features = false }
+sqlparser-canonicalize = { git = "https://github.com/connetto-rs/sqlparser-canonicalize", branch = "main" }
 
-# Serialization. All no_std + alloc capable. Std features propagated below.
-serde = { version = "1.0", default-features = false, features = ["derive", "rc", "alloc"] }
-serde_json = { version = "1", default-features = false, features = ["alloc", "arbitrary_precision"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 ciborium = { version = "0.2", default-features = false }
 ciborium-io = { version = "0.2", default-features = false }
-postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 
 # PostgreSQL `jsonb` canonical equality and group-key bytes. A git revision rather than a
 # release: the crate is unpublished until this integration proves its API.
 postgres-jsonb-canonical = "0.1.0"
 
-# Backend scalar type dependencies. `chrono` covers Timestamp / TimestampTz /
-# Date / Time; `bigdecimal` covers arbitrary-precision NUMERIC / DECIMAL. Both
-# are pinned no-default-features to keep subql's `no_std + alloc` posture.
-chrono = { version = "0.4", default-features = false, features = ["alloc", "serde"] }
+# `chrono` covers the temporal types and `bigdecimal` covers `NUMERIC`, without their clocks and locales.
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 bigdecimal = { version = "0.4", default-features = false, features = ["serde"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
-# Error handling
-thiserror = { version = "2.0", default-features = false }
+thiserror = "2.0"
 
-# I/O subsystem deps — only pulled in under the `std` feature. `lz4` wraps
-# a C lib via `std::io`. `toml` depends on `std::fs`/`std::io`. Both are
-# used exclusively by `src/persistence/*` and `src/config.rs`.
-lz4 = { version = "1.24", optional = true }
-toml = { version = "1", optional = true }
+# The shard codec of `src/persistence/` and the `Config` file of `src/config.rs`.
+lz4 = "1.24"
+toml = "1"
 
 # Optional features
 tracing = { version = "0.1", default-features = false, optional = true }
@@ -156,8 +147,8 @@ dhat = { version = "0.3", optional = true }
 arbitrary = { version = "1", features = ["derive"], optional = true }
 tempfile = { version = "3", optional = true }
 
-# Default features off keep the `--no-default-features` build `no_std + alloc` without `tokio`.
-pg_walstream = { version = "0.11", default-features = false }
+# Default features off keep `tokio` out of builds without `pg-streaming`.
+pg_walstream = { version = "0.11", default-features = false, features = ["std"] }
 
 diesel = { version = "2", optional = true }
 
@@ -168,24 +159,17 @@ diesel-async = { version = "0.10", optional = true, default-features = false }
 # The PostgreSQL live catalog the drift guard reads, enabled by `postgres-14` to `postgres-18`.
 pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, optional = true }
 
-sqlite-diff-rs = { version = "0.20", default-features = false, features = ["wal2json"] }
-# PostgreSQL wal2json parser and model.
-wal2json-events = { version = "0.1.0", default-features = false }
+# Snapshot builders need `pg-walstream`'s `ConversionError`.
+sqlite-diff-rs = { version = "0.20", default-features = false, features = ["pg-walstream"] }
 
 # Row-level security judged per row, as the visibility policies, read rules
 # and membership terms read it.
-rlsish = { git = "https://github.com/connetto-rs/rlsish", rev = "ae984dfa63d93483a3f5816d469fb149268e4a76", default-features = false }
+rlsish = { git = "https://github.com/connetto-rs/rlsish", rev = "ae984dfa63d93483a3f5816d469fb149268e4a76", default-features = false, features = ["std"] }
 
-# Future-combinator helpers (FuturesUnordered + StreamExt) used by the
-# async auto-resolving engine to dispatch deduplicated triggers
-# concurrently. `alloc` feature only. We do not depend on std-only
-# combinators here.
+# FuturesUnordered and StreamExt for the async auto-resolving engine's concurrent dispatch.
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
-# Runtime-agnostic async primitives. Used by the async auto-resolving
-# engine for its persistent re-execution concurrency cap (a `Semaphore`
-# acquired by every connector call). Works under `no_std + alloc`, so
-# we do not have to pull tokio just to get an async semaphore.
+# The async engine's re-execution concurrency cap, without depending on an executor.
 async-lock = { version = "3", default-features = false }
 
 # Push-based PG CDC source (`pg-streaming` feature). `pg_walstream` is
@@ -266,28 +250,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", 
 parking_lot = "0.12"
 
 [features]
-default = ["std"]
-# `std` enables the I/O subsystems: persistence (shard codec + background
-# merge), `Config` file load/save, and the durable-shard trait surface on
-# the engine. Disable (`default-features = false`) to build the in-memory
-# dispatch core under `no_std + alloc` — required for the wasm32 target.
-std = [
-    "sqlparser/std",
-    "sqlparser-canonicalize/std",
-    "sql-traits/std",
-    "hashbrown/default",
-    "serde/std",
-    "serde_json/std",
-    "postcard/use-std",
-    "thiserror/std",
-    "pg_walstream/std",
-    "dep:lz4",
-    "dep:toml",
-    "rlsish/std",
-    "sql-predicate-vm/std",
-]
-# `std` because the harnesses replay persisted shards, which is std-only I/O.
-testing = ["std", "dep:arbitrary", "dep:tempfile", "sql-predicate-vm/testing"]
+testing = ["dep:arbitrary", "dep:tempfile", "sql-predicate-vm/testing"]
 observability = ["dep:tracing", "tracing/std"]
 executor-diesel = [
     "dep:diesel",
@@ -375,11 +338,9 @@ apply-patchset-sqlite = [
 # Opt-in: ship the push-based PG CDC source. Activates `pg_walstream`'s
 # `rustls-tls` native backend (pure-Rust, no libpq, no C deps beyond
 # `cmake` for `aws-lc-rs`) and a `tokio` runtime surface for channels +
-# spawn + timers. Implies `std` (tokio is decidedly not no_std). The
-# trait `CdcSource` itself lives in subql core gated on `std` and is
-# runtime-agnostic. This feature only adds the reference impl.
+# spawn + timers. The trait `CdcSource` itself is runtime-agnostic, and this
+# feature only adds the reference impl.
 pg-streaming = [
-    "std",
     "pg_walstream/rustls-tls",
     "dep:tokio",
     "dep:tokio-util",
@@ -388,7 +349,6 @@ pg-streaming = [
 
 # Opt-in: read binary pgoutput cells through diesel's `FromSql` for their type OID.
 pgoutput-binary = [
-    "std",
     "dep:diesel",
     "diesel?/postgres_backend",
     "diesel?/uuid",
@@ -402,14 +362,14 @@ pgoutput-binary = [
 # feature adds a server major version the reader accepts, and no feature
 # enables the reader without one, since pg_diesel builds no catalog without
 # a version.
-postgres-14 = ["std", "dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-14"]
-postgres-15 = ["std", "dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-15"]
-postgres-16 = ["std", "dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-16"]
-postgres-17 = ["std", "dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-17"]
-postgres-18 = ["std", "dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-18"]
+postgres-14 = ["dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-14"]
+postgres-15 = ["dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-15"]
+postgres-16 = ["dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-16"]
+postgres-17 = ["dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-17"]
+postgres-18 = ["dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-18"]
 
 # Folds pgoutput `ChangeEvent`s through sqlite-diff-rs's digest surface.
-pgoutput-emit = ["sqlite-diff-rs/pg-walstream"]
+pgoutput-emit = []
 
 # Serve membership subqueries and caller comparisons as terms.
 membership-term = []
@@ -418,8 +378,8 @@ membership-term = []
 # by running the policies on PostgreSQL, through the async PostgreSQL pool.
 visibility-postgres = ["executor-diesel-async-postgres"]
 
-# Memory profiling with dhat (std-only).
-dhat-heap = ["std", "dep:dhat", "testing"]
+# Memory profiling with dhat.
+dhat-heap = ["dep:dhat", "testing"]
 
 [profile.release]
 lto = true

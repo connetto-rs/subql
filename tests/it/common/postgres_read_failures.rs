@@ -1,5 +1,6 @@
 use diesel::connection::SimpleConnection;
 use diesel::{ExpressionMethods, PgConnection, RunQueryDsl};
+use pg_walstream::{ChangeEvent, EventType, Lsn, ReplicaIdentity, RowData};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Value};
@@ -8,7 +9,7 @@ use subql::reexec::{AutoResolvingEngine, CursorError, ReExecError, ResolvedReads
 use subql::reexec::{Connector, SyncMode};
 #[cfg(feature = "executor-diesel-postgres")]
 use subql::SubscriptionEngine;
-use subql::{DefaultIds, PgCommitPosition, SubscriptionRequest, Wal2JsonV2Event};
+use subql::{DefaultIds, PgChangeEvent, PgCommitPosition, PgLsn, PgXid, SubscriptionRequest};
 
 const CATALOG: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL); \
     CREATE TABLE dropped (id INTEGER PRIMARY KEY, status TEXT NOT NULL);";
@@ -30,7 +31,7 @@ pub fn prepare(connection: &mut PgConnection) -> ParserDB {
 }
 
 pub fn register_and_queue<Mode>(
-    engine: &mut AutoResolvingEngine<Wal2JsonV2Event, DefaultIds, ParserDB, Mode>,
+    engine: &mut AutoResolvingEngine<PgChangeEvent, DefaultIds, ParserDB, Mode>,
 ) -> (u64, u64)
 where
     Mode: ResolverMode<Pg18, AuthContext = ()>,
@@ -60,17 +61,30 @@ where
 }
 
 pub fn queue_reads<Mode>(
-    engine: &mut AutoResolvingEngine<Wal2JsonV2Event, DefaultIds, ParserDB, Mode>,
+    engine: &mut AutoResolvingEngine<PgChangeEvent, DefaultIds, ParserDB, Mode>,
 ) where
     Mode: ResolverMode<Pg18, AuthContext = ()>,
 {
-    for row in [
-        r#"{"action":"U","schema":"public","table":"dropped"}"#,
-        r#"{"action":"U","schema":"public","table":"orders"}"#,
-    ] {
-        let events = super::read_wal2json_v2(&super::in_transaction(row));
+    for table in ["dropped", "orders"] {
+        let event = PgChangeEvent::new(
+            ChangeEvent {
+                event_type: EventType::Update {
+                    schema: "public".into(),
+                    table: table.into(),
+                    relation_oid: 1,
+                    old_data: None,
+                    new_data: RowData::new(),
+                    replica_identity: ReplicaIdentity::Default,
+                    key_columns: vec!["id".into()],
+                },
+                lsn: Lsn::new(1),
+                metadata: None,
+                xid: None,
+            },
+            PgCommitPosition::new(PgLsn(1), PgXid(1), 1),
+        );
         engine
-            .apply_leaving_reads_queued(&events[0])
+            .apply_leaving_reads_queued(&event)
             .expect("queue read");
     }
 }
@@ -115,7 +129,7 @@ pub fn dropped_table<Connection>(
     Connection::Error: core::fmt::Debug,
 {
     let catalog = prepare(&mut connection);
-    let inner = SubscriptionEngine::<Wal2JsonV2Event, DefaultIds, ParserDB>::new(catalog);
+    let inner = SubscriptionEngine::<PgChangeEvent, DefaultIds, ParserDB>::new(catalog);
     let mut engine = AutoResolvingEngine::new(inner, SyncMode(connector));
     let (stopped_subscription, healthy_subscription) = register_and_queue(&mut engine);
     assert_eq!(engine.pending_read_count(), 2);

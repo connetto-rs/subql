@@ -1,8 +1,4 @@
-//! Shared machinery for the CDC round-trip E2E tests, one per source
-//! vehicle (wal2json and pgoutput). Both drive the same two-phase DML on
-//! a Postgres source, emit patchsets, apply them to a SQLite replica
-//! through [`SqliteAdapter`], capture the SQLite session patchset, and
-//! re-apply it to a fresh Postgres through the shipped [`CustomTypePgAdapter`].
+//! Shared machinery for the `pgoutput` round-trip tests.
 //!
 //! # Two phases, so update and delete are real patchset ops
 //!

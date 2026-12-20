@@ -17,7 +17,6 @@
 //! genuinely have no notion of position. Production CDC code should use a
 //! real impl.
 
-use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt::Debug;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -665,7 +664,7 @@ mod tests {
         let (xmin, xmax) = (epoch - 8, epoch + 5);
         let running = [epoch - 6, epoch + 2];
         let fence = PgSnapshotFence::parse(
-            &alloc::format!("{xmin}:{xmax}:{},{}", running[0], running[1]),
+            &std::format!("{xmin}:{xmax}:{},{}", running[0], running[1]),
             PgLsn(100),
         )
         .unwrap();

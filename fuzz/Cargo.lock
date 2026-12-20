@@ -1203,9 +1203,9 @@ source = "git+https://github.com/connetto-rs/sqlite-diff-rs?branch=main#82bd5e4e
 dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
+ "pg_walstream",
  "serde_json",
  "thiserror",
- "wal2json-events",
 ]
 
 [[package]]
@@ -1359,7 +1359,6 @@ dependencies = [
  "thiserror",
  "toml",
  "uuid",
- "wal2json-events",
 ]
 
 [[package]]
@@ -1527,17 +1526,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "wal2json-events"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e07472d540f81a13c811ca9132d9839326a2be5f61823bc6f9c94a6c67886269"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
-]
 
 [[package]]
 name = "wasm-bindgen"

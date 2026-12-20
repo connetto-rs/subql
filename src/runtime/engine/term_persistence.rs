@@ -1,6 +1,5 @@
 //! Current term audiences and membership watches in durable shards.
 
-use alloc::vec::Vec;
 use hashbrown::{HashMap, HashSet};
 use sql_traits::prelude::DatabaseLike;
 
@@ -436,7 +435,7 @@ mod tests {
     }
     fn term_program(columns: Vec<Vec<ColumnId>>) -> Vec<u8> {
         codec::serialize(&BytecodeProgram::<Postgres>::with_terms(
-            alloc::vec![Instruction::TermTruth(0)],
+            std::vec![Instruction::TermTruth(0)],
             columns,
         ))
         .expect("the program encodes")
@@ -461,7 +460,7 @@ mod tests {
             normalized_sql: "amount = 5".to_string(),
             bytecode_instructions: term_program(columns),
             prefilter_plan: codec::serialize(&PrefilterPlan::default()).expect("the plan encodes"),
-            dependency_columns: alloc::vec![AMOUNT],
+            dependency_columns: std::vec![AMOUNT],
             projection: QueryProjection::Rows,
             refcount: 1,
             updated_at_unix_ms: 0,
@@ -485,8 +484,8 @@ mod tests {
 
     fn grant(subject: i64, value: i64) -> Vec<u8> {
         seed_bytes(
-            alloc::vec![TermKey::Int(subject)],
-            alloc::vec![(TermKey::Int(subject), alloc::vec![TermKey::Int(value)])],
+            std::vec![TermKey::Int(subject)],
+            std::vec![(TermKey::Int(subject), std::vec![TermKey::Int(value)])],
         )
     }
 
@@ -1015,9 +1014,9 @@ mod tests {
 
     #[test]
     fn the_seed_carrying_a_value_that_cannot_key_a_term_is_refused() {
-        let subjects: Vec<Value<Postgres>> = alloc::vec![Value::Int(42)];
+        let subjects: Vec<Value<Postgres>> = std::vec![Value::Int(42)];
         let rows: Vec<(Value<Postgres>, Vec<Value<Postgres>>)> =
-            alloc::vec![(Value::Int(42), alloc::vec![Value::Float(1.5)])];
+            std::vec![(Value::Int(42), std::vec![Value::Float(1.5)])];
         let seed = codec::serialize(&(subjects, rows)).expect("the fixture encodes");
         let payload = shard(
             vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
@@ -1037,11 +1036,8 @@ mod tests {
             vec![seed_record(
                 0,
                 seed_bytes(
-                    alloc::vec![TermKey::Int(42)],
-                    alloc::vec![(
-                        TermKey::Int(42),
-                        alloc::vec![TermKey::String("paid".into())],
-                    )],
+                    std::vec![TermKey::Int(42)],
+                    std::vec![(TermKey::Int(42), std::vec![TermKey::String("paid".into())],)],
                 ),
             )],
         );
@@ -1057,8 +1053,8 @@ mod tests {
             vec![seed_record(
                 0,
                 seed_bytes(
-                    alloc::vec![TermKey::Int(42)],
-                    alloc::vec![(TermKey::Int(99), alloc::vec![TermKey::Int(5)])],
+                    std::vec![TermKey::Int(42)],
+                    std::vec![(TermKey::Int(99), std::vec![TermKey::Int(5)])],
                 ),
             )],
         );
@@ -1074,10 +1070,10 @@ mod tests {
             vec![seed_record(
                 0,
                 seed_bytes(
-                    alloc::vec![TermKey::Int(42)],
-                    alloc::vec![(
+                    std::vec![TermKey::Int(42)],
+                    std::vec![(
                         TermKey::Int(42),
-                        alloc::vec![TermKey::Int(5), TermKey::Int(6)],
+                        std::vec![TermKey::Int(5), TermKey::Int(6)],
                     )],
                 ),
             )],
@@ -1120,11 +1116,8 @@ mod tests {
             vec![seed_record(
                 0,
                 seed_bytes(
-                    alloc::vec![TermKey::String("alice".into())],
-                    alloc::vec![(
-                        TermKey::String("alice".into()),
-                        alloc::vec![TermKey::Int(5)],
-                    )],
+                    std::vec![TermKey::String("alice".into())],
+                    std::vec![(TermKey::String("alice".into()), std::vec![TermKey::Int(5)],)],
                 ),
             )],
         );

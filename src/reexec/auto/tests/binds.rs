@@ -7,11 +7,11 @@ use super::*;
 
 #[test]
 fn sync_scalar_initial_snapshot_forwards_registration_binds() {
-    let (mut engine, _) = engine_with_values(alloc::vec![Value::Float(5.0)]);
+    let (mut engine, _) = engine_with_values(std::vec![Value::Float(5.0)]);
     let subscription = engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT MIN(price) FROM orders WHERE quantity > $1")
-                .binds(alloc::vec![Value::Int(2)]),
+                .binds(std::vec![Value::Int(2)]),
             (),
         )
         .expect("scalar registers")
@@ -28,11 +28,11 @@ fn sync_scalar_initial_snapshot_forwards_registration_binds() {
 
 #[test]
 fn sync_scalar_event_forwards_registration_binds() {
-    let (mut engine, table) = engine_with_values(alloc::vec![Value::Float(9.0)]);
+    let (mut engine, table) = engine_with_values(std::vec![Value::Float(9.0)]);
     let subscription = engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT MIN(price) FROM orders WHERE quantity > $1")
-                .binds(alloc::vec![Value::Int(0)]),
+                .binds(std::vec![Value::Int(0)]),
             (),
         )
         .expect("scalar registers")
@@ -59,11 +59,11 @@ fn sync_scalar_event_forwards_registration_binds() {
 
 #[test]
 fn sync_keyed_initial_snapshot_forwards_registration_binds() {
-    let (mut engine, _) = engine_with_values(alloc::vec![]);
+    let (mut engine, _) = engine_with_values(std::vec![]);
     let registered = engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE lower(status) = $1")
-                .binds(alloc::vec![Value::String("paid".into())]),
+                .binds(std::vec![Value::String("paid".into())]),
             (),
         )
         .expect("keyed read registers");
@@ -80,11 +80,11 @@ fn sync_keyed_initial_snapshot_forwards_registration_binds() {
 
 #[test]
 fn sync_keyed_event_scopes_registration_binds() {
-    let (mut engine, table) = engine_with_values(alloc::vec![]);
+    let (mut engine, table) = engine_with_values(std::vec![]);
     engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE lower(status) = $1")
-                .binds(alloc::vec![Value::String("paid".into())]),
+                .binds(std::vec![Value::String("paid".into())]),
             (),
         )
         .expect("keyed read registers");
@@ -120,7 +120,7 @@ fn sync_keyed_event_scopes_registration_binds() {
 /// insert at another column reddened no test in the suite.
 #[test]
 fn sync_keyed_insert_asks_about_the_declared_key() {
-    let (mut engine, table) = engine_with_values(alloc::vec![]);
+    let (mut engine, table) = engine_with_values(std::vec![]);
     engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE lower(status) = 'paid'"),
@@ -147,14 +147,14 @@ fn sync_keyed_insert_asks_about_the_declared_key() {
 
 #[test]
 fn sync_grouped_bootstrap_forwards_registration_binds() {
-    let (mut engine, _) = engine_with_values(alloc::vec![]);
+    let (mut engine, _) = engine_with_values(std::vec![]);
     let registered = engine
         .register(
             SubscriptionRequest::new(
                 1u64,
                 "SELECT status, MIN(price) FROM orders WHERE quantity > $1 GROUP BY status",
             )
-            .binds(alloc::vec![Value::Int(0)]),
+            .binds(std::vec![Value::Int(0)]),
             (),
         )
         .expect("grouped read registers");
@@ -171,14 +171,14 @@ fn sync_grouped_bootstrap_forwards_registration_binds() {
 
 #[test]
 fn sync_grouped_scoped_read_orders_registration_binds() {
-    let (mut engine, table) = engine_with_values(alloc::vec![]);
+    let (mut engine, table) = engine_with_values(std::vec![]);
     let subscription = engine
         .register(
             SubscriptionRequest::new(
                 1u64,
                 "SELECT status, MIN(price) FROM orders WHERE quantity > $1 GROUP BY status",
             )
-            .binds(alloc::vec![Value::Int(0)]),
+            .binds(std::vec![Value::Int(0)]),
             (),
         )
         .expect("grouped read registers")
@@ -187,7 +187,7 @@ fn sync_grouped_scoped_read_orders_registration_binds() {
         &mut engine.inner,
         subscription,
         crate::GroupedScalarSeedInstall {
-            rows: alloc::vec![alloc::vec![
+            rows: std::vec![std::vec![
                 Value::String("paid".into()),
                 Value::Float(5.0),
                 Value::Int(2),
@@ -214,11 +214,11 @@ fn sync_grouped_scoped_read_orders_registration_binds() {
 
 #[test]
 fn whole_snapshot_forwards_registration_binds() {
-    let (mut e, _tid) = engine_with_values(alloc::vec![]);
+    let (mut e, _tid) = engine_with_values(std::vec![]);
     let qid = e
         .register(
             SubscriptionRequest::new(1u64, "SELECT * FROM orders ORDER BY id DESC LIMIT $1")
-                .binds(alloc::vec![Value::Int(3)]),
+                .binds(std::vec![Value::Int(3)]),
             (),
         )
         .unwrap()
@@ -233,11 +233,11 @@ fn whole_snapshot_forwards_registration_binds() {
 
 #[test]
 fn sync_whole_event_forwards_registration_binds() {
-    let (mut engine, table) = engine_with_values(alloc::vec![]);
+    let (mut engine, table) = engine_with_values(std::vec![]);
     engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT * FROM orders ORDER BY id DESC LIMIT $1")
-                .binds(alloc::vec![Value::Int(3)]),
+                .binds(std::vec![Value::Int(3)]),
             (),
         )
         .expect("whole read registers");
@@ -260,10 +260,10 @@ fn registration_request_metadata_comes_from_consumed_request() {
     let session = 91u64;
     let request = DisagreeingRegistrationRequest(
         SubscriptionRequest::new(1u64, "SELECT * FROM orders ORDER BY id DESC LIMIT $1")
-            .binds(alloc::vec![Value::Int(3)])
+            .binds(std::vec![Value::Int(3)])
             .scope(SubscriptionScope::Session(session)),
     );
-    let (mut engine, _) = engine_with_values(alloc::vec![]);
+    let (mut engine, _) = engine_with_values(std::vec![]);
     let subscription = engine
         .register(request, ())
         .expect("request registers")
@@ -284,11 +284,11 @@ fn registration_request_metadata_comes_from_consumed_request() {
 /// delivers.
 #[test]
 fn a_keyed_scoped_read_names_the_catalogs_columns() {
-    let (mut engine, table) = engine_with_values(alloc::vec![]);
+    let (mut engine, table) = engine_with_values(std::vec![]);
     engine
         .register(
             SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE lower(status) = $1")
-                .binds(alloc::vec![Value::String("paid".into())]),
+                .binds(std::vec![Value::String("paid".into())]),
             (),
         )
         .expect("keyed read registers");

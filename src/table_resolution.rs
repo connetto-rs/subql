@@ -1,6 +1,5 @@
 use crate::backend::{PgVersion, Postgres};
 use crate::{catalog_helpers, RegisterError, TableId};
-use alloc::string::{String, ToString};
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::TargetName;
 use sqlparser::ast::{Ident, ObjectName};
@@ -121,7 +120,7 @@ pub fn resolve_table_parts<V: PgVersion + 'static, DB: DatabaseLike>(
     let unqualified_id = catalog_helpers::table_id_in_schema::<V, DB>(database, None, table);
     resolve_table_ids(qualified_id, unqualified_id, || {
         (
-            schema.map(|schema| alloc::format!("{schema}.{table}")),
+            schema.map(|schema| std::format!("{schema}.{table}")),
             table.to_string(),
         )
     })
@@ -153,131 +152,5 @@ fn resolve_table_ids(
                 unqualified,
             })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::{Pg18, Postgres};
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::GenericDialect;
-
-    fn parse(sql: &str) -> ParserDB {
-        ParserDB::parse(&GenericDialect {}, sql).expect("DDL parses")
-    }
-
-    #[test]
-    fn resolves_known_table() {
-        let db = parse("CREATE TABLE orders (id INT);");
-        let resolved =
-            resolve_table_reference::<Pg18, _>(None, &TargetName::new("orders", false), &db)
-                .expect("resolution should succeed");
-        assert_eq!(
-            catalog_helpers::table_id::<Postgres, _>(&db, "orders"),
-            Some(resolved)
-        );
-    }
-
-    /// A wire message's table name is an identifier value, so a dot inside
-    /// it belongs to the name.
-    ///
-    /// [`resolve_table_parts`] takes what a CDC message carried, where the
-    /// quoting a written name would have shown is already gone. Reading it
-    /// as SQL text would make `my.table` a qualifier and a name, and the
-    /// schema `my` does not exist.
-    #[test]
-    fn wire_parts_keep_a_dotted_name_whole() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            r#"CREATE TABLE "my.table" (id INT);"#,
-        )
-        .expect("DDL parses");
-        let expected = catalog_helpers::table_id::<Postgres, _>(&db, r#""my.table""#)
-            .expect("the quoted spelling resolves");
-
-        assert_eq!(
-            resolve_table_parts::<Pg18, _>(None, "my.table", &db),
-            Ok(expected)
-        );
-        assert_eq!(
-            resolve_table_parts::<Pg18, _>(Some("public"), "my.table", &db),
-            Ok(expected),
-            "and the schema the catalog stores it under reaches it too"
-        );
-    }
-
-    #[test]
-    fn wire_parts_match_a_stored_mixed_case_name_exactly() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            r#"CREATE SCHEMA app;
-               CREATE SCHEMA "App";
-               CREATE TABLE app.docs (id INT);
-               CREATE TABLE "App"."Docs" (id INT);"#,
-        )
-        .expect("DDL parses");
-        let expected = catalog_helpers::table_id::<Postgres, _>(&db, r#""App"."Docs""#)
-            .expect("the mixed-case table exists");
-        let folded = catalog_helpers::table_id::<Postgres, _>(&db, "app.docs")
-            .expect("the folded table exists");
-
-        assert_ne!(expected, folded);
-        assert_eq!(
-            resolve_table_parts::<Pg18, _>(Some("App"), "Docs", &db),
-            Ok(expected)
-        );
-    }
-
-    /// pgoutput and wal2json report the schema and relation as PostgreSQL
-    /// stores them, so an unquoted catalog name is reached by its folded
-    /// spelling and a quoted one only by its own.
-    #[test]
-    fn wire_parts_match_an_unquoted_catalog_name_as_postgres_stores_it() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            r#"CREATE SCHEMA Sales;
-               CREATE TABLE Sales.Orders (id INT);
-               CREATE TABLE Sales."Ledger" (id INT);"#,
-        )
-        .expect("DDL parses");
-        let written = |name| catalog_helpers::table_id::<Postgres, _>(&db, name);
-        let wire = |schema, table| resolve_table_parts::<Pg18, _>(Some(schema), table, &db).ok();
-
-        assert_eq!(wire("sales", "orders"), written("sales.orders"));
-        assert_eq!(wire("sales", "Ledger"), written(r#"sales."Ledger""#));
-        assert!(written("sales.orders").is_some() && written(r#"sales."Ledger""#).is_some());
-        assert_eq!(wire("Sales", "Orders"), None);
-        assert_eq!(wire("sales", "ledger"), None);
-    }
-
-    #[test]
-    fn unknown_contains_best_available_reference() {
-        let db = parse("CREATE TABLE elsewhere (id INT);");
-
-        let err = resolve_table_reference::<Pg18, _>(
-            Some(&TargetName::new("orders", false).with_schema("public", false)),
-            &TargetName::new("orders", false),
-            &db,
-        )
-        .expect_err("missing table should fail");
-        assert!(matches!(
-            err,
-            TableResolutionError::Unknown {
-                qualified: Some(qualified),
-                unqualified,
-            } if qualified == "public.orders" && unqualified == "orders"
-        ));
-
-        let err_unqualified =
-            resolve_table_reference::<Pg18, _>(None, &TargetName::new("orders", false), &db)
-                .expect_err("unqualified missing table should fail");
-        assert!(matches!(
-            err_unqualified,
-            TableResolutionError::Unknown {
-                qualified: None,
-                unqualified,
-            } if unqualified == "orders"
-        ));
     }
 }

@@ -18,7 +18,6 @@ pub use subscription_types::{
     SubscriptionMetadata, SubscriptionRequest, SubscriptionsView, TermSeedInstall, Tier, TierKind,
     UnregisterReport, WholeRowsInstall,
 };
-#[cfg(feature = "std")]
 pub use subscription_types::{DurabilityMode, MergeReport};
 pub use trait_definitions::{
     AggValue, AggregateDispatch, AggregateMaintenanceOutput, AggregateResultValue,
@@ -28,7 +27,6 @@ pub use trait_definitions::{
     SubscriptionDispatch, SubscriptionRegistration, SubscriptionUnregistration, TermNarrowing,
     UnansweredCell,
 };
-#[cfg(feature = "std")]
 pub use trait_definitions::{DurableShardMerge, DurableShardStore};
 
 #[cfg(test)]
@@ -54,7 +52,7 @@ mod tests {
 
     #[test]
     fn subscriptions_view_iterates_metadata_entries() {
-        let entries: alloc::vec::Vec<SubscriptionMetadata<DefaultIds>> = alloc::vec![
+        let entries: std::vec::Vec<SubscriptionMetadata<DefaultIds>> = std::vec![
             SubscriptionMetadata::new(1, 10, SubscriptionScope::Durable, None, 0),
             SubscriptionMetadata::new(2, 20, SubscriptionScope::Session(99), Some(1_000_000), 4),
         ];
@@ -63,8 +61,8 @@ mod tests {
         assert_eq!(view.len(), 2);
         assert!(!view.is_empty());
 
-        let collected: alloc::vec::Vec<u64> = view.iter().map(|m| m.subscription_id).collect();
-        assert_eq!(collected, alloc::vec![1, 2]);
+        let collected: std::vec::Vec<u64> = view.iter().map(|m| m.subscription_id).collect();
+        assert_eq!(collected, std::vec![1, 2]);
 
         let coldest = view
             .iter()

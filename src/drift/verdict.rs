@@ -7,8 +7,6 @@
 //! column reads as a drop plus an add, since the judgment compares
 //! names and a rename is exactly that on the wire.
 
-use alloc::string::String;
-use alloc::vec::Vec;
 use sql_traits::prelude::SqlparserDialect;
 use sql_traits::traits::{CollationMatch, ColumnCollation};
 
@@ -183,7 +181,7 @@ pub enum Verdict {
 pub fn judge(catalog: &TableShape, live: Option<&TableShape>) -> Verdict {
     let Some(live) = live else {
         return Verdict::Incompatible {
-            reasons: alloc::vec![Incompatibility::TableMissing],
+            reasons: std::vec![Incompatibility::TableMissing],
         };
     };
     if matches!(live.publication(), Some(Publication::Unpublished)) {
@@ -399,8 +397,8 @@ pub fn refusal_reasons(
 mod tests {
     use super::*;
     use crate::drift::test_shape::shape_of;
-    use alloc::{format, vec};
     use sqlparser::dialect::PostgreSqlDialect;
+    use std::{format, vec};
 
     fn postgres(catalog: &str, live: &str) -> (TableShape, Option<TableShape>) {
         (

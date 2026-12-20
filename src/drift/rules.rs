@@ -12,10 +12,7 @@
 //! answers the same rules as a load of every table. A table a reached
 //! function reads carries its own rules.
 
-use alloc::collections::BTreeSet;
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
+use std::collections::BTreeSet;
 
 use sql_traits::errors::LookupError;
 use sql_traits::prelude::{

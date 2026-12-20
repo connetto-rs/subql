@@ -77,10 +77,10 @@ mod tests {
             let delimiter = dialect
                 .identifier_quote_style("x")
                 .expect("every supported dialect delimits identifiers");
-            let name = alloc::format!("a{delimiter}b");
+            let name = std::format!("a{delimiter}b");
             let rendered = quoted_ident(dialect, &name).to_string();
 
-            let sql = alloc::format!("SELECT {rendered} FROM t");
+            let sql = std::format!("SELECT {rendered} FROM t");
             let mut parsed = sqlparser::parser::Parser::parse_sql(dialect, &sql)
                 .unwrap_or_else(|e| panic!("`{sql}` must re-parse, got {e}"));
             let Statement::Query(query) = parsed.remove(0) else {

@@ -1,5 +1,3 @@
-use alloc::string::{String, ToString};
-
 /// Append `replication=database` to a libpq conninfo string if the
 /// caller did not already include it. Accepts both URL-style
 /// (`postgresql://...`) and key=value forms. The latter just needs the
@@ -10,12 +8,12 @@ pub(super) fn ensure_replication_param(url: &str) -> String {
     }
     if url.contains("://") {
         if url.contains('?') {
-            alloc::format!("{url}&replication=database")
+            std::format!("{url}&replication=database")
         } else {
-            alloc::format!("{url}?replication=database")
+            std::format!("{url}?replication=database")
         }
     } else {
-        alloc::format!("{url} replication=database")
+        std::format!("{url} replication=database")
     }
 }
 

@@ -1,8 +1,5 @@
 //! The read rule a registration's request folds into its filter.
 
-use alloc::boxed::Box;
-use alloc::string::ToString;
-
 use rlsish::{Request, Rule};
 use sql_traits::prelude::{DatabaseLike, ExpressionScope, SemanticProofs};
 use sql_traits::structs::{Deployment, IdentifierCase};
@@ -273,8 +270,7 @@ fn canonically_alike<DB: DatabaseLike>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use alloc::collections::BTreeMap;
-    use alloc::vec::Vec;
+    use std::collections::BTreeMap;
 
     use rlsish::Request;
     use sql_traits::structs::{Deployment, ParserDB, SessionSetting};

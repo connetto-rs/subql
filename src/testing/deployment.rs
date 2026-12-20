@@ -1,10 +1,8 @@
 //! Explicit PostgreSQL roles and caller settings for authorization fixtures.
 
-use alloc::collections::BTreeMap;
-use alloc::format;
-use alloc::string::{String, ToString};
 use sql_traits::structs::{Deployment, ParserDB, SessionSetting, SetPacking, SettingValue};
 use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
+use std::collections::BTreeMap;
 
 /// The fixture's login and acting role.
 pub const ROLE: &str = "app_user";

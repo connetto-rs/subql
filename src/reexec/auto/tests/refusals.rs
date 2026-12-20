@@ -80,7 +80,7 @@ fn a_refused_row_leaving_reads_its_group() {
 
 #[test]
 fn a_refused_row_arriving_reads_the_minimum() {
-    let (mut engine, table) = engine_with_values(alloc::vec![Value::Float(1.0)]);
+    let (mut engine, table) = engine_with_values(std::vec![Value::Float(1.0)]);
     crate::reexec::test_fixtures::bootstrap_scalar_query(
         &mut engine,
         1u64,
@@ -97,7 +97,7 @@ fn a_refused_row_arriving_reads_the_minimum() {
 
 #[test]
 fn a_refused_row_leaving_reads_the_minimum() {
-    let (mut engine, table) = engine_with_values(alloc::vec![Value::Float(7.0)]);
+    let (mut engine, table) = engine_with_values(std::vec![Value::Float(7.0)]);
     crate::reexec::test_fixtures::bootstrap_scalar_query(
         &mut engine,
         1u64,

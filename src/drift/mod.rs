@@ -20,9 +20,7 @@
 //! its own catalog into the guard's live reader. The
 //! [`postgres` module](postgres) loads PostgreSQL catalogs behind the `postgres-14` to `postgres-18` features.
 
-#[cfg(feature = "std")]
 pub mod guard;
-#[cfg(feature = "std")]
 pub mod live;
 #[cfg(any(
     feature = "postgres-14",
@@ -39,14 +37,12 @@ pub mod shape;
 mod test_shape;
 pub mod verdict;
 
-#[cfg(feature = "std")]
 pub use guard::{
     read_live_rules, DriftGuard, DriftGuardError, DriftSignal, DriftTableSignal, LiveLoad,
     LiveRules, LiveShapeReader, LiveTable, RefusedTables, RulesFollowing,
 };
 #[cfg(feature = "pg-streaming")]
 pub use live::{BlockingLiveReader, BlockingReadError};
-#[cfg(feature = "std")]
 pub use live::{InlineLiveReader, LiveCatalog};
 #[cfg(any(
     feature = "postgres-14",

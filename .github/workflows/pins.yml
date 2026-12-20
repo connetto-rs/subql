@@ -34,7 +34,6 @@ jobs:
         with:
           toolchain: "1.95.0"
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown, wasm32-wasip1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo update
       - run: cargo update --manifest-path fuzz/Cargo.toml
@@ -52,15 +51,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo check --workspace --all-targets --locked
-          cargo check --lib --no-default-features --locked
           cargo check --workspace --all-targets --locked --features apply-patchset-sqlite
           cargo check --workspace --all-targets --locked --features executor-diesel-postgres
           cargo check --workspace --all-targets --locked --features executor-diesel-async-postgres
           cargo check --workspace --all-targets --locked --features apply-patchset-postgres-async
-      - if: steps.moved.outputs.moved == 'yes'
-        run: cargo check --lib --no-default-features --locked --target wasm32-unknown-unknown
-      - if: steps.moved.outputs.moved == 'yes'
-        run: cargo check --lib --no-default-features --locked --target wasm32-wasip1
       - if: steps.moved.outputs.moved == 'yes'
         run: cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
       - if: steps.moved.outputs.moved == 'yes'
@@ -95,4 +89,4 @@ jobs:
             --body "$(printf '%s\n' \
               'Weekly refresh of the committed lockfiles, resolved by the 1.95 toolchain so the MSRV job stays satisfiable.' \
               '' \
-              'The scheduled job that produced this ran, against these pins, the format check, clippy over every target with all features and warnings denied, the workspace and fuzz checks, both wasm targets under no default features, the documentation build with warnings denied, the release unit tests and the doctests. Checks do not start by themselves on a pull request a workflow opened, so close and reopen this one to run the full suite, including the container groups this job cannot reach.')"
+              'Close and reopen this pull request to start the full suite, including the container groups.')"

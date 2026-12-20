@@ -3,12 +3,9 @@
 // would only push us toward `Arc::clone` at every call site without a
 // real readability win.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
+use std::sync::Arc;
 
 use pg_walstream::{parse_lsn, Lsn, PgOutputDecoder, PgReplicationConnection};
 

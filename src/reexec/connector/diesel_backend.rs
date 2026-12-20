@@ -10,8 +10,6 @@ use crate::backend::Backend;
 use crate::backend::Pg18;
 use crate::backend::Value;
 use crate::backend::{PgVersion, Postgres};
-use alloc::boxed::Box;
-use alloc::vec::Vec;
 use diesel::query_builder::{BoxedSqlQuery, SqlQuery};
 use diesel::sql_query;
 use diesel::sql_types::{BigInt, Binary, Bool, Date, Double, Json, Numeric, Text, Time, Timestamp};
@@ -36,7 +34,7 @@ enum DieselReadBind<'a> {
     Timestamp(chrono::NaiveDateTime),
     Date(chrono::NaiveDate),
     Time(chrono::NaiveTime),
-    Decimal(alloc::borrow::Cow<'a, bigdecimal::BigDecimal>),
+    Decimal(std::borrow::Cow<'a, bigdecimal::BigDecimal>),
     Json(&'a serde_json::Value),
 }
 
@@ -159,10 +157,10 @@ where
             Some(DieselReadBind::Timestamp(value)) => boxed.bind::<Timestamp, _>(value),
             Some(DieselReadBind::Date(value)) => boxed.bind::<Date, _>(value),
             Some(DieselReadBind::Time(value)) => boxed.bind::<Time, _>(value),
-            Some(DieselReadBind::Decimal(alloc::borrow::Cow::Borrowed(value))) => {
+            Some(DieselReadBind::Decimal(std::borrow::Cow::Borrowed(value))) => {
                 boxed.bind::<Numeric, _>(value)
             }
-            Some(DieselReadBind::Decimal(alloc::borrow::Cow::Owned(value))) => {
+            Some(DieselReadBind::Decimal(std::borrow::Cow::Owned(value))) => {
                 boxed.bind::<Numeric, _>(value)
             }
             Some(DieselReadBind::Json(value)) => boxed.bind::<Json, _>(value),
@@ -323,7 +321,6 @@ pub fn boxed_postgres_read_query_owned(
 #[cfg(test)]
 mod tests {
     use crate::backend::Pg18;
-    use alloc::string::String;
 
     use super::{boxed_read_query, ReadQuery, Value};
     use crate::backend::Interval;

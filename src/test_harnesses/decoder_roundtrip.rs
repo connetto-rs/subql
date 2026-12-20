@@ -1,21 +1,5 @@
-//! Typed row round trips through every CDC decoder subql ships.
-//!
-//! The harness draws column types and a row of values those columns can
-//! hold, writes the row as each source writes it (pgoutput text through
-//! `pg_walstream`'s encoder and wal2json v1 and v2), decodes it through
-//! subql's `CdcEvent`, and requires `value_at` to hand back each value.
-//!
-//! Each cell says what a decoder may answer. A value subql represents has to
-//! come back exactly, and one it cannot represent, such as a numeric `NaN`,
-//! has to be refused as unanswerable. Where the wire writes the same thing
-//! for two values, as wal2json's `null` for `NULL` and for a float `NaN`,
-//! the decoder may refuse as well. Answering anything else is the bug.
-//!
+//! Typed row round trips through the `pgoutput` decoder.
 
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec;
-use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use arbitrary::{Arbitrary, Unstructured};
@@ -74,9 +58,6 @@ impl<V: PgVersion + 'static> Expect<V> {
 /// every `NaN` alike.
 fn same<V: PgVersion + 'static>(want: &Value<Postgres<V>>, got: &Value<Postgres<V>>) -> bool {
     match (want, got) {
-        // A JSON number token `-0` is an integer zero to `serde_json`, so
-        // wal2json's `-0` reads back unsigned, and SQL compares the two
-        // zeros equal.
         (Value::Float(a), Value::Float(b)) => {
             let zero = |x: f64| x.to_bits() << 1 == 0;
             (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits() || (zero(*a) && zero(*b))
@@ -111,8 +92,7 @@ pub enum PgColumn {
 }
 
 impl PgColumn {
-    /// The type as the column's DDL spells it and as `format_type` names it,
-    /// which is what wal2json writes.
+    /// The type's declaration and `format_type` name.
     const fn names(self) -> (&'static str, &'static str) {
         match self {
             Self::Bool => ("BOOLEAN", "boolean"),
@@ -144,7 +124,7 @@ impl PgColumn {
         self.names().0
     }
 
-    /// The type as `format_type` names it, which wal2json writes.
+    /// The type's `format_type` name.
     #[must_use]
     pub const fn format_type(self) -> &'static str {
         self.names().1
@@ -174,20 +154,6 @@ impl PgColumn {
             Self::Json => (114, -1),
             Self::Jsonb => (3802, -1),
         }
-    }
-
-    /// Whether wal2json writes the output text as a bare JSON number.
-    const fn numeric(self) -> bool {
-        matches!(
-            self,
-            Self::Int2
-                | Self::Int4
-                | Self::Int8
-                | Self::Float4
-                | Self::Float8
-                | Self::Numeric
-                | Self::Numeric20x6
-        )
     }
 }
 
@@ -229,44 +195,6 @@ impl PgCell {
             text: Some(text),
             expect,
         })
-    }
-
-    /// What a decoder of wal2json may answer, which is a refusal as well
-    /// when wal2json writes `null` for a value that need not be `NULL`.
-    #[must_use]
-    pub fn wal2json_expect(&self) -> Expect<Pg18> {
-        if self.column.numeric()
-            && !matches!(
-                self.column,
-                PgColumn::Int2 | PgColumn::Int4 | PgColumn::Int8
-            )
-            && self.wal2json().is_null()
-        {
-            self.expect.or_refused()
-        } else {
-            self.expect.clone()
-        }
-    }
-
-    /// The cell as wal2json writes it.
-    #[must_use]
-    pub fn wal2json(&self) -> serde_json::Value {
-        let Some(text) = &self.text else {
-            return serde_json::Value::Null;
-        };
-        if self.column == PgColumn::Bool {
-            return serde_json::Value::Bool(text == "t");
-        }
-        if self.column.numeric() {
-            // JSON has no NaN or infinity, and wal2json writes `null` for them.
-            return serde_json::from_str::<serde_json::Number>(text)
-                .map_or(serde_json::Value::Null, serde_json::Value::Number);
-        }
-        if self.column == PgColumn::Bytea {
-            // wal2json drops the `\x` of the hex output.
-            return serde_json::Value::String(text.trim_start_matches("\\x").to_string());
-        }
-        serde_json::Value::String(text.clone())
     }
 }
 
@@ -763,8 +691,6 @@ pub fn jsonb_text(document: &serde_json::Value) -> String {
 #[derive(Clone, Copy, Debug, Arbitrary)]
 enum Source {
     PgOutput,
-    Wal2JsonV1,
-    Wal2JsonV2,
 }
 
 /// The cells one row checked, by source, so a run that checks nothing, or
@@ -773,10 +699,6 @@ enum Source {
 pub struct DecoderCoverage {
     /// Cells decoded from pgoutput.
     pub pgoutput: usize,
-    /// Cells decoded from wal2json v1.
-    pub wal2json_v1: usize,
-    /// Cells decoded from wal2json v2.
-    pub wal2json_v2: usize,
     /// Of those, cells that had to come back as a value other than `NULL`.
     pub values: usize,
 }
@@ -784,8 +706,6 @@ pub struct DecoderCoverage {
 impl core::ops::AddAssign for DecoderCoverage {
     fn add_assign(&mut self, other: Self) {
         self.pgoutput += other.pgoutput;
-        self.wal2json_v1 += other.wal2json_v1;
-        self.wal2json_v2 += other.wal2json_v2;
         self.values += other.values;
     }
 }
@@ -835,20 +755,11 @@ pub fn decoder_roundtrip(data: &[u8]) -> DecoderCoverage {
     let count = cells.len();
     match source {
         Source::PgOutput => coverage.pgoutput = count,
-        Source::Wal2JsonV1 => coverage.wal2json_v1 = count,
-        Source::Wal2JsonV2 => coverage.wal2json_v2 = count,
     }
-    coverage.values = if matches!(source, Source::PgOutput) {
-        cells
-            .iter()
-            .filter(|cell| demands_value(&cell.expect))
-            .count()
-    } else {
-        cells
-            .iter()
-            .filter(|cell| demands_value(&cell.wal2json_expect()))
-            .count()
-    };
+    coverage.values = cells
+        .iter()
+        .filter(|cell| demands_value(&cell.expect))
+        .count();
     coverage
 }
 
@@ -890,77 +801,15 @@ fn check_postgres(source: Source, cells: &[PgCell]) {
         .iter()
         .map(|cell| format!("{:?}", cell.text))
         .collect();
-    let wal2json_expects: Vec<Expect<Pg18>> = cells.iter().map(PgCell::wal2json_expect).collect();
     let expectations: Vec<(&str, &str, &Expect<Pg18>)> = cells
         .iter()
         .zip(&spelled)
-        .zip(&wal2json_expects)
-        .map(|((cell, spelled), wal2json)| {
-            let expect = if matches!(source, Source::PgOutput) {
-                &cell.expect
-            } else {
-                wal2json
-            };
-            (cell.column.ddl(), spelled.as_str(), expect)
-        })
+        .map(|(cell, spelled)| (cell.column.ddl(), spelled.as_str(), &cell.expect))
         .collect();
-    let names = || (0..cells.len()).map(|i| format!("c{i}"));
     match source {
         Source::PgOutput => {
             let event = pgoutput_insert(cells);
             require("pgoutput", &event, &db, &expectations);
-        }
-        Source::Wal2JsonV1 => {
-            let mut columnnames = vec![serde_json::Value::from("id")];
-            columnnames.extend(names().map(serde_json::Value::from));
-            let mut columntypes = vec![serde_json::Value::from("integer")];
-            columntypes.extend(cells.iter().map(|c| c.column.format_type().into()));
-            let mut columnvalues = vec![serde_json::Value::from(1)];
-            columnvalues.extend(cells.iter().map(PgCell::wal2json));
-            let message = serde_json::json!({
-                "xid": 1,
-                "change": [{
-                    "kind": "insert",
-                    "schema": "public",
-                    "table": "t",
-                    "columnnames": columnnames,
-                    "columntypes": columntypes,
-                    "columnvalues": columnvalues,
-                }],
-            });
-            let bytes = serde_json::to_vec(&message).expect("the message serializes");
-            let changes = crate::parse_wal2json_v1(&bytes).expect("the v1 message parses");
-            let [event] = changes.as_slice() else {
-                panic!("one v1 insert decodes to {} changes", changes.len());
-            };
-            require("wal2json v1", event, &db, &expectations);
-        }
-        Source::Wal2JsonV2 => {
-            let mut columns =
-                vec![serde_json::json!({"name": "id", "type": "integer", "value": 1})];
-            columns.extend(cells.iter().zip(names()).map(|(cell, name)| {
-                serde_json::json!({
-                    "name": name,
-                    "type": cell.column.format_type(),
-                    "value": cell.wal2json(),
-                })
-            }));
-            let message = serde_json::json!({
-                "action": "I",
-                "schema": "public",
-                "table": "t",
-                "columns": columns,
-            });
-            let bytes = serde_json::to_vec(&message).expect("the message serializes");
-            let mut reader = crate::Wal2JsonV2Reader::new();
-            reader
-                .parse(br#"{"action":"B"}"#)
-                .expect("a transaction opens");
-            let event = reader
-                .parse(&bytes)
-                .expect("the v2 message parses")
-                .expect("an insert is a row event");
-            require("wal2json v2", &event, &db, &expectations);
         }
     }
 }

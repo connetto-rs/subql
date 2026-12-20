@@ -28,14 +28,13 @@
 //! table whose rules changed, with the database read.
 
 use crate::backend::{Pg18, PgVersion};
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::future::{poll_fn, Future};
 use core::marker::PhantomData;
 use core::pin::{pin, Pin};
 use core::task::Poll;
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use sql_traits::prelude::{DatabaseLike, TableLike};
@@ -167,7 +166,7 @@ pub trait LiveShapeReader: Send {
     ) -> impl core::future::Future<Output = Result<Option<TableShape>, Self::Error>> + Send + 'r
     {
         async move {
-            let (_, mut live) = self.load(alloc::vec![table.into_owned()]).await?;
+            let (_, mut live) = self.load(std::vec![table.into_owned()]).await?;
             Ok(live.pop().flatten().map(|(shape, _)| shape))
         }
     }
@@ -181,7 +180,7 @@ pub trait LiveShapeReader: Send {
            + Send
            + 'r {
         async move {
-            let (_, mut live) = self.load(alloc::vec![table.into_owned()]).await?;
+            let (_, mut live) = self.load(std::vec![table.into_owned()]).await?;
             Ok(live.pop().flatten())
         }
     }
@@ -1091,13 +1090,12 @@ async fn beside<O, W: Future>(
 mod tests {
     use super::*;
     use crate::backend::{Pg18, Postgres};
-    use alloc::string::{String, ToString};
-    use alloc::sync::Arc;
     use core::future::ready;
     use core::task::{Context, Waker};
     use parking_lot::Mutex;
     use sql_traits::structs::{IdentifierCase, ParserDB};
     use sqlparser::dialect::PostgreSqlDialect;
+    use std::sync::Arc;
 
     use crate::backend::{RowKind, Value};
     use crate::catalog_helpers;

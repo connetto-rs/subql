@@ -14,8 +14,7 @@
 //! to the engine, so [`CdcEvent::kind`] is only ever called on an Insert,
 //! Update, Delete, or Truncate.
 
-use alloc::sync::Arc;
-use alloc::vec::Vec;
+use std::sync::Arc;
 
 #[cfg(feature = "pg-streaming")]
 use pg_walstream::RelationColumn;
@@ -361,7 +360,7 @@ impl PgRelation {
 #[cfg(feature = "pg-streaming")]
 pub struct ReleaseQueue {
     /// In commit order, so the releasable ones are a prefix.
-    held: alloc::collections::VecDeque<PgCommit>,
+    held: std::collections::VecDeque<PgCommit>,
     acknowledged: Option<PgCommitPosition>,
 }
 
@@ -369,7 +368,7 @@ pub struct ReleaseQueue {
 impl ReleaseQueue {
     pub const fn new() -> Self {
         Self {
-            held: alloc::collections::VecDeque::new(),
+            held: std::collections::VecDeque::new(),
             acknowledged: None,
         }
     }
@@ -421,7 +420,7 @@ pub struct PgOutputOrder {
 #[cfg(feature = "pg-streaming")]
 struct BinaryStream {
     registry: Arc<super::pg_format::PgTypeRegistry>,
-    relations: alloc::collections::BTreeMap<u32, Arc<PgRelationFormat>>,
+    relations: std::collections::BTreeMap<u32, Arc<PgRelationFormat>>,
     unannounced: Arc<PgRelationFormat>,
 }
 
@@ -444,7 +443,7 @@ impl PgOutputOrder {
             binary: Some(BinaryStream {
                 unannounced: Arc::new(PgRelationFormat::unannounced(&registry)),
                 registry,
-                relations: alloc::collections::BTreeMap::new(),
+                relations: std::collections::BTreeMap::new(),
             }),
         }
     }
@@ -789,7 +788,7 @@ impl WireEvent for PgChangeEvent {
                             return Err(kind.family().map_or_else(
                                 || crate::ValueError::Custom {
                                     column: col,
-                                    custom: alloc::format!("{kind:?}"),
+                                    custom: std::format!("{kind:?}"),
                                 },
                                 |builtin| crate::ValueError::Builtin {
                                     column: col,
@@ -1298,11 +1297,11 @@ mod tests {
         use super::super::{PgChangeEvent, PgCommit, PgOutputOrder, PgRelationColumn, PgRowItem};
         use crate::wal::{PgSourceItem, SourceItem, TransactionOrderError};
         use crate::{PgCommitPosition, PgLsn, PgXid};
-        use alloc::sync::Arc;
         use bytes::Bytes;
         use pg_walstream::{
             ChangeEvent, ColumnValue, Lsn, RelationColumn, ReplicaIdentity, RowData,
         };
+        use std::sync::Arc;
 
         fn begin(xid: u32, commit: u64) -> ChangeEvent {
             ChangeEvent::begin(
@@ -1634,7 +1633,7 @@ mod tests {
             assert_eq!(relation.replica_identity(), ReplicaIdentity::Default);
             let columns = relation.columns();
             let names: Vec<&str> = columns.iter().map(PgRelationColumn::name).collect();
-            assert_eq!(names, alloc::vec!["id", "price"]);
+            assert_eq!(names, std::vec!["id", "price"]);
             assert!(columns[0].is_key());
             assert!(!columns[1].is_key());
             // The server's type oids and modifiers ride the definition, which

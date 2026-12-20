@@ -1,9 +1,6 @@
-use alloc::format;
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::future::Future;
 use core::marker::PhantomData;
+use std::sync::Arc;
 
 use diesel::sql_types::{Array, Bool, Nullable, Text};
 use diesel_async::pooled_connection::bb8::Pool;
@@ -269,7 +266,7 @@ impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
                 SetResidual::Gates(_) => asked.push(SetGroup {
                     question,
                     residual,
-                    members: alloc::vec![(position, request)],
+                    members: std::vec![(position, request)],
                 }),
             }
         }

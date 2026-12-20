@@ -6,18 +6,18 @@ use crate::backend::{Pg18, Postgres};
 /// Records every call and serves a programmed value queue. Errors are
 /// modeled by leaving the queue empty when `panic_on_empty` is false.
 pub(super) struct MockConnector {
-    pub(super) values: RefCell<alloc::vec::Vec<Value<Postgres>>>,
+    pub(super) values: RefCell<std::vec::Vec<Value<Postgres>>>,
     pub(super) permanent_query: RefCell<Option<String>>,
-    pub(super) calls: RefCell<alloc::vec::Vec<(String, ScalarFamily)>>,
-    pub(super) scalar_queries: RefCell<alloc::vec::Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
-    pub(super) page_queries: RefCell<alloc::vec::Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
-    pub(super) cursor_queries: RefCell<alloc::vec::Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
+    pub(super) calls: RefCell<std::vec::Vec<(String, ScalarFamily)>>,
+    pub(super) scalar_queries: RefCell<std::vec::Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
+    pub(super) page_queries: RefCell<std::vec::Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
+    pub(super) cursor_queries: RefCell<std::vec::Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
     /// Pages a whole re-read serves, front first. Empty means the mock
     /// holds no cursors and `open_cursor` refuses.
-    pub(super) cursor_pages: RefCell<alloc::vec::Vec<crate::reexec::RowPage<Pg18>>>,
+    pub(super) cursor_pages: RefCell<std::vec::Vec<crate::reexec::RowPage<Pg18>>>,
     /// Pages `read_page` serves, popped from the back like `values`.
     /// Empty keeps the historic refusal, which the scalar tests rely on.
-    pub(super) pages: RefCell<alloc::vec::Vec<crate::reexec::RowPage<Pg18>>>,
+    pub(super) pages: RefCell<std::vec::Vec<crate::reexec::RowPage<Pg18>>>,
     /// Which `fetch_cursor` call fails, zero-based, if any. The async
     /// mock suspends at a fetch to model an abandoned read; the sync
     /// path has no suspension, so a read is left part way by a fetch
@@ -26,23 +26,23 @@ pub(super) struct MockConnector {
     /// How many times `fetch_cursor` has been called.
     pub(super) fetches: RefCell<usize>,
     /// Interleaving log shared with the test's sink.
-    pub(super) log: alloc::rc::Rc<RefCell<alloc::vec::Vec<&'static str>>>,
+    pub(super) log: std::rc::Rc<RefCell<std::vec::Vec<&'static str>>>,
 }
 
 impl MockConnector {
-    pub(super) fn new(values: alloc::vec::Vec<Value<Postgres>>) -> Self {
+    pub(super) fn new(values: std::vec::Vec<Value<Postgres>>) -> Self {
         Self {
             values: RefCell::new(values),
             permanent_query: RefCell::new(None),
-            calls: RefCell::new(alloc::vec::Vec::new()),
-            scalar_queries: RefCell::new(alloc::vec::Vec::new()),
-            page_queries: RefCell::new(alloc::vec::Vec::new()),
-            cursor_queries: RefCell::new(alloc::vec::Vec::new()),
-            cursor_pages: RefCell::new(alloc::vec::Vec::new()),
-            pages: RefCell::new(alloc::vec::Vec::new()),
+            calls: RefCell::new(std::vec::Vec::new()),
+            scalar_queries: RefCell::new(std::vec::Vec::new()),
+            page_queries: RefCell::new(std::vec::Vec::new()),
+            cursor_queries: RefCell::new(std::vec::Vec::new()),
+            cursor_pages: RefCell::new(std::vec::Vec::new()),
+            pages: RefCell::new(std::vec::Vec::new()),
             fail_fetch_at: RefCell::new(None),
             fetches: RefCell::new(0),
-            log: alloc::rc::Rc::new(RefCell::new(alloc::vec::Vec::new())),
+            log: std::rc::Rc::new(RefCell::new(std::vec::Vec::new())),
         }
     }
     pub(super) fn call_count(&self) -> usize {
@@ -193,7 +193,7 @@ impl crate::RegistrationRequest<DefaultIds, Pg18> for DisagreeingRegistrationReq
 }
 
 pub(super) fn engine_with_values(
-    values: alloc::vec::Vec<Value<Postgres>>,
+    values: std::vec::Vec<Value<Postgres>>,
 ) -> (
     AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, SyncMode<MockConnector>>,
     TableId,

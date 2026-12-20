@@ -147,6 +147,8 @@ All notable changes to subql are recorded here. The format follows [Keep a Chang
 
 ### Removed
 
+- The `std` feature. subql always builds with the standard library, so persistence, `Config` file load and save and the durable-shard surface of the engine are always present, and the `wasm32` and `--no-default-features` builds are gone.
+- The wal2json source. `parse_wal2json_v1`, `Wal2JsonV2Reader`, `Wal2JsonV2Event`, the re-exported `ChangeV1` and `MessageV2`, the emit paths `wal2json_adapter`, `wal2json_patchset_builder`, `wal2json_patchset`, `wal2json_changeset_builder` and `wal2json_changeset`, the `wal2json-events` dependency and the `fuzz_wal_json_postparse` fuzz target are removed, and pgoutput is the PostgreSQL CDC input.
 - The `pg-sqlite-emu` feature with `PgSqliteEmuSource`, `PgSqliteEmuError`, `diesel_decode::pg_send`, `test_harnesses::harness_sqlite_pgoutput_e2e` and the `Sqlite` implementations of `diesel_decode::RowFieldDecode` and `DieselFailureClass`, and with it subql's `pg2sqlite` and `diesel-dynamic-schema` dependencies.
 - The `diesel-typed-sqlite` feature, with `diesel_decode::owned_sqlite_canonical` and the `Sqlite` implementations of `diesel_api::BindDecode` and `diesel_api::QueryDialect`. `render_typed`, `register_select_typed`, `register_follow_update_typed` and `register_follow_insert` take diesel's `Pg` alone.
 - `DieselAsyncError::RowsUnsupported`, which no connector returned. The async diesel connectors re-read rows through `read_page` and, on Postgres, `open_cursor`, and fail only with `Pool` or `Diesel`.

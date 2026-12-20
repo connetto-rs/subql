@@ -6,7 +6,6 @@ pub mod durable;
 mod install;
 pub mod replay;
 mod state_codec;
-#[cfg(feature = "std")]
 mod term_persistence;
 
 use super::indexes::IndexableAtom;
@@ -32,7 +31,6 @@ use crate::{
     SubscriptionDispatch, SubscriptionId, SubscriptionRegistration, SubscriptionRequest,
     SubscriptionScope, SubscriptionUnregistration, TableId, Tier, UnregisterReport,
 };
-#[cfg(feature = "std")]
 use crate::{
     persistence::{
         codec,
@@ -46,12 +44,8 @@ use crate::{
     DropReason, DroppedRead, DurabilityMode, DurableShardMerge, DurableShardStore, MergeDrainError,
     MergeError, MergeJobId, MergeReport, RestoredRead, RestoredReads, StorageError,
 };
-use alloc::boxed::Box;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use hashbrown::{HashMap, HashSet};
 use sql_traits::prelude::DatabaseLike;
-#[cfg(feature = "std")]
 use std::io::Write;
 #[cfg(test)]
 use std::sync::{Mutex, OnceLock};
@@ -203,17 +197,14 @@ struct RereadRegistration<'a, I: IdTypes, V: PgVersion + 'static> {
     database_reads_per_consumer: bool,
 }
 
-#[cfg(feature = "std")]
 enum DurabilityCheckOutcome {
     Ok,
     RequiredFailure { message: String, post_commit: bool },
 }
 
-use alloc::sync::Arc;
-#[cfg(feature = "std")]
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-#[cfg(feature = "std")]
 #[derive(Debug)]
 enum RebuildPayloadError {
     Codec(String),
@@ -236,7 +227,6 @@ fn injected_parent_dir_sync_failure_dirs() -> &'static Mutex<HashSet<PathBuf>> {
     INJECT_PARENT_DIR_SYNC_FAILURE_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-#[cfg(feature = "std")]
 impl core::fmt::Display for RebuildPayloadError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -252,7 +242,6 @@ impl core::fmt::Display for RebuildPayloadError {
 /// [`ReExecEntry`](crate::reexec::ReExecEntry). An in-process one keeps
 /// only a compiled predicate, which is a `WHERE` expression and not a
 /// statement, so nothing else could rebuild the read after a restart.
-#[cfg(feature = "std")]
 #[derive(Debug, Clone)]
 pub(crate) struct InProcessSource<I: IdTypes, V: PgVersion + 'static> {
     pub(crate) consumer_id: I::ConsumerId,
@@ -272,14 +261,12 @@ pub(crate) struct InProcessSource<I: IdTypes, V: PgVersion + 'static> {
 /// [`AutoResolvingEngine::adopt`](crate::reexec::AutoResolvingEngine::adopt), or by
 /// taking both halves apart with [`into_parts`](Self::into_parts) and
 /// answering for them.
-#[cfg(feature = "std")]
 #[must_use = "the restored answers still need adopting before any of them can read"]
 pub struct Restored<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     pub(crate) engine: SubscriptionEngine<E, I, DB>,
     pub(crate) reads: RestoredReads<E::Version>,
 }
 
-#[cfg(feature = "std")]
 impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> Restored<E, I, DB> {
     /// What came back, and what could not.
     pub const fn reads(&self) -> &RestoredReads<E::Version> {
@@ -311,7 +298,6 @@ pub struct SubscriptionEngine<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     subscription_to_table: HashMap<SubscriptionId, TableId>,
     /// Statements of the answers the engine maintains itself, for rebuilding
     /// their read context after a restart.
-    #[cfg(feature = "std")]
     in_process_sources: HashMap<SubscriptionId, InProcessSource<I, E::Version>>,
     /// Monotonic counter for auto-assigning subscription IDs (starts at 1).
     next_subscription_id: u64,
@@ -336,15 +322,12 @@ pub struct SubscriptionEngine<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     /// pays no cost.
     subscription_activity: HashMap<SubscriptionId, ActivityStats>,
     /// Optional storage path for durability.
-    #[cfg(feature = "std")]
     storage_path: Option<PathBuf>,
     /// Shard rotation threshold (bytes).
     rotation_threshold: usize,
     /// Background merge compaction manager.
-    #[cfg(feature = "std")]
     merge_manager: MergeManager<I>,
     /// Persistence strictness policy for registration.
-    #[cfg(feature = "std")]
     durability_mode: DurabilityMode,
     /// Per-`(session, subscription)` resume cursor.
     ///
@@ -376,10 +359,6 @@ pub struct SubscriptionEngine<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     /// identifies the caller is deployment-specific.
     #[cfg(feature = "membership-term")]
     deployment: Option<sql_traits::structs::Deployment>,
-    /// The read rule each folded subscription was registered with, which
-    /// [`Self::unregister_query`] folds the caller's SQL with again.
-    #[cfg(all(feature = "membership-term", not(feature = "std")))]
-    folded_rules: HashMap<SubscriptionId, Arc<sqlparser::ast::Expr>>,
     /// Which term slots a change to each table moves, keyed by the table whose
     /// rows carry the membership.
     ///
@@ -390,7 +369,7 @@ pub struct SubscriptionEngine<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     term_watch: HashMap<TableId, Vec<TermWatch>>,
     /// Seed rereads marked since the last dispatch handed them out, one per
     /// subscription and term slot.
-    term_restatements: alloc::collections::BTreeMap<
+    term_restatements: std::collections::BTreeMap<
         (SubscriptionId, u16),
         crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Version>,
     >,
@@ -432,7 +411,7 @@ pub struct SubscriptionEngine<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
     table_deps: HashMap<TableId, hashbrown::HashSet<SubscriptionId>>,
     /// Plans for keyed re-reads, kept so a read renders the scoped statement
     /// from the caller's own SQL rather than from a reconstruction.
-    keyed_plans: HashMap<SubscriptionId, alloc::sync::Arc<crate::reexec::plan::KeyedPlan>>,
+    keyed_plans: HashMap<SubscriptionId, std::sync::Arc<crate::reexec::plan::KeyedPlan>>,
     /// Session -> its re-read answers, for session-scoped cleanup.
     reexec_sessions: HashMap<I::SessionId, Vec<SubscriptionId>>,
 }
@@ -527,7 +506,7 @@ fn caller_values<I: IdTypes, V: PgVersion + 'static>(
                         .to_string(),
                 ));
             };
-            Ok(alloc::vec![subscriber])
+            Ok(std::vec![subscriber])
         }
         TermCaller::Subjects => {
             let mut subjects: Vec<TermKey> = Vec::with_capacity(spec.subjects.len());
@@ -1106,7 +1085,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             if plan.moved_by.is_none() {
                 seed.rows = subjects
                     .iter()
-                    .map(|value| (value.clone(), alloc::vec![value.clone()]))
+                    .map(|value| (value.clone(), std::vec![value.clone()]))
                     .collect();
             }
             seed.subjects = subjects;
@@ -1253,7 +1232,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
 
     /// Queue a reread of every restated term `table` holds, since a stream
     /// resumed from storage may already be past a change that moved it.
-    #[cfg(feature = "std")]
     fn await_restated_terms(&mut self, table: TableId) {
         let watches: Vec<TermWatch> = self
             .term_watch
@@ -1345,7 +1323,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// registered because another subscription shares the predicate.
     fn watch_terms(&mut self, watches: Vec<TermWatch>) {
         for watch in watches {
-            let mut tables = alloc::vec![watch.member_table];
+            let mut tables = std::vec![watch.member_table];
             if let Some(restated) = &watch.restated {
                 for &table in &restated.dependencies {
                     if !tables.contains(&table) {
@@ -1496,13 +1474,11 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         }
     }
 
-    #[cfg(feature = "std")]
     const fn is_post_commit_dirsync_error(err: &StorageError) -> bool {
         matches!(err, StorageError::PostCommitDirSync(_))
     }
 
     // Not `const fn`: the observability branch calls tracing::warn! which is not const.
-    #[cfg(feature = "std")]
     #[allow(clippy::missing_const_for_fn)]
     fn log_best_effort_durability(message: &str) {
         #[cfg(feature = "observability")]
@@ -1511,7 +1487,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         let _ = message;
     }
 
-    #[cfg(feature = "std")]
     fn enforce_table_durability(&self, table_id: TableId) -> DurabilityCheckOutcome {
         if self.storage_path.is_none() {
             return DurabilityCheckOutcome::Ok;
@@ -1596,7 +1571,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             partitions: HashMap::new(),
             consumer_dictionaries: HashMap::new(),
             subscription_to_table: HashMap::new(),
-            #[cfg(feature = "std")]
             in_process_sources: HashMap::new(),
             next_subscription_id: 1,
             binding_dedup: HashMap::new(),
@@ -1605,15 +1579,9 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             eviction_strategy: EvictionStrategy::default(),
             activity_clock: None,
             subscription_activity: HashMap::new(),
-            #[cfg(feature = "std")]
             storage_path: None,
-            #[cfg(feature = "std")]
             rotation_threshold: crate::config::DEFAULT_ROTATION_THRESHOLD,
-            #[cfg(not(feature = "std"))]
-            rotation_threshold: 0,
-            #[cfg(feature = "std")]
             merge_manager: MergeManager::new(),
-            #[cfg(feature = "std")]
             durability_mode: DurabilityMode::Required,
             resume_cursors: HashMap::new(),
             pk_follows: HashMap::new(),
@@ -1621,10 +1589,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             followed_rules: None,
             #[cfg(feature = "membership-term")]
             deployment: None,
-            #[cfg(all(feature = "membership-term", not(feature = "std")))]
-            folded_rules: HashMap::new(),
             term_watch: HashMap::new(),
-            term_restatements: alloc::collections::BTreeMap::new(),
+            term_restatements: std::collections::BTreeMap::new(),
             term_marks: HashMap::new(),
             aggregates: HashMap::new(),
             grouped_aggregates: HashMap::new(),
@@ -1839,7 +1805,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
 
     fn ensure_activity_clock_for_strategy(&mut self) {
         if self.eviction_strategy.needs_activity_tracking() && self.activity_clock.is_none() {
-            #[cfg(feature = "std")]
             {
                 self.activity_clock = Some(Arc::new(crate::StdClock::new()));
             }
@@ -1864,7 +1829,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     ///
     /// [`StorageError`] when the directory cannot be created or the saved
     /// answers cannot be read.
-    #[cfg(feature = "std")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn with_storage(
         database: DB,
@@ -2066,10 +2030,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         // 8. Index subscription for O(1) unregister/upsert lookups.
         self.subscription_to_table.insert(subscription_id, table_id);
         self.binding_dedup.insert(natural_key, subscription_id);
-        #[cfg(all(feature = "membership-term", not(feature = "std")))]
-        if let Some(rule) = &compiled.folded_rule {
-            self.folded_rules.insert(subscription_id, Arc::clone(rule));
-        }
         self.open_aggregate_total(
             subscription_id,
             &compiled.spec,
@@ -2079,7 +2039,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         );
         // 9. Keep the statement before any snapshot that durability forces,
         // so the snapshot carries this registration rather than missing it.
-        #[cfg(feature = "std")]
         self.retain_in_process_source(
             subscription_id,
             compiled.spec.consumer_id,
@@ -2089,7 +2048,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         );
 
         // 10. Enforce durability policy for this table.
-        #[cfg(feature = "std")]
         if let DurabilityCheckOutcome::RequiredFailure {
             message,
             post_commit,
@@ -2382,7 +2340,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         let table_id = plan.table_id;
         let bootstrap = plan.bootstrap.clone();
         let read_query = bootstrap.query.clone();
-        let runtime = crate::reexec::maintain::QueryRuntime::Grouped(alloc::boxed::Box::new(
+        let runtime = crate::reexec::maintain::QueryRuntime::Grouped(std::boxed::Box::new(
             crate::reexec::maintain::GroupedMinMaxQuery::new(
                 plan,
                 registration.database_reads_per_consumer,
@@ -2394,7 +2352,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             crate::reexec::ReExecEntry {
                 consumer_id: registration.consumer,
                 session: registration.session,
-                tables: alloc::vec![table_id],
+                tables: std::vec![table_id],
                 runtime,
                 source_query: registration.source_query.clone(),
                 read_query,
@@ -2440,7 +2398,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             crate::reexec::ReExecEntry {
                 consumer_id: registration.consumer,
                 session: registration.session,
-                tables: alloc::vec![table_id],
+                tables: std::vec![table_id],
                 runtime,
                 source_query: registration.source_query.clone(),
                 read_query,
@@ -2503,19 +2461,19 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         let table = plan.table;
         self.index_reread(subscription_id, &[table], registration.session);
         let read_query = crate::reexec::BoundQuery::new(
-            alloc::format!("{}", plan.statement),
+            std::format!("{}", plan.statement),
             registration.source_query.binds().to_vec(),
         );
         let tier_query = read_query.clone();
         let dependency_columns = plan.dependency_columns.clone();
         self.keyed_plans
-            .insert(subscription_id, alloc::sync::Arc::new(plan));
+            .insert(subscription_id, std::sync::Arc::new(plan));
         self.reexec.insert(
             subscription_id,
             crate::reexec::ReExecEntry {
                 consumer_id: registration.consumer,
                 session: registration.session,
-                tables: alloc::vec![table],
+                tables: std::vec![table],
                 runtime: crate::reexec::maintain::QueryRuntime::Keyed(
                     crate::reexec::maintain::KeyedQuery::new(dependency_columns),
                 ),
@@ -2637,8 +2595,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             })?;
         Ok(crate::AggregateMaintenanceOutput {
             updates: Vec::new(),
-            triggers: alloc::vec![trigger],
-            transitions: alloc::vec![transition],
+            triggers: std::vec![trigger],
+            transitions: std::vec![transition],
             evaluation_failures: Vec::new(),
             stopped: Vec::new(),
         })
@@ -3038,7 +2996,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// Called before any durability enforcement for the same registration,
     /// so a snapshot triggered by that enforcement carries the statement
     /// of the registration that triggered it.
-    #[cfg(feature = "std")]
     fn retain_in_process_source(
         &mut self,
         subscription_id: SubscriptionId,
@@ -3070,13 +3027,11 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
 
     /// The session a restored re-read belongs to, for rebuilding its
     /// resolve context on adoption.
-    #[cfg(feature = "std")]
     pub(crate) fn reexec_session(&self, subscription_id: SubscriptionId) -> Option<I::SessionId> {
         self.reexec.get(&subscription_id).and_then(|e| e.session)
     }
 
     /// The scope a maintained answer was registered under.
-    #[cfg(feature = "std")]
     pub(crate) fn subscription_scope(
         &self,
         subscription_id: SubscriptionId,
@@ -3125,7 +3080,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     pub(crate) fn keyed_plan(
         &self,
         subscription_id: SubscriptionId,
-    ) -> Option<&alloc::sync::Arc<crate::reexec::plan::KeyedPlan>> {
+    ) -> Option<&std::sync::Arc<crate::reexec::plan::KeyedPlan>> {
         self.keyed_plans.get(&subscription_id)
     }
 
@@ -3185,7 +3140,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// id for something the file does not know about. Under
     /// [`DurabilityMode::BestEffort`] the failure is ignored, which is the same
     /// bargain registration already offers for predicates.
-    #[cfg(feature = "std")]
     fn persist_reads_after_change(
         &mut self,
         subscription_id: SubscriptionId,
@@ -3207,23 +3161,12 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         }
     }
 
-    /// Without the standard library there is no file to write.
-    #[cfg(not(feature = "std"))]
-    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
-    fn persist_reads_after_change(
-        &mut self,
-        _subscription_id: SubscriptionId,
-    ) -> Result<(), RegisterError> {
-        Ok(())
-    }
-
     /// Rewrite a table's shard after an answer on it ends.
     ///
     /// The shard is what brings a maintained answer back, so a removal
     /// left out of it revives the answer and it notifies consumers the
     /// caller already ended. Logged rather than raised for the same reason
     /// the reads file is.
-    #[cfg(feature = "std")]
     fn persist_table_after_removal(&self, table_id: TableId) {
         if self.storage_path.is_none() {
             return;
@@ -3235,14 +3178,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         }
     }
 
-    /// Without the standard library there is no file to write.
-    #[cfg(not(feature = "std"))]
-    #[allow(clippy::unused_self)]
-    fn persist_table_after_removal(&self, _table_id: TableId) {}
-
     /// Rewrite the reads file after `event`, logging a failure because the change is already done
     /// and reported.
-    #[cfg(feature = "std")]
     fn persist_reads_after(&self, event: &str) {
         if self.storage_path.is_none() {
             return;
@@ -3254,17 +3191,11 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         }
     }
 
-    /// Without the standard library there is no file to write.
-    #[cfg(not(feature = "std"))]
-    #[allow(clippy::unused_self)]
-    fn persist_reads_after(&self, _event: &str) {}
-
     /// Write every re-read answer to its own file.
     ///
     /// Separate from the per-table shards because an answer needing a read has
     /// no predicate and can be woken by several tables, so it is not a property
     /// of one of them. Does nothing when no storage path is configured.
-    #[cfg(feature = "std")]
     pub fn snapshot_reads(&self) -> Result<(), StorageError> {
         let Some(storage_path) = self.storage_path.as_ref() else {
             return Ok(());
@@ -3338,7 +3269,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// statement no longer plans is reported rather than revived, since the
     /// alternative is a subscription answering against a schema it no longer
     /// matches. Every restored answer comes back not knowing its value.
-    #[cfg(feature = "std")]
     fn load_reads(&mut self) -> Result<RestoredReads<E::Version>, StorageError> {
         let Some(storage_path) = self.storage_path.as_ref() else {
             return Ok(RestoredReads::default());
@@ -3424,7 +3354,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     /// Judge and restore one saved answer, or say why it cannot come back.
-    #[cfg(feature = "std")]
     #[allow(
         clippy::too_many_lines,
         reason = "restore validates and rebuilds every persisted read tier in one transaction"
@@ -3511,7 +3440,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// The row-secured table that makes restoring `planned` unsafe as one
     /// shared answer, or `None` when the restore may proceed, under the
     /// guard registration applies.
-    #[cfg(feature = "std")]
     fn restored_rls_table(
         &self,
         planned: &crate::reexec::plan::QueryPlan<E::Version>,
@@ -3755,7 +3683,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         &mut self,
         specs: Vec<SubscriptionRequest<I, E::Version>>,
     ) -> Vec<Result<Registered<E::Version>, RegisterError>> {
-        #[cfg(feature = "std")]
         let retained: Vec<_> = specs
             .iter()
             .map(|spec| {
@@ -4040,10 +3967,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             }
 
             self.binding_dedup.insert(natural_key, subscription_id);
-            #[cfg(all(feature = "membership-term", not(feature = "std")))]
-            if let Some(rule) = &c.folded_rule {
-                self.folded_rules.insert(subscription_id, Arc::clone(rule));
-            }
             // Batch registration takes plain `SubscriptionRequest`, which
             // states shared database reads.
             self.open_aggregate_total(subscription_id, &c.spec, c.table_id, &c.projection, false);
@@ -4160,7 +4083,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
 
         // Keep every statement before the durability sweep below, so a
         // snapshot it forces carries this batch rather than missing it.
-        #[cfg(feature = "std")]
         for (result, (consumer_id, scope, source_query)) in
             results.iter().zip(retained).collect::<Vec<_>>()
         {
@@ -4180,7 +4102,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             }
         }
 
-        #[cfg(feature = "std")]
         {
             let mut failures: Vec<(TableId, String, bool)> = Vec::new();
             for &table_id in table_result_indices.keys() {
@@ -4215,12 +4136,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 }
             }
         }
-        #[cfg(not(feature = "std"))]
-        {
-            let _ = phase3_failed_tables;
-            let _ = table_inserted_sub_ids;
-        }
-
         // Phase 4: Within-batch duplicate reconciliation. For every
         // duplicate spec that pointed at an earlier primary in this
         // batch, mirror the primary's outcome so the duplicate's
@@ -4277,7 +4192,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         // ending it has to mean ended.
         let read_ended = self.unregister_reread(subscription_id);
         // Read before the removal takes the index entry with it.
-        #[cfg(feature = "std")]
         let table = self.subscription_to_table.get(&subscription_id).copied();
         let removed = self
             .unregister_subscription_internal(subscription_id)
@@ -4285,7 +4199,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         self.resume_cursors
             .retain(|(_, sub_id), _| *sub_id != subscription_id);
         if removed {
-            #[cfg(feature = "std")]
             if let Some(table_id) = table {
                 self.persist_table_after_removal(table_id);
             }
@@ -4523,10 +4436,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         subscription_id: SubscriptionId,
     ) -> Option<bool> {
         self.pk_follows.remove(&subscription_id);
-        #[cfg(feature = "std")]
         self.in_process_sources.remove(&subscription_id);
-        #[cfg(all(feature = "membership-term", not(feature = "std")))]
-        self.folded_rules.remove(&subscription_id);
         self.aggregates.remove(&subscription_id);
         self.grouped_aggregates.remove(&subscription_id);
         self.aggregate_registrations.remove(&subscription_id);
@@ -4784,7 +4694,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 .find(|(table, _)| *table == watch.subscribed)
             {
                 Some((_, list)) => list.push((watch, action)),
-                None => grouped.push((watch.subscribed, alloc::vec![(watch, action)])),
+                None => grouped.push((watch.subscribed, std::vec![(watch, action)])),
             }
         }
         let mut out = Vec::new();
@@ -5200,8 +5110,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
 
         // Extract the event's PK cells once so we can compare each
         // follow against the same materialised Vec.
-        let mut event_pk: alloc::vec::Vec<Value<Postgres<E::Version>>> =
-            alloc::vec::Vec::with_capacity(pk_cols.len());
+        let mut event_pk: std::vec::Vec<Value<Postgres<E::Version>>> =
+            std::vec::Vec::with_capacity(pk_cols.len());
         for &col in pk_cols {
             let Some(v) = extract_pk_value(event, &self.database, col) else {
                 return;
@@ -5212,7 +5122,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         // Collect first, mutate second: `unregister_subscription_internal`
         // needs `&mut self` while `pk_follows` iteration holds an
         // immutable borrow.
-        let to_close: alloc::vec::Vec<SubscriptionId> = self
+        let to_close: std::vec::Vec<SubscriptionId> = self
             .pk_follows
             .iter()
             .filter_map(|(&sub_id, (follow_table, follow_pk))| {
@@ -5258,10 +5168,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
 
         // Remove subscriptions, keeping the tables they were on so their
         // shards stop naming them.
-        #[cfg(feature = "std")]
         let mut touched: Vec<TableId> = Vec::new();
         for sub_id in to_remove {
-            #[cfg(feature = "std")]
             if let Some(table_id) = self.subscription_to_table.get(&sub_id).copied() {
                 if !touched.contains(&table_id) {
                     touched.push(table_id);
@@ -5314,7 +5222,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         // Once for the session rather than once per answer it held, and
         // after the consumer dictionaries are trimmed, so a shard never
         // lands naming consumers the engine has already dropped.
-        #[cfg(feature = "std")]
         for table_id in touched {
             self.persist_table_after_removal(table_id);
         }
@@ -5326,42 +5233,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             removed_consumers,
             removed_reads,
         }
-    }
-
-    /// The hashes `sql` folds to under each rule `consumer_id`'s
-    /// registrations on `table_id` were folded with, each rule folded once.
-    #[cfg(all(feature = "membership-term", not(feature = "std")))]
-    fn folded_hashes(&self, table_id: TableId, consumer_id: I::ConsumerId, sql: &str) -> Vec<u128> {
-        let Some(partition) = self.partitions.get(&table_id) else {
-            return Vec::new();
-        };
-        let snapshot = partition.load_snapshot();
-        let mut rules: Vec<&Arc<sqlparser::ast::Expr>> = Vec::new();
-        for binding in snapshot
-            .predicates
-            .bindings
-            .values()
-            .filter(|binding| binding.consumer_id == consumer_id)
-        {
-            if let Some(rule) = self.folded_rules.get(&binding.subscription_id) {
-                if !rules.iter().any(|seen| Arc::ptr_eq(seen, rule)) {
-                    rules.push(rule);
-                }
-            }
-        }
-        rules
-            .into_iter()
-            .filter_map(|rule| {
-                crate::compiler::parser::parse_and_resolve_hash_with_read_rule::<E::Version, DB>(
-                    sql,
-                    &self.database,
-                    &[],
-                    rule,
-                )
-                .ok()
-                .map(|(_, folded_hash)| folded_hash)
-            })
-            .collect()
     }
 
     /// Remove a consumer's in-process subscriptions matching the query's source interest.
@@ -5384,10 +5255,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         };
 
         let snapshot = partition.load_snapshot();
-        #[cfg(all(feature = "membership-term", not(feature = "std")))]
-        let folded = self.folded_hashes(table_id, consumer_id, sql);
-        #[cfg(not(all(feature = "membership-term", not(feature = "std"))))]
-        let folded: Vec<u128> = Vec::new();
         let to_remove: Vec<SubscriptionId> = snapshot
             .predicates
             .bindings
@@ -5400,11 +5267,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 let matches_statement = snapshot
                     .predicates
                     .get_predicate(binding.predicate_id)
-                    .is_some_and(|predicate| {
-                        let statement = predicate.statement_hash();
-                        statement == hash || folded.contains(&statement)
-                    });
-                #[cfg(feature = "std")]
+                    .is_some_and(|predicate| predicate.statement_hash() == hash);
                 let matches_source = self
                     .in_process_sources
                     .get(&binding.subscription_id)
@@ -5419,8 +5282,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                             )
                             .is_ok_and(|source_hash| source_hash == (table_id, hash))
                     });
-                #[cfg(not(feature = "std"))]
-                let matches_source = false;
                 matches_statement || matches_source
             })
             .map(|binding| binding.subscription_id)
@@ -5452,7 +5313,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             1
         };
 
-        #[cfg(feature = "std")]
         {
             self.persist_table_after_removal(table_id);
             self.persist_reads_after("an answer ended");
@@ -5500,7 +5360,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
 
     // Persistence Methods
 
-    #[cfg(feature = "std")]
     fn sync_parent_dir(path: &Path) -> Result<(), StorageError> {
         #[cfg(test)]
         if Self::should_inject_parent_dir_sync_failure(path) {
@@ -5532,7 +5391,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         Ok(())
     }
 
-    #[cfg(feature = "std")]
     fn durable_atomic_replace(
         storage_path: &Path,
         shard_path: &Path,
@@ -5627,14 +5485,12 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// # Errors
     ///
     /// [`StorageError`] when either file cannot be written.
-    #[cfg(feature = "std")]
     pub fn snapshot_table(&self, table_id: TableId) -> Result<(), StorageError> {
         self.snapshot_reads()?;
         self.snapshot_table_only(table_id)
     }
 
     /// Write this table's shard, leaving the reads file alone.
-    #[cfg(feature = "std")]
     fn snapshot_table_only(&self, table_id: TableId) -> Result<(), StorageError> {
         let storage_path = self
             .storage_path
@@ -5733,7 +5589,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         )
     }
 
-    #[cfg(feature = "std")]
     fn rebuild_entries_from_payload(
         &self,
         table_id: TableId,
@@ -5847,7 +5702,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         Ok((consumer_dict, entries))
     }
 
-    #[cfg(feature = "std")]
     fn replace_table_state(
         &mut self,
         table_id: TableId,
@@ -5889,7 +5743,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// computes, so the same query would bind a second subscription instead of finding the
     /// restored one. Saved spellings that now read alike merge onto one predicate, except one
     /// with membership terms, whose seeds are numbered by its own bytecode's slots.
-    #[cfg(feature = "std")]
     fn recanonicalized(payload: &ShardPayload<I>) -> Option<ShardPayload<I>> {
         let mut moved: HashMap<u128, (u128, String)> = HashMap::new();
         for predicate in &payload.predicates {
@@ -5971,7 +5824,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         Some(rehashed)
     }
 
-    #[cfg(feature = "std")]
     fn rebuild_and_replace_table_state(
         &mut self,
         table_id: TableId,
@@ -5999,7 +5851,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     /// Load shard from disk into partition
-    #[cfg(feature = "std")]
     fn load_shard(&mut self, table_id: TableId, path: &Path) -> Result<(), StorageError> {
         let bytes = std::fs::read(path)
             .map_err(|e| StorageError::Io(format!("Failed to read shard: {e}")))?;
@@ -6021,7 +5872,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         Ok(())
     }
 
-    #[cfg(feature = "std")]
     fn parse_table_id_from_shard_path(path: &Path) -> Option<Result<TableId, String>> {
         if path.extension().and_then(|s| s.to_str()) != Some("shard") {
             return None;
@@ -6037,7 +5887,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     // Not `const fn`: the observability branch calls tracing::warn! which is not const.
-    #[cfg(feature = "std")]
     #[allow(clippy::missing_const_for_fn)]
     fn log_ignored_shard_filename(path: &Path, reason: &str) {
         #[cfg(feature = "observability")]
@@ -6051,7 +5900,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     /// Load all shards from storage directory
-    #[cfg(feature = "std")]
     fn load_all_shards(&mut self) -> Result<(), StorageError> {
         let storage_path = self
             .storage_path
@@ -6098,7 +5946,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     /// Check if rotation is needed for a table
-    #[cfg(feature = "std")]
     fn should_rotate(&self, table_id: TableId) -> Result<bool, StorageError> {
         let partition = self
             .partitions
@@ -6120,7 +5967,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     /// Set durability mode for registration-time persistence.
-    #[cfg(feature = "std")]
     pub const fn set_durability_mode(&mut self, mode: DurabilityMode) {
         self.durability_mode = mode;
     }
@@ -6132,7 +5978,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     /// Get current durability mode.
-    #[cfg(feature = "std")]
     #[must_use]
     pub const fn durability_mode(&self) -> DurabilityMode {
         self.durability_mode
@@ -6145,7 +5990,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// Reads the given shard files from the storage directory, spawns a background
     /// merge thread, and returns a job ID. Use `try_complete_merge` to poll for
     /// completion and swap the merged shard in.
-    #[cfg(feature = "std")]
     pub fn merge_shards_background(
         &mut self,
         table_id: TableId,
@@ -6175,7 +6019,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// A [`MergeJobId`] is the only way to reach a merge, so a caller that
     /// dropped one recovers it here rather than leaving the work finished,
     /// held in memory and never applied.
-    #[cfg(feature = "std")]
     #[must_use]
     pub fn pending_merges(&self) -> Vec<MergeJobId> {
         self.merge_manager.pending_merges()
@@ -6192,7 +6035,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     ///
     /// [`MergeDrainError`] from the first merge that failed to build or
     /// swap in, carrying the reports of the merges applied before it.
-    #[cfg(feature = "std")]
     pub fn complete_ready_merges(&mut self) -> Result<Vec<MergeReport>, MergeDrainError> {
         let mut applied = Vec::new();
         for job_id in self.pending_merges() {
@@ -6209,7 +6051,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     ///
     /// Returns `Some(report)` if the merge finished and was swapped in,
     /// `None` if still running.
-    #[cfg(feature = "std")]
     pub fn try_complete_merge(
         &mut self,
         job_id: MergeJobId,
@@ -6264,7 +6105,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     /// Get number of active merge jobs
-    #[cfg(feature = "std")]
     #[must_use]
     pub fn active_merge_jobs(&self) -> usize {
         self.merge_manager.active_jobs()
@@ -6347,7 +6187,6 @@ where
     }
 }
 
-#[cfg(feature = "std")]
 impl<E, I, DB> DurableShardStore for SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent + Send + Sync,
@@ -6359,7 +6198,6 @@ where
     }
 }
 
-#[cfg(feature = "std")]
 impl<E, I, DB> DurableShardMerge for SubscriptionEngine<E, I, DB>
 where
     E: CdcEvent + Send + Sync,
@@ -6512,7 +6350,7 @@ mod tests {
 
         let event = TestEvent::<Pg18>::insert(
             table,
-            alloc::vec![Value::Int(1), Value::Int(5), Value::String("paid".into()),],
+            std::vec![Value::Int(1), Value::Int(5), Value::String("paid".into()),],
         )
         .with_pk_columns([0u16]);
         let notifications = engine
@@ -7218,7 +7056,7 @@ mod tests {
         let registered = engine
             .register(
                 SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders WHERE amount > $1")
-                    .binds(alloc::vec![Value::Int(0)])
+                    .binds(std::vec![Value::Int(0)])
                     .database_reads_per_consumer(),
             )
             .expect("aggregate registers");
@@ -7339,7 +7177,7 @@ mod tests {
         let registered = engine
             .register(
                 SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE lower(status) = $1")
-                    .binds(alloc::vec![Value::String("paid".into())])
+                    .binds(std::vec![Value::String("paid".into())])
                     .database_reads_per_consumer(),
             )
             .expect("keyed read registers");
@@ -7408,8 +7246,8 @@ mod tests {
                 )
                 .subscriber(Value::String("alice".into()))
                 .term_values(
-                    alloc::vec!["project_id"],
-                    alloc::vec![(Value::String("alice".into()), alloc::vec![Value::Int(7)])],
+                    std::vec!["project_id"],
+                    std::vec![(Value::String("alice".into()), std::vec![Value::Int(7)])],
                 ),
             )
             .expect("term subscription registers");
@@ -7420,8 +7258,8 @@ mod tests {
         engine
             .consumers(&TestEvent::update(
                 members,
-                alloc::vec![Value::Int(7), Value::String("alice".into())],
-                alloc::vec![Value::Int(11), Value::String("alice".into())],
+                std::vec![Value::Int(7), Value::String("alice".into())],
+                std::vec![Value::Int(11), Value::String("alice".into())],
             ))
             .expect("membership event dispatches");
         let after = engine.partitions[&docs].publication_count();

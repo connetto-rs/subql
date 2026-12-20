@@ -8,7 +8,7 @@ use crate::backend::Pg18;
 
 #[test]
 fn ungrouped_aggregate_folds_through_the_wrapper() {
-    let (mut e, tid) = engine_with_values(alloc::vec![]);
+    let (mut e, tid) = engine_with_values(std::vec![]);
     let count_id = match e
         .register(
             SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders"),
@@ -27,7 +27,7 @@ fn ungrouped_aggregate_folds_through_the_wrapper() {
         &mut e,
         count_id,
         crate::AggregateSeedInstall {
-            rows: alloc::vec![alloc::vec![Value::Int(5)]],
+            rows: std::vec![std::vec![Value::Int(5)]],
             fence: None,
         },
     )
@@ -55,7 +55,7 @@ fn ungrouped_aggregate_folds_through_the_wrapper() {
 
 #[test]
 fn ungrouped_aggregate_folds_across_an_applied_burst() {
-    let (mut e, tid) = engine_with_values(alloc::vec![]);
+    let (mut e, tid) = engine_with_values(std::vec![]);
     let count_id = match e
         .register(
             SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders"),
@@ -74,13 +74,13 @@ fn ungrouped_aggregate_folds_across_an_applied_burst() {
         &mut e,
         count_id,
         crate::AggregateSeedInstall {
-            rows: alloc::vec![alloc::vec![Value::Int(5)]],
+            rows: std::vec![std::vec![Value::Int(5)]],
             fence: None,
         },
     )
     .unwrap();
     let events = &[insert_event(tid, 1, 5.0), insert_event(tid, 2, 6.0)];
-    let folds: alloc::vec::Vec<_> = events
+    let folds: std::vec::Vec<_> = events
         .iter()
         .flat_map(|ev| e.apply_leaving_reads_queued(ev).unwrap().aggregate_updates)
         .collect();
@@ -98,7 +98,7 @@ fn ungrouped_aggregate_demotion_resolves_through_the_wrapper() {
     // an UPDATE missing its old image demotes the aggregate to a whole
     // re-read. The wrapper must resolve that with the caller's auth, not
     // panic for want of a stored context.
-    let (mut e, tid) = engine_with_values(alloc::vec![]);
+    let (mut e, tid) = engine_with_values(std::vec![]);
     let count_id = match e
         .register(
             SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders WHERE status = 'paid'"),
@@ -117,12 +117,12 @@ fn ungrouped_aggregate_demotion_resolves_through_the_wrapper() {
         &mut e,
         count_id,
         crate::AggregateSeedInstall {
-            rows: alloc::vec![alloc::vec![Value::Int(1)]],
+            rows: std::vec![std::vec![Value::Int(1)]],
             fence: None,
         },
     )
     .unwrap();
-    let missing_old = TestEvent::<Pg18>::update(tid, alloc::vec![], row(1, 5.0))
+    let missing_old = TestEvent::<Pg18>::update(tid, std::vec![], row(1, 5.0))
         .with_pk_columns([0u16])
         .with_changed_columns([3u16]);
     // The mock connector holds no cursor, so the demoted whole re-read ends
@@ -152,7 +152,7 @@ fn snapshot_of_a_folding_aggregate_is_none() {
     // An aggregate seeds through Install, so the wrapper has nothing to
     // bootstrap for it: snapshot returns None rather than mistaking the
     // stored aggregate context for a scalar re-read.
-    let (mut e, _tid) = engine_with_values(alloc::vec![]);
+    let (mut e, _tid) = engine_with_values(std::vec![]);
     let count_id = match e
         .register(
             SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders"),
@@ -171,7 +171,7 @@ fn snapshot_of_a_folding_aggregate_is_none() {
         &mut e,
         count_id,
         crate::AggregateSeedInstall {
-            rows: alloc::vec![alloc::vec![Value::Int(5)]],
+            rows: std::vec![std::vec![Value::Int(5)]],
             fence: None,
         },
     )
@@ -197,7 +197,7 @@ fn a_seed_that_demotes_at_install_serves_the_whole_read() {
     // for.
     let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog())
         .with_max_groups_per_aggregate(1);
-    let mut e = AutoResolvingEngine::new(inner, SyncMode(MockConnector::new(alloc::vec![])));
+    let mut e = AutoResolvingEngine::new(inner, SyncMode(MockConnector::new(std::vec![])));
     let grouped = match e
         .register(
             SubscriptionRequest::new(1u64, "SELECT status, COUNT(*) FROM orders GROUP BY status"),
@@ -217,9 +217,9 @@ fn a_seed_that_demotes_at_install_serves_the_whole_read() {
         &mut e,
         grouped,
         crate::AggregateSeedInstall {
-            rows: alloc::vec![
-                alloc::vec![Value::String("open".into()), Value::Int(2), Value::Int(2)],
-                alloc::vec![Value::String("done".into()), Value::Int(1), Value::Int(1)],
+            rows: std::vec![
+                std::vec![Value::String("open".into()), Value::Int(2), Value::Int(2)],
+                std::vec![Value::String("done".into()), Value::Int(1), Value::Int(1)],
             ],
             fence: None,
         },

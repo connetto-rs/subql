@@ -1,6 +1,6 @@
 //! Per-subscription resolve state and the queue of pending reads.
 
-use super::{IdTypes, ScalarFamily, SubscriptionId, Vec};
+use super::{IdTypes, ScalarFamily, SubscriptionId};
 use crate::backend::PgVersion;
 use crate::reexec::engine::ReadSlot;
 
@@ -79,7 +79,7 @@ pub enum InProcessKind {
 /// sequence number, so enqueue deduplication, in-place replacement, and
 /// removal by key are each one hash lookup instead of a scan of the queue.
 pub struct ReadQueue<I: IdTypes, C: crate::Checkpoint, V: PgVersion + 'static> {
-    entries: alloc::collections::VecDeque<Option<crate::reexec::ReExecutionTrigger<I, C, V>>>,
+    entries: std::collections::VecDeque<Option<crate::reexec::ReExecutionTrigger<I, C, V>>>,
     /// Live keys to the sequence number of their entry.
     queued: hashbrown::HashMap<(SubscriptionId, ReadSlot), u64>,
     /// Sequence number of the front entry of `entries`.
@@ -93,7 +93,7 @@ pub struct ReadQueue<I: IdTypes, C: crate::Checkpoint, V: PgVersion + 'static> {
 impl<I: IdTypes, C: crate::Checkpoint, V: PgVersion + 'static> ReadQueue<I, C, V> {
     pub fn new() -> Self {
         Self {
-            entries: alloc::collections::VecDeque::new(),
+            entries: std::collections::VecDeque::new(),
             queued: hashbrown::HashMap::new(),
             head_seq: 0,
             tombstones: 0,

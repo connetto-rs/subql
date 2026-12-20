@@ -12,12 +12,11 @@ use super::literals::SqlLiteralParse;
 use crate::backend::Value;
 use crate::backend::{PgVersion, Postgres};
 use crate::{catalog_helpers, ColumnId, TableId};
-use alloc::collections::BTreeSet;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::{BinaryOperator, Expr, InTarget, UnaryOperator, Value as SqlValue};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// A normalized prefilter plan used by runtime dispatch.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,7 +61,7 @@ impl PlannerValue {
                 .downcast_ref::<f64>()
                 .map(|f| Self::Float(f.to_bits())),
             Value::String(x) => (x as &dyn Any)
-                .downcast_ref::<alloc::string::String>()
+                .downcast_ref::<std::string::String>()
                 .map(|s| Self::String(Arc::from(s.as_str()))),
             Value::Interval(x) => Some(Self::Interval(x.span().span_microseconds())),
             _ => None,
@@ -616,7 +615,7 @@ mod tests {
             Some(PlannerValue::Float(1.5f64.to_bits()))
         );
         for value in [
-            Value::<Postgres>::Bytes(alloc::vec![0xde, 0xad]),
+            Value::<Postgres>::Bytes(std::vec![0xde, 0xad]),
             Value::<Postgres>::Uuid(PgUuid::from([0; 16])),
             Value::<Postgres>::Json(serde_json::Value::Null),
             Value::<Postgres>::Null,

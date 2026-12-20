@@ -13,11 +13,10 @@ use super::connector::ReExecError;
 use crate::backend::PgVersion;
 use crate::backend::{CdcEvent, Value};
 use crate::{IdTypes, SubscriptionId};
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use async_lock::{Semaphore, SemaphoreGuardArc};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use sql_traits::prelude::DatabaseLike;
+use std::sync::Arc;
 
 mod jobs;
 #[cfg(test)]
@@ -373,7 +372,7 @@ where
                     },
                 )
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut reads_per_subscription = alloc::collections::BTreeMap::<_, usize>::new();
+            let mut reads_per_subscription = std::collections::BTreeMap::<_, usize>::new();
             for (trigger, _, _) in &jobs {
                 *reads_per_subscription
                     .entry(trigger.subscription_id)
@@ -388,7 +387,7 @@ where
                             .is_some_and(|reads| *reads > 1)
                 })
                 .map(|(trigger, _, _)| trigger.subscription_id)
-                .collect::<alloc::collections::BTreeSet<_>>();
+                .collect::<std::collections::BTreeSet<_>>();
             let mut buffered_pages = Vec::new();
             let resolved = {
                 let mut deliver = |delivery| match delivery {
@@ -512,7 +511,7 @@ where
                 }
                 _ => None,
             })
-            .collect::<alloc::collections::BTreeMap<_, _>>();
+            .collect::<std::collections::BTreeMap<_, _>>();
         for (subscription_id, undelivered) in &mut stopped {
             *undelivered = self.unregister_subscription(*subscription_id);
         }
@@ -741,7 +740,7 @@ where
             return Ok(None);
         };
         let query = ctx.query.clone();
-        Ok(Some(ResolveJob::Keyed(alloc::boxed::Box::new(KeyedJob {
+        Ok(Some(ResolveJob::Keyed(std::boxed::Box::new(KeyedJob {
             plan,
             keys,
             query,
@@ -823,7 +822,7 @@ where
                     max_keys,
                 } = *job;
                 let mut scoped = super::plan::ScopedRead::new(&plan).map_err(|e| {
-                    ReExecError::Dispatch(crate::DispatchError::VmError(alloc::format!("{e}")))
+                    ReExecError::Dispatch(crate::DispatchError::VmError(std::format!("{e}")))
                 })?;
                 let mut columns = Vec::new();
                 let mut present: KeyedRows<E::Version> = Vec::new();
@@ -833,7 +832,7 @@ where
                 // unbounded request disables the only read ceiling it has.
                 for batch in super::auto::KeyBatches::new(&keys, max_keys) {
                     let Some(sql) = scoped.render::<E::Version>(batch).map_err(|e| {
-                        ReExecError::Dispatch(crate::DispatchError::VmError(alloc::format!("{e}")))
+                        ReExecError::Dispatch(crate::DispatchError::VmError(std::format!("{e}")))
                     })?
                     else {
                         continue;
@@ -869,7 +868,7 @@ where
                             super::auto::KeyedPage::Resume(remaining) => remaining,
                         };
                         let Some(next) = scoped.render::<E::Version>(&remaining).map_err(|e| {
-                            ReExecError::Dispatch(crate::DispatchError::VmError(alloc::format!(
+                            ReExecError::Dispatch(crate::DispatchError::VmError(std::format!(
                                 "{e}"
                             )))
                         })?

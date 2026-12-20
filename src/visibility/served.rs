@@ -6,10 +6,6 @@
 //! database's tables, which number differently once it holds a table the
 //! server does not serve and may declare a table's columns in another order.
 
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use hashbrown::HashMap;
 use sql_traits::prelude::{ColumnLike, DatabaseLike, TableLike};
 

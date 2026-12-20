@@ -59,15 +59,6 @@ jobs:
         profile:
           - name: all-features
             args: "--all-targets --all-features"
-          # no_std build: lib only; tests/benches use std-only dev-deps
-          # (proptest, criterion, testcontainers, …) so `--all-targets`
-          # under `--no-default-features` is intentionally not exercised.
-          - name: no-default-features
-            args: "--lib --no-default-features"
-          # diesel's core is no_std, so the patchset apply surface and the
-          # diesel connector it builds on must compile without `std` too.
-          - name: apply-patchset-postgres-no-std
-            args: "--lib --no-default-features --features apply-patchset-postgres"
           - name: apply-patchset-sqlite
             args: "--all-targets --features apply-patchset-sqlite"
           # The sync PostgreSQL connector alone, whose tests share helpers
@@ -88,34 +79,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo check --workspace --locked ${{ matrix.profile.args }}
-
-  wasm-check:
-    name: check (${{ matrix.target }}, no_std)
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          # Canonical browser/wasm-bindgen surface for `--no-default-features` consumers.
-          - wasm32-unknown-unknown
-          # WASI surface for server-side wasm runtimes (wasmtime, wasmer,
-          # spin). Same `no_std + alloc` subset of subql; verifying both
-          # triples on every push catches accidental target-specific
-          # regressions before they reach a downstream consumer.
-          - wasm32-wasip1
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # The dispatch core (compiler, VM, WAL parsers, in-memory engine)
-      # must compile cleanly under `--no-default-features` for every wasm
-      # target subql advertises. Persistence + merge + config remain
-      # `std`-only.
-      - run: cargo check --lib --no-default-features --locked --target ${{ matrix.target }}
 
   # The every-feature test compile happens once, here, and every job that needs
   # those binaries runs from the archive. The cap is generous because a cold
@@ -219,12 +182,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo doc --workspace --no-deps --all-features --locked
       - run: cargo test --workspace --doc --all-features --locked
-      # The README / engine doctests use only the in-memory dispatch
-      # surface (ParserDB, SubscriptionEngine, register, consumers,
-      # aggregate_deltas) — load-bearing proof that the no_std subset is
-      # end-to-end functional. The doctest harness itself still links
-      # libstd; only subql's `std` feature is disabled.
-      - run: cargo test --workspace --doc --no-default-features --locked
 
   msrv:
     name: msrv (1.95)

@@ -1,8 +1,5 @@
 //! Custom user-defined type dispatch for the Postgres patchset adapter.
 
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use diesel::pg::Pg;
@@ -262,10 +259,6 @@ where
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{bind_as, CustomTypePgAdapter, PgCustomBinder};
-    use alloc::borrow::ToOwned;
-    use alloc::boxed::Box;
-    use alloc::string::String;
-    use alloc::vec::Vec;
     use diesel::pg::Pg;
     use diesel::result::{Error as DieselError, QueryResult};
     use diesel::serialize::{self, IsNull, Output, ToSql};

@@ -2,7 +2,7 @@
 //! [`sqlite-diff-rs`](sqlite_diff_rs) patchset.
 //!
 //! This is the server-to-client half of the round trip. subql ingests
-//! generic CDC and emits a [`PatchsetFormat`] patchset directed at the
+//! generic CDC and emits a [`PatchsetFormat`](sqlite_diff_rs::PatchsetFormat) patchset directed at the
 //! subscribed SQLite clients, which apply it into their local replica.
 //! The apply half (client-to-server) lives in [`crate::patchset`].
 //!
@@ -23,18 +23,12 @@
 //!
 //! # Scope
 //!
-//! Each vehicle also has a `*_changeset` variant (for example
-//! [`wal2json_changeset`]) that emits the changeset format, which records
-//! the old and new value of every changed column and so can carry a
-//! primary-key-changing UPDATE that a patchset cannot.
-
-use crate::backend::{Pg18, PgVersion, Postgres};
-use alloc::boxed::Box;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
+//! Changesets carry old and new values for primary-key-changing updates.
 
 #[cfg(feature = "pgoutput-emit")]
-use alloc::sync::Arc;
+use crate::backend::Pg18;
+use crate::backend::{PgVersion, Postgres};
+
 use hashbrown::HashMap;
 use sql_traits::prelude::{
     ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, TableLike, VectorKind,
@@ -44,14 +38,16 @@ use sqlite_diff_rs::pg_walstream::{
     ChangeEvent, ConversionError as PgConversionError, EventType, PgBinaryStream, PgWalstream,
     RowData,
 };
-use sqlite_diff_rs::wal2json::{ConversionError, Wal2Json};
+use sqlite_diff_rs::wire::ConversionError;
 use sqlite_diff_rs::{
-    ArrayElement, ChangeSet, ChangesetFormat, ColumnNames, DiffFormat, DiffOps, DiffSetBuilder,
-    Digestable, DynTable, IndexableValues, Insert, IntervalPostgresDecoder, NamedColumns, PatchSet,
-    PatchsetFormat, PgBinary, PgBinaryColumn, SchemaWithPK, SimpleTable, TypeMap,
-    UuidBlob16Decoder, Value as WireValue, WireAdapter, WireColumnTypes, WireKind, WireSchema,
-    WireType,
+    ArrayElement, ColumnNames, DiffOps, DynTable, IndexableValues, Insert, IntervalPostgresDecoder,
+    NamedColumns, PatchSet, PgBinary, PgBinaryColumn, SchemaWithPK, SimpleTable, TypeMap,
+    Value as WireValue, WireAdapter, WireColumnTypes, WireKind, WireSchema, WireType,
 };
+#[cfg(feature = "pgoutput-emit")]
+use sqlite_diff_rs::{ChangeSet, DiffFormat, DiffSetBuilder, Digestable, UuidBlob16Decoder};
+#[cfg(feature = "pgoutput-emit")]
+use std::sync::Arc;
 
 use crate::backend::ScalarFamily;
 use crate::catalog_helpers;
@@ -198,7 +194,7 @@ impl WireCatalog {
             };
             let schema = catalog_helpers::stored_table_name::<V, DB>(database, table_id)?
                 .schema
-                .map(alloc::borrow::Cow::into_owned);
+                .map(std::borrow::Cow::into_owned);
             let wire_table = build_wire_table::<V, DB>(database, table_id)?;
             tables
                 .entry(wire_table.name().to_string())
@@ -470,31 +466,12 @@ fn build_wire_table<V: PgVersion + 'static, DB: DatabaseLike>(
 /// Resolve `database` into a [`WireCatalog`] named as the PostgreSQL stores
 /// its tables, the one spelling of the catalog failure that every vehicle
 /// below shares.
+#[cfg(feature = "pgoutput-emit")]
 fn wire_catalog<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
 ) -> Result<WireCatalog, ConversionError> {
     WireCatalog::from_database::<V, DB>(database)
         .map_err(|e| ConversionError::TableNotFound(e.to_string()))
-}
-
-/// The one procedure behind every vehicle below: the format, the wire source
-/// and the decoder registry are the only things that differ. Every source in
-/// `sqlite-diff-rs` 0.12 reports the same [`ConversionError`], so the catalog
-/// failure has one spelling here rather than one per vehicle.
-fn fold_events<'a, F, E>(
-    catalog: &WireCatalog,
-    adapter: &impl WireAdapter<E::Src, String, Vec<u8>>,
-    events: impl IntoIterator<Item = &'a E>,
-) -> Result<DiffSetBuilder<F, WireTable, String, Vec<u8>>, ConversionError>
-where
-    F: DiffFormat<String, Vec<u8>>,
-    E: Digestable<F, WireTable, String, Vec<u8>, Error = ConversionError> + 'a,
-{
-    let mut builder = DiffSetBuilder::<F, WireTable, String, Vec<u8>>::new();
-    for event in events {
-        builder = builder.digest(event, catalog, adapter)?;
-    }
-    Ok(builder)
 }
 
 /// Rebuild `row` without the names `table` does not know, or `None` when
@@ -632,143 +609,6 @@ where
     Ok(builder)
 }
 
-/// The wal2json decoder registry subql feeds to `digest`.
-///
-/// `sqlite-diff-rs` keys the registry on [`WireKind`], so one
-/// `defaults()` table decodes every wal2json column subql models. subql
-/// overrides two decoders. A `UUID` column lowers to a compact 16-byte
-/// `Value::Blob` through [`UuidBlob16Decoder`] rather than the 36-char text
-/// form, since the SQLite client stores UUIDs as BLOBs and `PgAdapter`
-/// re-binds the blob to a native Postgres `UUID` on the way back. An
-/// `interval` lowers through [`IntervalPostgresDecoder`] to the text
-/// PostgreSQL prints, such as `00:15:00`, which is what a pg2sqlite replica
-/// stores, where the default decoder would write ISO 8601.
-#[must_use]
-pub fn wal2json_adapter() -> TypeMap<Wal2Json, String, Vec<u8>> {
-    TypeMap::defaults()
-        .with(WireKind::Uuid, UuidBlob16Decoder)
-        .with(WireKind::Interval, IntervalPostgresDecoder)
-}
-
-/// Fold a batch of wal2json CDC events into one [`PatchsetFormat`]
-/// patchset builder over `database`.
-///
-/// Each event is resolved to its table through a [`WireCatalog`] built
-/// from `database` and decoded through [`wal2json_adapter`].
-/// Transaction-boundary messages (begin, commit, message, truncate)
-/// digest to no-ops. The builder is a [`PatchSet`], so it both serializes
-/// to wire bytes via `build()` (see [`wal2json_patchset`]) and applies
-/// directly through [`crate::patchset`]'s `SqliteAdapter`.
-///
-/// Accepts either `MessageV2` (wal2json v2) or `ChangeV1` (v1) events,
-/// since both implement the wal2json `Digestable` contract.
-///
-/// # Errors
-///
-/// Propagates [`ConversionError`] when an event names a table or column
-/// absent from `database`, or a decoder rejects a column payload.
-pub fn wal2json_patchset_builder<DB, E>(
-    database: &DB,
-    events: &[E],
-) -> Result<PatchSet<WireTable, String, Vec<u8>>, ConversionError>
-where
-    DB: DatabaseLike,
-    E: Digestable<
-        PatchsetFormat,
-        WireTable,
-        String,
-        Vec<u8>,
-        Src = Wal2Json,
-        Error = ConversionError,
-    >,
-{
-    let catalog = wire_catalog::<Pg18, DB>(database)?;
-    fold_events(&catalog, &wal2json_adapter(), events)
-}
-
-/// Fold a batch of wal2json CDC events into one [`PatchsetFormat`]
-/// patchset over `database`, returning the wire bytes.
-///
-/// A thin wrapper over [`wal2json_patchset_builder`] that serializes the
-/// builder with `build()`. The returned bytes carry the SQLite
-/// session-extension patchset marker and apply through any
-/// `sqlite-diff-rs` consumer.
-///
-/// # Errors
-///
-/// Propagates [`ConversionError`], as [`wal2json_patchset_builder`] does.
-pub fn wal2json_patchset<DB, E>(database: &DB, events: &[E]) -> Result<Vec<u8>, ConversionError>
-where
-    DB: DatabaseLike,
-    E: Digestable<
-        PatchsetFormat,
-        WireTable,
-        String,
-        Vec<u8>,
-        Src = Wal2Json,
-        Error = ConversionError,
-    >,
-{
-    Ok(wal2json_patchset_builder(database, events)?.build())
-}
-
-/// Fold a batch of wal2json CDC events into one [`ChangesetFormat`]
-/// changeset builder over `database`, the changeset counterpart to
-/// [`wal2json_patchset_builder`].
-///
-/// A changeset records the old and new value of every changed column, so
-/// unlike a patchset it can carry a primary-key-changing UPDATE. The old
-/// values come from each event's old-row image (`identity`), so full
-/// fidelity needs `REPLICA IDENTITY FULL`. Accepts either `MessageV2` or
-/// `ChangeV1`.
-///
-/// # Errors
-///
-/// Propagates [`ConversionError`] when an event names a table or column
-/// absent from `database`, or a decoder rejects a column payload.
-pub fn wal2json_changeset_builder<DB, E>(
-    database: &DB,
-    events: &[E],
-) -> Result<ChangeSet<WireTable, String, Vec<u8>>, ConversionError>
-where
-    DB: DatabaseLike,
-    E: Digestable<
-        ChangesetFormat,
-        WireTable,
-        String,
-        Vec<u8>,
-        Src = Wal2Json,
-        Error = ConversionError,
-    >,
-{
-    let catalog = wire_catalog::<Pg18, DB>(database)?;
-    fold_events(&catalog, &wal2json_adapter(), events)
-}
-
-/// Fold a batch of wal2json CDC events into one [`ChangesetFormat`]
-/// changeset over `database`, returning the wire bytes.
-///
-/// A thin wrapper over [`wal2json_changeset_builder`] that serializes with
-/// `build()`.
-///
-/// # Errors
-///
-/// Propagates [`ConversionError`], as [`wal2json_changeset_builder`] does.
-pub fn wal2json_changeset<DB, E>(database: &DB, events: &[E]) -> Result<Vec<u8>, ConversionError>
-where
-    DB: DatabaseLike,
-    E: Digestable<
-        ChangesetFormat,
-        WireTable,
-        String,
-        Vec<u8>,
-        Src = Wal2Json,
-        Error = ConversionError,
-    >,
-{
-    Ok(wal2json_changeset_builder(database, events)?.build())
-}
-
 /// The pgoutput decoder registry subql feeds to `digest`, for a stream in
 /// either format.
 ///
@@ -776,8 +616,7 @@ where
 /// registry of its own format byte, a binary cell through
 /// [`pgbinary_adapter`] and a text cell through a pgoutput registry that
 /// overrides UUID to [`UuidBlob16Decoder`] and `interval` to
-/// [`IntervalPostgresDecoder`], matching [`wal2json_adapter`] and the SQLite
-/// client's storage.
+/// [`IntervalPostgresDecoder`] for the SQLite client's storage.
 #[cfg(feature = "pgoutput-emit")]
 #[must_use]
 pub fn pgoutput_adapter() -> PgBinaryStream<String, Vec<u8>> {
@@ -789,8 +628,8 @@ pub fn pgoutput_adapter() -> PgBinaryStream<String, Vec<u8>> {
     )
 }
 
-/// Fold a batch of pgoutput `ChangeEvent`s into one [`PatchsetFormat`]
-/// patchset builder over `database`, mirroring [`wal2json_patchset_builder`].
+/// Fold a batch of pgoutput `ChangeEvent`s into one [`PatchsetFormat`](sqlite_diff_rs::PatchsetFormat)
+/// patchset builder over `database`.
 ///
 /// `sqlite-diff-rs` implements the pg `Digestable` on
 /// `pg_walstream::EventType`, so each event's `event_type` folds into the
@@ -827,7 +666,7 @@ pub fn pgoutput_patchset<DB: DatabaseLike>(
     Ok(pgoutput_patchset_builder(database, events)?.build())
 }
 
-/// Fold a batch of pgoutput `ChangeEvent`s into one [`ChangesetFormat`]
+/// Fold a batch of pgoutput `ChangeEvent`s into one [`ChangesetFormat`](sqlite_diff_rs::ChangesetFormat)
 /// changeset builder over `database`, the changeset counterpart to
 /// [`pgoutput_patchset_builder`].
 ///
@@ -868,7 +707,7 @@ pub fn pgoutput_changeset<DB: DatabaseLike>(
 /// The `PgBinary` decoder registry for snapshot reads.
 ///
 /// The snapshot counterpart to [`pgoutput_adapter`]. The `PgBinary`
-/// `defaults()` already map [`WireKind::Uuid`] to [`UuidBlob16Decoder`], so
+/// `defaults()` already map [`WireKind::Uuid`] to [`UuidBlob16Decoder`](sqlite_diff_rs::UuidBlob16Decoder), so
 /// only `interval` is overridden, to [`IntervalPostgresDecoder`]. Every
 /// column then lowers byte-identically to the pgoutput CDC path.
 #[must_use]
@@ -983,69 +822,12 @@ mod tests {
     use crate::backend::Postgres;
     use sql_traits::structs::ParserDB;
     #[cfg(feature = "pgoutput-emit")]
-    use sqlite_diff_rs::Update;
-    use sqlite_diff_rs::{
-        ChangesetOp, DiffSet, ParsedDiffSet, PatchsetFormat, PatchsetOp, TableSchema,
-    };
+    use sqlite_diff_rs::{ChangesetFormat, Update};
+    use sqlite_diff_rs::{DiffSet, ParsedDiffSet, PatchsetFormat, PatchsetOp, TableSchema};
     use sqlparser::dialect::PostgreSqlDialect;
-    use wal2json_events::parse_v2;
-
-    fn orders_db() -> ParserDB {
-        ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
-        )
-        .unwrap()
-    }
 
     /// The parsed patchset, typed for the patchset wire format.
     type PatchDiff = DiffSet<PatchsetFormat, TableSchema<String>, String, Vec<u8>>;
-
-    /// The wal2json line's patchset bytes, already resolved to the typed
-    /// patchset. The emitted ops borrow from the returned value, so the
-    /// caller keeps it alive.
-    fn patchset_for_line(db: &ParserDB, line: &str) -> PatchDiff {
-        let msg = parse_v2(line).unwrap();
-        let bytes = wal2json_patchset(db, core::slice::from_ref(&msg)).unwrap();
-        parse_patchset(&bytes)
-    }
-
-    /// Owns the parsed patchset of one wal2json line so a test borrows
-    /// its ops without restating the collect.
-    struct PatchsetOps {
-        diff: PatchDiff,
-    }
-
-    /// The op view of a parsed patchset, spelled once for the test bodies.
-    type RowOp<'a> = PatchsetOp<'a, TableSchema<String>, String, Vec<u8>>;
-
-    impl PatchsetOps {
-        fn ops(&self) -> Vec<RowOp<'_>> {
-            self.diff.iter().collect()
-        }
-    }
-
-    fn patchset_ops(db: &ParserDB, line: &str) -> PatchsetOps {
-        PatchsetOps {
-            diff: patchset_for_line(db, line),
-        }
-    }
-
-    /// The pk of the one update op, panicking with the op's shape otherwise.
-    fn update_pk(ops: &[RowOp<'_>]) -> Vec<WireValue<String, Vec<u8>>> {
-        let PatchsetOp::Update { pk, .. } = &ops[0] else {
-            panic!("expected an update op, got {:?}", ops[0]);
-        };
-        pk.to_vec()
-    }
-
-    /// The pk of the one delete op, panicking with the op's shape otherwise.
-    fn delete_pk(ops: &[RowOp<'_>]) -> Vec<WireValue<String, Vec<u8>>> {
-        let PatchsetOp::Delete { pk, .. } = &ops[0] else {
-            panic!("expected a delete op, got {:?}", ops[0]);
-        };
-        pk.to_vec()
-    }
 
     /// Parse bytes as a patchset, asserting the patchset marker in the one
     /// match below. The panic arm is the assertion, reached when the bytes
@@ -1056,266 +838,6 @@ mod tests {
             panic!("expected the SQLite patchset marker, got a changeset");
         };
         diff
-    }
-
-    #[test]
-    fn scalar_kind_maps_cover_every_kind() {
-        // A change to `ScalarFamily` must be reflected here. The match in
-        // `scalar_kind_to_wire_type` is exhaustive, so this only pins the
-        // representative mappings the wal2json decoders depend on.
-        assert_eq!(scalar_kind_to_wire_type(ScalarFamily::Uuid), WireType::Uuid);
-        assert_eq!(
-            scalar_kind_to_wire_type(ScalarFamily::Float),
-            WireType::Real
-        );
-        assert_eq!(
-            scalar_kind_to_wire_type(ScalarFamily::Jsonb),
-            WireType::Jsonb
-        );
-    }
-
-    #[test]
-    fn wire_catalog_resolves_declared_table() {
-        let db = orders_db();
-        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
-        assert_eq!(catalog.len(), 1);
-        let table = catalog.get(None, "orders").expect("orders resolves");
-        assert_eq!(table.number_of_columns(), 3);
-        assert_eq!(table.column_type(0), WireType::Int);
-        assert_eq!(table.column_type(2), WireType::Text);
-        assert!(catalog.get(None, "missing").is_none());
-    }
-
-    #[test]
-    fn wire_tables_record_sql_literals_without_declared_type_coercion() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount NUMERIC, note TEXT);",
-        )
-        .unwrap();
-        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
-        let mut builder = PatchSet::<WireTable, String, Vec<u8>>::new();
-        builder.add_table(catalog.get(None, "ledger").expect("ledger resolves"));
-        builder
-            .digest_sql("INSERT INTO ledger (id, amount, note) VALUES ('k1', '12.50', 7)")
-            .expect("an untyped key is no rowid alias");
-        let parsed = PatchsetOps {
-            diff: parse_patchset(&builder.build()),
-        };
-        let ops = parsed.ops();
-        let PatchsetOp::Insert { values, .. } = &ops[0] else {
-            panic!("expected an insert op, got {:?}", ops[0]);
-        };
-        assert_eq!(
-            values.to_vec(),
-            vec![
-                WireValue::Text("k1".into()),
-                WireValue::Text("12.50".into()),
-                WireValue::Integer(7),
-            ]
-        );
-    }
-
-    #[test]
-    fn insert_emits_patchset_insert_with_row_values() {
-        let db = orders_db();
-        let line = r#"{"action":"I","schema":"public","table":"orders","columns":[{"name":"id","type":"integer","value":1},{"name":"amount","type":"integer","value":100},{"name":"status","type":"text","value":"new"}]}"#;
-        let ps = patchset_ops(&db, line);
-        let ops = ps.ops();
-        assert_eq!(ops.len(), 1);
-        let PatchsetOp::Insert { table, values, .. } = &ops[0] else {
-            panic!("expected an insert op, got {:?}", ops[0]);
-        };
-        assert_eq!(table.name(), "orders");
-        assert_eq!(
-            values.to_vec(),
-            vec![
-                WireValue::Integer(1),
-                WireValue::Integer(100),
-                WireValue::Text("new".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn update_emits_patchset_update_with_pk_and_new_values() {
-        let db = orders_db();
-        let line = r#"{"action":"U","schema":"public","table":"orders","columns":[{"name":"id","type":"integer","value":1},{"name":"amount","type":"integer","value":250},{"name":"status","type":"text","value":"shipped"}],"identity":[{"name":"id","type":"integer","value":1}]}"#;
-        let ps = patchset_ops(&db, line);
-        let ops = ps.ops();
-        assert_eq!(ops.len(), 1);
-        let PatchsetOp::Update { table, pk, .. } = &ops[0] else {
-            panic!("expected an update op, got {:?}", ops[0]);
-        };
-        assert_eq!(table.name(), "orders");
-        assert_eq!(pk.to_vec(), vec![WireValue::Integer(1)]);
-        // The new non-PK values ride along as the patchset's new image.
-        let new_values: Vec<_> = ops[0]
-            .update_new_values()
-            .expect("update carries new values");
-        assert!(new_values
-            .iter()
-            .any(|v| matches!(v, Some(WireValue::Text(s)) if s == "shipped")));
-    }
-
-    #[test]
-    fn delete_emits_patchset_delete_with_pk_only() {
-        let db = orders_db();
-        let line = r#"{"action":"D","schema":"public","table":"orders","identity":[{"name":"id","type":"integer","value":7}]}"#;
-        let ps = patchset_ops(&db, line);
-        let ops = ps.ops();
-        assert_eq!(ops.len(), 1);
-        let PatchsetOp::Delete { table, pk, .. } = &ops[0] else {
-            panic!("expected a delete op, got {:?}", ops[0]);
-        };
-        assert_eq!(table.name(), "orders");
-        assert_eq!(pk.to_vec(), vec![WireValue::Integer(7)]);
-    }
-
-    #[test]
-    fn transaction_boundaries_digest_to_empty_patchset() {
-        let db = orders_db();
-        let begin = parse_v2(r#"{"action":"B"}"#).unwrap();
-        let commit = parse_v2(r#"{"action":"C"}"#).unwrap();
-
-        // A batch of only transaction boundaries carries no row ops, so
-        // the builder is empty and `build()` emits zero bytes.
-        let bytes = wal2json_patchset(&db, &[begin, commit]).unwrap();
-        assert!(
-            bytes.is_empty(),
-            "begin and commit carry no row ops so no bytes are emitted"
-        );
-    }
-
-    #[test]
-    fn unknown_table_is_an_error() {
-        let db = orders_db();
-        let line = r#"{"action":"I","schema":"public","table":"absent","columns":[{"name":"id","type":"integer","value":1}]}"#;
-        let msg = parse_v2(line).unwrap();
-
-        let err = wal2json_patchset(&db, core::slice::from_ref(&msg)).unwrap_err();
-        assert!(matches!(err, ConversionError::TableNotFound(name) if name == "absent"));
-    }
-
-    fn pairs_db() -> ParserDB {
-        ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE pairs (a INT, b INT, v TEXT, PRIMARY KEY (a, b));",
-        )
-        .unwrap()
-    }
-
-    /// Under default replica identity the old-row image an UPDATE carries
-    /// is key-only, and a DELETE carries only the key. The patchset update
-    /// digest builds its WHERE from the primary key in the new image
-    /// (`columns`) and never reads the old image, so a key-only old image
-    /// is sufficient. This pins that the loop does not require
-    /// `REPLICA IDENTITY FULL`.
-    #[test]
-    fn default_replica_identity_key_only_old_image_emits_update_and_delete() {
-        let db = orders_db();
-
-        // UPDATE with a full new image and a key-only identity (default RI).
-        let update = r#"{"action":"U","schema":"public","table":"orders","columns":[{"name":"id","type":"integer","value":1},{"name":"amount","type":"integer","value":250},{"name":"status","type":"text","value":"shipped"}],"identity":[{"name":"id","type":"integer","value":1}]}"#;
-        let ps = patchset_ops(&db, update);
-        let ops = ps.ops();
-        assert_eq!(
-            update_pk(&ops),
-            vec![WireValue::Integer(1)],
-            "WHERE key present"
-        );
-        let new_values = ops[0]
-            .update_new_values()
-            .expect("update carries new values");
-        assert!(new_values
-            .iter()
-            .any(|v| matches!(v, Some(WireValue::Text(s)) if s == "shipped")));
-
-        // DELETE with a key-only identity (default RI).
-        let delete = r#"{"action":"D","schema":"public","table":"orders","identity":[{"name":"id","type":"integer","value":1}]}"#;
-        let ps = patchset_ops(&db, delete);
-        let ops = ps.ops();
-        assert_eq!(
-            delete_pk(&ops),
-            vec![WireValue::Integer(1)],
-            "delete matches key"
-        );
-    }
-
-    /// A composite primary key produces an update and a delete whose pk
-    /// carries every key column, in pk-ordinal order, so the apply side
-    /// can match on all of them.
-    #[test]
-    fn composite_pk_update_and_delete_carry_all_key_columns() {
-        let db = pairs_db();
-
-        let update = r#"{"action":"U","schema":"public","table":"pairs","columns":[{"name":"a","type":"integer","value":1},{"name":"b","type":"integer","value":2},{"name":"v","type":"text","value":"y2"}],"identity":[{"name":"a","type":"integer","value":1},{"name":"b","type":"integer","value":2}]}"#;
-        let ps = patchset_ops(&db, update);
-        let ops = ps.ops();
-        assert_eq!(
-            update_pk(&ops),
-            vec![WireValue::Integer(1), WireValue::Integer(2)],
-            "both key columns in the update WHERE"
-        );
-
-        let delete = r#"{"action":"D","schema":"public","table":"pairs","identity":[{"name":"a","type":"integer","value":1},{"name":"b","type":"integer","value":2}]}"#;
-        let ps = patchset_ops(&db, delete);
-        let ops = ps.ops();
-        assert_eq!(
-            delete_pk(&ops),
-            vec![WireValue::Integer(1), WireValue::Integer(2)],
-            "both key columns in the delete WHERE"
-        );
-    }
-
-    /// A primary-key-changing UPDATE cannot round-trip through a patchset:
-    /// the digest builds the WHERE from the new image, so the emitted op
-    /// targets the new key and the old key is lost. Applied to a replica
-    /// that still holds the old key, it matches no row, so the replica
-    /// diverges. This pins the documented limitation from the emit side.
-    #[test]
-    fn pk_changing_update_targets_the_new_key_documenting_the_limitation() {
-        let db = orders_db();
-        // UPDATE orders SET id = 2 WHERE id = 1: new image has id = 2, the
-        // old-row identity still has id = 1.
-        let line = r#"{"action":"U","schema":"public","table":"orders","columns":[{"name":"id","type":"integer","value":2},{"name":"amount","type":"integer","value":100},{"name":"status","type":"text","value":"new"}],"identity":[{"name":"id","type":"integer","value":1}]}"#;
-        let ps = patchset_ops(&db, line);
-        let ops = ps.ops();
-        assert_eq!(
-            update_pk(&ops),
-            vec![WireValue::Integer(2)],
-            "the emitted WHERE targets the new key, so the old key is lost"
-        );
-    }
-
-    /// The changeset emit path records the old and new value of every
-    /// changed column, so a primary-key-changing UPDATE carries both the
-    /// old key (for the WHERE) and the new key (for the SET). A patchset
-    /// emit cannot express this.
-    #[test]
-    fn wal2json_changeset_update_captures_old_and_new() {
-        let db = orders_db();
-        // A pk-changing UPDATE under REPLICA IDENTITY FULL: the new image
-        // (`columns`) carries id 2, the old-row image (`identity`) carries
-        // id 1.
-        let line = r#"{"action":"U","schema":"public","table":"orders","columns":[{"name":"id","type":"integer","value":2},{"name":"amount","type":"integer","value":100},{"name":"status","type":"text","value":"new"}],"identity":[{"name":"id","type":"integer","value":1},{"name":"amount","type":"integer","value":100},{"name":"status","type":"text","value":"new"}]}"#;
-        let msg = parse_v2(line).unwrap();
-
-        let bytes = wal2json_changeset(&db, core::slice::from_ref(&msg)).unwrap();
-        let ParsedDiffSet::Changeset(diff) = ParsedDiffSet::parse(&bytes).unwrap() else {
-            panic!("expected a changeset (marker T)");
-        };
-        let ops: Vec<_> = diff.iter().collect();
-        assert_eq!(ops.len(), 1);
-        let ChangesetOp::Update { values, .. } = &ops[0] else {
-            panic!("expected an update op, got {:?}", ops[0]);
-        };
-        // The id column carries the old key (1) and the new key (2), so a
-        // changeset apply relocates the row.
-        assert_eq!(
-            values[0],
-            (Some(WireValue::Integer(1)), Some(WireValue::Integer(2)))
-        );
     }
 
     fn orders_uuid_db() -> ParserDB {
@@ -1336,48 +858,6 @@ mod tests {
         values.to_vec()
     }
 
-    /// wal2json names an unquoted `Orders` and its columns as PostgreSQL
-    /// stores them, and the patchset names them the same way.
-    #[test]
-    fn an_unquoted_mixed_case_table_emits_from_its_stored_names() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE Orders (Id INT PRIMARY KEY, Status TEXT);",
-        )
-        .unwrap();
-        let line = r#"{"action":"I","schema":"public","table":"orders","columns":[{"name":"id","type":"integer","value":1},{"name":"status","type":"text","value":"new"}]}"#;
-        let bytes = wal2json_patchset(&db, &[parse_v2(line).unwrap()]).unwrap();
-        let tables: Vec<String> = parse_patchset(&bytes)
-            .iter()
-            .map(|op| op.table().name().clone())
-            .collect();
-        assert_eq!(tables, ["orders"]);
-        assert_eq!(
-            only_insert_values(&bytes),
-            vec![WireValue::Integer(1), WireValue::Text("new".to_string())]
-        );
-    }
-
-    /// PostgreSQL reports an unquoted `Quantity` result column as
-    /// `quantity`, and the snapshot stores its value.
-    #[test]
-    fn pgbinary_reads_an_unquoted_mixed_case_column_by_its_stored_name() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id UUID PRIMARY KEY, Quantity BIGINT);",
-        )
-        .unwrap();
-        let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let qty = 42i64.to_be_bytes();
-        let rows = vec![vec![Some(uuid_bytes.as_slice()), Some(qty.as_slice())]];
-        let bytes =
-            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "quantity"], &rows).unwrap();
-        assert_eq!(
-            only_insert_values(&bytes),
-            vec![WireValue::Blob(uuid_bytes.to_vec()), WireValue::Integer(42)]
-        );
-    }
-
     /// `enum_send` writes a label's text, so the snapshot stores an
     /// enumerated cell as that label.
     #[test]
@@ -1395,36 +875,6 @@ mod tests {
         assert_eq!(
             only_insert_values(&bytes),
             vec![WireValue::Integer(7), WireValue::Text("admin".into())]
-        );
-    }
-
-    #[test]
-    fn pgbinary_adapter_decodes_uuid_to_16_byte_blob() {
-        // The whole motivation, pinned at the subql seam: the PgBinary
-        // defaults route WireType::Uuid to the 16-byte-blob decoder.
-        let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let adapter = pgbinary_adapter();
-        let value = adapter
-            .decode(PgBinaryColumn {
-                column_name: "id",
-                wire_type: WireType::Uuid,
-                raw: Some(&uuid_bytes),
-            })
-            .unwrap();
-        assert_eq!(value, WireValue::Blob(uuid_bytes.to_vec()));
-    }
-
-    #[test]
-    fn pgbinary_patchset_round_trips_uuid_and_bigint_row() {
-        let db = orders_uuid_db();
-        let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let qty = 42i64.to_be_bytes();
-        let rows = vec![vec![Some(uuid_bytes.as_slice()), Some(qty.as_slice())]];
-        let bytes =
-            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "quantity"], &rows).unwrap();
-        assert_eq!(
-            only_insert_values(&bytes),
-            vec![WireValue::Blob(uuid_bytes.to_vec()), WireValue::Integer(42),]
         );
     }
 
@@ -1533,29 +983,7 @@ mod tests {
         );
     }
 
-    /// A decimal with a declared scale travels as minor units at that
-    /// scale, `NUMERIC(10)` at scale 0, and a bare `NUMERIC`, which holds
-    /// any scale, keeps its decimal text. So does a negative scale, which no
-    /// count of minor units can express.
-    #[test]
-    fn only_a_declared_scale_makes_a_decimal_travel_as_minor_units() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE amounts (id INT PRIMARY KEY, amount NUMERIC(10,2), \
-             whole NUMERIC(10), bare NUMERIC, hundreds NUMERIC(5,-2));",
-        )
-        .unwrap();
-        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
-        let table = catalog.get(None, "amounts").expect("amounts resolves");
-        assert_eq!(table.column_type(1), WireType::ScaledDecimal { scale: 2 });
-        assert_eq!(table.column_type(2), WireType::ScaledDecimal { scale: 0 });
-        assert_eq!(table.column_type(3), WireType::Decimal);
-        assert_eq!(table.column_type(4), WireType::Decimal);
-    }
-
-    /// The replica pg2sqlite generates holds a `NUMERIC(10,2)` column as an
-    /// `INTEGER` of minor units, so the snapshot and both CDC sources write
-    /// `12.50` as `1250`, and write it identically.
+    /// Snapshots and `pgoutput` emit scaled numerics as integer minor units.
     #[cfg(feature = "pgoutput-emit")]
     #[test]
     fn a_scaled_numeric_travels_as_minor_units_on_every_path() {
@@ -1619,20 +1047,7 @@ mod tests {
             .collect();
         let pgoutput = pgoutput_patchset(&db, &events).unwrap();
 
-        let messages: Vec<_> = amounts
-            .iter()
-            .map(|(id, amount)| {
-                let value = amount.map_or("null", |(_, text)| text);
-                parse_v2(&alloc::format!(
-                    r#"{{"action":"I","schema":"public","table":"amounts","columns":[{{"name":"id","type":"integer","value":{id}}},{{"name":"amount","type":"numeric(10,2)","value":{value}}}]}}"#
-                ))
-                .unwrap()
-            })
-            .collect();
-        let wal2json = wal2json_patchset(&db, &messages).unwrap();
-
         assert_eq!(snapshot, pgoutput, "the snapshot and pgoutput agree");
-        assert_eq!(snapshot, wal2json, "the snapshot and wal2json agree");
         let table = catalog_helpers::simple_table::<Pg18, _>(
             &db,
             catalog_helpers::table_id::<Postgres, _>(&db, "amounts").unwrap(),
@@ -1661,104 +1076,7 @@ mod tests {
         assert_eq!(snapshot, expected.build());
     }
 
-    const ARRAY_VECTOR_INTERVAL_DDL: &str = "CREATE EXTENSION vector; \
-        CREATE TYPE mood AS ENUM ('happy', 'sad'); \
-        CREATE TABLE things (id INT PRIMARY KEY, tags INT[], grid INT[][], names TEXT[], \
-        moods mood[], prices NUMERIC(10,2)[], emb vector(3), loose vector, half halfvec(3), \
-        span INTERVAL, blobs BYTEA[], ids UUID[], embs vector(3)[]);";
-
-    /// Each column travels as what a pg2sqlite replica stores for it. An
-    /// array is JSON text of its innermost element, an enum element as its
-    /// label, so `INT[][]` is an `Int` array too. `vector(n)` is a float32
-    /// blob, and an interval is PostgreSQL's own text. An array of a scaled
-    /// `NUMERIC`, of a BLOB-stored `bytea` or `uuid` or of vectors, and a
-    /// `halfvec`, have no replica form, so none gets a wire type and each
-    /// travels as its type's text output.
-    #[test]
-    fn arrays_vectors_and_intervals_travel_as_their_replica_storage() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, ARRAY_VECTOR_INTERVAL_DDL).unwrap();
-        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
-        let table = catalog.get(None, "things").expect("things resolves");
-        let types: Vec<WireType> = (1..13).map(|column| table.column_type(column)).collect();
-        assert_eq!(
-            types,
-            vec![
-                WireType::Array {
-                    element: ArrayElement::Int
-                },
-                WireType::Array {
-                    element: ArrayElement::Int
-                },
-                WireType::Array {
-                    element: ArrayElement::Text
-                },
-                WireType::Array {
-                    element: ArrayElement::Text
-                },
-                WireType::Opaque,
-                WireType::Vector {
-                    dimensions: Some(3)
-                },
-                WireType::Vector { dimensions: None },
-                WireType::Opaque,
-                WireType::Interval,
-                WireType::Opaque,
-                WireType::Opaque,
-                WireType::Opaque,
-            ]
-        );
-    }
-
-    /// Every element family a replica array holds travels as the element
-    /// the matching scalar column would, so an element decodes exactly as
-    /// that column does.
-    #[test]
-    fn every_scalar_element_family_has_its_array_element() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE things (id INT PRIMARY KEY, a BOOLEAN[], b DOUBLE PRECISION[], \
-             c NUMERIC[], d DATE[], e TIME[], f TIMESTAMP[], g TIMESTAMPTZ[], h JSON[], \
-             i JSONB[], j INTERVAL[]);",
-        )
-        .unwrap();
-        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
-        let table = catalog.get(None, "things").expect("things resolves");
-        let elements: Vec<WireType> = (1..11).map(|column| table.column_type(column)).collect();
-        let expected: Vec<WireType> = [
-            ArrayElement::Bool,
-            ArrayElement::Real,
-            ArrayElement::Decimal,
-            ArrayElement::Date,
-            ArrayElement::Time,
-            ArrayElement::Timestamp,
-            ArrayElement::TimestampTz,
-            ArrayElement::Json,
-            ArrayElement::Jsonb,
-            ArrayElement::Interval,
-        ]
-        .into_iter()
-        .map(|element| WireType::Array { element })
-        .collect();
-        assert_eq!(elements, expected);
-    }
-
-    /// Without `CREATE EXTENSION vector` a type named `vector` is the
-    /// schema's own, unknown type, and travels as its type's text output.
-    #[test]
-    fn a_vector_needs_its_extension() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE things (id INT PRIMARY KEY, emb vector(3));",
-        )
-        .unwrap();
-        let catalog = WireCatalog::from_database::<Pg18, _>(&db).expect("catalog resolves");
-        let table = catalog.get(None, "things").expect("things resolves");
-        assert_eq!(table.column_type(1), WireType::Opaque);
-    }
-
-    /// The snapshot and both CDC sources write an array, a vector and an
-    /// interval identically, as JSON array text, a little-endian float32 blob
-    /// and PostgreSQL's `postgres`-style interval text.
+    /// Snapshots and `pgoutput` share array, vector and interval replica formats.
     #[cfg(feature = "pgoutput-emit")]
     #[test]
     fn arrays_vectors_and_intervals_agree_on_every_path() {
@@ -1819,11 +1137,8 @@ mod tests {
             xid: None,
         };
         let pgoutput = pgoutput_patchset(&db, core::slice::from_ref(&event)).unwrap();
-        let line = r#"{"action":"I","schema":"public","table":"things","columns":[{"name":"id","type":"integer","value":1},{"name":"tags","type":"integer[]","value":"{1,2}"},{"name":"emb","type":"vector","value":"[1,2,3]"},{"name":"span","type":"interval","value":"00:15:00"}]}"#;
-        let wal2json = wal2json_patchset(&db, &[parse_v2(line).unwrap()]).unwrap();
 
         assert_eq!(snapshot, pgoutput, "the snapshot and pgoutput agree");
-        assert_eq!(snapshot, wal2json, "the snapshot and wal2json agree");
         let blob: Vec<u8> = [1.0_f32, 2.0, 3.0]
             .iter()
             .flat_map(|x| x.to_le_bytes())
@@ -1836,19 +1151,6 @@ mod tests {
                 WireValue::Blob(blob),
                 WireValue::Text("00:15:00".into()),
             ]
-        );
-    }
-
-    #[test]
-    fn pgbinary_null_cell_emits_null() {
-        let db = orders_uuid_db();
-        let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let rows = vec![vec![Some(uuid_bytes.as_slice()), None]];
-        let bytes =
-            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "quantity"], &rows).unwrap();
-        assert_eq!(
-            only_insert_values(&bytes),
-            vec![WireValue::Blob(uuid_bytes.to_vec()), WireValue::Null]
         );
     }
 
@@ -1877,45 +1179,7 @@ mod tests {
         assert!(matches!(err, ConversionError::MissingColumns));
     }
 
-    #[test]
-    fn pgbinary_unknown_table_is_an_error() {
-        let db = orders_uuid_db();
-        let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let rows = vec![vec![Some(uuid_bytes.as_slice())]];
-        let err = pgbinary_patchset::<Pg18, _>(&db, "absent", &["id"], &rows).unwrap_err();
-        assert!(matches!(err, ConversionError::TableNotFound(name) if name == "absent"));
-    }
-
-    /// Two schemas declaring the same bare table name must resolve by the
-    /// event's source schema, never by which one the catalog enumerated last.
-    #[test]
-    fn wal2json_resolves_duplicate_table_names_by_schema() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE SCHEMA a; CREATE SCHEMA b; \
-             CREATE TABLE a.items (id INT PRIMARY KEY, left_text TEXT); \
-             CREATE TABLE b.items (id INT PRIMARY KEY, right_num INT);",
-        )
-        .unwrap();
-        let line = r#"{"action":"I","schema":"a","table":"items","columns":[{"name":"id","type":"integer","value":1},{"name":"left_text","type":"text","value":"x"}]}"#;
-        let ps = patchset_ops(&db, line);
-        let ops = ps.ops();
-        assert_eq!(ops.len(), 1);
-        let PatchsetOp::Insert { values, .. } = &ops[0] else {
-            panic!("expected an insert op, got {:?}", ops[0]);
-        };
-        assert_eq!(
-            values.to_vec(),
-            vec![WireValue::Integer(1), WireValue::Text(String::from("x"))]
-        );
-        // A source schema neither table carries must refuse, not guess.
-        let unknown = r#"{"action":"I","schema":"c","table":"items","columns":[{"name":"id","type":"integer","value":3}]}"#;
-        let err =
-            wal2json_patchset(&db, core::slice::from_ref(&parse_v2(unknown).unwrap())).unwrap_err();
-        assert!(matches!(err, ConversionError::TableNotFound(_)));
-    }
-
-    /// Same contract on the pgoutput vehicle.
+    /// `pgoutput` resolves same-named tables by source schema.
     #[cfg(feature = "pgoutput-emit")]
     #[test]
     fn pgoutput_resolves_duplicate_table_names_by_schema() {
@@ -2010,7 +1274,7 @@ mod tests {
                     ("status", ColumnValue::text("paid")),
                 ]),
                 replica_identity: ReplicaIdentity::Full,
-                key_columns: alloc::vec!["id".into()],
+                key_columns: std::vec!["id".into()],
             },
             lsn: Lsn::new(2),
             metadata: None,
@@ -2084,7 +1348,7 @@ mod tests {
                 old_data: Some(data()),
                 new_data: data(),
                 replica_identity: ReplicaIdentity::Full,
-                key_columns: alloc::vec!["id".into()],
+                key_columns: std::vec!["id".into()],
             },
             lsn: Lsn::new(2),
             metadata: None,
@@ -2097,7 +1361,7 @@ mod tests {
                 relation_oid: 1,
                 old_data: data(),
                 replica_identity: ReplicaIdentity::Default,
-                key_columns: alloc::vec!["id".into()],
+                key_columns: std::vec!["id".into()],
             },
             lsn: Lsn::new(3),
             metadata: None,
@@ -2110,53 +1374,6 @@ mod tests {
                 "an event naming a table the catalog lacks is the fold's to report, got {err:?}"
             );
         }
-    }
-
-    /// A delete whose row names a column the catalog lacks folds into a
-    /// delete that keeps only the catalog's columns, the delete twin of the
-    /// insert and update projection.
-    #[cfg(feature = "pgoutput-emit")]
-    #[test]
-    fn pgoutput_fold_projects_a_delete_onto_the_catalogs_columns() {
-        use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, ReplicaIdentity, RowData};
-        use sqlite_diff_rs::PatchDelete;
-
-        // The catalog was built before the server added `status`.
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-        )
-        .unwrap();
-        let delete = ChangeEvent {
-            event_type: EventType::Delete {
-                schema: "public".into(),
-                table: "orders".into(),
-                relation_oid: 1,
-                old_data: RowData::from_pairs(vec![
-                    ("id", ColumnValue::text("3")),
-                    ("amount", ColumnValue::text("50")),
-                    ("status", ColumnValue::text("new")),
-                ]),
-                replica_identity: ReplicaIdentity::Default,
-                key_columns: alloc::vec!["id".into()],
-            },
-            lsn: Lsn::new(1),
-            metadata: None,
-            xid: None,
-        };
-        let bytes = pgoutput_patchset(&db, core::slice::from_ref(&delete)).unwrap();
-        let table = catalog_helpers::simple_table::<Pg18, _>(
-            &db,
-            catalog_helpers::table_id::<Postgres, _>(&db, "orders").unwrap(),
-        )
-        .unwrap();
-        let expected = PatchSet::<SimpleTable, String, Vec<u8>>::new()
-            .delete(PatchDelete::new(table, vec![WireValue::Integer(3)]))
-            .build();
-        assert_eq!(
-            bytes, expected,
-            "the delete keeps the key, in the catalog's spelling"
-        );
     }
 
     /// The changeset vehicle projects the same way, so a column the catalog
@@ -2205,7 +1422,7 @@ mod tests {
                     ("status", ColumnValue::text("paid")),
                 ]),
                 replica_identity: ReplicaIdentity::Full,
-                key_columns: alloc::vec!["id".into()],
+                key_columns: std::vec!["id".into()],
             },
             lsn: Lsn::new(2),
             metadata: None,

@@ -6,8 +6,6 @@
 use crate::backend::Value;
 use crate::backend::{Pg18, PgVersion, Postgres};
 use crate::{ConsumerNotifications, IdTypes, SubscriptionId, TableId};
-use alloc::string::String;
-use alloc::vec::Vec;
 
 /// A captured re-execution query: the table it reads (for cleanup
 /// routing), who owns it, and the maintenance state machine that tracks
@@ -28,15 +26,12 @@ pub struct ReExecEntry<
     pub tables: Vec<TableId>,
     /// In-process maintenance state machine.
     pub runtime: super::maintain::QueryRuntime<V, C>,
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     /// Original query used for replanning and persistence.
     pub source_query: crate::reexec::BoundQuery<V>,
     /// Executable query for the current fixed read tier.
     pub read_query: crate::reexec::BoundQuery<V>,
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     /// Which read serves it, as saved.
     pub tier: crate::ReadTier,
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     /// Whether database reads run under the individual consumer's identity.
     pub database_reads_per_consumer: bool,
 }
@@ -147,7 +142,7 @@ pub struct RowDelta<I: IdTypes, V: PgVersion + 'static, C: crate::Checkpoint = c
     /// every delta of one read so the schema is allocated once per read.
     /// Empty when the row left the answer, since no row came back to
     /// describe.
-    pub columns: alloc::sync::Arc<[String]>,
+    pub columns: std::sync::Arc<[String]>,
     /// The row as it now is, or `None` when it is no longer in the answer.
     pub row: Option<Vec<Value<Postgres<V>>>>,
     /// Position of the event that produced this, when known.

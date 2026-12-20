@@ -16,7 +16,6 @@ use super::{
 };
 #[cfg(feature = "executor-diesel-postgres")]
 use crate::backend::{ScalarFamily, Value};
-use alloc::string::String;
 #[cfg(feature = "executor-diesel-postgres")]
 use core::cell::RefCell;
 use diesel::sql_types::Text;
@@ -42,7 +41,7 @@ pub struct PgDieselConnector<S = ()> {
     conn: RefCell<diesel::PgConnection>,
     /// Cursors `DECLARE`d on the one connection, inside one read-only
     /// repeatable-read transaction that the first opens and the last closes.
-    cursors: RefCell<alloc::collections::BTreeMap<super::CursorId, PgCursorState>>,
+    cursors: RefCell<std::collections::BTreeMap<super::CursorId, PgCursorState>>,
     next_cursor: core::cell::Cell<u64>,
     _setup: core::marker::PhantomData<fn() -> S>,
 }
@@ -56,7 +55,7 @@ impl PgDieselConnector {
     pub const fn new(conn: diesel::PgConnection) -> Self {
         Self {
             conn: RefCell::new(conn),
-            cursors: RefCell::new(alloc::collections::BTreeMap::new()),
+            cursors: RefCell::new(std::collections::BTreeMap::new()),
             next_cursor: core::cell::Cell::new(0),
             _setup: core::marker::PhantomData,
         }
@@ -71,7 +70,7 @@ impl<S: SessionSetup> PgDieselConnector<S> {
     pub const fn with_session_setup(conn: diesel::PgConnection) -> Self {
         Self {
             conn: RefCell::new(conn),
-            cursors: RefCell::new(alloc::collections::BTreeMap::new()),
+            cursors: RefCell::new(std::collections::BTreeMap::new()),
             next_cursor: core::cell::Cell::new(0),
             _setup: core::marker::PhantomData,
         }
@@ -114,7 +113,7 @@ impl PgSnapshotFenceRow {
     pub fn into_fence(self) -> diesel::QueryResult<crate::PgSnapshotFence> {
         let unparseable = |what: &str, text: &str| {
             diesel::result::Error::QueryBuilderError(
-                alloc::format!("unparseable {what} from the read's own transaction: {text}").into(),
+                std::format!("unparseable {what} from the read's own transaction: {text}").into(),
             )
         };
         let insert_lsn = crate::PgLsn::parse(&self.lsn)
@@ -207,7 +206,7 @@ impl<S: SessionSetup> Connector for PgDieselConnector<S> {
         let mut cursors = self.cursors.borrow_mut();
         let id = super::CursorId(self.next_cursor.get());
         self.next_cursor.set(id.0 + 1);
-        let name = alloc::format!("subql_cursor_{}", id.0);
+        let name = std::format!("subql_cursor_{}", id.0);
         let first = cursors.is_empty();
         let opened = (|| -> diesel::QueryResult<Option<crate::PgSnapshotFence>> {
             // The fence is read inside the transaction, before `DECLARE` fixes
@@ -225,7 +224,7 @@ impl<S: SessionSetup> Connector for PgDieselConnector<S> {
             };
             // `DECLARE CURSOR` has no query-DSL spelling.
             let declaration = ReadQuery::owned(
-                alloc::format!("DECLARE {name} NO SCROLL CURSOR FOR {}", query.sql()),
+                std::format!("DECLARE {name} NO SCROLL CURSOR FOR {}", query.sql()),
                 query.binds().to_vec(),
             );
             super::diesel_backend::boxed_postgres_read_query(&declaration)?.execute(&mut *conn)?;
@@ -277,7 +276,7 @@ impl<S: SessionSetup> Connector for PgDieselConnector<S> {
         };
         // `CLOSE` is a cursor command with no typed DSL spelling. The name is
         // the connector's own, never a caller's.
-        let closed = sql_query(alloc::format!("CLOSE {}", held.name)).execute(&mut *conn);
+        let closed = sql_query(std::format!("CLOSE {}", held.name)).execute(&mut *conn);
         if closed.is_err() {
             cursors.clear();
         }
@@ -294,7 +293,7 @@ impl<S: SessionSetup> Connector for PgDieselConnector<S> {
         auth: &S,
     ) -> Result<
         (
-            alloc::vec::Vec<Value<Postgres<Self::Version>>>,
+            std::vec::Vec<Value<Postgres<Self::Version>>>,
             Option<crate::PgSnapshotFence>,
         ),
         ScalarRowError<Self::Error>,
@@ -347,8 +346,8 @@ struct PgCursorState {
     /// closing `CLOSE` are built from.
     name: String,
     fence: Option<crate::PgSnapshotFence>,
-    columns: alloc::vec::Vec<String>,
-    leftover: alloc::collections::VecDeque<alloc::vec::Vec<Value<Postgres>>>,
+    columns: std::vec::Vec<String>,
+    leftover: std::collections::VecDeque<std::vec::Vec<Value<Postgres>>>,
 }
 
 #[cfg(feature = "executor-diesel-postgres")]
@@ -357,8 +356,8 @@ impl PgCursorState {
         Self {
             name,
             fence,
-            columns: alloc::vec::Vec::new(),
-            leftover: alloc::collections::VecDeque::new(),
+            columns: std::vec::Vec::new(),
+            leftover: std::collections::VecDeque::new(),
         }
     }
 }
@@ -376,7 +375,7 @@ fn fetch_page_from(
     max_bytes: usize,
     batch: usize,
 ) -> diesel::QueryResult<Snapshot<RowPage<Pg18>, crate::PgCommitPosition>> {
-    let mut rows: alloc::vec::Vec<alloc::vec::Vec<Value<Postgres>>> = alloc::vec::Vec::new();
+    let mut rows: std::vec::Vec<std::vec::Vec<Value<Postgres>>> = std::vec::Vec::new();
     let mut spent = 0_usize;
     loop {
         if super::drain_cursor_buffer(&mut held.leftover, &mut rows, &mut spent, max_bytes) {
@@ -392,7 +391,7 @@ fn fetch_page_from(
         // `FETCH FORWARD` is a cursor command with no typed DSL equivalent.
         let page = load_page_postgres(
             conn,
-            &ReadQuery::without_binds(&alloc::format!("FETCH FORWARD {batch} FROM {}", held.name)),
+            &ReadQuery::without_binds(&std::format!("FETCH FORWARD {batch} FROM {}", held.name)),
             usize::MAX,
         )?;
         if held.columns.is_empty() {

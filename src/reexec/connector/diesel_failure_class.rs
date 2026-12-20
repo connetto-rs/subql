@@ -86,8 +86,6 @@ fn postgres_sqlstate_failure_class(sqlstate: Option<&str>) -> FailureClass {
     )
 ))]
 mod tests {
-    use alloc::boxed::Box;
-    use alloc::string::String;
 
     use super::{DatabaseErrorKind, DieselFailureClass, Error};
     use crate::reexec::FailureClass;
@@ -131,7 +129,7 @@ mod tests {
                 Error::SerializationError("serialization".into()),
                 Error::DeserializationError("deserialization".into()),
                 Error::InvalidCString(
-                    alloc::ffi::CString::new(b"embedded\0nul".to_vec()).expect_err("embedded nul"),
+                    std::ffi::CString::new(b"embedded\0nul".to_vec()).expect_err("embedded nul"),
                 ),
                 Error::IntegerConversion(u8::try_from(256_u16).expect_err("outside byte range")),
             ],

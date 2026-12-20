@@ -9,11 +9,7 @@
 //! element type. [`replica_array_cell`] reads the same element forms into an
 //! [`ArrayCell`] of the column's element type.
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
-
 // diesel's `Output` is written through `std::io::Write`, which its PostgreSQL backend links.
-extern crate std;
 use std::io::Write;
 
 use bigdecimal::BigDecimal;
@@ -366,13 +362,13 @@ fn encode_json(value: &Json) -> Option<Vec<u8>> {
 
 /// A `jsonb` element, its binary format being a version byte before the text.
 fn encode_jsonb(value: &Json) -> Option<Vec<u8>> {
-    let mut bytes = alloc::vec![1];
+    let mut bytes = std::vec![1];
     bytes.extend(encode_json(value)?);
     Some(bytes)
 }
 
 fn encode_bool(value: &Json) -> Option<Vec<u8>> {
-    Some(alloc::vec![u8::from(bool_element(value)?)])
+    Some(std::vec![u8::from(bool_element(value)?)])
 }
 
 /// A decimal element in `numeric`'s binary send format.
@@ -520,8 +516,8 @@ mod tests {
             Some(1.5_f64.to_be_bytes().to_vec())
         );
         assert_eq!(encode_text(&json!("hé")), Some("hé".as_bytes().to_vec()));
-        assert_eq!(encode_bool(&json!(true)), Some(alloc::vec![1]));
-        assert_eq!(encode_bool(&json!(0)), Some(alloc::vec![0]));
+        assert_eq!(encode_bool(&json!(true)), Some(std::vec![1]));
+        assert_eq!(encode_bool(&json!(0)), Some(std::vec![0]));
         assert_eq!(encode_bool(&json!(2)), None, "only 0 and 1 are booleans");
         assert_eq!(encode_bool(&json!(0.5)), None, "a fraction is no boolean");
     }
@@ -668,7 +664,7 @@ mod tests {
             .collect();
         let vector = PgVector::from_float32_blob(&blob).unwrap();
         assert_eq!(vector.dimensions(), 2);
-        let mut expected = alloc::vec![0, 2, 0, 0];
+        let mut expected = std::vec![0, 2, 0, 0];
         expected.extend_from_slice(&1.0_f32.to_be_bytes());
         expected.extend_from_slice(&(-2.5_f32).to_be_bytes());
         assert_eq!(vector.bytes, expected);
@@ -682,12 +678,12 @@ mod tests {
     /// pgvector names its dimension count in a `u16`.
     #[test]
     fn a_vector_longer_than_a_u16_count_is_refused() {
-        let longest = alloc::vec![0_u8; 4 * usize::from(u16::MAX)];
+        let longest = std::vec![0_u8; 4 * usize::from(u16::MAX)];
         assert_eq!(
             PgVector::from_float32_blob(&longest).map(|v| v.dimensions()),
             Some(u16::MAX)
         );
-        let too_long = alloc::vec![0_u8; longest.len() + 4];
+        let too_long = std::vec![0_u8; longest.len() + 4];
         assert_eq!(PgVector::from_float32_blob(&too_long), None);
     }
 
@@ -702,7 +698,7 @@ mod tests {
     fn a_replica_array_cell_reads_its_elements_in_row_major_order() {
         assert_eq!(
             replica_array_cell(4, kind(TEXT), r#"["alice",null,"bob"]"#),
-            Ok(ArrayCell::Elements(alloc::vec![
+            Ok(ArrayCell::Elements(std::vec![
                 Value::String("alice".into()),
                 Value::Null,
                 Value::String("bob".into()),
@@ -710,7 +706,7 @@ mod tests {
         );
         assert_eq!(
             replica_array_cell(4, kind(BIGINT), "[[1,2],[null,4]]"),
-            Ok(ArrayCell::Elements(alloc::vec![
+            Ok(ArrayCell::Elements(std::vec![
                 Value::Int(1),
                 Value::Int(2),
                 Value::Null,
@@ -792,7 +788,7 @@ mod tests {
         for (declared, text, expected) in cases {
             assert_eq!(
                 replica_array_cell(0, kind(declared), text),
-                Ok(ArrayCell::Elements(alloc::vec![expected])),
+                Ok(ArrayCell::Elements(std::vec![expected])),
                 "{declared:?} {text}"
             );
         }

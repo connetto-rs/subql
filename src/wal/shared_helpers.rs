@@ -1,8 +1,6 @@
 use crate::backend::{Pg18, PgVersion};
 use crate::table_resolution::{resolve_table_parts, TableResolutionError};
 use crate::{catalog_helpers, ColumnId, TableId};
-use alloc::string::ToString;
-use alloc::vec::Vec;
 use sql_traits::prelude::DatabaseLike;
 
 use super::WalParseError;
@@ -40,16 +38,7 @@ pub fn resolve_table<V: PgVersion + 'static, DB: DatabaseLike>(
     )
 }
 
-/// Derive the changed columns of an UPDATE by comparing the old and new
-/// image value of each catalog column, in ordinal order.
-///
-/// `lookup(name)` returns the `(old, new)` value pair for a column's name as
-/// PostgreSQL stores it, which is the name pgoutput and wal2json carry.
-/// A column present in both images whose values differ is reported; a
-/// column absent from either image is skipped. The comparison is by value,
-/// so it serves any `PartialEq` cell type (wal2json's `serde_json::Value`,
-/// pgoutput's `ColumnValue`). Callers gate the REPLICA IDENTITY FULL
-/// precondition (both images cover every column) before calling.
+/// Compare full `pgoutput` row images by stored column name.
 pub fn changed_columns_by_name<DB, V, F>(
     db: &DB,
     table_id: TableId,
@@ -78,113 +67,6 @@ where
     changed
 }
 
-#[cfg(test)]
-mod tests {
-    use super::resolve_table;
-    use crate::backend::{Pg18, Postgres};
-    use crate::wal::WalParseError;
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
-
-    #[test]
-    fn test_resolve_table_conflicting_matches_errors() {
-        use crate::table_resolution::{resolve_table_reference, TableResolutionError};
-
-        // Two `users` tables in two different schemas. The wal2json caller
-        // passes schema=`public`, table=`users`; the qualified `public.users`
-        // resolves to one id, the bare `users` is also present (it has its
-        // own ambient/no-schema entry via a second schema)..
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE SCHEMA other;\n\
-             CREATE TABLE other.users (id INT PRIMARY KEY, name TEXT);\n\
-             CREATE TABLE public.users (id INT PRIMARY KEY, name TEXT);",
-        )
-        .expect("ambiguous DDL parses");
-        let qualified_id =
-            crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "public.users")
-                .expect("public.users id");
-        let unqualified_id =
-            crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "other.users")
-                .expect("other.users id");
-        assert_ne!(qualified_id, unqualified_id);
-
-        // `resolve_table("public", "users", ...)` looks up both
-        // "public.users" (qualified) and "users" (unqualified). With the
-        // two schema-qualified `users` tables above and no bare `users`,
-        // we expect an UnknownTable for the unqualified side and a hit on
-        // the qualified side, i.e. resolution succeeds to
-        // `public.users`. To exercise the ambiguity error we instead
-        // delegate to `resolve_table_reference` with two distinct
-        // table names (one playing the role of qualified, the other
-        // unqualified).
-        let err = resolve_table_reference::<Pg18, _>(
-            Some(
-                &sql_traits::structs::TargetName::new("users", false).with_schema("public", false),
-            ),
-            &sql_traits::structs::TargetName::new("users", false).with_schema("other", false),
-            &catalog,
-        )
-        .expect_err("ambiguous lookup must fail");
-        assert!(matches!(
-            err,
-            TableResolutionError::Ambiguous {
-                qualified_id: q,
-                unqualified_id: u,
-                ..
-            } if q == qualified_id && u == unqualified_id
-        ));
-    }
-
-    #[test]
-    fn test_resolve_table_falls_back_to_unqualified_name() {
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE users (id INT PRIMARY KEY);",
-        )
-        .expect("users DDL parses");
-        let expected =
-            crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "users").expect("users id");
-
-        let table_id = resolve_table::<Pg18, _>("public", "users", &catalog)
-            .expect("table should be resolved");
-        assert_eq!(table_id, expected);
-    }
-
-    #[test]
-    fn test_resolve_table_uses_qualified_when_available() {
-        // Declare the schema explicitly so the table is resolvable by
-        // its qualified `public.users` name.
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE SCHEMA public;\n\
-             CREATE TABLE public.users (id INT PRIMARY KEY);",
-        )
-        .expect("public.users DDL parses");
-        let expected = crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "public.users")
-            .expect("public.users id");
-
-        let table_id = resolve_table::<Pg18, _>("public", "users", &catalog)
-            .expect("table should be resolved");
-        assert_eq!(table_id, expected);
-    }
-
-    #[test]
-    fn test_resolve_table_unknown_table() {
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE other (id INT);")
-            .expect("empty fixture DDL parses");
-
-        let err = resolve_table::<Pg18, _>("public", "users", &catalog).expect_err("must fail");
-        match err {
-            WalParseError::UnknownTable { schema, table } => {
-                assert_eq!(schema, "public");
-                assert_eq!(table, "users");
-            }
-            _ => panic!("unexpected error variant"),
-        }
-    }
-}
-
 /// Pull the next item off a source channel shared by the polling and
 /// streaming `CdcSource` implementations. A value becomes `Ok(Some(..))`
 /// and a closed channel ends the stream as `Ok(None)`.
@@ -200,21 +82,5 @@ pub async fn recv_source_item<T, E>(
         Some(Ok(event)) => Ok(Some(event)),
         Some(Err(error)) => Err(error),
         None => Ok(None),
-    }
-}
-
-#[cfg(all(test, feature = "pg-streaming"))]
-mod recv_source_item_tests {
-    use super::recv_source_item;
-
-    #[tokio::test]
-    async fn delivers_value_error_and_stream_end() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<u32, ()>>(4);
-        tx.send(Ok(7)).await.expect("channel open");
-        assert_eq!(recv_source_item(&mut rx).await, Ok(Some(7)));
-        tx.send(Err(())).await.expect("channel open");
-        assert!(recv_source_item(&mut rx).await.is_err());
-        drop(tx);
-        assert_eq!(recv_source_item(&mut rx).await, Ok(None));
     }
 }

@@ -1,10 +1,6 @@
 //! One version of a row as `rlsish` reads it, each column as PostgreSQL's text
 //! input reads it back.
 
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use rlsish::Image;
 use sql_traits::prelude::{ColumnLike, DataTypeLike, DatabaseLike, TableLike};
 
@@ -75,7 +71,6 @@ fn array_cell<V: PgVersion + 'static>(cell: &ArrayCell<V>) -> Option<CellText> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
 
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;

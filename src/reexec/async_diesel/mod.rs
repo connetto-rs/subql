@@ -7,7 +7,6 @@ use super::connector::boxed_postgres_read_query_owned;
 use super::connector::ReadQuery;
 use crate::backend::{Pg18, PgVersion, Postgres};
 use crate::backend::{ScalarFamily, Value};
-use alloc::vec::Vec;
 use diesel::query_builder::SqlQuery;
 use diesel::sql_query;
 use diesel_async::{AsyncConnection, RunQueryDsl as _};
@@ -27,7 +26,7 @@ pub use pg_async_diesel_connector::PgAsyncDieselConnector;
 /// express these, so `sql_query` is correct here.
 pub(super) async fn run_setup_statements_async<C>(
     conn: &mut C,
-    statements: &[alloc::string::String],
+    statements: &[std::string::String],
 ) -> diesel::QueryResult<()>
 where
     C: AsyncConnection,
@@ -187,8 +186,7 @@ mod shared_loader_helpers_tests {
     use crate::backend::Pg18;
     use crate::backend::{ScalarFamily, Value};
     use crate::diesel_decode::DynamicRow;
-    use alloc::string::ToString as _;
-    use alloc::vec;
+    use std::string::ToString as _;
 
     #[test]
     fn a_seed_row_of_matching_arity_decodes_column_by_column() {
@@ -225,9 +223,7 @@ mod finish_page_tests {
     use crate::backend::Value;
     use crate::diesel_decode::DynamicRow;
     use crate::reexec::RowPage;
-    use alloc::string::ToString as _;
-    use alloc::vec;
-    use alloc::vec::Vec;
+    use std::string::ToString as _;
 
     fn row(id: i64) -> DynamicRow<Pg18> {
         DynamicRow {

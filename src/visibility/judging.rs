@@ -1,9 +1,7 @@
 //! What [`LocalPolicy`](super::LocalPolicy) and `PostgresPolicy` share: the
 //! schema and deployment they judge by, and the statement each question is.
 
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
+use std::sync::Arc;
 
 use rlsish::{Answer, Image, Request, Statement};
 use sql_traits::prelude::DatabaseLike;

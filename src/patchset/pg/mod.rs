@@ -64,8 +64,7 @@
 //! type to bind those columns, and arrays of them, natively, still with no
 //! SQL cast.
 
-use alloc::borrow::Cow;
-use alloc::boxed::Box;
+use std::borrow::Cow;
 
 use crate::backend::chrono_bridge::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
 use bigdecimal::BigDecimal;
@@ -260,7 +259,7 @@ where
                         bind_error(
                             col_name,
                             "16-byte BLOB or hyphenated TEXT",
-                            &alloc::format!("BLOB of length {}", b.as_ref().len()),
+                            &std::format!("BLOB of length {}", b.as_ref().len()),
                         )
                     }),
                 Value::Text(s) => uuid::Uuid::parse_str(s.as_ref())
@@ -397,8 +396,6 @@ where
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use alloc::string::{String, ToString};
-    use alloc::vec::Vec;
 
     use diesel::pg::Pg;
     use sql_traits::structs::ParserDB;

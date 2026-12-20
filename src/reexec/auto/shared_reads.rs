@@ -3,7 +3,7 @@
 //! Each lives here because the sync and async engines differ only in how they
 //! obtain a page, and everything after that is identical.
 
-use super::{IdTypes, ReExecError, RowDelta, ScalarFamily, String, SubscriptionId, Value, Vec};
+use super::{IdTypes, ReExecError, RowDelta, ScalarFamily, SubscriptionId, Value};
 use crate::backend::Backend;
 use crate::backend::{PgVersion, Postgres};
 
@@ -264,8 +264,8 @@ where
     V: PgVersion + 'static,
     C: crate::Checkpoint,
 {
-    let columns: alloc::sync::Arc<[String]> = columns.into();
-    let removed: alloc::sync::Arc<[String]> = alloc::sync::Arc::from(Vec::new());
+    let columns: std::sync::Arc<[String]> = columns.into();
+    let removed: std::sync::Arc<[String]> = std::sync::Arc::from(Vec::new());
     let mut deltas = Vec::with_capacity(keys.len());
     // Which keys came back, by encoded form. `Value` carries floats so it has
     // neither `Hash` nor `Ord`, and scanning the returned rows once per key
@@ -279,7 +279,7 @@ where
             subscription_id,
             consumer_id,
             key: key.clone(),
-            columns: alloc::sync::Arc::clone(&columns),
+            columns: std::sync::Arc::clone(&columns),
             row: Some(row.clone()),
             checkpoint: checkpoint.cloned(),
         });
@@ -296,7 +296,7 @@ where
                 subscription_id,
                 consumer_id,
                 key: key.clone(),
-                columns: alloc::sync::Arc::clone(&removed),
+                columns: std::sync::Arc::clone(&removed),
                 row: None,
                 checkpoint: checkpoint.cloned(),
             });
@@ -312,8 +312,6 @@ mod tests {
     use crate::backend::Value;
     use crate::backend::{Pg18, Postgres};
     use crate::reexec::RowPage;
-    use alloc::string::String;
-    use alloc::vec::Vec;
 
     /// The subscription these reads belong to. Which one it is does not
     /// matter here; it only travels into the refusal.
@@ -322,10 +320,10 @@ mod tests {
     /// One page holding `rows`, each row being one key column and one payload.
     pub fn page(rows: &[i64], more: bool) -> RowPage<Pg18> {
         RowPage {
-            columns: alloc::vec![String::from("id"), String::from("status")],
+            columns: std::vec![String::from("id"), String::from("status")],
             rows: rows
                 .iter()
-                .map(|id| alloc::vec![Value::Int(*id), Value::String("paid".into())])
+                .map(|id| std::vec![Value::Int(*id), Value::String("paid".into())])
                 .collect(),
             more,
         }
@@ -333,7 +331,7 @@ mod tests {
 
     /// The keys `ids` name, as a batch.
     pub fn batch(ids: &[i64]) -> Vec<Vec<Value<Postgres>>> {
-        ids.iter().map(|id| alloc::vec![Value::Int(*id)]).collect()
+        ids.iter().map(|id| std::vec![Value::Int(*id)]).collect()
     }
 
     /// A page that answers every key in the batch ends the read.
@@ -499,8 +497,8 @@ mod tests {
         let mut seen = SeenKeys::new();
         let mut present = Vec::new();
         let short = RowPage {
-            columns: alloc::vec![String::from("id"), String::from("status")],
-            rows: alloc::vec![alloc::vec![Value::Int(1)]],
+            columns: std::vec![String::from("id"), String::from("status")],
+            rows: std::vec![std::vec![Value::Int(1)]],
             more: false,
         };
         let refused = absorb_keyed_page::<Pg18, ()>(
@@ -543,7 +541,7 @@ mod tests {
         let one = one_grouped_row::<Pg18, ()>(SUBSCRIPTION, page(&[7], false));
         assert_eq!(
             one.unwrap(),
-            alloc::vec![Value::Int(7), Value::String("paid".into())],
+            std::vec![Value::Int(7), Value::String("paid".into())],
             "one row is the answer"
         );
         assert!(

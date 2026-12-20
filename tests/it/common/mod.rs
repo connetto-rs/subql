@@ -113,6 +113,15 @@ fn ensure_image() {
 
 /// Preflight Docker. Panics with an actionable message if the daemon is
 /// unreachable.
+#[cfg(any(
+    feature = "pg-streaming",
+    feature = "postgres-18",
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres",
+    feature = "apply-patchset-postgres",
+    feature = "diesel-typed",
+    feature = "membership-term",
+))]
 pub fn assert_docker_available() {
     let output = docker(&["info", "--format", "{{.ServerVersion}}"]);
     assert!(
@@ -262,18 +271,15 @@ pub mod pg;
     feature = "executor-diesel-async-postgres",
 ))]
 pub use parked_reads::{park_a_read, PARK};
-#[cfg(any(
-    feature = "executor-diesel-postgres",
-    feature = "executor-diesel-async-postgres"
-))]
-pub use pg::in_transaction;
+#[cfg(feature = "pg-streaming")]
+pub use pg::drop_slot;
+pub use pg::pg_database;
 #[cfg(feature = "postgres-18")]
 pub use pg::stock_pg_database;
 #[cfg(any(feature = "pg-streaming", feature = "postgres-18"))]
 pub use pg::PgDatabase;
 #[cfg(any(feature = "pg-streaming", feature = "pgoutput-emit"))]
 pub use pg::{create_pgoutput_slot, create_publication};
-pub use pg::{create_slot, drain_slot, drop_slot, pg_database, read_wal2json_v2};
 
 /// Everything a dispatch decided about one pgoutput event, as text two
 /// streams' engines can be compared by.

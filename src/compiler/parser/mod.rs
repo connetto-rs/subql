@@ -11,9 +11,6 @@ use crate::compiler::ColumnsRead;
 use crate::table_resolution::SqlTableName;
 use crate::term::CompiledTerm;
 use crate::{ColumnId, RegisterError, TableId};
-use alloc::borrow::ToOwned;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use sql_traits::prelude::DatabaseLike;
 use sql_traits::utils::walk::walk_expressions_mut;
 use sqlparser::ast::{Expr, ObjectName, Statement, Value as SqlValue};
@@ -133,9 +130,9 @@ fn intersect_read_rule(where_clause: Option<Expr>, read_rule: Option<&Expr>) -> 
     Some(where_clause.map_or_else(
         || rule.clone(),
         |interest| Expr::BinaryOp {
-            left: alloc::boxed::Box::new(interest),
+            left: std::boxed::Box::new(interest),
             op: sqlparser::ast::BinaryOperator::And,
-            right: alloc::boxed::Box::new(rule.clone()),
+            right: std::boxed::Box::new(rule.clone()),
         },
     ))
 }
@@ -213,21 +210,6 @@ where
         columns_read: pq.columns_read,
         storage_layout: pq.storage_layout,
     })
-}
-
-/// Hash bind-resolved query interest intersected with the table's read rule.
-#[cfg(all(feature = "membership-term", not(feature = "std")))]
-pub(crate) fn parse_and_resolve_hash_with_read_rule<V, DB>(
-    sql: &str,
-    database: &DB,
-    binds: &[Value<Postgres<V>>],
-    read_rule: &Expr,
-) -> Result<(TableId, PredicateHash), RegisterError>
-where
-    V: PgVersion + 'static,
-    DB: DatabaseLike,
-{
-    hash_bound(sql, database, binds, Some(read_rule))
 }
 
 /// Compile one statement's WHERE clause, absent clauses included, into
@@ -676,7 +658,6 @@ mod tests {
     use crate::backend::{Backend, Pg18, PgVersion, Postgres, ScalarFamily, Value};
     use crate::compiler::literals::SqlLiteralParse;
     use crate::RegisterError;
-    use alloc::vec::Vec;
     use sqlparser::ast::Value as SqlValue;
 
     /// The pinned contract: `parse_literal(value_to_sql_value(Bytes(v)))`

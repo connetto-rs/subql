@@ -59,8 +59,6 @@
 //! [`REPLICA_IDENTITY_AUDIT_SQL`](crate::REPLICA_IDENTITY_AUDIT_SQL) covers
 //! partitions as well as tables.
 
-use alloc::vec::Vec;
-
 use sql_traits::prelude::DatabaseLike;
 
 use crate::backend::{ArrayCell, CdcEvent, Value};
@@ -373,8 +371,6 @@ where
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use alloc::vec;
-    use alloc::vec::Vec;
     use core::future::Future;
     use core::sync::atomic::{AtomicUsize, Ordering};
 

@@ -1,10 +1,8 @@
 //! Subscription traits and notification output types.
 
-#[cfg(feature = "std")]
 use super::domain_id_types::MergeJobId;
 use super::domain_id_types::{ColumnId, TableId};
 use super::generic_id_types::{IdTypes, SubscriptionId};
-#[cfg(feature = "std")]
 use super::subscription_types::MergeReport;
 use super::subscription_types::{
     Registered, SubscriptionRequest, Tier, TierKind, UnregisterReport,
@@ -12,9 +10,6 @@ use super::subscription_types::{
 use crate::backend::{CdcEvent, Pg18, Value};
 use crate::backend::{PgVersion, Postgres};
 use crate::checkpoint::{Checkpoint, NoCheckpoint};
-use alloc::string::ToString;
-use alloc::vec::Vec;
-#[cfg(feature = "std")]
 use std::path::PathBuf;
 
 /// Registers subscriptions for the observed PostgreSQL version.
@@ -128,7 +123,6 @@ pub trait SubscriptionUnregistration<I: IdTypes>: Send {
 }
 
 /// Durable shard storage operations
-#[cfg(feature = "std")]
 pub trait DurableShardStore: Send {
     /// Snapshot a table partition to durable storage.
     fn snapshot_table(&self, table_id: TableId) -> Result<(), crate::StorageError>;
@@ -217,10 +211,10 @@ pub struct TermNarrowing<V: PgVersion + 'static> {
     /// The table that subscription reads.
     pub table: TableId,
     /// The columns its membership subquery compares, in the filter's order.
-    pub columns: alloc::vec::Vec<ColumnId>,
+    pub columns: std::vec::Vec<ColumnId>,
     /// The value row those columns now match, or stopped matching, pairwise
     /// with [`columns`](Self::columns).
-    pub values: alloc::vec::Vec<Value<Postgres<V>>>,
+    pub values: std::vec::Vec<Value<Postgres<V>>>,
     /// Whether the values entered the subscription's set or left it.
     pub entered: bool,
 }
@@ -762,7 +756,7 @@ impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> IntoIterator
     for AggregateMaintenanceOutput<I, V, C>
 {
     type Item = AggregateValueUpdate<I, V>;
-    type IntoIter = alloc::vec::IntoIter<Self::Item>;
+    type IntoIter = std::vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.updates.into_iter()
@@ -882,8 +876,8 @@ impl<I: IdTypes, C: Checkpoint, V: PgVersion + 'static> DispatchOutput<I, C, V> 
 /// Iterator over `inserted` and `updated` consumers: those who should see
 /// the current row state.
 pub struct ConsumerNotificationsIter<I: IdTypes> {
-    inserted: alloc::vec::IntoIter<I::ConsumerId>,
-    updated: alloc::vec::IntoIter<I::ConsumerId>,
+    inserted: std::vec::IntoIter<I::ConsumerId>,
+    updated: std::vec::IntoIter<I::ConsumerId>,
 }
 
 impl<I: IdTypes> Iterator for ConsumerNotificationsIter<I> {
@@ -951,7 +945,6 @@ pub trait AggregateDispatch<I: IdTypes, E: CdcEvent>: Send {
 }
 
 /// Background merge operations
-#[cfg(feature = "std")]
 pub trait DurableShardMerge: Send {
     /// Start background merge of shard files for a table.
     fn merge_shards_background(

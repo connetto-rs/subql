@@ -1,6 +1,6 @@
 # Benchmarks
 
-Empirical push-vs-polling CDC measurements for subql, summarized from runs on `commons_server` (64 cores, Postgres 16 + wal2json). The benchmark programs that produced these numbers are not committed; the findings below are the durable record.
+Empirical push-vs-polling CDC measurements for subql.
 
 ## Push vs polling at scale (single PostgreSQL)
 

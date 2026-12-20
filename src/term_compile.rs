@@ -9,11 +9,6 @@
 //! Switched by the `membership-term` feature. The bounded form itself is
 //! recognised in every build, both wasm targets included.
 
-use alloc::boxed::Box;
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-
 use rlsish::{Request, Rule};
 use sql_traits::prelude::{ColumnLike, DatabaseLike, TableLike};
 use sql_traits::structs::{ComparisonOperands, Deployment, SettingComparison};
@@ -433,10 +428,7 @@ fn movement<V: PgVersion + 'static, DB: DatabaseLike>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use alloc::collections::BTreeMap;
-    use alloc::format;
-    use alloc::string::String;
-    use alloc::vec;
+    use std::collections::BTreeMap;
 
     use rlsish::Request;
     use sql_traits::structs::ParserDB;

@@ -8,10 +8,9 @@ use super::{
 use crate::backend::PgVersion;
 use crate::term::TermKey;
 use crate::{ColumnId, EventKind, IdTypes, SubscriptionId, SubscriptionScope, TableId};
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use arc_swap::ArcSwap;
 use roaring::RoaringBitmap;
+use std::sync::Arc;
 
 pub use crate::backend::CellPresence;
 
@@ -874,7 +873,7 @@ mod tests {
     fn a_mutation_deepens_only_the_index_it_touches() {
         let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
         let alice = TermKey::String("alice".into());
-        let row = alloc::vec![TermKey::Int(7)];
+        let row = std::vec![TermKey::Int(7)];
         let (moved, untouched) = partition.mutate(|txn| {
             let moved = txn.add_predicate(make_predicate(0, 0x1111));
             let untouched = txn.add_predicate(make_predicate(1, 0x2222));
@@ -897,8 +896,8 @@ mod tests {
                     pred_id,
                     ordinal,
                     &[crate::term::TermSeed {
-                        subjects: alloc::vec![alice.clone()],
-                        rows: alloc::vec![(alice.clone(), row.clone())],
+                        subjects: std::vec![alice.clone()],
+                        rows: std::vec![(alice.clone(), row.clone())],
                     }],
                 );
             }
@@ -912,7 +911,7 @@ mod tests {
             txn.move_term_members(
                 moved,
                 0,
-                alloc::vec![TermKey::Int(11)],
+                std::vec![TermKey::Int(11)],
                 &alice,
                 &admitted,
                 true,
@@ -1013,17 +1012,17 @@ mod tests {
     #[test]
     fn dropping_a_predicate_patches_the_index_the_rebuild_would_have_built() {
         let mut partition = TablePartition::<DefaultIds, Pg18>::new(1);
-        let shapes: Vec<(Predicate<Pg18>, Vec<IndexableAtom>)> = alloc::vec![
+        let shapes: Vec<(Predicate<Pg18>, Vec<IndexableAtom>)> = std::vec![
             (
                 make_predicate_on_col(0, 0x1001, 1),
-                alloc::vec![IndexableAtom::Equality {
+                std::vec![IndexableAtom::Equality {
                     column_id: 1,
                     value: IndexableCell::Int(42),
                 }],
             ),
             (
                 make_predicate_on_col(1, 0x1002, 1),
-                alloc::vec![IndexableAtom::Range {
+                std::vec![IndexableAtom::Range {
                     column_id: 1,
                     lower: Some(0),
                     upper: Some(100),
@@ -1031,18 +1030,18 @@ mod tests {
             ),
             (
                 make_predicate_on_col(2, 0x1003, 2),
-                alloc::vec![IndexableAtom::Null {
+                std::vec![IndexableAtom::Null {
                     column_id: 2,
                     kind: NullKind::IsNull,
                 }],
             ),
             (
                 make_predicate_on_col(3, 0x1004, 2),
-                alloc::vec![IndexableAtom::Fallback],
+                std::vec![IndexableAtom::Fallback],
             ),
             (
                 make_agg_predicate_on_col(4, 0x1005, 1),
-                alloc::vec![IndexableAtom::Fallback],
+                std::vec![IndexableAtom::Fallback],
             ),
         ];
         let mut bound = Vec::new();
