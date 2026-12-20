@@ -240,8 +240,7 @@ fn pg_from_sql<ST, T: FromSql<ST, Pg>>(
 /// `PgNumeric` does not carry.
 #[cfg(any(
     feature = "executor-diesel-postgres",
-    feature = "executor-diesel-async-postgres",
-    feature = "pg-sqlite-emu"
+    feature = "executor-diesel-async-postgres"
 ))]
 pub(crate) fn diesel_numeric(
     numeric: &sql_values::postgres::PgNumeric,
@@ -251,104 +250,6 @@ pub(crate) fn diesel_numeric(
     }
     crate::backend::ScalarDecimal::to_big_decimal(numeric)
         .map(|decimal| diesel::pg::data_types::PgNumeric::from(decimal.as_ref()))
-}
-
-/// The bytes type `type_oid`'s send function writes for `value`, the inverse
-/// of [`pg_canonical`], written by diesel's own `ToSql`.
-///
-/// # Errors
-///
-/// [`RegisterError::UnsupportedSql`] when `value` is not a value of
-/// `type_oid`, or diesel refuses to write it.
-#[cfg(feature = "pg-sqlite-emu")]
-pub fn pg_send(
-    value: &Value<Postgres>,
-    type_oid: u32,
-) -> Result<alloc::vec::Vec<u8>, RegisterError> {
-    use diesel::pg::data_types::{PgDate, PgTime, PgTimestamp};
-    use diesel::pg::{PgMetadataLookup, PgTypeMetadata};
-    use diesel::query_builder::bind_collector::{BindCollector, RawBytesBindCollector};
-    use diesel::serialize::ToSql;
-    use diesel::sql_types::HasSqlType;
-
-    /// Builtin types carry fixed OIDs and never look one up.
-    struct NoLookup;
-
-    impl PgMetadataLookup for NoLookup {
-        fn lookup_type(&mut self, _type_name: &str, _schema: Option<&str>) -> PgTypeMetadata {
-            PgTypeMetadata::new(0, 0)
-        }
-    }
-
-    fn send<ST, T>(value: &T) -> Result<alloc::vec::Vec<u8>, RegisterError>
-    where
-        Pg: HasSqlType<ST>,
-        T: ToSql<ST, Pg>,
-    {
-        let mut collector = RawBytesBindCollector::<Pg>::new();
-        collector
-            .push_bound_value::<ST, T>(value, &mut NoLookup)
-            .map_err(|e| RegisterError::UnsupportedSql(format!("diesel send: {e}")))?;
-        collector
-            .binds
-            .pop()
-            .flatten()
-            .ok_or_else(|| RegisterError::UnsupportedSql("diesel send wrote a NULL".to_string()))
-    }
-
-    let narrow =
-        |what: &str| RegisterError::UnsupportedSql(format!("{value:?} does not fit {what}"));
-    match (type_oid, value) {
-        (oid::BOOL, Value::Bool(b)) => send::<sql_types::Bool, bool>(b),
-        (oid::INT2, Value::Int(i)) => {
-            send::<sql_types::SmallInt, i16>(&i16::try_from(*i).map_err(|_| narrow("int2"))?)
-        }
-        (oid::INT4, Value::Int(i)) => {
-            send::<sql_types::Integer, i32>(&i32::try_from(*i).map_err(|_| narrow("int4"))?)
-        }
-        (oid::INT8, Value::Int(i)) => send::<sql_types::BigInt, i64>(i),
-        // A float4 column's value is already on the float4 grid.
-        #[allow(clippy::cast_possible_truncation)]
-        (oid::FLOAT4, Value::Float(f)) => send::<sql_types::Float, f32>(&(*f as f32)),
-        (oid::FLOAT8, Value::Float(f)) => send::<sql_types::Double, f64>(f),
-        (oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::NAME, Value::String(s)) => {
-            send::<sql_types::Text, String>(s)
-        }
-        (oid::UUID, Value::Uuid(u)) => {
-            send::<sql_types::Uuid, uuid::Uuid>(&uuid::Uuid::from_bytes(*u.as_bytes()))
-        }
-        (oid::BYTEA, Value::Bytes(b)) => send::<sql_types::Binary, alloc::vec::Vec<u8>>(b),
-        (oid::TIMESTAMP, Value::Timestamp(t)) => {
-            send::<sql_types::Timestamp, PgTimestamp>(&PgTimestamp(t.pg_micros()))
-        }
-        (oid::TIMESTAMPTZ, Value::TimestampTz(t)) => {
-            send::<sql_types::Timestamptz, PgTimestamp>(&PgTimestamp(t.pg_micros()))
-        }
-        (oid::DATE, Value::Date(d)) => send::<sql_types::Date, PgDate>(&PgDate(d.pg_days())),
-        (oid::TIME, Value::Time(t)) => send::<sql_types::Time, PgTime>(&PgTime(t.micros())),
-        (oid::NUMERIC, Value::Decimal(d)) => diesel_numeric(d).map_or_else(
-            || {
-                Err(RegisterError::UnsupportedSql(format!(
-                    "{value:?} has no diesel numeric form"
-                )))
-            },
-            |numeric| send::<sql_types::Numeric, diesel::pg::data_types::PgNumeric>(&numeric),
-        ),
-        (oid::JSON, Value::Json(j)) => send::<sql_types::Json, serde_json::Value>(j),
-        (oid::JSONB, Value::Jsonb(j)) => {
-            let document: serde_json::Value = serde_json::from_str(&j.to_string())
-                .map_err(|e| RegisterError::UnsupportedSql(format!("jsonb send: {e}")))?;
-            send::<sql_types::Jsonb, serde_json::Value>(&document)
-        }
-        (oid::INTERVAL, Value::Interval(i)) => {
-            send::<sql_types::Interval, diesel::pg::data_types::PgInterval>(
-                &diesel::pg::data_types::PgInterval::new(i.microseconds(), i.days(), i.months()),
-            )
-        }
-        _ => Err(RegisterError::UnsupportedSql(format!(
-            "{value:?} has no binary form for Postgres OID {type_oid}"
-        ))),
-    }
 }
 
 /// One row of a result whose shape is not known at compile time, decoded
@@ -590,34 +491,6 @@ mod tests {
         assert_eq!(read("1e200000"), Value::Missing);
     }
 
-    /// A `numeric` is sent as PostgreSQL 18.7's `numeric_send` writes it,
-    /// `NaN` included, and an infinity, which diesel's binary `numeric` does
-    /// not carry, is refused.
-    #[cfg(feature = "pg-sqlite-emu")]
-    #[test]
-    fn a_numeric_is_sent_as_postgres_writes_it_and_an_infinity_is_refused() {
-        let send = |text: &str| {
-            pg_send(
-                &Value::Decimal(sql_values::postgres::PgNumeric::parse(text).unwrap()),
-                oid::NUMERIC,
-            )
-        };
-        assert_eq!(
-            send("12.50").unwrap(),
-            [0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x0c, 0x13, 0x88]
-        );
-        assert_eq!(
-            send("NaN").unwrap(),
-            [0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00]
-        );
-        for text in ["Infinity", "-Infinity"] {
-            assert!(
-                matches!(send(text), Err(RegisterError::UnsupportedSql(_))),
-                "{text}"
-            );
-        }
-    }
-
     #[test]
     fn decode_uuid_is_canonical() {
         let bytes: [u8; 16] = [
@@ -844,29 +717,6 @@ mod tests {
         let refusal = resolve_rows(&mut rows, &[70_000]).unwrap_err().to_string();
         assert!(refusal.contains("OID 70000 is not UTF-8"), "got {refusal}");
     }
-
-    /// SQLite names no enumerated type, so a cell left unresolved stays
-    /// refused.
-    #[cfg(feature = "pg-sqlite-emu")]
-    #[test]
-    fn sqlite_resolves_no_cell() {
-        use diesel::Connection;
-
-        let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
-        let enumerated = <diesel::sqlite::Sqlite as RowFieldDecode>::enumerated_types(
-            &mut connection,
-            alloc::vec![70_000],
-        )
-        .unwrap();
-        let mut rows = [unresolved_row::<Pg18>(b"admin")];
-        let refusal = resolve_rows(&mut rows, &enumerated)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            refusal.contains("OID 70000 is no enumerated type"),
-            "got {refusal}"
-        );
-    }
 }
 
 /// `value`, or the refusal of a `ty` outside PostgreSQL's range.
@@ -1061,24 +911,5 @@ impl RowFieldDecode for Pg {
         use diesel::RunQueryDsl;
 
         enumerated_types_query(oids).load(connection)
-    }
-}
-
-#[cfg(feature = "pg-sqlite-emu")]
-impl RowFieldDecode for diesel::sqlite::Sqlite {
-    fn field_to_canonical(value: Option<Self::RawValue<'_>>) -> Result<Canonical, RegisterError> {
-        use diesel::sqlite::SqliteType;
-        let Some(mut v) = value else {
-            return Ok(Canonical::Null);
-        };
-        Ok(match v.value_type() {
-            None => Canonical::Null,
-            Some(SqliteType::SmallInt | SqliteType::Integer | SqliteType::Long) => {
-                Canonical::Int(v.read_long())
-            }
-            Some(SqliteType::Float | SqliteType::Double) => Canonical::Float(v.read_double()),
-            Some(SqliteType::Text) => Canonical::Text(v.read_text().to_string()),
-            Some(SqliteType::Binary) => Canonical::Bytes(v.read_blob().to_vec()),
-        })
     }
 }

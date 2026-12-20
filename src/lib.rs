@@ -23,8 +23,6 @@ pub use drift::{
 #[cfg(feature = "pg-streaming")]
 pub use drift::{BlockingLiveReader, BlockingReadError};
 pub use errors::*;
-#[cfg(feature = "pg-sqlite-emu")]
-pub use pg_sqlite_emu::{PgSqliteEmuError, PgSqliteEmuSource};
 #[cfg(feature = "pg-streaming")]
 pub use polling::{PollingPgCdcConfig, PollingPgCdcError, PollingPgCdcSource};
 pub use runtime::aggregate::{
@@ -47,7 +45,7 @@ pub use wal::{
     PgRelation, PgRelationColumn, TransactionOrderError, Wal2JsonV2Event, Wal2JsonV2Reader,
     WalParseError,
 };
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 pub use wal::{BinaryUnavailable, PgTypeRegistry, PgTypeRegistryError, UnsendableColumn};
 #[cfg(feature = "std")]
 pub use wal::{BoundedCdcSource, CdcSource, SourceItem, SourceItemOf};
@@ -99,8 +97,6 @@ pub mod memory_profile_workload;
 pub mod patchset;
 #[cfg(feature = "std")]
 pub mod persistence;
-#[cfg(feature = "pg-sqlite-emu")]
-pub mod pg_sqlite_emu;
 #[cfg(feature = "pg-streaming")]
 pub mod polling;
 #[cfg(feature = "membership-term")]
@@ -118,7 +114,6 @@ pub mod wal;
 #[cfg(any(
     feature = "diesel-typed",
     feature = "executor-diesel",
-    feature = "pg-sqlite-emu",
     feature = "pgoutput-binary"
 ))]
 pub mod diesel_decode;

@@ -1,16 +1,13 @@
-//! Failure classification for PostgreSQL and SQLite storage drivers.
+//! Failure classification for PostgreSQL storage drivers.
 
 use super::FailureClass;
-#[cfg(doc)]
-use crate::backend::Postgres;
 use diesel::result::{DatabaseErrorInformation, DatabaseErrorKind, Error};
 
 /// Classifies a failed diesel read by the codes of the database the
 /// connection talks to.
 ///
 /// diesel's backend types implement it, because the codes come from the
-/// connection, so a `SqliteConnection` read through
-/// [`Postgres`] reports SQLite result codes.
+/// connection.
 pub trait DieselFailureClass: diesel::backend::Backend {
     /// Classify a database error by the code the server or the driver
     /// reported.
@@ -79,36 +76,13 @@ fn postgres_sqlstate_failure_class(sqlstate: Option<&str>) -> FailureClass {
     }
 }
 
-#[cfg(feature = "pg-sqlite-emu")]
-impl DieselFailureClass for diesel::sqlite::Sqlite {
-    fn database_failure_class(information: &dyn DatabaseErrorInformation) -> FailureClass {
-        sqlite_result_code_failure_class(information.native_code())
-    }
-}
-
-/// Transient for `SQLITE_BUSY` and `SQLITE_LOCKED` with any extended code,
-/// permanent for any other result code and for an error diesel raises
-/// without one.
-#[cfg(feature = "pg-sqlite-emu")]
-fn sqlite_result_code_failure_class(code: Option<i32>) -> FailureClass {
-    const SQLITE_BUSY: i32 = 5;
-    const SQLITE_LOCKED: i32 = 6;
-
-    // The low byte of an extended result code is its primary code.
-    match code.map(|code| code & 0xff) {
-        Some(SQLITE_BUSY | SQLITE_LOCKED) => FailureClass::Transient,
-        _ => FailureClass::Permanent,
-    }
-}
-
 #[cfg(all(
     test,
     any(
         feature = "diesel-typed",
         feature = "executor-diesel-postgres",
         feature = "executor-diesel-async-postgres",
-        feature = "pgoutput-binary",
-        feature = "pg-sqlite-emu"
+        feature = "pgoutput-binary"
     )
 ))]
 mod tests {
@@ -203,36 +177,6 @@ mod tests {
                     "{sqlstate}"
                 );
             }
-        }
-    }
-
-    #[cfg(feature = "pg-sqlite-emu")]
-    #[test]
-    fn sqlite_classifies_by_the_primary_result_code() {
-        use super::sqlite_result_code_failure_class;
-
-        assert_shared_classes::<diesel::sqlite::Sqlite>();
-        assert_classes::<diesel::sqlite::Sqlite>(
-            [uncoded(DatabaseErrorKind::Unknown)],
-            FailureClass::Permanent,
-        );
-        // `SQLITE_BUSY`, `SQLITE_LOCKED`, `SQLITE_BUSY_RECOVERY`,
-        // `SQLITE_BUSY_SNAPSHOT` and `SQLITE_LOCKED_SHAREDCACHE`.
-        for code in [5, 6, 261, 517, 262] {
-            assert_eq!(
-                sqlite_result_code_failure_class(Some(code)),
-                FailureClass::Transient,
-                "{code}"
-            );
-        }
-        // `SQLITE_ERROR`, `SQLITE_READONLY`, `SQLITE_CORRUPT`, `SQLITE_AUTH`
-        // and `SQLITE_CONSTRAINT_UNIQUE`.
-        for code in [1, 8, 11, 23, 2067] {
-            assert_eq!(
-                sqlite_result_code_failure_class(Some(code)),
-                FailureClass::Permanent,
-                "{code}"
-            );
         }
     }
 }

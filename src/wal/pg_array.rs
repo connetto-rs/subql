@@ -281,7 +281,7 @@ where
 /// [`ValueError::Array`] for a header PostgreSQL would refuse, and, while
 /// iterating, for an element that overruns the bytes or bytes left over
 /// after the last element.
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 pub fn binary_array_elements(
     column: ColumnId,
     bytes: &[u8],
@@ -315,7 +315,7 @@ pub fn binary_array_elements(
 }
 
 /// The elements of one binary array, in row-major order.
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 pub struct BinaryElements<'a> {
     column: ColumnId,
     element_oid: u32,
@@ -323,7 +323,7 @@ pub struct BinaryElements<'a> {
     rest: &'a [u8],
 }
 
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 impl BinaryElements<'_> {
     /// The type the header names for every element.
     pub(crate) const fn element_oid(&self) -> u32 {
@@ -342,7 +342,7 @@ impl BinaryElements<'_> {
     }
 }
 
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 impl<'a> Iterator for BinaryElements<'a> {
     type Item = Result<Option<&'a [u8]>, ValueError>;
 
@@ -378,7 +378,7 @@ impl<'a> Iterator for BinaryElements<'a> {
     }
 }
 
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 fn read_i32(bytes: &mut &[u8]) -> Option<i32> {
     let (head, rest) = bytes.split_first_chunk::<4>()?;
     *bytes = rest;
@@ -387,7 +387,7 @@ fn read_i32(bytes: &mut &[u8]) -> Option<i32> {
 
 /// `array_send`'s bytes for `elements` of type `element_oid`, laid out in
 /// `dimensions`, each an extent and a lower bound.
-#[cfg(all(test, any(feature = "pg-streaming", feature = "pg-sqlite-emu")))]
+#[cfg(all(test, feature = "pg-streaming"))]
 pub fn array_send(
     element_oid: u32,
     dimensions: &[(i32, i32)],
@@ -548,7 +548,7 @@ mod tests {
         assert_eq!(seen, 2);
     }
 
-    #[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+    #[cfg(feature = "pg-streaming")]
     mod binary {
         use alloc::vec::Vec;
 

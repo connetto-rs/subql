@@ -17,13 +17,13 @@ pub enum PgCellFormat {
     Binary,
 }
 
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 pub use registry::{
     BinaryUnavailable, ColumnPlan, PgRelationFormat, PgTypeRegistry, PgTypeRegistryError,
     UnsendableColumn,
 };
 
-#[cfg(any(feature = "pg-streaming", feature = "pg-sqlite-emu"))]
+#[cfg(feature = "pg-streaming")]
 mod registry {
     use alloc::collections::BTreeMap;
     use alloc::string::String;

@@ -9,18 +9,15 @@ exclude = ["fuzz"]
 [patch.crates-io]
 # Followed at main, whose version the `pg_walstream` requirement must match for the patch to apply.
 pg_walstream = { git = "https://github.com/isdaniel/pg-walstream", branch = "main" }
-# The diesel-rs branch pg2sqlite follows, carrying the table-valued functions of #5441 and the stack on it.
+# The diesel-rs branch carrying the table-valued functions of #5441 and the stack on it, which pg2sqlite follows.
 diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 diesel-async = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 sqlstate = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 # Followed at main, whose version the `sqlparser` requirement must match for the patch to apply.
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
-# pg2sqlite requires sql-values from crates.io, which this unifies with the main every other dependency follows.
-sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 # Followed at main, whose version the `sqlite-diff-rs` requirement must match for the patch to apply.
 sqlite-diff-rs = { git = "https://github.com/connetto-rs/sqlite-diff-rs", branch = "main" }
-diesel-dynamic-schema = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
 
 [package]
 name = "subql"
@@ -37,7 +34,7 @@ categories = ["database", "parser-implementations"]
 
 [package.metadata.cargo-udeps.ignore]
 # `arbitrary` is a dev-dependency used only by feature-gated integration
-# tests (the pg-sqlite-emu proptests and the sqlite patchset e2e).
+# tests (the sqlite patchset e2e).
 # `diesel-async` is likewise a dev-dependency used only by the async e2e
 # tests, which are gated behind the async apply / executor features. udeps
 # runs with default features and never compiles those targets, so it
@@ -175,30 +172,6 @@ sqlite-diff-rs = { version = "0.20", default-features = false, features = ["wal2
 # PostgreSQL wal2json parser and model.
 wal2json-events = { version = "0.1.0", default-features = false }
 
-diesel-sqlite-session = { git = "https://github.com/connetto-rs/diesel-sqlite-session", optional = true }
-
-# Runtime-named tables and columns through diesel's own query builder, used by
-# the `pg-sqlite-emu` row-lookup read. That read names a table and a column set
-# it only learns at runtime, so it cannot use a `table!` macro, and building the
-# SQL by hand is what let an identifier carrying its own delimiter through.
-#
-# The one place subql depends on this crate, and deliberately so: it is
-# SELECT-only (a dynamic table has no `HasTable`, so `insert_into`, `update` and
-# `delete` do not apply) and it is std-only, while every other identifier-quoting
-# site in subql must build for `wasm32-unknown-unknown`. The emulator is the only
-# site holding a live connection, which is what puts it on diesel's side of the
-# line rather than sqlparser's.
-#
-# `default-features = false`: its `sqlite` feature is exactly `diesel/sqlite`,
-# which `pg-sqlite-emu` already carries.
-diesel-dynamic-schema = { version = "0.3", default-features = false, optional = true }
-
-# PG-DDL -> SQLite-DDL translator used by the `pg-sqlite-emu` feature
-# (a fake Postgres CDC source layered on SQLite for doctests and fuzz).
-# `default-features = false` drops the git2 + libssh2 + libz native
-# deps so the emulator stays a pure-Rust addition.
-pg2sqlite = { git = "https://github.com/connetto-rs/pg2sqlite", branch = "main", default-features = false, optional = true }
-
 # Row-level security judged per row, as the visibility policies, read rules
 # and membership terms read it.
 rlsish = { git = "https://github.com/connetto-rs/rlsish", branch = "main", default-features = false }
@@ -269,6 +242,8 @@ arbitrary = { version = "1", features = ["derive"] }
 # seeds a `UUID` primary key through the typed DSL and must not depend on
 # an apply feature to get the column type.
 diesel = { version = "2", features = ["postgres", "sqlite", "numeric", "chrono", "serde_json", "uuid"] }
+# The SQLite session changesets the patchset round-trip tests upload.
+diesel-sqlite-session = { git = "https://github.com/connetto-rs/diesel-sqlite-session" }
 testcontainers = { version = "0.27", features = ["blocking", "reusable-containers"] }
 
 # Constructing the `UUID` keys that parity test seeds. Already in the
@@ -432,23 +407,6 @@ postgres-15 = ["std", "dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_die
 postgres-16 = ["std", "dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-16"]
 postgres-17 = ["std", "dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-17"]
 postgres-18 = ["std", "dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-18"]
-
-# A fake Postgres CDC source on SQLite that round-trips session changesets through pgoutput bytes.
-pg-sqlite-emu = [
-    "std",
-    "dep:diesel",
-    "diesel?/sqlite",
-    "dep:diesel-sqlite-session",
-    "dep:pg2sqlite",
-    # Registers the `jsonb` functions and collation a `jsonb` column's translation names.
-    "pg2sqlite?/diesel",
-    "sqlite-diff-rs/pg-walstream",
-    # The row-lookup read reads back a row of runtime-known shape.
-    "dep:diesel-dynamic-schema",
-    "diesel-dynamic-schema?/sqlite",
-    # The emulator's events read binary cells through diesel's `FromSql`.
-    "pgoutput-binary",
-]
 
 # Folds pgoutput `ChangeEvent`s through sqlite-diff-rs's digest surface.
 pgoutput-emit = ["sqlite-diff-rs/pg-walstream"]

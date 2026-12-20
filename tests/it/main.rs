@@ -113,9 +113,6 @@ mod decoder_roundtrip;
 #[cfg(feature = "testing")]
 mod decoder_spelling;
 
-#[cfg(feature = "pg-sqlite-emu")]
-mod dynamic_row_decode;
-
 mod equality_filter_kinds;
 
 mod eviction_e2e;
@@ -124,15 +121,6 @@ mod follow_access_rules;
 
 #[cfg(feature = "diesel-typed")]
 mod follow_insert_postgres;
-
-// `follow_row` + emulator integration: PK-scoped follows observe
-// INSERT / DELETE events routed through the pgoutput wire.
-#[cfg(feature = "pg-sqlite-emu")]
-mod follow_pg_sqlite_emu;
-
-// Binary pgoutput cells read and dispatch as text cells do.
-#[cfg(feature = "pg-sqlite-emu")]
-mod pgoutput_binary_parity;
 
 // A real server's binary and text streams read and dispatch alike.
 #[cfg(feature = "pg-streaming")]
@@ -173,21 +161,6 @@ mod one_identity;
 #[cfg(feature = "std")]
 mod persistence_column_kinds_regression;
 
-// INSERT / UPDATE / DELETE coverage for the emulator on single-PK and
-// composite-PK tables. Composite PK is not exercised anywhere else.
-#[cfg(feature = "pg-sqlite-emu")]
-mod pg_sqlite_emu_dml;
-
-// The emulator's `Relation` frame, written inside the drain's transaction
-// ahead of the table's first data frame, the shape a server writes.
-#[cfg(feature = "pg-sqlite-emu")]
-mod pg_sqlite_emu_relation;
-
-// Smoke integration test for the fake-Postgres-over-SQLite CDC source.
-// Gated behind `pg-sqlite-emu` so default `cargo test` skips it.
-#[cfg(feature = "pg-sqlite-emu")]
-mod pg_sqlite_emu_smoke;
-
 // Docker-backed integration test for PgStreamingCdcSource (push-based PG
 // CDC source using START_REPLICATION via pg_walstream). Run with:
 // cargo nextest run -E 'test(pg_streaming_e2e::)' \
@@ -222,17 +195,6 @@ mod proptest_dispatch;
 mod proptest_eviction;
 
 mod proptest_grouped_extreme;
-
-// Structural CDC proptest: per-event shape assertions against a
-// reference model. Distinct from proptest_pg_sqlite_emu_dispatch,
-// which only checks oracle notifications.
-#[cfg(feature = "pg-sqlite-emu")]
-mod proptest_pg_sqlite_emu_cdc;
-
-// End-to-end dispatch proptest for the emulator: arbitrary DML,
-// reference oracle, engine notifications must match per event.
-#[cfg(feature = "pg-sqlite-emu")]
-mod proptest_pg_sqlite_emu_dispatch;
 
 mod proptest_reexec_plan;
 
