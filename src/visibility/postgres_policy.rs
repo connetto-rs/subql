@@ -7,6 +7,7 @@ use diesel::sql_types::{Array, Bool, Nullable, Text};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl as _, TransactionManager as _};
 use futures_util::future::{try_join, try_join_all};
+use futures_util::TryFutureExt as _;
 use hashbrown::HashMap;
 use parking_lot::Mutex;
 use rlsish::{Answer, Request, Residual, ResidualGate, SetResidual, WriteResidual};
@@ -346,24 +347,43 @@ impl<W, V> PostgresPolicy<W, V> {
             for group in groups {
                 if let SetResidual::Written(write) = &*group.residual {
                     for &(position, request) in &group.members {
-                        savepoint(&mut connection).await?;
-                        let written = write_as(&connection, request, write, literals).await;
-                        rollback_to_savepoint(&mut connection).await?;
-                        match written {
-                            Err(diesel::result::Error::DatabaseError(_, information)) => {
-                                let state = information.sqlstate();
-                                let sqlstate =
-                                    state.as_ref().map_or("XX000", |state| state.as_str());
-                                if sqlstate != INSUFFICIENT_PRIVILEGE {
-                                    return Err(PostgresPolicyError::WriteRaised {
-                                        sqlstate: String::from(sqlstate),
-                                        message: String::from(information.message()),
-                                    });
+                        let connected: &AsyncPgConnection = &connection;
+                        let mut shared = connected;
+                        // A savepoint the connection fails to open fails the
+                        // rollback after it.
+                        let written = diesel::sql_query(SAVEPOINT)
+                            .execute(&mut shared)
+                            .and_then(|_| async move {
+                                let mut writer = connected;
+                                diesel::select(set_config("role", &request.role, true))
+                                    .execute(&mut writer)
+                                    .await?;
+                                for (name, value) in &request.settings {
+                                    diesel::select(set_config(name, value, true))
+                                        .execute(&mut writer)
+                                        .await?;
                                 }
+                                // The write is rlsish's SQL for the statement,
+                                // which no typed query can stand for.
+                                let statement = diesel::sql_query(write.statement.as_str())
+                                    .into_boxed()
+                                    .bind::<Text, _>(literals.version(true));
+                                let statement = if write.existing {
+                                    statement.bind::<Text, _>(literals.version(false))
+                                } else {
+                                    statement
+                                };
+                                statement.execute(&mut writer).await
+                            })
+                            .await;
+                        rollback_to_savepoint(&mut connection).await?;
+                        match written.map_err(write_error) {
+                            Ok(rows) => {
+                                record(verdicts, position, &WriteResidual::answer(Ok(rows)))
                             }
-                            written => {
-                                record(verdicts, position, &WriteResidual::answer(Ok(written?)));
-                            }
+                            Err(Some(error)) => return Err(error),
+                            // PostgreSQL's RLS policies refused the write.
+                            Err(None) => {}
                         }
                     }
                     continue;
@@ -534,44 +554,20 @@ async fn plan(
     }
 }
 
-/// Sets `request`'s role and settings for the rest of the transaction.
-async fn act_as(
-    connection: &AsyncPgConnection,
-    request: &Request,
-) -> Result<(), diesel::result::Error> {
-    let mut shared = connection;
-    diesel::select(set_config("role", &request.role, true))
-        .execute(&mut shared)
-        .await?;
-    for (name, value) in &request.settings {
-        diesel::select(set_config(name, value, true))
-            .execute(&mut shared)
-            .await?;
+/// The error a write failing with `error` raises, none where PostgreSQL's
+/// RLS policies refused it.
+fn write_error(error: diesel::result::Error) -> Option<PostgresPolicyError> {
+    match error {
+        diesel::result::Error::DatabaseError(_, information) => {
+            let state = information.sqlstate();
+            let sqlstate = state.as_ref().map_or("XX000", |state| state.as_str());
+            (sqlstate != INSUFFICIENT_PRIVILEGE).then(|| PostgresPolicyError::WriteRaised {
+                sqlstate: String::from(sqlstate),
+                message: String::from(information.message()),
+            })
+        }
+        error => Some(error.into()),
     }
-    Ok(())
-}
-
-/// The rows `write` changes when `request` runs it, binding the resulting
-/// row and, for a write naming its row by the existing one, that row.
-async fn write_as(
-    connection: &AsyncPgConnection,
-    request: &Request,
-    write: &WriteResidual,
-    literals: &Literals,
-) -> Result<usize, diesel::result::Error> {
-    act_as(connection, request).await?;
-    // The write is rlsish's SQL for the statement, which no typed query can
-    // stand for.
-    let statement = diesel::sql_query(write.statement.as_str())
-        .into_boxed()
-        .bind::<Text, _>(literals.version(true));
-    let statement = if write.existing {
-        statement.bind::<Text, _>(literals.version(false))
-    } else {
-        statement
-    };
-    let mut shared = connection;
-    statement.execute(&mut shared).await
 }
 
 /// The answer `residual`'s gates give `request` alone, its planning and
@@ -586,8 +582,15 @@ async fn ask(
     let Residual::Gates { planning, gates } = residual else {
         return Ok(residual.answer(Ok(()), &[]));
     };
-    act_as(connection, request).await?;
     let mut shared = connection;
+    diesel::select(set_config("role", &request.role, true))
+        .execute(&mut shared)
+        .await?;
+    for (name, value) in &request.settings {
+        diesel::select(set_config(name, value, true))
+            .execute(&mut shared)
+            .await?;
+    }
     // rlsish's `EXPLAIN` of the statement, which no typed query can stand
     // for.
     let planned = planning
@@ -768,5 +771,21 @@ where
         self.rules
             .reach()
             .depending(setting, &watcher.request().role)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{write_error, PostgresPolicyError};
+    use crate::reexec::DieselAsyncError;
+
+    #[test]
+    fn a_write_error_postgres_did_not_raise_is_a_database_error() {
+        assert!(matches!(
+            write_error(diesel::result::Error::NotFound),
+            Some(PostgresPolicyError::Database(DieselAsyncError::Diesel(
+                diesel::result::Error::NotFound
+            )))
+        ));
     }
 }
