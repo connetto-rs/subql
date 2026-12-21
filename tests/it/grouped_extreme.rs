@@ -134,6 +134,32 @@ fn insert_folds_delete_requeries_only_the_displaced_group() {
 }
 
 #[test]
+fn null_group_values_use_is_null_in_the_scoped_read() {
+    let (mut engine, orders) = postgres_engine(DDL);
+    let (subscription, _) = register(&mut engine, "MIN");
+    let opening = seed(
+        &mut engine,
+        subscription,
+        vec![vec![Value::Null, Value::Int(2), Value::Int(2)]],
+    );
+    let null_group = opening.updates[0].group.clone().expect("null group key");
+
+    let removed = Event::delete(orders, row(1, Value::Null, Value::Int(2)))
+        .with_pk_columns([0u16])
+        .with_checkpoint(PgLsn(10));
+    let output = engine.dispatch(&removed).expect("delete dispatches");
+    let ReExecutionRead::GroupedScalar { group, query, .. } = &output.triggers()[0].read else {
+        panic!("expected grouped scalar read")
+    };
+    assert_eq!(group, &null_group.key);
+    assert!(
+        query.sql().contains("\"region\" IS NULL"),
+        "scoped query was {query:?}"
+    );
+    assert_eq!(query.binds(), []);
+}
+
+#[test]
 fn an_extreme_removed_during_the_seed_read_requests_its_group_after_install() {
     let (mut engine, orders) = postgres_engine(DDL);
     let (subscription, _) = register(&mut engine, "MIN");

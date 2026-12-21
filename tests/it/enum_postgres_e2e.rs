@@ -7,8 +7,9 @@
 use crate::common;
 
 use diesel::connection::SimpleConnection;
-use subql::backend::{Postgres, ScalarFamily, Value};
-use subql::reexec::{Connector, PgDieselConnector, ReadQuery};
+use diesel::PgConnection;
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
+use subql::reexec::{Connector, DieselConnector, PgDieselConnector, ReadQuery};
 
 const SETUP: &str = "CREATE TYPE team_role AS ENUM ('member', 'admin'); \
                      CREATE TYPE pair AS (left_side INT, right_side INT); \
@@ -62,6 +63,31 @@ fn labels_read_back_through_the_postgres_connector() {
     connector.close_cursor(cursor).unwrap();
 }
 
+/// The connector generic over any diesel connection reads a label as its
+/// text over a PostgreSQL connection.
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn labels_read_back_through_the_generic_connector() {
+    common::assert_docker_available();
+    let db = common::pg_database();
+    db.connect().batch_execute(SETUP).unwrap();
+    let connector: DieselConnector<PgConnection, Pg18> = DieselConnector::new(db.connect());
+
+    let page = connector
+        .read_page(&ReadQuery::without_binds(ROLES), 4096, &())
+        .unwrap();
+    assert_eq!(page.value.rows, expected_roles());
+
+    let (values, _) = connector
+        .execute_scalar_row(
+            &ReadQuery::without_binds("SELECT role, note FROM team_members WHERE id = 1"),
+            &[ScalarFamily::String, ScalarFamily::String],
+            &(),
+        )
+        .unwrap();
+    assert_eq!(values, vec![role("admin"), Value::String("a".into())]);
+}
+
 /// A composite has no `Value` to become, so a read of one fails rather than
 /// passing its binary form off as a label.
 #[test]
@@ -78,4 +104,50 @@ fn a_composite_cell_stays_refused() {
         &(),
     );
     assert!(read.is_err(), "a composite read must fail: {read:?}");
+}
+
+/// The async connector reads a label as its text through a page and a
+/// cursor.
+#[cfg(feature = "executor-diesel-async-postgres")]
+#[test]
+#[ignore = "requires Docker; run with --ignored"]
+fn labels_read_back_through_the_async_connector() {
+    use diesel_async::pooled_connection::bb8::Pool;
+    use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+    use diesel_async::AsyncPgConnection;
+    use subql::reexec::{AsyncConnector, PgAsyncDieselConnector};
+
+    common::assert_docker_available();
+    let db = common::pg_database();
+    db.connect().batch_execute(SETUP).unwrap();
+    let url = db.url();
+    common::multi_thread_rt().block_on(async move {
+        let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
+        let pool = Pool::builder().build(manager).await.unwrap();
+        let connector = PgAsyncDieselConnector::new(pool);
+
+        let page = connector
+            .read_page(&ReadQuery::without_binds(ROLES), 4096, &())
+            .await
+            .unwrap();
+        assert_eq!(page.value.rows, expected_roles());
+
+        let (value, _) = connector
+            .execute_scalar(
+                &ReadQuery::without_binds("SELECT role FROM team_members WHERE id = 1"),
+                ScalarFamily::String,
+                &(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(value, role("admin"));
+
+        let cursor = connector
+            .open_cursor(&ReadQuery::without_binds(ROLES), &())
+            .await
+            .unwrap();
+        let page = connector.fetch_cursor(cursor, 4096).await.unwrap();
+        assert_eq!(page.value.rows, expected_roles());
+        connector.close_cursor(cursor).await.unwrap();
+    });
 }

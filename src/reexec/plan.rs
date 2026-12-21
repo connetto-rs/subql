@@ -1242,6 +1242,17 @@ mod scoped_read_tests {
         );
         assert!(reparsed.is_ok(), "round trip: {sql}");
     }
+
+    /// A row whose key arity disagrees with the table's is refused, because
+    /// building a tuple comparison from it would compare the wrong columns.
+    #[test]
+    fn a_key_of_the_wrong_arity_is_refused() {
+        let plan = plan_keyed("SELECT * FROM t", &["country", "code"]);
+        assert!(ScopedRead::new(&plan)
+            .unwrap()
+            .render::<Pg18>(&[vec![Value::Int(1)]])
+            .is_err());
+    }
 }
 
 #[cfg(test)]

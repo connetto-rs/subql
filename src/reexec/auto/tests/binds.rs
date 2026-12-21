@@ -17,8 +17,8 @@ use super::*;
 /// both rows onto a single key and the read asks about half of what
 /// changed.
 ///
-/// The delete path was already covered by
-/// `sync_keyed_event_scopes_registration_binds`. This is the insert
+/// The delete path is covered by
+/// `sync_grouped_scoped_read_orders_registration_binds`. This is the insert
 /// path, which nothing depended on: pointing the shared fixture's
 /// insert at another column reddened no test in the suite.
 #[test]

@@ -93,6 +93,8 @@ mod cdc_equivalence;
 #[cfg(feature = "membership-term")]
 mod composite_membership_term;
 
+mod connector_default;
+
 mod arithmetic_operand_kinds;
 
 #[cfg(feature = "testing")]

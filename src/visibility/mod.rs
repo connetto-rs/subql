@@ -77,7 +77,7 @@ pub use visibility_policy::VisibilityPolicy;
 #[cfg(test)]
 mod tests {
     use super::{EventRow, RowView, RowWrite, Verdict, VisibilityPolicy, WriteOp};
-    use crate::backend::{Pg18, Postgres, RowKind, Value};
+    use crate::backend::{CdcEvent, Pg18, Postgres, RowKind, Value};
     use crate::testing::{block_on, TestEvent, YieldOnce};
     use crate::{catalog_helpers, TableId};
     use core::future::Future;
@@ -236,6 +236,35 @@ mod tests {
         assert!(EventRow::current(&truncate, &db).is_none());
         assert!(EventRow::previous(&truncate, &db).is_none());
         assert!(EventRow::new(&truncate, &db, RowKind::Pk).is_none());
+    }
+
+    /// A table the catalog does not know must not produce a view either.
+    /// A name-resolving event reports `TableId::MAX` for one, which is
+    /// the sentinel the engine turns into `UnknownTableId` and which a
+    /// policy must never be handed as though it were a real table.
+    #[test]
+    fn no_view_for_a_table_the_catalog_does_not_know() {
+        let (db, _docs) = catalog();
+        let stranger = positioned(ChangeEvent {
+            event_type: EventType::Insert {
+                schema: "public".into(),
+                table: "not_in_the_catalog".into(),
+                relation_oid: 9,
+                data: RowData::from_pairs(vec![("id", ColumnValue::text("1"))]),
+            },
+            lsn: Lsn::new(1),
+            metadata: None,
+            xid: None,
+        });
+        assert_eq!(
+            stranger.table_id(&db),
+            TableId::MAX,
+            "the event itself still reports the sentinel"
+        );
+        assert!(
+            EventRow::current(&stranger, &db).is_none(),
+            "the view refuses the sentinel rather than passing it to a policy"
+        );
     }
 
     /// A cell that was carried but cannot be decoded is an error, not an

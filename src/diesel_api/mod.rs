@@ -326,6 +326,52 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
 }
 
 #[cfg(test)]
+mod term_columns_tests {
+    use super::TermColumns;
+    use crate::backend::Value;
+    use crate::backend::{Pg18, Postgres};
+    use crate::{DefaultIds, SubscriptionRequest};
+
+    diesel::table! {
+        docs (tenant_id, id) {
+            tenant_id -> Integer,
+            id -> Integer,
+            title -> Text,
+        }
+    }
+
+    /// The typed door and the string door state the same thing: one produces
+    /// exactly what the other spells by hand, one-wide and two-wide.
+    #[test]
+    fn the_typed_columns_spell_the_catalog_names() {
+        assert_eq!(
+            <(docs::id,) as TermColumns>::names(),
+            vec!["id".to_string()],
+            "a one-wide tuple spells one name"
+        );
+        assert_eq!(
+            <(docs::tenant_id, docs::id) as TermColumns>::names(),
+            vec!["tenant_id".to_string(), "id".to_string()],
+            "a tuple keeps its order"
+        );
+
+        let rows = vec![(
+            Value::<Postgres>::String("alice".into()),
+            vec![Value::<Postgres>::Int(1), Value::<Postgres>::Int(5)],
+        )];
+        let typed: SubscriptionRequest<DefaultIds, Pg18> =
+            SubscriptionRequest::new(1u64, "SELECT 1")
+                .term_values_for((docs::tenant_id, docs::id), rows.clone());
+        let spelled: SubscriptionRequest<DefaultIds, Pg18> =
+            SubscriptionRequest::new(1u64, "SELECT 1").term_values(vec!["tenant_id", "id"], rows);
+        assert_eq!(
+            typed.term_values, spelled.term_values,
+            "the two doors fill the request identically"
+        );
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod render_tests {
     use super::render_typed;

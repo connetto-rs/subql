@@ -14,6 +14,7 @@ use core::task::Context;
 use parking_lot::Mutex;
 use sql_traits::structs::ParserDB;
 
+mod binds;
 mod fixtures;
 mod queue;
 mod resolve;

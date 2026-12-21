@@ -582,6 +582,28 @@ mod tests {
         assert!(items(&mut conn).is_empty(), "nothing applied on rejection");
     }
 
+    #[test]
+    fn apply_diffset_bytes_rejects_unknown_table() {
+        let (engine, mut conn) = fixture();
+        let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
+
+        let ghost = SimpleTable::new("ghosts", &[("id", "")], &[0]);
+        let insert = Insert::<_, String, Vec<u8>>::from(ghost)
+            .set(0, Value::Integer(1))
+            .unwrap();
+        let bytes = PatchSet::<SimpleTable, String, Vec<u8>>::new()
+            .insert(insert)
+            .build();
+
+        let err = engine
+            .apply_diffset_bytes(&bytes, &NoRefusals, &mut conn, &adapter)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("ghosts"),
+            "error names the unknown table, got: {err}"
+        );
+    }
+
     const COMPOSITE_DDL: &str =
         "CREATE TABLE pairs (a INTEGER, b INTEGER, v TEXT, PRIMARY KEY (a, b));";
 

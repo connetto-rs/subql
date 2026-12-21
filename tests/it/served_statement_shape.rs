@@ -60,6 +60,27 @@ fn refused_naming(sql: &str, clause: &str) {
     );
 }
 
+/// Only the shape the fold can maintain is served. Everything else is a
+/// question about rows the fold does not hold, so it is refused here and
+/// re-read by the tier above.
+#[test]
+fn a_grouped_shape_the_fold_cannot_maintain_is_refused() {
+    // Grouped by an expression rather than a bare column: the changed row
+    // cannot name its own group without evaluating it.
+    refusal("SELECT lower(status), COUNT(*) FROM g GROUP BY lower(status)");
+    // `GROUP BY ALL` names its groups by position in the projection.
+    refusal("SELECT status, COUNT(*) FROM g GROUP BY ALL");
+    // Projects a column that is not grouped by.
+    refusal("SELECT amount, COUNT(*) FROM g GROUP BY status");
+    // Groups by a column the projection does not carry, so a delivered value
+    // could not be attributed to anything the caller asked for.
+    refusal("SELECT COUNT(*) FROM g GROUP BY status");
+    // Two aggregates: the fold maintains one accumulator per group.
+    refusal("SELECT status, COUNT(*), SUM(amount) FROM g GROUP BY status");
+    // An aggregate outside the accumulable family.
+    refusal("SELECT status, MIN(amount) FROM g GROUP BY status");
+}
+
 /// `q.*` is `*` when `q` names the one table the statement reads: its
 /// alias when it has one, its name otherwise. Served in process, and
 /// notified exactly as `*` is.

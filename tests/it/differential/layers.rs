@@ -440,13 +440,9 @@ mod streamed_tests {
     }
     /// How long a replication read may take before the test gives up.
     ///
-    /// A hang guard, not a latency budget. That delivery rides the wire rather
-    /// than a tick is asserted in
-    /// `pg_streaming_e2e::next_item_delivers_an_insert_without_waiting_for_a_tick`
-    /// and nowhere else. Here the deadline exists only so a stalled slot
-    /// fails instead of hanging the run. Thirty seconds is what the rest of
-    /// the container suite uses for the same purpose, at
-    /// `cdc_equivalence::DRAIN_HANG_GUARD` and `cdc_cross_db.rs:351`.
+    /// A hang guard, not a latency budget. The deadline exists only so a
+    /// stalled slot fails instead of hanging the run. Thirty seconds is what
+    /// `cdc_equivalence::DRAIN_HANG_GUARD` uses for the same purpose.
     ///
     /// Ten seconds was enough on this workstation and not on CI, where the
     /// job runs eight container-backed tests at once: it timed out there
