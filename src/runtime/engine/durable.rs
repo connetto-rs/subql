@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// The source generation and authority revision required for recovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

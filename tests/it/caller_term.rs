@@ -12,17 +12,16 @@
 
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::{deployment, TestEvent};
-use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
+use subql::{
+    catalog_helpers, DefaultIds, StatedTermRow, SubscriptionEngine, SubscriptionRequest, TableId,
+};
 
 /// One-wide value rows granted by `subject`, the shape the tuple-stating API
 /// takes for the ordinary single-column term.
-fn rows_of(
-    subject: &str,
-    values: Vec<Value<Postgres>>,
-) -> Vec<(Value<Postgres>, Vec<Value<Postgres>>)> {
+fn rows_of(subject: &str, values: Vec<Value<Postgres>>) -> Vec<StatedTermRow<Pg18>> {
     values
         .into_iter()
-        .map(|value| (Value::String(subject.into()), vec![value]))
+        .map(|value| (vec![Value::String(subject.into())], vec![value]))
         .collect()
 }
 
@@ -329,8 +328,8 @@ mod describe_terms {
                 subql::term::TermDescription::Membership(_) => None,
             })
             .expect("the caller comparison is described with its kind");
-        assert_eq!(caller.column, "owner");
-        assert_eq!(caller.kind, ScalarFamily::String);
+        assert_eq!(caller.columns[0].column, "owner");
+        assert_eq!(caller.columns[0].kind, ScalarFamily::String);
         let mut compiled = engine;
         assert!(compiled
             .register(
@@ -402,7 +401,10 @@ mod uuid_caller {
         let (engine, _) = engine();
         let correct =
             "SELECT * FROM notes WHERE owner = current_setting('app.user_id', true)::uuid";
-        assert_eq!(described_caller(&engine, correct).kind, ScalarFamily::Uuid);
+        assert_eq!(
+            described_caller(&engine, correct).columns[0].kind,
+            ScalarFamily::Uuid
+        );
         let wrong =
             "SELECT * FROM notes WHERE owner = current_setting('app.user_id', true)::integer";
         assert!(engine
@@ -477,9 +479,9 @@ mod uuid_caller {
             let sql = format!("SELECT * FROM notes WHERE {comparison}");
             let (mut engine, notes) = engine();
             let caller = described_caller(&engine, &sql);
-            assert_eq!(caller.column, "owner", "{sql}");
+            assert_eq!(caller.columns[0].column, "owner", "{sql}");
             assert_eq!(caller.caller, TermCaller::Identity, "{sql}");
-            assert_eq!(caller.kind, ScalarFamily::Uuid, "{sql}");
+            assert_eq!(caller.columns[0].kind, ScalarFamily::Uuid, "{sql}");
 
             engine
                 .register(SubscriptionRequest::new(1u64, sql.as_str()).subscriber(uuid(ALICE)))

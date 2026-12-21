@@ -160,7 +160,7 @@ impl FollowedRules for Followed {
             TermShape::Membership {
                 member_table,
                 pairs,
-                subject,
+                subjects,
                 caller,
                 dependencies,
                 reads_clock,
@@ -173,7 +173,7 @@ impl FollowedRules for Followed {
                     )
                 })?,
                 pairs,
-                subject,
+                subjects,
                 caller,
                 dependencies: dependencies
                     .iter()

@@ -10,8 +10,8 @@ use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::term::{TermCaller, TermDescription};
 use subql::testing::{deployment, TestEvent};
 use subql::{
-    catalog_helpers, DefaultIds, QueryProjection, SubscriptionEngine, SubscriptionRequest, TableId,
-    TierKind,
+    catalog_helpers, DefaultIds, QueryProjection, StatedTermRow, SubscriptionEngine,
+    SubscriptionRequest, TableId, TierKind,
 };
 
 use crate::common::store::{StoredEngine, TempStore};
@@ -108,13 +108,10 @@ fn for_user(consumer: u64, user: &str, subjects: &[&str]) -> SubscriptionRequest
         .request(deployment::reading(user, subjects))
 }
 
-fn rows_of(
-    subject: &str,
-    values: Vec<Value<Postgres>>,
-) -> Vec<(Value<Postgres>, Vec<Value<Postgres>>)> {
+fn rows_of(subject: &str, values: Vec<Value<Postgres>>) -> Vec<StatedTermRow<Pg18>> {
     values
         .into_iter()
-        .map(|value| (Value::String(subject.into()), vec![value]))
+        .map(|value| (vec![Value::String(subject.into())], vec![value]))
         .collect()
 }
 
@@ -868,9 +865,9 @@ fn a_membership_rule_describes_its_seed_and_moves_its_admissions() {
         };
         assert_eq!(membership.pairs[0].column, "team_id");
         assert_eq!(membership.member_table.name, "team_members");
-        assert_eq!(membership.member_subject, "user_id");
+        assert_eq!(membership.member_subjects[0].column, "user_id");
         assert_eq!(membership.caller, TermCaller::Identity);
-        assert_eq!(membership.subject_kind, ScalarFamily::String);
+        assert_eq!(membership.member_subjects[0].kind, ScalarFamily::String);
 
         let mut engine = engine;
         let registered = engine
@@ -976,11 +973,11 @@ fn a_membership_rule_describes_its_seed_and_moves_its_admissions() {
             "the admission moves through the parent table"
         );
         assert_eq!(
-            membership.member_subject, "owner",
+            membership.member_subjects[0].column, "owner",
             "the parent row names the subscriber through its owner"
         );
         assert_eq!(membership.caller, TermCaller::Identity);
-        assert_eq!(membership.subject_kind, ScalarFamily::String);
+        assert_eq!(membership.member_subjects[0].kind, ScalarFamily::String);
 
         let mut engine = engine;
         let registered = engine
@@ -1714,7 +1711,7 @@ fn a_partial_grade_abac_rule_folds_when_the_floor_allows_it() {
         };
         assert_eq!(membership.pairs[0].column, "team_id");
         assert_eq!(membership.member_table.name, "team_members");
-        assert_eq!(membership.member_subject, "user_id");
+        assert_eq!(membership.member_subjects[0].column, "user_id");
         assert_eq!(membership.caller, TermCaller::Identity);
 
         let registered = engine

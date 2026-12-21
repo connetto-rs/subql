@@ -12,14 +12,14 @@ use crate::runtime::dispatch::ConsumerDictionary;
 use crate::runtime::ids::{ConsumerOrdinal, PredicateId};
 use crate::runtime::partition::TablePartition;
 use crate::runtime::predicate::PredicateStore;
-use crate::term::{kind_can_key, TermKey, TermLookup, TermMovement, TermSeed};
+use crate::term::{kind_can_key, TermKey, TermLookup, TermMovement, TermSeed, TermSubject};
 use crate::{ColumnId, IdTypes, StorageError, TableId};
 
 use super::{RebuildPayloadError, SubscriptionEngine, TermWatch};
 
 type StoredSeed<V> = (
-    Vec<Value<Postgres<V>>>,
-    Vec<(Value<Postgres<V>>, Vec<Value<Postgres<V>>>)>,
+    Vec<Vec<Value<Postgres<V>>>>,
+    Vec<(Vec<Value<Postgres<V>>>, Vec<Value<Postgres<V>>>)>,
 );
 type DecodedSeeds<I> = HashMap<(u128, <I as IdTypes>::ConsumerId, u16), TermSeed>;
 
@@ -38,8 +38,11 @@ fn encode_term_seed<V: PgVersion + 'static>(seed: TermSeed) -> Result<Vec<u8>, S
     let mut subjects = seed
         .subjects
         .into_iter()
-        .map(|key| {
-            let value = key.into_value::<V>();
+        .map(|subject| {
+            let value = subject
+                .into_iter()
+                .map(TermKey::into_value::<V>)
+                .collect::<Vec<_>>();
             codec::serialize(&value).map(|bytes| (bytes, value))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -53,7 +56,10 @@ fn encode_term_seed<V: PgVersion + 'static>(seed: TermSeed) -> Result<Vec<u8>, S
         .into_iter()
         .map(|(subject, values)| {
             let pair = (
-                subject.into_value::<V>(),
+                subject
+                    .into_iter()
+                    .map(TermKey::into_value::<V>)
+                    .collect::<Vec<_>>(),
                 values
                     .into_iter()
                     .map(TermKey::into_value::<V>)
@@ -117,13 +123,16 @@ fn decode_term_seeds<V: PgVersion + 'static, I: IdTypes>(
             .map_err(|error| RebuildPayloadError::Codec(error.to_string()))?;
         let subjects = subjects
             .into_iter()
-            .map(seed_key)
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|subject| subject.into_iter().map(seed_key).collect())
+            .collect::<Result<Vec<TermSubject>, _>>()?;
         let keys = {
-            let claimed: HashSet<&TermKey> = subjects.iter().collect();
+            let claimed: HashSet<&TermSubject> = subjects.iter().collect();
             let mut keys = Vec::with_capacity(rows.len());
             for (subject, values) in rows {
-                let subject = seed_key(subject)?;
+                let subject = subject
+                    .into_iter()
+                    .map(seed_key)
+                    .collect::<Result<TermSubject, _>>()?;
                 if !claimed.contains(&subject) || values.len() != columns.len() {
                     return Err(RebuildPayloadError::Corrupt(
                         "term seed row has an unclaimed grant or invalid width".into(),
@@ -222,7 +231,14 @@ fn rebuild_term_watches<V: PgVersion + 'static, I: IdTypes>(
                     ));
                 }
             }
-            expected_kind(movement.member_table, movement.member_subject)?;
+            if movement.member_subjects.is_empty() {
+                return Err(RebuildPayloadError::Corrupt(
+                    "term movement names no subject column".into(),
+                ));
+            }
+            for column in &movement.member_subjects {
+                expected_kind(movement.member_table, *column)?;
+            }
             if movements
                 .insert((predicate.hash, *slot), movement)
                 .is_none()
@@ -237,7 +253,7 @@ fn rebuild_term_watches<V: PgVersion + 'static, I: IdTypes>(
                     slot: *slot,
                     columns: columns.clone(),
                     member_keys: movement.member_keys.clone(),
-                    member_subject: movement.member_subject,
+                    member_subjects: movement.member_subjects.clone(),
                     restated: movement.restated.clone(),
                 });
             }
@@ -245,19 +261,24 @@ fn rebuild_term_watches<V: PgVersion + 'static, I: IdTypes>(
     }
     for ((hash, _, slot), seed) in decoded {
         let columns = &term_slots[hash][usize::from(*slot)];
-        let (table, column) = movements
+        let (table, subject_columns) = movements
             .get(&(*hash, *slot))
-            .map_or((table_id, columns[0]), |movement| {
-                (movement.member_table, movement.member_subject)
+            .map_or((table_id, columns.as_slice()), |movement| {
+                (movement.member_table, movement.member_subjects.as_slice())
             });
-        let expected = expected_kind(table, column)?;
-        if seed
-            .subjects
+        let expected = subject_columns
             .iter()
-            .any(|subject| subject.scalar_kind::<V>() != expected)
-        {
+            .map(|column| expected_kind(table, *column))
+            .collect::<Result<Vec<_>, _>>()?;
+        if seed.subjects.iter().any(|subject| {
+            subject.len() != expected.len()
+                || subject
+                    .iter()
+                    .zip(&expected)
+                    .any(|(value, kind)| value.scalar_kind::<V>() != *kind)
+        }) {
             return Err(RebuildPayloadError::Corrupt(
-                "term subject disagrees with its column kind".into(),
+                "term subject disagrees with its column kinds".into(),
             ));
         }
     }
@@ -318,7 +339,7 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
                 TermMovement {
                     member_table: watch.member_table,
                     member_keys: watch.member_keys.clone(),
-                    member_subject: watch.member_subject,
+                    member_subjects: watch.member_subjects.clone(),
                     restated: watch.restated.clone(),
                 },
             ));
@@ -463,7 +484,7 @@ mod tests {
                         TermMovement {
                             member_table: self.orders,
                             member_keys: vec![self.amount],
-                            member_subject: self.identifier,
+                            member_subjects: vec![self.identifier],
                             restated: None,
                         },
                     )]
@@ -531,8 +552,16 @@ mod tests {
         }
     }
 
+    /// Encode a seed whose subjects are each one value wide.
     fn seed_bytes(subjects: Vec<TermKey>, rows: Vec<(TermKey, Vec<TermKey>)>) -> Vec<u8> {
-        encode_term_seed::<Pg18>(TermSeed { subjects, rows }).expect("the seed encodes")
+        encode_term_seed::<Pg18>(TermSeed {
+            subjects: subjects.into_iter().map(|subject| vec![subject]).collect(),
+            rows: rows
+                .into_iter()
+                .map(|(subject, values)| (vec![subject], values))
+                .collect(),
+        })
+        .expect("the seed encodes")
     }
 
     fn grant(subject: i64, value: i64) -> Vec<u8> {
@@ -620,7 +649,7 @@ mod tests {
         fixture
             .replace(fixture.orders, &payload)
             .expect("the audience restores");
-        for corruption in 0..10 {
+        for corruption in 0..11 {
             let mut corrupt = payload.clone();
             match corruption {
                 0 => corrupt.term_seeds[0].seed = b"not a term seed".to_vec(),
@@ -648,7 +677,11 @@ mod tests {
                     .1
                     .member_keys
                     .clear(),
-                _ => corrupt.predicates[0].term_movements[0].1.member_subject = u16::MAX,
+                9 => corrupt.predicates[0].term_movements[0]
+                    .1
+                    .member_subjects
+                    .clear(),
+                _ => corrupt.predicates[0].term_movements[0].1.member_subjects = vec![u16::MAX],
             }
             assert!(
                 matches!(
@@ -703,7 +736,10 @@ mod tests {
                         [("99", 9), ("7", 6), ("42", 5)]
                             .into_iter()
                             .map(|(subject, amount)| {
-                                (Value::String(subject.into()), vec![Value::Int(amount)])
+                                (
+                                    vec![Value::String(subject.into())],
+                                    vec![Value::Int(amount)],
+                                )
                             })
                             .collect(),
                     ),

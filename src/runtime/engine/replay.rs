@@ -30,7 +30,7 @@ use crate::reexec::{
 };
 use crate::runtime::agg::{agg_delta_for_row, AggCellRead, DeltaSpec};
 use crate::runtime::aggregate::{AggAccumulator, AggDelta, FoldRule, FoldSnapshot, GroupHaving};
-use crate::term::{TermCaller, TermKey, TermLookup, TermPlan};
+use crate::term::{TermCaller, TermKey, TermLookup, TermPlan, TermSubject};
 use crate::types::{AggValue, EventKind, GroupIdentity};
 use crate::{catalog_helpers, ColumnId, IdTypes, RegisterError, SubscriptionRequest, TableId};
 
@@ -671,7 +671,9 @@ impl Serialize for TermPlans<'_> {
                 match plan.caller {
                     TermCaller::Identity => 0u8,
                     TermCaller::Subjects => 1u8,
+                    TermCaller::Rows => 2u8,
                 },
+                &plan.stated,
                 &plan.moved_by,
             )
         }))
@@ -821,7 +823,7 @@ struct ReplayPlan<V: PgVersion + 'static> {
     pks: Vec<Vec<ColumnId>>,
     arity: Vec<usize>,
     term_plans: Vec<TermPlan>,
-    term_subjects: Vec<HashSet<TermKey>>,
+    term_subjects: Vec<HashSet<TermSubject>>,
     tier: Tier<V>,
     extreme_comparison: Option<ExtremeComparison<V>>,
 }
@@ -1701,29 +1703,37 @@ fn check_rows<V: PgVersion + 'static>(
 fn term_subjects<I: IdTypes, V: PgVersion + 'static>(
     spec: &SubscriptionRequest<I, V>,
     plans: &[TermPlan],
-) -> Result<Vec<HashSet<TermKey>>, ReplayError> {
+) -> Result<Vec<HashSet<TermSubject>>, ReplayError> {
+    let key = |value: &Value<Postgres<V>>| match TermLookup::of(value.clone()) {
+        TermLookup::Key(key) => Ok(key),
+        _ => Err(ReplayError::InvalidState(
+            "a stated subject is not a term key".into(),
+        )),
+    };
     plans
         .iter()
-        .map(|plan| {
-            let values: &[Value<Postgres<V>>] = match plan.caller {
-                TermCaller::Identity => spec.subscriber.as_slice(),
-                TermCaller::Subjects => &spec.subjects,
-            };
-            values
+        .map(|plan| match plan.caller {
+            TermCaller::Identity => spec
+                .subscriber
                 .iter()
-                .map(|value| match TermLookup::of(value.clone()) {
-                    TermLookup::Key(key) => Ok(key),
-                    _ => Err(ReplayError::InvalidState(
-                        "a stated subject is not a term key".into(),
-                    )),
-                })
-                .collect()
+                .map(|value| Ok(vec![key(value)?]))
+                .collect(),
+            TermCaller::Subjects => spec
+                .subjects
+                .iter()
+                .map(|value| Ok(vec![key(value)?]))
+                .collect(),
+            TermCaller::Rows => spec
+                .subject_rows
+                .iter()
+                .map(|row| row.iter().map(key).collect())
+                .collect(),
         })
         .collect()
 }
 
 fn grant_sets<V: PgVersion + 'static>(
-    subjects: &[HashSet<TermKey>],
+    subjects: &[HashSet<TermSubject>],
     term_plans: &[TermPlan],
     bags: &[InputBag<V>],
     deps: &[TableId],
@@ -1732,7 +1742,15 @@ fn grant_sets<V: PgVersion + 'static>(
         .iter()
         .zip(subjects)
         .map(|(plan, subjects)| match &plan.moved_by {
-            None => Ok(subjects.iter().cloned().map(|key| vec![key]).collect()),
+            None => Ok(subjects
+                .iter()
+                .map(|subject| {
+                    plan.stated
+                        .iter()
+                        .map(|position| subject[*position].clone())
+                        .collect()
+                })
+                .collect()),
             Some(movement) => {
                 let Some(member) = deps.iter().position(|dep| *dep == movement.member_table) else {
                     return Err(ReplayError::InvalidState(
@@ -1741,8 +1759,17 @@ fn grant_sets<V: PgVersion + 'static>(
                 };
                 let mut grants = HashSet::new();
                 for row in &bags[member].rows {
-                    let subject = row[usize::from(movement.member_subject)].clone();
-                    let TermLookup::Key(subject) = TermLookup::of(subject) else {
+                    let Some(subject) = movement
+                        .member_subjects
+                        .iter()
+                        .map(
+                            |column| match TermLookup::of(row[usize::from(*column)].clone()) {
+                                TermLookup::Key(key) => Some(key),
+                                TermLookup::Nobody | TermLookup::Unknown => None,
+                            },
+                        )
+                        .collect::<Option<TermSubject>>()
+                    else {
                         continue;
                     };
                     if !subjects.contains(&subject) {

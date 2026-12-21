@@ -10,18 +10,16 @@
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::{deployment, TestEvent};
 use subql::{
-    catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, TableId,
+    catalog_helpers, DefaultIds, RegisterError, StatedTermRow, SubscriptionEngine,
+    SubscriptionRequest, TableId,
 };
 
 /// One-wide value rows granted by `subject`, the shape the tuple-stating API
 /// takes for the ordinary single-column term.
-fn rows_of(
-    subject: &str,
-    values: Vec<Value<Postgres>>,
-) -> Vec<(Value<Postgres>, Vec<Value<Postgres>>)> {
+fn rows_of(subject: &str, values: Vec<Value<Postgres>>) -> Vec<StatedTermRow<Pg18>> {
     values
         .into_iter()
-        .map(|value| (Value::String(subject.into()), vec![value]))
+        .map(|value| (vec![Value::String(subject.into())], vec![value]))
         .collect()
 }
 
@@ -73,7 +71,12 @@ fn subscribe_as(consumer: u64, grants: &[(&str, i64)]) -> SubscriptionRequest<De
     }
     let rows = grants
         .iter()
-        .map(|(subject, project)| (Value::String((*subject).into()), vec![Value::Int(*project)]))
+        .map(|(subject, project)| {
+            (
+                vec![Value::String((*subject).into())],
+                vec![Value::Int(*project)],
+            )
+        })
         .collect();
     SubscriptionRequest::new(consumer, SET_TERM)
         .subjects(subjects)
@@ -503,7 +506,7 @@ mod refusals {
                     .subscriber(Value::String("alice".into()))
                     .term_values(
                         vec!["project_id"],
-                        vec![(Value::String("bob".into()), vec![Value::Int(7)])],
+                        vec![(vec![Value::String("bob".into())], vec![Value::Int(7)])],
                     ),
             );
             assert!(
@@ -964,7 +967,7 @@ mod changed_membership {
                     .subjects([Value::String("key:a".into()), Value::String("key:b".into())])
                     .term_values(
                         vec!["project_id"],
-                        vec![(Value::String("key:b".into()), vec![Value::Int(11)])],
+                        vec![(vec![Value::String("key:b".into())], vec![Value::Int(11)])],
                     ),
             )
             .unwrap();
@@ -1054,9 +1057,9 @@ mod describe_terms {
                 "a member row alone says whom it admits"
             );
             assert_eq!(pair.member_key, "project_id");
-            assert_eq!(term.member_subject, "user_id");
+            assert_eq!(term.member_subjects[0].column, "user_id");
             assert_eq!(
-                term.subject_kind,
+                term.member_subjects[0].kind,
                 ScalarFamily::String,
                 "user_id is TEXT, and a subscriber built at another kind admits nobody"
             );
@@ -1087,8 +1090,8 @@ mod describe_terms {
                 panic!("one membership subquery, got {described:?}");
             };
             assert_eq!(term.caller, TermCaller::Subjects);
-            assert_eq!(term.member_subject, "user_id");
-            assert_eq!(term.subject_kind, ScalarFamily::String);
+            assert_eq!(term.member_subjects[0].column, "user_id");
+            assert_eq!(term.member_subjects[0].kind, ScalarFamily::String);
             assert_eq!(
                 term.seed_sql,
                 "SELECT \"user_id\", project_id FROM project_members WHERE user_id = \
@@ -1712,7 +1715,7 @@ mod acting_role {
                 panic!("one membership subquery, got {described:?}");
             };
             assert_eq!(term.member_table.name, "team_members");
-            assert_eq!(term.member_subject, "member_id");
+            assert_eq!(term.member_subjects[0].column, "member_id");
 
             engine
                 .register(alice(1, Some("authenticated")))

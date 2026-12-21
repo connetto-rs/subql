@@ -495,7 +495,7 @@ mod membership {
                             .subscriber(Value::String(user.into()))
                             .term_values(
                                 vec!["project_id"],
-                                vec![(Value::String(user.into()), vec![Value::Int(project)])],
+                                vec![(vec![Value::String(user.into())], vec![Value::Int(project)])],
                             ),
                     )
                     .unwrap()
@@ -557,7 +557,7 @@ mod membership {
                     .request(deployment::reading("alice", &[]))
                     .term_values(
                         vec!["team_id"],
-                        vec![(Value::String("alice".into()), vec![Value::Int(7)])],
+                        vec![(vec![Value::String("alice".into())], vec![Value::Int(7)])],
                     ),
             );
             let doc = |team: i64| {

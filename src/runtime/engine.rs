@@ -25,7 +25,7 @@ use crate::{
     },
     term::{
         kind_can_key, CompiledTerm, TermCaller, TermDescription, TermKey, TermLookup, TermPlan,
-        TermSeed,
+        TermSeed, TermSubject,
     },
     ColumnId, DispatchError, EventKind, IdTypes, RegisterError, Registered, Served,
     SubscriptionDispatch, SubscriptionId, SubscriptionRegistration, SubscriptionRequest,
@@ -436,8 +436,9 @@ struct TermWatch {
     /// The columns of the changed row carrying the values the term compares
     /// against, pairwise with `columns`.
     member_keys: Vec<crate::ColumnId>,
-    /// The column of the changed row naming the subscriber it admits.
-    member_subject: crate::ColumnId,
+    /// The columns of the changed row naming the subscriber it admits, in the
+    /// order the caller states each subject's values.
+    member_subjects: Vec<crate::ColumnId>,
     /// How the term moves when its member policies read other tables, under
     /// whose ids the watch is indexed too.
     restated: Option<crate::term::TermRestatement>,
@@ -459,14 +460,14 @@ enum TermAction {
     /// Move the subscribers claiming `subject` under `values`.
     Move {
         values: crate::term::TermRow,
-        subject: TermKey,
+        subject: TermSubject,
         entered: bool,
     },
     /// Withdraw everything the term admits, as a truncate does.
     Clear,
     /// Reread the seed of the subscribers claiming `subject`, or of every
     /// subscriber holding the term for [`None`].
-    Restate { subject: Option<TermKey> },
+    Restate { subject: Option<TermSubject> },
 }
 
 /// One subscription's term seeding, held until its predicate id is final.
@@ -482,7 +483,7 @@ struct PendingSeed {
 fn caller_values<I: IdTypes, V: PgVersion + 'static>(
     spec: &SubscriptionRequest<I, V>,
     plan: &TermPlan,
-) -> Result<Vec<TermKey>, RegisterError> {
+) -> Result<Vec<TermSubject>, RegisterError> {
     let what = if plan.moved_by.is_some() {
         "membership subquery"
     } else {
@@ -505,10 +506,10 @@ fn caller_values<I: IdTypes, V: PgVersion + 'static>(
                         .to_string(),
                 ));
             };
-            Ok(vec![subscriber])
+            Ok(vec![vec![subscriber]])
         }
         TermCaller::Subjects => {
-            let mut subjects: Vec<TermKey> = Vec::with_capacity(spec.subjects.len());
+            let mut subjects: Vec<TermSubject> = Vec::with_capacity(spec.subjects.len());
             for stated in &spec.subjects {
                 let TermLookup::Key(subject) = TermLookup::of(stated.clone()) else {
                     return Err(RegisterError::MembershipTermRefused(
@@ -518,6 +519,43 @@ fn caller_values<I: IdTypes, V: PgVersion + 'static>(
                             .to_string(),
                     ));
                 };
+                let subject = vec![subject];
+                if !subjects.contains(&subject) {
+                    subjects.push(subject);
+                }
+            }
+            Ok(subjects)
+        }
+        TermCaller::Rows => {
+            let width = plan
+                .moved_by
+                .as_ref()
+                .map_or(plan.stated.len(), |movement| movement.member_subjects.len());
+            let mut subjects: Vec<TermSubject> = Vec::with_capacity(spec.subject_rows.len());
+            for stated in &spec.subject_rows {
+                if stated.len() != width {
+                    return Err(RegisterError::MembershipTermRefused(format!(
+                        "a row this subscription filters for carries {got} values where this \
+                         filter's {what} compares {width} fields, so SubQL cannot say which value \
+                         belongs to which field.",
+                        got = stated.len(),
+                    )));
+                }
+                let subject = stated
+                    .iter()
+                    .map(|value| match TermLookup::of(value.clone()) {
+                        TermLookup::Key(key) => Some(key),
+                        TermLookup::Nobody | TermLookup::Unknown => None,
+                    })
+                    .collect::<Option<TermSubject>>()
+                    .ok_or_else(|| {
+                        RegisterError::MembershipTermRefused(
+                            "a value of one of the rows this subscription filters for is null, \
+                             or of a kind SubQL cannot look up. A row is matched field by field, \
+                             so each value has to be equal to itself."
+                                .to_string(),
+                        )
+                    })?;
                 if !subjects.contains(&subject) {
                     subjects.push(subject);
                 }
@@ -681,7 +719,7 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
         table_id: TableId,
         columns: Option<&[ColumnId]>,
     ) -> Result<Option<sqlparser::ast::Expr>, RegisterError> {
-        if spec.subscriber.is_none() && spec.subjects.is_empty() {
+        if spec.subscriber.is_none() && spec.subjects.is_empty() && spec.subject_rows.is_empty() {
             return Ok(None);
         }
         let (Some(request), Some(deployment)) = (&spec.request, &self.deployment) else {
@@ -1011,18 +1049,25 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
             .collect();
 
         for (term, plan) in terms.iter().zip(plans) {
-            let subjects = caller_values(spec, plan)?;
-            let (column, table, what) = plan.moved_by.as_ref().map_or_else(
+            let mut subjects = caller_values(spec, plan)?;
+            let (columns, table, what) = plan.moved_by.as_ref().map_or_else(
                 || {
+                    let mut by_position: Vec<(usize, crate::ColumnId)> = plan
+                        .stated
+                        .iter()
+                        .copied()
+                        .zip(term.columns.iter().copied())
+                        .collect();
+                    by_position.sort_unstable_by_key(|(position, _)| *position);
                     (
-                        term.columns[0],
+                        by_position.into_iter().map(|(_, column)| column).collect(),
                         table_id,
                         "the column the caller comparison reads",
                     )
                 },
                 |movement| {
                     (
-                        movement.member_subject,
+                        movement.member_subjects.clone(),
                         movement.member_table,
                         "the membership column naming subjects",
                     )
@@ -1030,27 +1075,41 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
             );
             // Compared as values rather than declared types, so a `char(5)` column and a
             // text value name the same rows.
-            let named = catalog_helpers::column_scalar_kind::<Postgres<E::Version>>(
-                &self.database,
-                table,
-                column,
-            )
-            .map(|kind| kind.value_kind());
+            let named: Vec<Option<_>> = columns
+                .iter()
+                .map(|column| {
+                    catalog_helpers::column_scalar_kind::<Postgres<E::Version>>(
+                        &self.database,
+                        table,
+                        *column,
+                    )
+                    .map(|kind| kind.value_kind())
+                })
+                .collect();
             for subject in &subjects {
-                let stated = subject.scalar_kind::<E::Version>();
-                if named != Some(stated) {
-                    return Err(RegisterError::MembershipTermRefused(format!(
-                        "a value this subscription names the caller by is of kind {stated:?}, \
-                         and {what} holds kind {named:?}, so no row could ever name it. Build \
-                         every one at that column's kind."
-                    )));
+                for (value, named) in subject.iter().zip(&named) {
+                    let stated = value.scalar_kind::<E::Version>();
+                    if *named != Some(stated) {
+                        return Err(RegisterError::MembershipTermRefused(format!(
+                            "a value this subscription names the caller by is of kind \
+                             {stated:?}, and {what} holds kind {named:?}, so no row could ever \
+                             name it. Build every one at that column's kind."
+                        )));
+                    }
                 }
             }
             let seed = &mut seeds[usize::from(term.slot)];
             if plan.moved_by.is_none() {
+                for subject in &mut subjects {
+                    *subject = plan
+                        .stated
+                        .iter()
+                        .map(|position| subject[*position].clone())
+                        .collect();
+                }
                 seed.rows = subjects
                     .iter()
-                    .map(|value| (value.clone(), vec![value.clone()]))
+                    .map(|row| (row.clone(), row.clone()))
                     .collect();
             }
             seed.subjects = subjects;
@@ -1102,7 +1161,14 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
                 .collect();
             let seed = &mut seeds[usize::from(term.slot)];
             for (granted_by, row) in rows {
-                let TermLookup::Key(granted_by) = TermLookup::of(granted_by.clone()) else {
+                let Some(granted_by) = granted_by
+                    .iter()
+                    .map(|value| match TermLookup::of(value.clone()) {
+                        TermLookup::Key(key) => Some(key),
+                        TermLookup::Nobody | TermLookup::Unknown => None,
+                    })
+                    .collect::<Option<crate::term::TermSubject>>()
+                else {
                     return Err(RegisterError::MembershipTermRefused(format!(
                         "a value row stated for columns {column_names:?} names a subject that is \
                          null, or of a kind SubQL cannot look up. The subject granting a row is \
@@ -1171,7 +1237,7 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
                     columns: plan.columns.clone(),
                     member_table: movement.member_table,
                     member_keys: movement.member_keys.clone(),
-                    member_subject: movement.member_subject,
+                    member_subjects: movement.member_subjects.clone(),
                     restated: movement.restated.clone(),
                 })
             })
@@ -3843,7 +3909,7 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
                         slot: plan.slot,
                         columns: plan.columns.clone(),
                         member_keys: movement.member_keys.clone(),
-                        member_subject: movement.member_subject,
+                        member_subjects: movement.member_subjects.clone(),
                         restated: movement.restated.clone(),
                     })
                 })
@@ -4553,7 +4619,7 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
     fn await_term(
         txn: &mut PartitionTxn<'_, I, E::Version>,
         watch: &TermWatch,
-        subject: Option<&TermKey>,
+        subject: Option<&TermSubject>,
         checkpoint: Option<&E::Checkpoint>,
         out: &mut Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Version>>,
     ) {
@@ -4568,7 +4634,7 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
     fn seed_rereads(
         store: &super::predicate::PredicateStore<I, E::Version>,
         watch: &TermWatch,
-        subject: Option<&TermKey>,
+        subject: Option<&TermSubject>,
         checkpoint: Option<&E::Checkpoint>,
         out: &mut Vec<crate::reexec::ReExecutionTrigger<I, E::Checkpoint, E::Version>>,
     ) -> roaring::RoaringBitmap {
@@ -4656,21 +4722,20 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
         event: &crate::backend::ResolvedEvent<'_, E>,
         watch: &TermWatch,
         row: RowKind,
-    ) -> Option<(crate::term::TermRow, TermKey)> {
-        let mut values = Vec::with_capacity(watch.member_keys.len());
-        for &member_key in &watch.member_keys {
-            let value = event.value_at(&self.database, row, member_key).ok()?;
-            let TermLookup::Key(value) = TermLookup::of(value) else {
-                return None;
-            };
-            values.push(value);
-        }
-        let subject = event
-            .value_at(&self.database, row, watch.member_subject)
-            .ok()?;
-        let TermLookup::Key(subject) = TermLookup::of(subject) else {
-            return None;
+    ) -> Option<(crate::term::TermRow, TermSubject)> {
+        let key = |column: &crate::ColumnId| {
+            let value = event.value_at(&self.database, row, *column).ok()?;
+            match TermLookup::of(value) {
+                TermLookup::Key(key) => Some(key),
+                TermLookup::Nobody | TermLookup::Unknown => None,
+            }
         };
+        let values = watch.member_keys.iter().map(key).collect::<Option<_>>()?;
+        let subject = watch
+            .member_subjects
+            .iter()
+            .map(key)
+            .collect::<Option<_>>()?;
         Some((values, subject))
     }
 
@@ -4684,7 +4749,7 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
         txn: &mut PartitionTxn<'_, I, E::Version>,
         watch: &TermWatch,
         values: crate::term::TermRow,
-        subscriber: &TermKey,
+        subscriber: &[TermKey],
         entered: bool,
         out: &mut Vec<crate::TermNarrowing<E::Version>>,
     ) {

@@ -87,7 +87,7 @@ fn registered(engine: &mut Engine, consumer: u64, case: &Case) -> ColumnsRead {
             .subscriber(Value::String("alice".into()))
             .term_values(
                 vec!["id"],
-                vec![(Value::String("alice".into()), vec![Value::Int(1)])],
+                vec![(vec![Value::String("alice".into())], vec![Value::Int(1)])],
             )
     } else {
         request

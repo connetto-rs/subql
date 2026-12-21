@@ -31,7 +31,7 @@ use sql_traits::structs::{AlgorithmId, SchemaFingerprint};
 ///
 /// Loading refuses a shard carrying any other version, so a change to what a
 /// stored field means bumps it.
-const SHARD_VERSION: u16 = 20;
+const SHARD_VERSION: u16 = 21;
 
 /// Hard cap for decompressed shard payload size (defense in depth).
 ///
@@ -584,7 +584,8 @@ mod tests {
     /// decode against a different shape. v18 stores a term movement without
     /// its restatement, so its bytes would decode against a different shape.
     /// v19 stores a column comparison without its enumerated labels, so its
-    /// bytes would decode against a different shape.
+    /// bytes would decode against a different shape. v20 stores a term subject
+    /// as one value, so a subject row would decode against a different shape.
     #[test]
     fn test_older_versions_rejected() {
         let catalog = make_catalog();
@@ -607,7 +608,8 @@ mod tests {
             17,
             18,
             19,
-            21,
+            20,
+            22,
             u16::MAX,
         ] {
             let tampered = tamper_shard_header(&bytes, |hdr| {
@@ -618,10 +620,10 @@ mod tests {
             assert!(
                 matches!(
                     &result,
-                    Err(StorageError::VersionMismatch { expected: 20, got })
+                    Err(StorageError::VersionMismatch { expected: 21, got })
                         if *got == stored
                 ),
-                "expected VersionMismatch{{expected: 20, got: {stored}}}, got {result:?}"
+                "expected VersionMismatch{{expected: 21, got: {stored}}}, got {result:?}"
             );
         }
     }

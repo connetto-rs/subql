@@ -35,10 +35,10 @@ fn register_term(engine: &mut Engine, consumer: u64, subjects_each: usize) {
     let subjects: Vec<Value<Postgres>> = (0..subjects_each)
         .map(|nth| Value::String(format!("user{consumer}:{nth}")))
         .collect();
-    let rows: Vec<(Value<Postgres>, Vec<Value<Postgres>>)> = (0..GRANTS)
+    let rows: Vec<subql::StatedTermRow<Pg18>> = (0..GRANTS)
         .map(|grant| {
             (
-                subjects[usize::try_from(grant).unwrap() % subjects_each].clone(),
+                vec![subjects[usize::try_from(grant).unwrap() % subjects_each].clone()],
                 vec![Value::Int(
                     i64::try_from(consumer).unwrap() * GRANTS + grant,
                 )],

@@ -76,6 +76,9 @@ mod caller_term;
 mod read_rule_registration;
 
 #[cfg(feature = "membership-term")]
+mod row_set_caller_term;
+
+#[cfg(feature = "membership-term")]
 mod read_rule_request_gate;
 
 #[cfg(feature = "membership-term")]

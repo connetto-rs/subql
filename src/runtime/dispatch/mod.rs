@@ -1698,7 +1698,7 @@ mod transition_tests {
                  (SELECT project FROM memberships WHERE subject = current_setting('app.user_id', true))")
                 .subscriber(subject.clone())
                 .term_values(vec!["project"], projects.into_iter()
-                    .map(|project| (subject.clone(), vec![Value::Int(project)])).collect()))
+                    .map(|project| (vec![subject.clone()], vec![Value::Int(project)])).collect()))
                 .expect("the membership registers");
         }
         let notifications = engine

@@ -4,7 +4,7 @@ use super::ids::{ConsumerOrdinal, PredicateHash, PredicateId};
 use super::indexes::IndexableAtom;
 use crate::backend::{PgVersion, Postgres};
 use crate::term::TermSeed;
-use crate::term::{TermKey, TermRow};
+use crate::term::{TermGrant, TermKey, TermRow, TermSubject};
 use crate::{
     compiler::{sql_shape::QueryProjection, BytecodeProgram, PrefilterPlan},
     ColumnId, IdTypes, SubscriptionId, SubscriptionScope,
@@ -139,7 +139,7 @@ pub struct TermMembers {
     /// term).
     by_value: TermAdmissions,
     /// Which consumer ordinals claim each subscriber identity.
-    by_subscriber: HashTrieMapSync<TermKey, RoaringBitmap>,
+    by_subscriber: HashTrieMapSync<TermSubject, RoaringBitmap>,
     /// Ordinals holding at least one claim, so seeding one a second time is
     /// recognised without reading the claim index backwards.
     claimed: RoaringBitmap,
@@ -158,7 +158,7 @@ pub struct TermMembers {
 pub type TermAdmissions = HashTrieMapSync<TermRow, RoaringBitmap>;
 
 /// Which subjects of one ordinal grant each value row it holds.
-pub type TermGrants = HashTrieMapSync<TermRow, Vec<TermKey>>;
+pub type TermGrants = HashTrieMapSync<TermRow, Vec<TermSubject>>;
 
 impl Default for TermMembers {
     fn default() -> Self {
@@ -187,7 +187,7 @@ impl TermMembers {
 
     /// Record that `ordinal` matches `values` through this term, granted by
     /// `subject`.
-    fn admit(&mut self, subject: &TermKey, values: TermRow, ordinal: ConsumerOrdinal) {
+    fn admit(&mut self, subject: &[TermKey], values: TermRow, ordinal: ConsumerOrdinal) {
         if self.several.contains(ordinal.get()) {
             self.grant(ordinal, &values, subject);
         }
@@ -197,15 +197,15 @@ impl TermMembers {
     }
 
     /// Record that `subject` grants `values` to `ordinal`.
-    fn grant(&mut self, ordinal: ConsumerOrdinal, values: &TermRow, subject: &TermKey) {
+    fn grant(&mut self, ordinal: ConsumerOrdinal, values: &TermRow, subject: &[TermKey]) {
         let mut rows = self
             .granted_by
             .get(&ordinal)
             .cloned()
             .unwrap_or_else(TermGrants::new_sync);
         let mut granting = rows.get(values).cloned().unwrap_or_default();
-        if !granting.contains(subject) {
-            granting.push(subject.clone());
+        if !granting.iter().any(|held| held.as_slice() == subject) {
+            granting.push(subject.to_vec());
         }
         rows.insert_mut(values.clone(), granting);
         self.granted_by.insert_mut(ordinal, rows);
@@ -217,7 +217,7 @@ impl TermMembers {
     /// here on. One that claimed a single subject until now was admitted
     /// through that subject and no other, so the rows it already holds are
     /// attributed to it here rather than left for the first withdrawal to take.
-    fn claim(&mut self, subjects: &[TermKey], ordinal: ConsumerOrdinal) {
+    fn claim(&mut self, subjects: &[TermSubject], ordinal: ConsumerOrdinal) {
         let held = if self.claimed.contains(ordinal.get()) && !self.several.contains(ordinal.get())
         {
             self.subjects_of(ordinal)
@@ -255,7 +255,7 @@ impl TermMembers {
     ///
     /// Reads the claim index backwards, which only a second seeding of an
     /// ordinal already claiming one subject needs.
-    fn subjects_of(&self, ordinal: ConsumerOrdinal) -> Vec<TermKey> {
+    fn subjects_of(&self, ordinal: ConsumerOrdinal) -> Vec<TermSubject> {
         self.by_subscriber
             .iter()
             .filter(|(_, ordinals)| ordinals.contains(ordinal.get()))
@@ -265,7 +265,7 @@ impl TermMembers {
 
     /// The consumer ordinals filtering for `subscriber`.
     #[must_use]
-    pub fn claimed_by(&self, subscriber: &TermKey) -> Option<&RoaringBitmap> {
+    pub fn claimed_by(&self, subscriber: &[TermKey]) -> Option<&RoaringBitmap> {
         self.by_subscriber.get(subscriber)
     }
 
@@ -298,15 +298,15 @@ impl TermMembers {
     pub fn restate(
         &mut self,
         ordinal: ConsumerOrdinal,
-        rows: &[(TermKey, TermRow)],
+        rows: &[TermGrant],
         settled: bool,
-    ) -> Result<crate::term::TermRestated, TermKey> {
+    ) -> Result<crate::term::TermRestated, TermSubject> {
         let subjects = self.subjects_of(ordinal);
         if let Some((unclaimed, _)) = rows.iter().find(|(subject, _)| !subjects.contains(subject)) {
             return Err(unclaimed.clone());
         }
         let only = RoaringBitmap::from_iter([ordinal.get()]);
-        let mut held: Vec<(TermKey, TermRow)> = Vec::new();
+        let mut held: Vec<TermGrant> = Vec::new();
         for (values, admitted) in &self.by_value {
             if !admitted.contains(ordinal.get()) {
                 continue;
@@ -401,7 +401,7 @@ impl TermMembers {
     pub fn widen(
         &mut self,
         values: TermRow,
-        subject: &TermKey,
+        subject: &[TermKey],
         ordinals: &RoaringBitmap,
     ) -> RoaringBitmap {
         for ordinal in &(ordinals & &self.several) {
@@ -422,7 +422,7 @@ impl TermMembers {
     pub fn narrow(
         &mut self,
         values: &[TermKey],
-        subject: &TermKey,
+        subject: &[TermKey],
         ordinals: &RoaringBitmap,
     ) -> RoaringBitmap {
         let Some(admitted) = self.by_value.get(values) else {
@@ -982,8 +982,8 @@ impl<I: IdTypes, V: PgVersion + 'static> PredicateStore<I, V> {
         pred: PredicateId,
         slot: u16,
         ordinal: ConsumerOrdinal,
-        subjects: &[TermKey],
-        rows: Vec<(TermKey, TermRow)>,
+        subjects: &[TermSubject],
+        rows: Vec<TermGrant>,
     ) {
         let members = Arc::make_mut(
             Arc::make_mut(&mut self.term_members)
@@ -1170,7 +1170,10 @@ mod tests {
                         [("first", 1), ("second", 1), ("first", 2), ("second", 3)]
                             .into_iter()
                             .map(|(subject, project)| {
-                                (Value::String(subject.into()), vec![Value::Int(project)])
+                                (
+                                    vec![Value::String(subject.into())],
+                                    vec![Value::Int(project)],
+                                )
                             })
                             .collect(),
                     ),

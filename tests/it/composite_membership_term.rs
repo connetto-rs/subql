@@ -50,7 +50,7 @@ fn subscribe(
                 .iter()
                 .map(|&(tenant, document)| {
                     (
-                        Value::String(user.into()),
+                        vec![Value::String(user.into())],
                         vec![Value::Int(tenant), Value::Int(document)],
                     )
                 })
@@ -88,7 +88,7 @@ fn a_missing_cell_beside_a_null_one_is_not_unanswered() {
                 .term_values(
                     vec!["tenant_id", "id"],
                     vec![(
-                        Value::String("alice".into()),
+                        vec![Value::String("alice".into())],
                         vec![Value::Int(1), Value::Int(5)],
                     )],
                 ),
@@ -193,7 +193,7 @@ fn an_updated_membership_row_reports_both_halves() {
             .term_values(
                 vec!["tenant_id", "id"],
                 vec![(
-                    Value::String("bob".into()),
+                    vec![Value::String("bob".into())],
                     vec![Value::Int(4), Value::Int(11)],
                 )],
             ),
@@ -264,8 +264,8 @@ fn describe_terms_names_both_pairs_and_the_seed_read() {
         panic!("one membership subquery, got {described:?}");
     };
     assert_eq!(term.member_table.name, "shares");
-    assert_eq!(term.member_subject, "viewer");
-    assert_eq!(term.subject_kind, ScalarFamily::String);
+    assert_eq!(term.member_subjects[0].column, "viewer");
+    assert_eq!(term.member_subjects[0].kind, ScalarFamily::String);
     let pairs: Vec<(&str, &str)> = term
         .pairs
         .iter()
@@ -318,7 +318,7 @@ fn describe_terms_names_both_pairs_and_the_seed_read() {
             .register(
                 SubscriptionRequest::new(1, TERM)
                     .subscriber(Value::String("alice".into()))
-                    .term_values(columns, vec![(Value::String("alice".into()), values)])
+                    .term_values(columns, vec![(vec![Value::String("alice".into())], values)])
             )
             .is_err());
     }
@@ -342,7 +342,7 @@ mod refusals {
                     .term_values(
                         vec!["id", "tenant_id"],
                         vec![(
-                            Value::String("alice".into()),
+                            vec![Value::String("alice".into())],
                             vec![Value::Int(5), Value::Int(1)],
                         )],
                     ),
@@ -372,7 +372,7 @@ mod refusals {
                     .term_values(
                         vec!["tenant_id", "id"],
                         vec![(
-                            Value::String("bob".into()),
+                            vec![Value::String("bob".into())],
                             vec![Value::Int(1), Value::Int(7)],
                         )],
                     ),
@@ -408,4 +408,42 @@ mod refusals {
             "the share row was read by the written pairing"
         );
     }
+}
+
+/// The tuple-IN spelling pairs its columns as the EXISTS spelling does, so a
+/// share moves the pair it names and no other.
+#[test]
+fn a_row_value_in_pairs_its_columns_as_exists_does() {
+    let (mut engine, docs, shares) = engine();
+    let tuple_in = "SELECT * FROM docs WHERE (tenant_id, id) IN \
+         (SELECT tenant_id, doc_id FROM shares WHERE viewer = current_setting('app.user_id', true))";
+    engine
+        .register(
+            SubscriptionRequest::new(1u64, tuple_in)
+                .subscriber(Value::String("alice".into()))
+                .term_values(
+                    vec!["tenant_id", "id"],
+                    vec![(
+                        vec![Value::String("alice".into())],
+                        vec![Value::Int(1), Value::Int(5)],
+                    )],
+                ),
+        )
+        .unwrap();
+
+    let reached = |engine: &mut Engine, row| {
+        engine
+            .consumers(&TestEvent::insert(docs, row))
+            .unwrap()
+            .inserted()
+            .to_vec()
+    };
+    assert_eq!(reached(&mut engine, doc(5, 1)), [1]);
+    assert_eq!(reached(&mut engine, doc(5, 2)), [0_u64; 0]);
+
+    engine
+        .consumers(&TestEvent::insert(shares, share(2, 6, "alice")))
+        .unwrap();
+    assert_eq!(reached(&mut engine, doc(6, 2)), [1]);
+    assert_eq!(reached(&mut engine, doc(6, 1)), [0_u64; 0]);
 }
