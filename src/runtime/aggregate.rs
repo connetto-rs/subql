@@ -1886,7 +1886,7 @@ impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> GroupedAggregateTotal<I,
         }
         let after = group.accumulator.value();
         let passes = match fold.having {
-            Some(having) => having.passes::<V>(group.rows, &group.accumulator)?,
+            Some(having) => having.passes(group.rows, &group.accumulator)?,
             None => true,
         };
         group.announced = passes;
@@ -2062,7 +2062,7 @@ impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> GroupedAggregateTotal<I,
                 .map_err(|_| AggregateInstallError::SumOutOfRange(subscription))?;
             group.announced = match &self.having {
                 Some(having) => having
-                    .passes::<V>(group.rows, &group.accumulator)
+                    .passes(group.rows, &group.accumulator)
                     .map_err(|_| AggregateInstallError::SumOutOfRange(subscription))?,
                 None => true,
             };

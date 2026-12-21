@@ -1422,7 +1422,7 @@ fn compile_having<V: PgVersion + 'static>(
         .transpose()?;
     if check
         .as_ref()
-        .is_some_and(|check| !check.comparisons_served::<V>(rule))
+        .is_some_and(|check| !check.comparisons_served(rule))
     {
         return Err(ReplayError::Unsupported(
             "the backend does not serve the `HAVING` numeric comparison".into(),
@@ -2529,7 +2529,7 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
                 let mut rows = Vec::new();
                 for (key, group) in &self.groups {
                     let passes = match having {
-                        Some(check) => check.passes::<V>(group.rows, &group.acc).map_err(|_| {
+                        Some(check) => check.passes(group.rows, &group.acc).map_err(|_| {
                             ReplayError::Evaluation(
                                 "the `HAVING` comparison exceeds native numeric range".into(),
                             )

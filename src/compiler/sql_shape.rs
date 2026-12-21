@@ -331,7 +331,7 @@ pub struct AggHaving {
     /// Comparison with the subject on the left.
     pub op: HavingOp,
     /// The constant compared against, as its SQL spelling. Validated to
-    /// parse as a float at registration.
+    /// parse as a `numeric` at registration.
     pub threshold: String,
 }
 
@@ -935,13 +935,16 @@ fn grouped_projection<V: PgVersion + 'static>(
     })
 }
 
-/// The numeric text of a constant comparison operand, sign folded in.
-/// `None` for anything that is not a plain, non-null numeric literal.
+/// The numeric text of a constant comparison operand, every minus and
+/// parenthesis around it folded into its sign. `None` for anything that is
+/// not a numeric literal.
 fn having_literal_text(expr: &Expr) -> Option<String> {
-    match extreme_literal(expr)? {
-        sqlparser::ast::Value::Number(text, _) => Some(text),
-        _ => None,
-    }
+    let (digits, negated) = sqlparser_expr_eval::syntax::signed_number(expr, false)?;
+    Some(if negated {
+        format!("-{digits}")
+    } else {
+        digits.to_owned()
+    })
 }
 
 /// Parse the one `HAVING` comparison a grouped fold can check in process:
@@ -973,7 +976,7 @@ fn having_from_expr<V: PgVersion + 'static>(
                 ))
             }
         };
-    if sql_values::parse_f64(&threshold).is_none() {
+    if sql_values::postgres::PgNumeric::parse(&threshold).is_err() {
         return Err(RegisterError::UnsupportedSql(format!(
             "HAVING threshold {threshold} is not a numeric constant"
         )));
@@ -1053,25 +1056,17 @@ pub(crate) struct ExtremeHaving {
     pub literal: sqlparser::ast::Value,
 }
 
-/// A constant comparison operand for an extreme's `HAVING`, sign folded
-/// into a numeric literal. `None` for NULL and for anything non-constant.
+/// A constant comparison operand for an extreme's `HAVING`, every minus and
+/// parenthesis around a numeric literal folded into its sign. `None` for
+/// NULL and for anything non-constant.
 fn extreme_literal(expr: &Expr) -> Option<sqlparser::ast::Value> {
+    if let Some(text) = having_literal_text(expr) {
+        return Some(sqlparser::ast::Value::Number(text, false));
+    }
     match expr {
         Expr::Value(value) => match &value.value {
             sqlparser::ast::Value::Null => None,
             other => Some(other.clone()),
-        },
-        Expr::UnaryOp {
-            op: sqlparser::ast::UnaryOperator::Minus,
-            expr,
-        } => match expr.as_ref() {
-            Expr::Value(value) => match &value.value {
-                sqlparser::ast::Value::Number(text, long) => {
-                    Some(sqlparser::ast::Value::Number(format!("-{text}"), *long))
-                }
-                _ => None,
-            },
-            _ => None,
         },
         _ => None,
     }
