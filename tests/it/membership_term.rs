@@ -93,6 +93,28 @@ fn doc(id: i64, project: i64, title: &str) -> Vec<Value<Postgres>> {
     ]
 }
 
+/// A membership naming the subscriber in a type SubQL cannot read has no kind
+/// to build the caller's value at, so describing the term is refused.
+#[test]
+fn a_subscriber_named_in_an_unreadable_type_cannot_be_described() {
+    let db = crate::common::deployment_catalog(
+        "CREATE DOMAIN handle AS TEXT;
+         CREATE TABLE project_members(project_id INTEGER, user_id handle, PRIMARY KEY(project_id, user_id));
+         CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER, title TEXT, score DOUBLE PRECISION);",
+    );
+    let engine: Engine = SubscriptionEngine::new(db)
+        .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
+    match engine.describe_terms(&subscribe(1, "alice", &[7])) {
+        Err(RegisterError::MembershipTermRefused(reason)) => {
+            assert!(
+                reason.contains("in a SQL type SubQL cannot read"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected a term refusal, got {other:?}"),
+    }
+}
+
 /// The refusal a filter carrying a term is met with, or a panic naming what
 /// happened instead.
 fn refusal(engine: &mut Engine, spec: SubscriptionRequest<DefaultIds, Pg18>) -> String {

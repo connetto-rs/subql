@@ -58,6 +58,10 @@ pub struct TermPlan {
     /// order. Empty for a membership subquery, whose member rows name each
     /// subject in the order the caller states it.
     pub stated: Vec<usize>,
+    /// For a comparison with the caller, each column a stated subject's
+    /// values are compared with, in the order the caller states them. Empty
+    /// for a membership subquery.
+    pub caller_columns: Vec<TermSubjectColumn>,
     /// The rows that move which subscribers the term admits.
     ///
     /// `None` for a caller comparison: its set is the caller's values
@@ -295,19 +299,8 @@ impl TermDescription {
     ) -> Result<Self, RegisterError> {
         // A caller comparison seeds itself, so the kinds its values are built at are all it needs.
         let Some(movement) = &plan.moved_by else {
-            let mut stated: Vec<(usize, ColumnId)> = plan
-                .stated
-                .iter()
-                .copied()
-                .zip(plan.columns.iter().copied())
-                .collect();
-            stated.sort_unstable_by_key(|(position, _)| *position);
-            let mut columns = Vec::with_capacity(stated.len());
-            for (_, column) in stated {
-                columns.push(subject_column::<V>(database, table, column)?);
-            }
             return Ok(Self::Caller(CallerTermDescription {
-                columns,
+                columns: plan.caller_columns.clone(),
                 caller: plan.caller,
             }));
         };
@@ -373,12 +366,43 @@ fn subject_column<V: PgVersion + 'static>(
     table: TableId,
     column: ColumnId,
 ) -> Result<TermSubjectColumn, RegisterError> {
-    let named = kind::<V>(database, table, column)?;
-    Ok(TermSubjectColumn {
-        column: name::<V>(database, table, column)?,
-        kind: carrier_of::<V>(named),
-        custom: custom_name::<V>(named),
+    TermSubjectColumn::at::<V>(database, table, column).ok_or_else(|| {
+        RegisterError::MembershipTermRefused(format!(
+            "column {column} of table {table} names a subject in a SQL type SubQL cannot read, \
+             so a caller cannot build a value equal to it"
+        ))
     })
+}
+
+impl TermSubjectColumn {
+    /// `column` of `table`, or [`None`] when the catalog lacks it or SubQL
+    /// cannot read its type.
+    fn at<V: PgVersion + 'static>(
+        database: &crate::PgDieselDatabase,
+        table: TableId,
+        column: ColumnId,
+    ) -> Option<Self> {
+        catalog_helpers::column_name::<V>(database, table, column)
+            .zip(catalog_helpers::column_scalar_kind::<Postgres<V>>(
+                database, table, column,
+            ))
+            .map(|(name, kind)| Self {
+                column: name,
+                kind: carrier_of::<V>(kind),
+                custom: custom_name::<V>(kind),
+            })
+    }
+
+    /// The column of `table` stored under `name`, beside its id, or [`None`]
+    /// when the catalog lacks it or SubQL cannot read its type.
+    pub(crate) fn named<V: PgVersion + 'static>(
+        database: &crate::PgDieselDatabase,
+        table: TableId,
+        name: &str,
+    ) -> Option<(ColumnId, Self)> {
+        catalog_helpers::stored_column_id::<V>(database, table, name)
+            .and_then(|id| Self::at::<V>(database, table, id).map(|column| (id, column)))
+    }
 }
 
 /// The seed read of `term` on `table`, projecting `member_subjects` first.
