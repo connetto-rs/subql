@@ -1151,6 +1151,125 @@ fn a_write_is_checked_on_the_row_its_before_triggers_leave() {
     assert_eq!(stored, 4, "every check is rolled back");
 }
 
+/// A watcher PostgreSQL cannot act as, under a role dropped since the
+/// catalog was read or with a setting PostgreSQL does not know, gets an
+/// error for a write answered by running it, never a denial, while a read
+/// the loop-back answers is denied it.
+#[test]
+fn a_watcher_postgres_cannot_act_as_raises_for_a_run_write() {
+    let server = common::pg_database();
+    let role = format!("archiver_{}", server.name());
+    let gone = format!("{role}_gone");
+    let ddl = resources_schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&format!(
+        "{ddl} {RESOURCES} CREATE ROLE {gone};
+         GRANT SELECT, INSERT, UPDATE (archived_at) ON resources TO {gone};
+         CREATE TABLE notices(id INT PRIMARY KEY, owner TEXT NOT NULL);
+         GRANT SELECT ON notices TO {gone};
+         ALTER TABLE notices ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY notices_read ON notices FOR SELECT
+           USING (owner IN (SELECT owner FROM resources));"
+    ))
+    .expect("the schema and rows load");
+    let database = Arc::new(server.read());
+    pg.batch_execute(&format!("DROP OWNED BY {gone}; DROP ROLE {gone};"))
+        .expect("the role is dropped");
+    let table = catalog_helpers::table_id::<Postgres>(&database, "resources").expect("resources");
+    let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+        .expect("a caller setting");
+    let deployment =
+        Deployment::new(&role, [role.as_str(), gone.as_str()], vec![caller]).expect("a deployment");
+    let mut unknown = reading(&role, "alice");
+    unknown.settings.insert("nodot".into(), "x".into());
+    let row = Resource {
+        id: 10,
+        kind: "project",
+        parent_id: Some(1),
+        parent_kind: Some("folder"),
+        archived_at: None,
+    };
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<Request> =
+            PostgresPolicy::new(Arc::clone(&database), deployment, pool(&server.url()).await)
+                .expect("the policies walk");
+        for (watcher, expected) in [(reading(&gone, "alice"), "22023"), (unknown, "42704")] {
+            let judged = row.may_insert(&looped, &database, table, &watcher).await;
+            assert!(
+                matches!(
+                    &judged,
+                    Err(PostgresPolicyError::WriteRaised { sqlstate, .. }) if sqlstate == expected
+                ),
+                "{}: got {judged:?}",
+                watcher.role
+            );
+        }
+        let notices = catalog_helpers::table_id::<Postgres>(&database, "notices").expect("notices");
+        let event = TestEvent::<Pg18>::insert(
+            notices,
+            vec![Value::Int(1.into()), Value::String("alice".into())],
+        )
+        .with_pk_columns([0u16]);
+        let row = EventRow::current(&event, &database).expect("a post-image");
+        let mut verdicts = Vec::new();
+        Verdict::reset(&mut verdicts, 1);
+        looped
+            .may_see(&row, &[reading(&gone, "alice")], &mut verdicts)
+            .await
+            .expect("a refused statement denies the read");
+        assert_eq!(verdicts, [Verdict::Deny]);
+    });
+}
+
+/// A connection PostgreSQL closes while it runs a write is a database
+/// error, never an answer.
+#[test]
+fn a_connection_closed_under_a_run_write_is_a_database_error() {
+    let server = common::pg_database();
+    let role = format!("fuser_{}", server.name());
+    let mut pg = server.connect();
+    pg.batch_execute(&format!(
+        "CREATE ROLE {role};
+         CREATE TABLE fuses(id INT PRIMARY KEY, blown BOOLEAN);
+         CREATE FUNCTION blow() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER AS $$
+         BEGIN
+           PERFORM pg_terminate_backend(pg_backend_pid());
+           NEW.blown := true;
+           RETURN NEW;
+         END
+         $$;
+         CREATE TRIGGER fuses_blow BEFORE INSERT ON fuses FOR EACH ROW EXECUTE FUNCTION blow();
+         GRANT INSERT ON fuses TO {role};
+         ALTER TABLE fuses ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY fuses_insert ON fuses FOR INSERT WITH CHECK (blown);"
+    ))
+    .expect("the schema loads");
+    let database = Arc::new(server.read());
+    let fuses = catalog_helpers::table_id::<Postgres>(&database, "fuses").expect("fuses");
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        )
+        .expect("the policies walk");
+        let event = TestEvent::<Pg18>::insert(fuses, vec![Value::Int(1.into()), Value::Null])
+            .with_pk_columns([0u16]);
+        let row = EventRow::current(&event, &database).expect("a post-image");
+        let write = RowWrite::Insert {
+            new: &row,
+            assigned: &[0],
+        };
+        let judged = looped.may_write(write, &reading(&role, "alice")).await;
+        assert!(
+            matches!(judged, Err(PostgresPolicyError::Database(_))),
+            "got {judged:?}"
+        );
+    });
+}
+
 /// An insert leaving `id` to its sequence has no value for it until
 /// PostgreSQL draws one, so a check reading it is an error before any
 /// connection is taken.

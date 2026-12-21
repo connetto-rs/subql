@@ -133,7 +133,12 @@ struct Literals {
 impl Literals {
     /// The row version `gate` reads.
     fn of(&self, gate: &ResidualGate) -> &str {
-        if gate.resulting {
+        self.version(gate.resulting)
+    }
+
+    /// The resulting row where `resulting` holds, else the existing row.
+    fn version(&self, resulting: bool) -> &str {
+        if resulting {
             self.resulting.as_deref()
         } else {
             self.existing.as_deref()
@@ -325,16 +330,19 @@ impl<W, V> PostgresPolicy<W, V> {
     ) -> Result<(), PostgresPolicyError> {
         let mut connection = self.pool.get().await.map_err(DieselAsyncError::Pool)?;
         PgTransaction::begin_transaction(&mut *connection).await?;
+        let transaction_access = if groups
+            .iter()
+            .any(|group| matches!(*group.residual, SetResidual::Written(_)))
+        {
+            "SET TRANSACTION READ WRITE"
+        } else {
+            "SET TRANSACTION READ ONLY"
+        };
         let ran = async {
-            if !groups
-                .iter()
-                .any(|group| matches!(*group.residual, SetResidual::Written(_)))
-            {
-                // Transaction control, which the query DSL does not express.
-                diesel::sql_query("SET TRANSACTION READ ONLY")
-                    .execute(&mut *connection)
-                    .await?;
-            }
+            // Transaction control, which the query DSL does not express.
+            diesel::sql_query(transaction_access)
+                .execute(&mut *connection)
+                .await?;
             for group in groups {
                 if let SetResidual::Written(write) = &*group.residual {
                     for &(position, request) in &group.members {
@@ -545,25 +553,20 @@ async fn act_as(
 
 /// The rows `write` changes when `request` runs it, binding the resulting
 /// row and, for a write naming its row by the existing one, that row.
-async fn write_as<'a>(
+async fn write_as(
     connection: &AsyncPgConnection,
     request: &Request,
-    write: &'a WriteResidual,
-    literals: &'a Literals,
+    write: &WriteResidual,
+    literals: &Literals,
 ) -> Result<usize, diesel::result::Error> {
     act_as(connection, request).await?;
-    let row = |version: &'a Option<String>| {
-        version
-            .as_deref()
-            .expect("a write residual binds the row versions its write carries")
-    };
     // The write is rlsish's SQL for the statement, which no typed query can
     // stand for.
     let statement = diesel::sql_query(write.statement.as_str())
         .into_boxed()
-        .bind::<Text, _>(row(&literals.resulting));
+        .bind::<Text, _>(literals.version(true));
     let statement = if write.existing {
-        statement.bind::<Text, _>(row(&literals.existing))
+        statement.bind::<Text, _>(literals.version(false))
     } else {
         statement
     };
