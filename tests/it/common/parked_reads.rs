@@ -84,7 +84,7 @@ where
 
     let reader = std::thread::spawn(read);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while parked_count(&mut observer, &db.name) == 0 {
+    while parked_count(&mut observer, db.name()) == 0 {
         assert!(
             Instant::now() < deadline,
             "the read never parked on the gate, so its snapshot was never pinned"

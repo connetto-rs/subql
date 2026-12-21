@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 
 use subql::compiler::vm::refusal::{ArithmeticOp, EvaluationRefusal};
@@ -18,10 +16,9 @@ const OVERFLOWS: &str = "SELECT * FROM t WHERE qty + 9223372036854775807 > 0";
 /// sound one and told which of the two failed.
 #[test]
 fn one_consumer_with_two_subscriptions_fails_only_the_overflowing_one() {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+    let db = crate::common::catalog(DDL);
+    let table = catalog_helpers::table_id::<Postgres>(&db, "t").expect("t is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> = SubscriptionEngine::new(db);
 
     let overflowing = engine
         .register(SubscriptionRequest::new(7u64, OVERFLOWS))
@@ -86,10 +83,9 @@ fn a_term_that_short_circuits_the_overflow_keeps_its_subscriber_answered() {
           WHERE user_id = current_setting('app.user_id', true)) \
          OR qty + 9223372036854775807 > 0";
 
-    let db = deployment::db(DDL_TERM);
-    let docs =
-        catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    let db = crate::common::deployment_catalog(DDL_TERM);
+    let docs = catalog_helpers::table_id::<Postgres>(&db, "docs").expect("docs is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
         SubscriptionEngine::new(db).with_deployment(deployment::callers());
 
     let subscribe = |consumer: u64, projects: &[i64]| {
@@ -158,10 +154,9 @@ fn an_aggregate_update_refused_on_one_version_folds_nothing() {
         (-1i64, 1i64, "old served, new refused"),
         (1, -1, "the mirror"),
     ] {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-        let table =
-            catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        let db = crate::common::catalog(DDL);
+        let table = catalog_helpers::table_id::<Postgres>(&db, "t").expect("t is in the catalog");
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
             SubscriptionEngine::new(db);
 
         let subscription = engine

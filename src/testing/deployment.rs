@@ -1,7 +1,7 @@
 //! Explicit PostgreSQL roles and caller settings for authorization fixtures.
 
-use sql_traits::structs::{Deployment, ParserDB, SessionSetting, SetPacking, SettingValue};
-use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
+use sql_traits::structs::{Deployment, SessionSetting, SetPacking, SettingValue};
+use sqlparser::ast::DataType;
 use std::collections::BTreeMap;
 
 /// The fixture's login and acting role.
@@ -10,16 +10,6 @@ pub const ROLE: &str = "app_user";
 /// Roles and table privileges for row-security fixtures.
 pub const ROLES: &str = "CREATE ROLE app_user LOGIN;
 ALTER DEFAULT PRIVILEGES GRANT ALL PRIVILEGES ON TABLES TO app_user;";
-
-/// Parse a fixture with its deployment role declared.
-///
-/// # Panics
-/// Panics if the fixture is invalid PostgreSQL DDL.
-#[must_use]
-pub fn db(sql: &str) -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, &format!("{ROLES}\n{sql}"))
-        .expect("the authorization fixture parses")
-}
 
 /// Declare the fixture's caller settings and any explicit overrides.
 ///

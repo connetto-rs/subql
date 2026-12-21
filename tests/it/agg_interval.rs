@@ -8,8 +8,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Interval, Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -20,11 +18,11 @@ use subql::{
 const DDL: &str = "CREATE TABLE shifts (id INT PRIMARY KEY, crew TEXT, span INTERVAL);";
 
 type Event = TestEvent<Pg18, PgLsn>;
-type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<Event, DefaultIds>;
 
 fn engine() -> (Engine, TableId) {
-    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let shifts = catalog_helpers::table_id::<Postgres, _>(&database, "shifts").unwrap();
+    let database = crate::common::catalog(DDL);
+    let shifts = catalog_helpers::table_id::<Postgres>(&database, "shifts").unwrap();
     (SubscriptionEngine::new(database), shifts)
 }
 
@@ -100,7 +98,80 @@ fn printed(value: &AggValue) -> String {
 /// `SUM` keeps the fields apart and `AVG` divides as PostgreSQL does, and
 /// both follow inserts, updates and deletes back to NULL.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn sum_and_avg_follow_every_change() {
+    for (total, count, expected) in [
+        ("1 day", 7, "03:25:42.857143"),
+        ("2000000000:00:00", 2, "1000000000:00:00"),
+        ("infinity", 1, "infinity"),
+    ] {
+        let (mut probe, _) = engine();
+        register(&mut probe, 1, "SELECT AVG(span) FROM shifts");
+        let seed = if total == "infinity" {
+            seed_row(None, 0, count, 0)
+        } else {
+            seed_row(Some(total), count, 0, 0)
+        };
+        let seeded = value(&install(&mut probe, 1, vec![seed]).unwrap());
+        assert_eq!(
+            seeded,
+            AggValue::Avg(Some(NumericValue::Interval(interval(expected))))
+        );
+    }
+    {
+        let (mut probe, table) = engine();
+        register(&mut probe, 1, "SELECT SUM(span) FROM shifts");
+        assert_eq!(
+            value(&install(&mut probe, 1, vec![seed_row(None, 0, 0, 0)]).unwrap()),
+            AggValue::Sum(None)
+        );
+        probe.reset_aggregate_value(1);
+        install(&mut probe, 1, vec![seed_row(Some("1 day"), 1, 1, 0)]).unwrap();
+        assert_eq!(
+            value(
+                &probe
+                    .aggregate_updates(&delete(table, 2, "a", Some("infinity"), 10))
+                    .unwrap()
+            ),
+            AggValue::Sum(Some(NumericValue::Interval(interval("1 day"))))
+        );
+        register(
+            &mut probe,
+            2,
+            "SELECT crew, SUM(span) FROM shifts GROUP BY crew",
+        );
+        install(&mut probe, 2, Vec::new()).unwrap();
+        register(&mut probe, 3, "SELECT COUNT(span) FROM shifts");
+        install(&mut probe, 3, vec![vec![Value::Int(0)]]).unwrap();
+        for (identifier, crew, span) in [(3, "a", "1 day"), (4, "b", "2 days")] {
+            let updates = probe
+                .aggregate_updates(&insert(table, identifier, crew, Some(span), 20))
+                .unwrap();
+            let count = updates
+                .iter()
+                .find(|update| update.subscription == 3)
+                .unwrap();
+            assert_eq!(
+                count.folded_value(),
+                Some(AggValue::CountColumn(identifier - 2))
+            );
+            let grouped = updates
+                .iter()
+                .find(|update| update.subscription == 2)
+                .unwrap();
+            assert_eq!(
+                grouped.group.as_ref().unwrap().values,
+                vec![Value::String(crew.into())]
+            );
+            assert_eq!(
+                grouped.folded_value(),
+                Some(AggValue::Sum(Some(NumericValue::Interval(interval(span)))))
+            );
+        }
+    }
     let (mut engine, shifts) = engine();
     register(&mut engine, 1, "SELECT SUM(span) FROM shifts");
     register(&mut engine, 2, "SELECT AVG(span) FROM shifts");
@@ -157,6 +228,63 @@ fn sum_and_avg_follow_every_change() {
 /// `interval out of range`, so the total stops and a read answers.
 #[test]
 fn a_total_postgres_raises_on_stops_maintenance() {
+    for total in ["2000000000 days", "2000000000:00:00"] {
+        let (mut probe, table) = engine();
+        register(&mut probe, 1, "SELECT SUM(span) FROM shifts");
+        install(&mut probe, 1, vec![seed_row(Some(total), 1, 0, 0)]).unwrap();
+        let updates = probe
+            .aggregate_updates(&insert(table, 2, "a", Some(total), 10))
+            .unwrap();
+        assert_eq!(
+            updates.transitions[0].reason,
+            subql::MaintenanceStopReason::SumOutOfRange { table_id: table }
+        );
+    }
+    {
+        let (mut probe, table) = engine();
+        register(&mut probe, 1, "SELECT SUM(span) FROM shifts");
+        install(&mut probe, 1, vec![seed_row(None, 0, 0, 0)]).unwrap();
+        let malformed = TestEvent::insert(
+            table,
+            vec![Value::Int(1), Value::String("a".into()), Value::Int(1)],
+        )
+        .with_pk_columns([0u16])
+        .with_checkpoint(PgLsn(10));
+        assert_eq!(
+            probe.aggregate_updates(&malformed).unwrap().transitions[0].reason,
+            subql::MaintenanceStopReason::SumOutOfRange { table_id: table }
+        );
+        register(
+            &mut probe,
+            2,
+            "SELECT crew, SUM(span) FROM shifts GROUP BY crew",
+        );
+        let mut invalid = vec![Value::String("a".into())];
+        invalid.extend(seed_row(None, 0, 1, 1));
+        invalid.push(Value::Int(2));
+        assert_eq!(
+            install(&mut probe, 2, vec![invalid]).err(),
+            Some(AggregateInstallError::SumOutOfRange(2))
+        );
+    }
+    {
+        let catalog =
+            crate::common::catalog("CREATE TABLE totals (id INT PRIMARY KEY, amount NUMERIC)");
+        let table = catalog_helpers::table_id::<Postgres>(&catalog, "totals").unwrap();
+        let mut probe: Engine = SubscriptionEngine::new(catalog);
+        register(&mut probe, 1, "SELECT SUM(amount) FROM totals");
+        install(&mut probe, 1, vec![vec![Value::Null, Value::Int(0)]]).unwrap();
+        let malformed = TestEvent::insert(
+            table,
+            vec![Value::Int(1), Value::Interval(interval("1 day"))],
+        )
+        .with_pk_columns([0u16])
+        .with_checkpoint(PgLsn(10));
+        assert_eq!(
+            probe.aggregate_updates(&malformed).unwrap().transitions[0].reason,
+            subql::MaintenanceStopReason::SumOutOfRange { table_id: table }
+        );
+    }
     let (mut engine, shifts) = engine();
     register(&mut engine, 1, "SELECT SUM(span) FROM shifts");
     assert_eq!(
@@ -191,7 +319,20 @@ fn what_is_not_maintained_is_read() {
         "SELECT crew, AVG(span) FROM shifts GROUP BY crew HAVING COUNT(span) > 1",
     ] {
         let registered = crate::common::semantics::register::<Pg18>(DDL, statement);
-        assert!(registered.not_served_because.is_some(), "{statement}");
+        assert!(
+            !matches!(registered.tier, subql::Tier::InProcess(_)),
+            "{statement}"
+        );
+        assert!(
+            matches!(
+                registered.not_served_because,
+                Some(
+                    subql::NotServed::UnfoldableAggregate { .. }
+                        | subql::NotServed::UnsupportedSql(_)
+                )
+            ),
+            "{statement}"
+        );
     }
     assert!(crate::common::semantics::register::<Pg18>(
         DDL,
@@ -208,9 +349,9 @@ fn what_is_not_maintained_is_read() {
 fn the_replay_detector_folds_an_interval_sum() {
     use subql::{ReplayAnswer, ReplayDetector, ReplayTable, ReplayValue};
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let shifts = catalog_helpers::table_id::<Postgres, _>(&catalog, "shifts").unwrap();
-    let engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    let catalog = crate::common::catalog(DDL);
+    let shifts = catalog_helpers::table_id::<Postgres>(&catalog, "shifts").unwrap();
+    let engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
         SubscriptionEngine::new(catalog.clone());
     let spec = || SubscriptionRequest::new(1, "SELECT SUM(span) FROM shifts");
     let mut detector: ReplayDetector<Pg18> = engine

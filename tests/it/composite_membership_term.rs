@@ -4,8 +4,6 @@
 //! membership rows move the pair set.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::testing::{deployment, TestEvent};
 use subql::{
@@ -25,14 +23,13 @@ const TERM: &str = "SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM shares s \
      WHERE s.tenant_id = docs.tenant_id AND s.doc_id = docs.id \
        AND s.viewer = current_setting('app.user_id', true))";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn engine() -> (Engine, TableId, TableId) {
-    let db = deployment::db(DDL);
-    let docs =
-        catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
+    let db = crate::common::deployment_catalog(DDL);
+    let docs = catalog_helpers::table_id::<Postgres>(&db, "docs").expect("docs is in the catalog");
     let shares =
-        catalog_helpers::table_id::<Postgres, _>(&db, "shares").expect("shares is in the catalog");
+        catalog_helpers::table_id::<Postgres>(&db, "shares").expect("shares is in the catalog");
     let engine = SubscriptionEngine::new(db)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, docs, shares)
@@ -126,7 +123,7 @@ fn a_missing_cell_beside_a_null_one_is_not_unanswered() {
 /// An updated membership row reports both halves of the move.
 #[test]
 fn an_updated_membership_row_reports_both_halves() {
-    let (mut engine, _, shares) = engine();
+    let (mut engine, docs, shares) = engine();
     engine.register(subscribe(1, "alice", &[(1, 5)])).unwrap();
 
     let moved = TestEvent::update(shares, share(1, 5, "alice"), share(2, 9, "alice"))
@@ -145,13 +142,121 @@ fn an_updated_membership_row_reports_both_halves() {
             (vec![Value::Int(2), Value::Int(9)], true),
         ]
     );
+    assert_eq!(
+        engine
+            .consumers(&TestEvent::insert(docs, doc(5, 1)))
+            .unwrap()
+            .inserted(),
+        [0_u64; 0]
+    );
+    assert_eq!(
+        engine
+            .consumers(&TestEvent::insert(docs, doc(9, 2)))
+            .unwrap()
+            .inserted(),
+        &[1]
+    );
+    let inserted = engine
+        .consumers(&TestEvent::insert(shares, share(3, 10, "alice")))
+        .unwrap();
+    assert_eq!(
+        inserted.narrowings()[0].values,
+        vec![Value::Int(3), Value::Int(10)]
+    );
+    assert!(inserted.narrowings()[0].entered);
+    let deleted = engine
+        .consumers(&TestEvent::delete(shares, share(3, 10, "alice")))
+        .unwrap();
+    assert_eq!(
+        deleted.narrowings()[0].values,
+        vec![Value::Int(3), Value::Int(10)]
+    );
+    assert!(!deleted.narrowings()[0].entered);
+    engine.consumers(&TestEvent::truncate(shares)).unwrap();
+    assert_eq!(
+        engine
+            .consumers(&TestEvent::insert(docs, doc(9, 2)))
+            .unwrap()
+            .inserted(),
+        [0_u64; 0]
+    );
+    engine
+        .register(
+            SubscriptionRequest::new(
+                2,
+                TERM.replace(
+                    "s.viewer = current_setting('app.user_id', true)",
+                    "s.viewer = ANY(string_to_array(current_setting('app.subjects', true), ','))",
+                ),
+            )
+            .subjects([Value::String("bob".into())])
+            .term_values(
+                vec!["tenant_id", "id"],
+                vec![(
+                    Value::String("bob".into()),
+                    vec![Value::Int(4), Value::Int(11)],
+                )],
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        engine
+            .consumers(&TestEvent::insert(docs, doc(11, 4)))
+            .unwrap()
+            .inserted(),
+        &[2]
+    );
 }
 
 /// `describe_terms` names both pairs, in the filter's order, and hands over a
 /// runnable seed read projecting the membership columns in the same order.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn describe_terms_names_both_pairs_and_the_seed_read() {
-    let (engine, _, _) = engine();
+    use diesel::connection::SimpleConnection;
+    use diesel::{ExpressionMethods as _, RunQueryDsl as _};
+    diesel::table! {
+        shares (tenant_id, doc_id, viewer) {
+            tenant_id -> Integer,
+            doc_id -> Integer,
+            viewer -> Text,
+        }
+    }
+    #[derive(Debug, PartialEq, diesel::QueryableByName)]
+    struct Grant {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        viewer: String,
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        tenant_id: i32,
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        doc_id: i32,
+    }
+    let database = crate::common::pg_database();
+    database.apply(&format!("{} {DDL}", deployment::ROLES));
+    let mut connection = database.connect();
+    diesel::insert_into(shares::table)
+        .values(&[
+            (
+                shares::tenant_id.eq(1),
+                shares::doc_id.eq(5),
+                shares::viewer.eq("alice"),
+            ),
+            (
+                shares::tenant_id.eq(2),
+                shares::doc_id.eq(9),
+                shares::viewer.eq("bob"),
+            ),
+        ])
+        .execute(&mut connection)
+        .unwrap();
+    connection
+        .batch_execute("SET app.user_id = 'alice'")
+        .unwrap();
+    let mut engine: Engine = SubscriptionEngine::new(database.read())
+        .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     let described = engine
         .describe_terms(&SubscriptionRequest::new(1u64, TERM))
         .expect("the composite term is describable");
@@ -181,6 +286,42 @@ fn describe_terms_names_both_pairs_and_the_seed_read() {
          WHERE s.viewer = current_setting('app.user_id', true)",
         "the seed projects the granting subject, then the membership columns in pair order"
     );
+    // The term compiler supplies this query at runtime.
+    let grants = diesel::sql_query(&term.seed_sql)
+        .load::<Grant>(&mut connection)
+        .unwrap();
+    assert_eq!(
+        grants,
+        vec![Grant {
+            viewer: "alice".into(),
+            tenant_id: 1,
+            doc_id: 5
+        }]
+    );
+    for statement in [
+        TERM.replace("EXISTS", "NOT EXISTS"),
+        format!(
+            "{} IS NOT TRUE",
+            TERM.replace("WHERE EXISTS", "WHERE (EXISTS")
+        ) + ")",
+        "SELECT * FROM docs WHERE (tenant_id, id) IN (SELECT tenant_id, doc_id FROM shares)".into(),
+    ] {
+        assert!(engine
+            .describe_terms(&SubscriptionRequest::new(1, statement))
+            .is_err());
+    }
+    for (columns, values) in [
+        (vec!["tenant_id", "id"], vec![Value::Int(1)]),
+        (vec!["tenant_id"], vec![Value::Int(1)]),
+    ] {
+        assert!(engine
+            .register(
+                SubscriptionRequest::new(1, TERM)
+                    .subscriber(Value::String("alice".into()))
+                    .term_values(columns, vec![(Value::String("alice".into()), values)])
+            )
+            .is_err());
+    }
 }
 
 mod refusals {
@@ -224,6 +365,33 @@ mod refusals {
             "document 1 under tenant 5 crosses the pair"
         );
 
+        engine
+            .register(
+                SubscriptionRequest::new(2, REVERSED)
+                    .subscriber(Value::String("bob".into()))
+                    .term_values(
+                        vec!["tenant_id", "id"],
+                        vec![(
+                            Value::String("bob".into()),
+                            vec![Value::Int(1), Value::Int(7)],
+                        )],
+                    ),
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .consumers(&TestEvent::insert(docs, doc(7, 1)))
+                .unwrap()
+                .inserted(),
+            &[2]
+        );
+        assert_eq!(
+            engine
+                .consumers(&TestEvent::insert(docs, doc(7, 7)))
+                .unwrap()
+                .inserted(),
+            [0_u64; 0]
+        );
         let granted = TestEvent::insert(shares, share(1, 6, "alice"));
         let narrowings = engine.consumers(&granted).unwrap();
         assert_eq!(

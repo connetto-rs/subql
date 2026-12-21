@@ -2,8 +2,6 @@
 //! `Tier::WholeRows`, emit one trigger, and leave neighboring subscriptions live.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -19,12 +17,11 @@ const BOUND_GROUPED_SQL: &str =
     "SELECT region, COUNT(*) FROM orders WHERE amount > $1 GROUP BY region";
 
 type Event = TestEvent<Pg18, PgLsn>;
-type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<Event, DefaultIds>;
 
 fn engine(group_limit: usize) -> (Engine, TableId) {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    let table =
-        catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
+    let catalog = crate::common::catalog(DDL);
+    let table = catalog_helpers::table_id::<Postgres>(&catalog, "orders").expect("orders resolves");
     (
         SubscriptionEngine::new(catalog).with_max_groups_per_aggregate(group_limit),
         table,
@@ -93,6 +90,36 @@ fn assert_whole_transition(
 
 #[test]
 fn a_new_group_over_the_limit_changes_the_existing_subscription_to_whole_rows() {
+    {
+        let (mut seeded, _) = engine(1);
+        let subscription = seeded
+            .register(SubscriptionRequest::new(7, BOUND_GROUPED_SQL).binds(vec![Value::Int(0)]))
+            .unwrap()
+            .subscription_id;
+        let installed = Install::install(
+            &mut seeded,
+            subscription,
+            AggregateSeedInstall {
+                rows: vec![
+                    vec![Value::String("north".into()), Value::Int(1), Value::Int(1)],
+                    vec![Value::String("south".into()), Value::Int(1), Value::Int(1)],
+                ],
+                fence: None,
+            },
+        )
+        .unwrap();
+        assert!(installed.updates.is_empty());
+        assert_eq!(installed.transitions.len(), 1);
+        assert_whole_transition(
+            &installed.transitions[0],
+            subscription,
+            &MaintenanceStopReason::GroupLimit { limit: 1 },
+        );
+        let Tier::WholeRows { query, .. } = &installed.transitions[0].to else {
+            panic!("whole row transition");
+        };
+        assert_eq!(query.binds(), &[Value::Int(0)]);
+    }
     let (mut engine, orders) = engine(1);
     let registered = engine
         .register(SubscriptionRequest::new(7u64, BOUND_GROUPED_SQL).binds(vec![Value::Int(0)]))
@@ -231,16 +258,11 @@ fn an_unanswerable_filter_cell_stops_maintenance_instead_of_half_folding() {
 #[test]
 fn a_stopped_aggregate_comes_back_as_its_whole_reread() {
     let store = tempfile::tempdir().expect("temp dir");
-    let open = || {
-        Engine::with_storage(
-            ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
-            store.path().to_path_buf(),
-        )
-        .unwrap()
-    };
+    let open =
+        || Engine::with_storage(crate::common::catalog(DDL), store.path().to_path_buf()).unwrap();
     let (mut engine, _) = open().into_parts();
     engine.set_rotation_threshold(0);
-    let orders = catalog_helpers::table_id::<Postgres, _>(engine.database(), "orders").unwrap();
+    let orders = catalog_helpers::table_id::<Postgres>(engine.database(), "orders").unwrap();
 
     let aggregate = engine
         .register(SubscriptionRequest::new(7u64, FILTERED_SQL))

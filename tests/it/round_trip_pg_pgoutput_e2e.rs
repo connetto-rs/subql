@@ -1,21 +1,4 @@
-//! Full CDC round-trip integration test (section 1 of the handoff), on
-//! the pgoutput vehicle.
-//!
-//! Two phases so that update and delete are real patchset ops (see
-//! `common::dispatch`): a seed phase inserts rows, then a mutate phase
-//! updates one row and deletes another, matched on a UUID primary key.
-//! Each phase drains the pgoutput slot as binary logical-replication
-//! messages and decodes them to `ChangeEvent` through `PgOutputDecoder`,
-//! exactly as a replication client would. One decoder spans both drains
-//! so its relation cache persists.
-//!
-//! Docker-backed. Run with:
-//!
-//! ```sh
-//! cargo test --test it round_trip_pg_pgoutput_e2e:: \
-//!     --features "pgoutput-emit apply-patchset-postgres apply-patchset-sqlite" \
-//!     -- --ignored --nocapture
-//! ```
+//! Typed PostgreSQL and SQLite round trips through `pgoutput`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -53,9 +36,7 @@ fn drain(pg: &mut PgConnection, slot: &str, decoder: &mut PgOutputDecoder) -> Ve
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn round_trip_pgoutput_dispatches_bool_uuid_domain_enum() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let mut pg = db.connect();
     let slot = db.slot(SLOT);
@@ -63,7 +44,7 @@ fn round_trip_pgoutput_dispatches_bool_uuid_domain_enum() {
     common::dispatch::create_schema(&mut pg);
     common::create_publication(&mut pg, PUBLICATION, "orders");
     common::create_pgoutput_slot(&mut pg, &slot);
-    let catalog = common::dispatch::subql_catalog();
+    let catalog = db.read();
     let mut decoder = PgOutputDecoder::with_protocol_version(1);
 
     // Seed phase: inserts.

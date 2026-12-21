@@ -400,7 +400,7 @@ mod tests {
     use core::fmt::Write as _;
 
     use bigdecimal::BigDecimal;
-    use sql_traits::structs::ParserDB;
+    use pg_diesel::PgDieselDatabase;
     use sqlite_diff_rs::pg_walstream::{ChangeEvent, ColumnValue, EventType, Lsn, RowData};
     use sqlite_diff_rs::{ParsedDiffSet, PatchsetOp, Value as WireValue};
     use sqlparser::dialect::PostgreSqlDialect;
@@ -449,17 +449,17 @@ mod tests {
         ("inet", "10.0.0.1/8"),
     ];
 
-    fn database() -> ParserDB {
+    fn database() -> PgDieselDatabase {
         let mut ddl = String::from("CREATE EXTENSION vector; CREATE TABLE t (id INT PRIMARY KEY");
         for (index, (declared, _)) in COLUMNS.iter().enumerate() {
             write!(ddl, ", c{index} {declared}").unwrap();
         }
         ddl.push_str(");");
-        ParserDB::parse(&PostgreSqlDialect {}, &ddl).unwrap()
+        crate::testdb::database(&ddl)
     }
 
     /// What the replica stores for each column of one pgoutput insert.
-    fn row(database: &ParserDB) -> Vec<WireValue<String, Vec<u8>>> {
+    fn row(database: &PgDieselDatabase) -> Vec<WireValue<String, Vec<u8>>> {
         let mut cells = vec![(String::from("id"), ColumnValue::text("1"))];
         for (index, (_, text)) in COLUMNS.iter().enumerate() {
             cells.push((format!("c{index}"), ColumnValue::text(text)));
@@ -493,8 +493,9 @@ mod tests {
 
     /// The value subql holds for a cell: the row decode of its declared
     /// type, and the text a read hands back for a type it does not model.
-    fn held(database: &ParserDB, column: u16, text: &str) -> Value<Postgres> {
-        catalog_helpers::column_scalar_kind::<Postgres, _>(database, 0, column).map_or_else(
+    fn held(database: &PgDieselDatabase, column: u16, text: &str) -> Value<Postgres> {
+        let table = catalog_helpers::table_id::<Postgres>(database, "t").unwrap();
+        catalog_helpers::column_scalar_kind::<Postgres>(database, table, column).map_or_else(
             || Value::String(text.into()),
             |kind| {
                 crate::wal::pg_type::text_to_pg_value_by_kind(text, kind.declared_type().unwrap())
@@ -502,11 +503,10 @@ mod tests {
         )
     }
 
-    fn layout(database: &ParserDB, sql: &str) -> StorageLayout {
+    fn layout(database: &PgDieselDatabase, sql: &str) -> StorageLayout {
         let statement =
             crate::compiler::sql_shape::parse_single_statement(sql, &PostgreSqlDialect {}).unwrap();
-        crate::compiler::storage_layout::storage_layout::<Pg18, _>(&statement, database, true)
-            .unwrap()
+        crate::compiler::storage_layout::storage_layout::<Pg18>(&statement, database, true).unwrap()
     }
 
     const fn class(value: &WireValue<String, Vec<u8>>) -> Option<StorageClass> {
@@ -556,12 +556,10 @@ mod tests {
     /// the same value.
     #[test]
     fn folded_results_store_as_their_answer_type_does() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE TABLE t (id INT PRIMARY KEY, i INT, n NUMERIC, r REAL, d DOUBLE PRECISION, \
              v INTERVAL);",
-        )
-        .unwrap();
+        );
         let encoder = StorageEncoder::new();
         let decimal = |text: &str| text.parse::<BigDecimal>().unwrap();
         let cases = [
@@ -641,11 +639,7 @@ mod tests {
     /// reason.
     #[test]
     fn values_without_a_storage_form_are_refused() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE a (id INT PRIMARY KEY, x INT[]);",
-        )
-        .unwrap();
+        let database = crate::testdb::database("CREATE TABLE a (id INT PRIMARY KEY, x INT[]);");
         let array = layout(&database, "SELECT x FROM a").outputs()[0];
         let uuid = Some(StorageType::new(sqlite_diff_rs::WireType::Uuid));
         let encoder = StorageEncoder::default();

@@ -1,0 +1,5 @@
+CREATE ROLE app_user LOGIN;
+ALTER DEFAULT PRIVILEGES GRANT ALL PRIVILEGES ON TABLES TO app_user;
+CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE project_members(project_id INTEGER REFERENCES projects(id), user_id TEXT, PRIMARY KEY(project_id, user_id));
+CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER, title TEXT, score DOUBLE PRECISION);

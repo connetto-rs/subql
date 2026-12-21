@@ -17,7 +17,7 @@ use crate::backend::Pg18;
 
 use diesel::result::Error as DieselError;
 use diesel::sqlite::Sqlite;
-use sql_traits::prelude::DatabaseLike;
+
 use sqlite_diff_rs::{Adapter, Binder, DefaultBinder, Value};
 
 use super::columns::{unknown_column_error, ColumnIndex};
@@ -29,11 +29,11 @@ use super::columns::{unknown_column_error, ColumnIndex};
 /// Source and target speak the same affinity-based SQLite type system,
 /// so no per-column dispatch is needed. See the module docs.
 #[derive(Debug)]
-pub struct SqliteAdapter<'db, DB: DatabaseLike> {
-    columns: ColumnIndex<'db, DB>,
+pub struct SqliteAdapter<'db> {
+    columns: ColumnIndex<'db>,
 }
 
-impl<'db, DB: DatabaseLike> SqliteAdapter<'db, DB> {
+impl<'db> SqliteAdapter<'db> {
     /// Index the catalog once and build the adapter over the index.
     ///
     /// After construction the adapter holds no catalog handle at all, so
@@ -42,16 +42,15 @@ impl<'db, DB: DatabaseLike> SqliteAdapter<'db, DB> {
     /// # Errors
     /// [`CatalogError`](crate::CatalogError) when the catalog fails to
     /// yield a table's columns.
-    pub fn new(catalog: &'db DB) -> Result<Self, crate::CatalogError> {
+    pub fn new(catalog: &'db crate::PgDieselDatabase) -> Result<Self, crate::CatalogError> {
         Ok(Self {
             columns: ColumnIndex::new::<Pg18>(catalog)?,
         })
     }
 }
 
-impl<DB, S, B> Adapter<Sqlite, S, B> for SqliteAdapter<'_, DB>
+impl<S, B> Adapter<Sqlite, S, B> for SqliteAdapter<'_>
 where
-    DB: DatabaseLike,
     S: AsRef<str> + Sync,
     B: AsRef<[u8]> + Sync,
 {

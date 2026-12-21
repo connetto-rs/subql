@@ -1,10 +1,9 @@
 //! Statements of the answers the engine maintains itself, across a restart.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Postgres;
 use subql::testing::TestEvent;
+use subql::PgDieselDatabase;
 use subql::{catalog_helpers, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status TEXT);\
@@ -12,12 +11,12 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status 
 
 use crate::common::store::{StoredEngine, TempStore};
 
-fn catalog() -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
+fn catalog() -> PgDieselDatabase {
+    crate::common::catalog(DDL)
 }
 
 fn table(name: &str) -> subql::TableId {
-    catalog_helpers::table_id::<Postgres, _>(&catalog(), name).expect("the table exists")
+    catalog_helpers::table_id::<Postgres>(&catalog(), name).expect("the table exists")
 }
 
 /// A registration that snapshots itself saves its own statement.
@@ -100,61 +99,202 @@ fn a_statement_without_its_predicate_is_not_reported() {
 /// that never fills leaves every shard naming answers the session took
 /// with it.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn ending_a_session_stops_its_answers_coming_back() {
-    let store = TempStore::new();
-    let mut engine = store.open(catalog());
-    engine
-        .register(
-            SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE status = 'paid'")
-                .scope(subql::SubscriptionScope::Session(7)),
-        )
-        .expect("the session's filter registers");
-    engine
-        .register(
-            SubscriptionRequest::new(2u64, "SELECT MIN(price) FROM orders")
-                .scope(subql::SubscriptionScope::Session(7)),
-        )
-        .expect("the session's read answer registers");
-    engine.snapshot_table(table("orders")).expect("snapshot");
+    {
+        let store = TempStore::new();
+        let mut engine = store.open(catalog());
+        engine
+            .register(
+                SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE status = 'paid'")
+                    .scope(subql::SubscriptionScope::Session(7)),
+            )
+            .expect("the session's filter registers");
+        engine
+            .register(
+                SubscriptionRequest::new(2u64, "SELECT MIN(price) FROM orders")
+                    .scope(subql::SubscriptionScope::Session(7)),
+            )
+            .expect("the session's read answer registers");
+        engine.snapshot_table(table("orders")).expect("snapshot");
 
-    let report = engine.unregister_session(7);
-    assert_eq!(report.removed_bindings, 1, "the session held one answer");
-    assert_eq!(report.removed_predicates, 1, "whose predicate went with it");
-    assert_eq!(report.removed_consumers, 1, "as did its consumer");
-    assert_eq!(report.removed_reads, 1, "and one answer a read served");
-    drop(engine);
+        let report = engine.unregister_session(7);
+        assert_eq!(report.removed_bindings, 1, "the session held one answer");
+        assert_eq!(report.removed_predicates, 1, "whose predicate went with it");
+        assert_eq!(report.removed_consumers, 1, "as did its consumer");
+        assert_eq!(report.removed_reads, 1, "and one answer a read served");
+        drop(engine);
 
-    let (mut restored, reads) = store.open_reporting(catalog());
-    assert_eq!(
-        restored.subscription_count(),
-        0,
-        "the session's maintained answer does not come back"
-    );
-    assert!(
-        reads.restored.is_empty(),
-        "nor the one a read served, got {:?}",
-        reads.restored
-    );
-    assert_eq!(
-        restored.reread_count(),
-        0,
-        "and the read registry is empty, not merely unreported"
-    );
-    let notified = restored
-        .consumers(&TestEvent::insert(
-            table("orders"),
-            vec![
-                subql::backend::Value::Int(1),
-                subql::backend::Value::Float(5.0),
-                subql::backend::Value::String("paid".into()),
-            ],
-        ))
-        .expect("the event dispatches");
-    assert!(
-        notified.inserted().is_empty(),
-        "and nobody is notified for it, got {:?}",
-        notified.inserted()
-    );
+        let (mut restored, reads) = store.open_reporting(catalog());
+        assert_eq!(
+            restored.subscription_count(),
+            0,
+            "the session's maintained answer does not come back"
+        );
+        assert!(
+            reads.restored.is_empty(),
+            "nor the one a read served, got {:?}",
+            reads.restored
+        );
+        assert_eq!(
+            restored.reread_count(),
+            0,
+            "and the read registry is empty, not merely unreported"
+        );
+        let notified = restored
+            .consumers(&TestEvent::insert(
+                table("orders"),
+                vec![
+                    subql::backend::Value::Int(1),
+                    subql::backend::Value::Float(5.0),
+                    subql::backend::Value::String("paid".into()),
+                ],
+            ))
+            .expect("the event dispatches");
+        assert!(
+            notified.inserted().is_empty(),
+            "and nobody is notified for it, got {:?}",
+            notified.inserted()
+        );
+    }
+
+    {
+        let store = TempStore::new();
+        let mut engine = store.open(catalog());
+        let answer = engine
+            .register(SubscriptionRequest::new(
+                1u64,
+                "SELECT MIN(price) FROM orders",
+            ))
+            .expect("the extreme registers")
+            .subscription_id;
+        assert_eq!(engine.reread_count(), 1);
+        assert!(engine.unregister_reread(answer), "the caller ends it");
+        drop(engine);
+
+        let restored = StoredEngine::with_storage(catalog(), store.path()).expect("reopen");
+        assert!(
+            restored.reads().restored.is_empty(),
+            "an ended answer stays ended, got {:?}",
+            restored.reads().restored
+        );
+    }
+
+    {
+        let store = TempStore::new();
+        let mut engine = store.open(catalog());
+        let answer = engine
+            .register(SubscriptionRequest::new(
+                1u64,
+                "SELECT * FROM orders WHERE status = 'paid'",
+            ))
+            .expect("the filter registers")
+            .subscription_id;
+        engine.snapshot_table(table("orders")).expect("snapshot");
+        assert!(engine.unregister_subscription(answer), "the caller ends it");
+        drop(engine);
+
+        let (mut restored, reads) = store.open_reporting(catalog());
+        assert!(
+            reads.in_process.is_empty(),
+            "an ended answer keeps no statement"
+        );
+        assert_eq!(
+            restored.subscription_count(),
+            0,
+            "the shard does not bring the ended answer back"
+        );
+        let notified = restored
+            .consumers(&TestEvent::insert(
+                table("orders"),
+                vec![
+                    subql::backend::Value::Int(1),
+                    subql::backend::Value::Float(5.0),
+                    subql::backend::Value::String("paid".into()),
+                ],
+            ))
+            .expect("the event dispatches");
+        assert!(
+            notified.inserted().is_empty(),
+            "nobody is notified for an answer the caller ended, got {:?}",
+            notified.inserted()
+        );
+    }
+
+    {
+        const FILTER: &str = "SELECT * FROM orders WHERE status = 'paid'";
+        let store = TempStore::new();
+        let mut engine = store.open(catalog());
+        engine
+            .register(SubscriptionRequest::new(1u64, FILTER))
+            .expect("the filter registers");
+        engine.snapshot_table(table("orders")).expect("snapshot");
+        let report = engine
+            .unregister_query(1u64, FILTER)
+            .expect("the statement names a predicate");
+        assert_eq!(report.removed_bindings, 1, "the answer is ended");
+        drop(engine);
+
+        let (mut restored, _reads) = store.open_reporting(catalog());
+        assert_eq!(
+            restored.subscription_count(),
+            0,
+            "ending by statement survives the restart"
+        );
+        let notified = restored
+            .consumers(&TestEvent::insert(
+                table("orders"),
+                vec![
+                    subql::backend::Value::Int(1),
+                    subql::backend::Value::Float(5.0),
+                    subql::backend::Value::String("paid".into()),
+                ],
+            ))
+            .expect("the event dispatches");
+        assert!(
+            notified.inserted().is_empty(),
+            "nobody is notified, got {:?}",
+            notified.inserted()
+        );
+    }
+
+    {
+        const FILTER: &str = "SELECT * FROM orders WHERE status = 'paid'";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut engine = StoredEngine::with_storage(catalog(), dir.path().to_path_buf())
+            .expect("open store")
+            .into_parts()
+            .0;
+        engine
+            .register(
+                SubscriptionRequest::new(1u64, FILTER).scope(subql::SubscriptionScope::Session(7)),
+            )
+            .expect("the leaving session registers");
+        engine
+            .register(SubscriptionRequest::new(2u64, FILTER))
+            .expect("the durable answer registers");
+
+        engine.unregister_session(7);
+
+        let notified = engine
+            .consumers(&TestEvent::insert(
+                table("orders"),
+                vec![
+                    subql::backend::Value::Int(1),
+                    subql::backend::Value::Float(5.0),
+                    subql::backend::Value::String("paid".into()),
+                ],
+            ))
+            .expect("the event dispatches");
+        assert_eq!(
+            notified.inserted(),
+            &[2],
+            "the consumer that stayed is still named and still told"
+        );
+    }
 }
 
 /// Under `Required`, a batch that cannot be written is not registered.
@@ -166,67 +306,196 @@ fn ending_a_session_stops_its_answers_coming_back() {
 /// restart will not bring back.
 #[test]
 fn a_batch_that_cannot_be_written_is_rolled_back() {
-    let store = TempStore::new();
-    let path = store.path();
-    let mut engine = store.open(catalog());
-    engine.set_durability_mode(subql::DurabilityMode::Required);
-    engine.set_rotation_threshold(0);
+    {
+        let store = TempStore::new();
+        let path = store.path();
+        let mut engine = store.open(catalog());
+        engine.set_durability_mode(subql::DurabilityMode::Required);
+        engine.set_rotation_threshold(0);
+        std::fs::remove_dir_all(&path).expect("remove the store directory");
+        assert!(
+            engine.snapshot_table(table("orders")).is_err(),
+            "the fixture has to make writing fail to test what happens when it does"
+        );
 
-    // The store's directory is gone, so every write into it fails. The
-    // premise is asserted rather than assumed, because a fault that
-    // silently does not happen leaves a test that proves nothing.
-    std::fs::remove_dir_all(&path).expect("remove the store directory");
-    assert!(
-        engine.snapshot_table(table("orders")).is_err(),
-        "the fixture has to make writing fail to test what happens when it does"
-    );
+        let results = engine.register_batch(vec![
+            SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE status = 'paid'"),
+            SubscriptionRequest::new(2u64, "SELECT * FROM orders WHERE status = 'shipped'"),
+        ]);
 
-    let results = engine.register_batch(vec![
-        SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE status = 'paid'"),
-        SubscriptionRequest::new(2u64, "SELECT * FROM orders WHERE status = 'shipped'"),
-    ]);
+        assert!(
+            results.iter().all(std::result::Result::is_err),
+            "every answer in the batch is refused, got {results:?}"
+        );
+        assert_eq!(
+            engine.subscription_count(),
+            0,
+            "and none of them is left registered behind the refusal"
+        );
+    }
 
-    assert!(
-        results.iter().all(std::result::Result::is_err),
-        "every answer in the batch is refused, got {results:?}"
-    );
-    assert_eq!(
-        engine.subscription_count(),
-        0,
-        "and none of them is left registered behind the refusal"
-    );
+    {
+        let store = TempStore::new();
+        let path = store.path();
+        let mut engine = store.open(catalog());
+        engine.set_durability_mode(subql::DurabilityMode::BestEffort);
+        engine.set_rotation_threshold(0);
+
+        std::fs::remove_dir_all(&path).expect("remove the store directory");
+        assert!(
+            engine.snapshot_table(table("orders")).is_err(),
+            "the same fault as the test above"
+        );
+
+        let results = engine.register_batch(vec![
+            SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE status = 'paid'"),
+            SubscriptionRequest::new(2u64, "SELECT * FROM orders WHERE status = 'shipped'"),
+        ]);
+
+        assert!(
+            results.iter().all(std::result::Result::is_ok),
+            "the answers register despite the store, got {results:?}"
+        );
+        assert_eq!(engine.subscription_count(), 2, "and both stay registered");
+    }
 }
 
 /// A column subset comes back from its shard still tracking its columns, and
 /// registering the same request again finds the restored subscription.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn a_column_subset_comes_back_tracking_its_columns() {
-    let store = TempStore::new();
-    let mut engine = store.open(catalog());
-    let request = || {
-        SubscriptionRequest::new(1u64, "SELECT id, status FROM orders").tracked_columns(["price"])
-    };
-    let registered = engine.register(request()).expect("the subset registers");
-    engine.snapshot_table(table("orders")).expect("snapshot");
-    drop(engine);
+    {
+        let store = TempStore::new();
+        let mut engine = store.open(catalog());
+        let request = || {
+            SubscriptionRequest::new(1u64, "SELECT id, status FROM orders")
+                .tracked_columns(["price"])
+        };
+        let registered = engine.register(request()).expect("the subset registers");
+        engine.snapshot_table(table("orders")).expect("snapshot");
+        drop(engine);
 
-    let mut restored = store.open(catalog());
-    let row = |price: f64| {
-        vec![
-            subql::backend::Value::Int(1),
-            subql::backend::Value::Float(price),
-            subql::backend::Value::String("paid".into()),
-        ]
-    };
-    let repriced = restored
-        .consumers(&TestEvent::update(table("orders"), row(1.0), row(2.0)))
-        .expect("dispatch");
-    assert_eq!(repriced.updated(), [1u64], "the price is tracked");
-    assert_eq!(
-        restored
-            .register(request())
-            .expect("registers again")
-            .subscription_id,
-        registered.subscription_id
-    );
+        let mut restored = store.open(catalog());
+        let row = |price: f64| {
+            vec![
+                subql::backend::Value::Int(1),
+                subql::backend::Value::Float(price),
+                subql::backend::Value::String("paid".into()),
+            ]
+        };
+        let repriced = restored
+            .consumers(&TestEvent::update(table("orders"), row(1.0), row(2.0)))
+            .expect("dispatch");
+        assert_eq!(repriced.updated(), [1u64], "the price is tracked");
+        assert_eq!(
+            restored
+                .register(request())
+                .expect("registers again")
+                .subscription_id,
+            registered.subscription_id
+        );
+    }
+
+    {
+        let store = TempStore::new();
+        let mut engine = store.open(catalog());
+        engine
+            .register(SubscriptionRequest::new(
+                1u64,
+                "SELECT * FROM orders WHERE status IS NOT DISTINCT FROM NULL",
+            ))
+            .expect("the filter registers");
+        engine.snapshot_table(table("orders")).expect("snapshot");
+        drop(engine);
+
+        let mut restored = store.open(catalog());
+        assert_eq!(restored.subscription_count(), 1);
+        let row = |status: subql::backend::Value<Postgres>| {
+            TestEvent::insert(
+                table("orders"),
+                vec![
+                    subql::backend::Value::Int(1),
+                    subql::backend::Value::Float(1.0),
+                    status,
+                ],
+            )
+        };
+        let unset = restored
+            .consumers(&row(subql::backend::Value::Null))
+            .expect("dispatch");
+        assert_eq!(unset.inserted(), [1u64]);
+        let paid = restored
+            .consumers(&row(subql::backend::Value::String("paid".into())))
+            .expect("dispatch");
+        assert_eq!(paid.inserted(), &[] as &[u64]);
+    }
+
+    {
+        let store = TempStore::new();
+        let mut engine = store.open(catalog());
+        engine
+            .register(SubscriptionRequest::new(
+                1u64,
+                "SELECT * FROM orders WHERE status LIKE 'p!%' ESCAPE '!'",
+            ))
+            .expect("the filter registers");
+        engine.snapshot_table(table("orders")).expect("snapshot");
+        drop(engine);
+
+        let mut restored = store.open(catalog());
+        assert_eq!(restored.subscription_count(), 1);
+        let row = |status: &str| {
+            TestEvent::insert(
+                table("orders"),
+                vec![
+                    subql::backend::Value::Int(1),
+                    subql::backend::Value::Float(1.0),
+                    subql::backend::Value::String(status.into()),
+                ],
+            )
+        };
+        assert_eq!(
+            restored.consumers(&row("p%")).expect("dispatch").inserted(),
+            [1u64]
+        );
+        assert_eq!(
+            restored.consumers(&row("px")).expect("dispatch").inserted(),
+            &[] as &[u64]
+        );
+    }
+
+    {
+        let store = TempStore::new();
+        let mut engine = store.open(catalog());
+        engine
+            .register(SubscriptionRequest::new(
+                1u64,
+                "SELECT id, status FROM orders WHERE status = 'paid'",
+            ))
+            .expect("the filter registers");
+        engine.snapshot_table(table("orders")).expect("snapshot");
+        drop(engine);
+
+        let mut restored = store.open(catalog());
+        assert_eq!(restored.subscription_count(), 1);
+        let row = |price: f64| {
+            vec![
+                subql::backend::Value::Int(1),
+                subql::backend::Value::Float(price),
+                subql::backend::Value::String("paid".into()),
+            ]
+        };
+        let repriced = restored
+            .consumers(&TestEvent::update(table("orders"), row(1.0), row(2.0)))
+            .expect("dispatch");
+        assert!(repriced.updated().is_empty(), "the price is not projected");
+        let inserted = restored
+            .consumers(&TestEvent::insert(table("orders"), row(1.0)))
+            .expect("dispatch");
+        assert_eq!(inserted.inserted(), [1u64]);
+    }
 }

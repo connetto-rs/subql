@@ -60,6 +60,7 @@ required-features = ["testing"]
 [[bench]]
 name = "lookups"
 harness = false
+required-features = ["testing"]
 
 [[bench]]
 name = "memory"
@@ -101,7 +102,7 @@ sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main", default-features = false, features = ["decimal", "serde"] }
 
 # The predicate bytecode compiler and VM, with each engine's value comparison rules.
-sql-predicate-vm = { git = "https://github.com/connetto-rs/sql-predicate-vm", rev = "9ed5841", default-features = false, features = ["std"] }
+sql-predicate-vm = { git = "https://github.com/connetto-rs/sql-predicate-vm", branch = "main" }
 
 # Compressed bitmaps for predicate/user sets. 0.11.4 is the first release whose `RoaringBitmap` is `Eq`.
 roaring = "0.11.4"
@@ -119,6 +120,9 @@ hashbrown = { version = "0.16", features = ["serde"] }
 rpds = { version = "1.2", default-features = false, features = ["serde"] }
 
 sqlparser-canonicalize = { git = "https://github.com/connetto-rs/sqlparser-canonicalize", branch = "main" }
+
+# Readers of the forms PostgreSQL prints a stored expression in.
+sqlparser-expr-eval = { git = "https://github.com/connetto-rs/sqlparser-expr-eval", branch = "main", default-features = false, features = ["std"] }
 
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
@@ -156,15 +160,14 @@ diesel = { version = "2", optional = true }
 # Its `diesel ~2.4.0` requirement is met by the diesel patch, so both share one diesel.
 diesel-async = { version = "0.10", optional = true, default-features = false }
 
-# The PostgreSQL live catalog the drift guard reads, enabled by `postgres-14` to `postgres-18`.
-pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, optional = true }
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false }
 
 # Snapshot builders need `pg-walstream`'s `ConversionError`.
 sqlite-diff-rs = { version = "0.20", default-features = false, features = ["pg-walstream"] }
 
 # Row-level security judged per row, as the visibility policies, read rules
 # and membership terms read it.
-rlsish = { git = "https://github.com/connetto-rs/rlsish", rev = "ae984dfa63d93483a3f5816d469fb149268e4a76", default-features = false, features = ["std"] }
+rlsish = { git = "https://github.com/connetto-rs/rlsish", branch = "main" }
 
 # FuturesUnordered and StreamExt for the async auto-resolving engine's concurrent dispatch.
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
@@ -227,7 +230,8 @@ arbitrary = { version = "1", features = ["derive"] }
 diesel = { version = "2", features = ["postgres", "sqlite", "numeric", "chrono", "serde_json", "uuid"] }
 # The SQLite session changesets the patchset round-trip tests upload.
 diesel-sqlite-session = { git = "https://github.com/connetto-rs/diesel-sqlite-session" }
-testcontainers = { version = "0.27", features = ["blocking", "reusable-containers"] }
+# PostgreSQL 18 clusters leased for one test each.
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18", "test-support"] }
 
 # Constructing the `UUID` keys that parity test seeds. Already in the
 # graph as a library dependency, but an integration test sees only the
@@ -249,7 +253,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", 
 parking_lot = "0.12"
 
 [features]
-testing = ["dep:arbitrary", "dep:tempfile", "sql-predicate-vm/testing"]
+testing = ["dep:arbitrary", "dep:tempfile", "sql-predicate-vm/testing", "pg_diesel/serde"]
 observability = ["dep:tracing", "tracing/std"]
 executor-diesel = [
     "dep:diesel",
@@ -361,11 +365,11 @@ pgoutput-binary = [
 # feature adds a server major version the reader accepts, and no feature
 # enables the reader without one, since pg_diesel builds no catalog without
 # a version.
-postgres-14 = ["dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-14"]
-postgres-15 = ["dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-15"]
-postgres-16 = ["dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-16"]
-postgres-17 = ["dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-17"]
-postgres-18 = ["dep:diesel", "diesel?/postgres", "dep:pg_diesel", "pg_diesel?/postgres-18"]
+postgres-14 = ["dep:diesel", "diesel?/postgres", "pg_diesel/postgres-14"]
+postgres-15 = ["dep:diesel", "diesel?/postgres", "pg_diesel/postgres-15"]
+postgres-16 = ["dep:diesel", "diesel?/postgres", "pg_diesel/postgres-16"]
+postgres-17 = ["dep:diesel", "diesel?/postgres", "pg_diesel/postgres-17"]
+postgres-18 = ["dep:diesel", "diesel?/postgres", "pg_diesel/postgres-18"]
 
 # Folds pgoutput `ChangeEvent`s through sqlite-diff-rs's digest surface.
 pgoutput-emit = []

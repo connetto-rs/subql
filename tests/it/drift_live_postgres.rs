@@ -1,17 +1,11 @@
-//! The PostgreSQL live catalog against stock PostgreSQL servers, 18 for the
-//! judgments and each other major version for the catalog it is read under.
-//!
-//! Every test creates tables on a fresh database, reads them through an
-//! `InlineLiveReader` over a `PgLiveCatalog`, and judges each live shape
-//! against the shape of the same DDL parsed as the consumer's catalog.
+//! Live PostgreSQL catalog changes produce drift verdicts.
 #![allow(clippy::unwrap_used)]
 
 use subql::backend::{Pg18, Postgres};
 
 use diesel::connection::SimpleConnection;
 use sql_traits::prelude::DatabaseLike;
-use sql_traits::structs::{ParserDB, TargetName};
-use sqlparser::dialect::PostgreSqlDialect;
+use sql_traits::structs::TargetName;
 
 use subql::drift::{
     judge, Incompatibility, InlineLiveReader, LiveCatalog, LiveShapeReader, PgLiveCatalog,
@@ -19,7 +13,7 @@ use subql::drift::{
 };
 use subql::testing::block_on;
 
-use crate::common::{assert_docker_available, stock_pg_database, PgDatabase};
+use crate::common::{pg_database, PgDatabase};
 
 /// The publication every reader is built with.
 const PUBLICATION: &str = "subql";
@@ -38,11 +32,11 @@ fn reader(database: &PgDatabase, setup: &str) -> InlineLiveReader<PgLiveCatalog>
     InlineLiveReader::new(PgLiveCatalog::new(connection, PUBLICATION))
 }
 
-/// The catalog shape of the one table `ddl` declares.
-fn catalog_shape(ddl: &str) -> TableShape {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
+/// The leased database's only table.
+fn catalog_shape(database: &PgDatabase) -> TableShape {
+    let catalog = database.read();
     let table = catalog.tables().next().unwrap();
-    TableShape::from_table::<Pg18, _>(table, &catalog).unwrap()
+    TableShape::from_table::<Pg18>(table, &catalog).unwrap()
 }
 
 /// The live shape of the table `name` names.
@@ -61,16 +55,15 @@ fn terminate_other_sessions(database: &PgDatabase) {
 }
 
 #[test]
-#[ignore = "requires Docker"]
+
 fn column_collation_reads_and_changes_are_judged() {
-    assert_docker_available();
-    let database = stock_pg_database(18);
+    let database = pg_database();
     let ddl = "CREATE TABLE collated (value TEXT COLLATE \"C\")";
-    let catalog = catalog_shape(ddl);
     let mut reader = reader(
         &database,
         &format!("{ddl}; ALTER TABLE collated REPLICA IDENTITY FULL; CREATE PUBLICATION {PUBLICATION} FOR ALL TABLES;"),
     );
+    let catalog = catalog_shape(&database);
     assert_eq!(
         judge(&catalog, live_shape(&mut reader, "collated").as_ref()),
         Verdict::Unchanged
@@ -89,20 +82,10 @@ fn column_collation_reads_and_changes_are_judged() {
     ));
 }
 
-/// Judge a table whose publication streams only its inserts, read from a
-/// stock PostgreSQL `major` server. Column lists and row filters start in
-/// PostgreSQL 15, so from that version on the publication also leaves out
-/// a column and filters rows.
-fn assert_publication_read_from(major: u32) {
-    assert_docker_available();
-    let database = stock_pg_database(major);
+fn assert_publication_read_from() {
+    let database = pg_database();
     let ddl = "CREATE TABLE t1 (id INT PRIMARY KEY, v INT, note TEXT)";
-    let lists = major >= 15;
-    let member = if lists {
-        "t1 (id, v) WHERE (v > 0)"
-    } else {
-        "t1"
-    };
+    let member = "t1 (id, v) WHERE (v > 0)";
     let mut reader = reader(
         &database,
         &format!(
@@ -117,37 +100,32 @@ fn assert_publication_read_from(major: u32) {
             PublishedChange::Truncate,
         ],
     };
-    let reasons = if lists {
-        vec![
-            Incompatibility::ColumnUnpublished {
-                column: "note".into(),
-            },
-            skipped,
-            Incompatibility::RowFiltered {
-                filter: "(v > 0)".into(),
-            },
-        ]
-    } else {
-        vec![skipped]
-    };
+    let reasons = vec![
+        Incompatibility::ColumnUnpublished {
+            column: "note".into(),
+        },
+        skipped,
+        Incompatibility::RowFiltered {
+            filter: "(v > 0)".into(),
+        },
+    ];
     assert_eq!(
-        judge(&catalog_shape(ddl), live_shape(&mut reader, "t1").as_ref()),
+        judge(
+            &catalog_shape(&database),
+            live_shape(&mut reader, "t1").as_ref()
+        ),
         Verdict::Incompatible { reasons },
-        "PostgreSQL {major}"
+        "PostgreSQL 18"
     );
 }
 
 #[test]
 fn a_postgres_18_publication_reports_its_skipped_changes_column_list_and_row_filter() {
-    assert_publication_read_from(18);
+    assert_publication_read_from();
 }
 
-/// Judge a table with a stored generated column against its own DDL under
-/// each publication `members` names, read from a stock PostgreSQL `major`
-/// server, none of which streams the generated column before PostgreSQL 18.
-fn assert_stored_generated_column_keeps_the_table(major: u32, members: &[&str]) {
-    assert_docker_available();
-    let database = stock_pg_database(major);
+fn assert_stored_generated_column_keeps_the_table(members: &[&str]) {
+    let database = pg_database();
     let ddl = "CREATE TABLE r (a INT PRIMARY KEY, \
                archived BOOLEAN GENERATED ALWAYS AS (a IS NOT NULL) STORED)";
     let mut reader = reader(
@@ -160,34 +138,34 @@ fn assert_stored_generated_column_keeps_the_table(major: u32, members: &[&str]) 
             &format!("DROP PUBLICATION IF EXISTS {PUBLICATION}; CREATE PUBLICATION {PUBLICATION} {member};"),
         );
         assert_eq!(
-            judge(&catalog_shape(ddl), live_shape(&mut reader, "r").as_ref()),
+            judge(
+                &catalog_shape(&database),
+                live_shape(&mut reader, "r").as_ref()
+            ),
             Verdict::Unchanged,
-            "PostgreSQL {major}, {member}"
+            "PostgreSQL 18, {member}"
         );
     }
 }
 
 #[test]
 fn a_postgres_18_publication_keeps_a_table_with_a_stored_generated_column() {
-    assert_stored_generated_column_keeps_the_table(
-        18,
-        &[
-            "FOR TABLE r",
-            "FOR TABLE r (a)",
-            "FOR TABLE r WITH (publish_generated_columns = stored)",
-        ],
-    );
+    assert_stored_generated_column_keeps_the_table(&[
+        "FOR TABLE r",
+        "FOR TABLE r (a)",
+        "FOR TABLE r WITH (publish_generated_columns = stored)",
+    ]);
 }
 
 #[test]
 fn an_unqualified_name_resolves_through_the_search_path() {
-    assert_docker_available();
-    let database = stock_pg_database(18);
+    let database = pg_database();
     let mut default_path = reader(
         &database,
         "CREATE SCHEMA app;
          CREATE TABLE app.t1 (id INT PRIMARY KEY, v INT);
-         CREATE TABLE public.t1 (id INT PRIMARY KEY);",
+         CREATE TABLE public.t1 (id INT PRIMARY KEY);
+         CREATE TABLE public.\"Mixed\" (id INT PRIMARY KEY, title TEXT);",
     );
     let width = |shape: Option<TableShape>| shape.map(|shape| shape.columns().len());
     assert_eq!(width(live_shape(&mut default_path, "t1")), Some(1));
@@ -196,12 +174,14 @@ fn an_unqualified_name_resolves_through_the_search_path() {
     let mut no_path = reader(&database, "SET search_path TO ''");
     assert_eq!(live_shape(&mut no_path, "t1"), None);
     assert_eq!(width(live_shape(&mut no_path, "public.t1")), Some(1));
+    assert_eq!(width(live_shape(&mut no_path, "public.\"Mixed\"")), Some(2));
+    assert_eq!(live_shape(&mut default_path, "mixed"), None);
+    assert_eq!(live_shape(&mut default_path, "absent"), None);
 }
 
 #[test]
 fn a_read_over_an_ended_session_reports_the_database_error() {
-    assert_docker_available();
-    let database = stock_pg_database(18);
+    let database = pg_database();
     for name in ["t1", "public.t1"] {
         let mut reader = reader(
             &database,
@@ -261,8 +241,7 @@ fn docs_rules(reader: &mut InlineLiveReader<PgLiveCatalog>) -> TableRules {
 
 #[test]
 fn every_rule_change_changes_the_live_rules_of_the_table() {
-    assert_docker_available();
-    let database = stock_pg_database(18);
+    let database = pg_database();
     let mut reader = reader(&database, RULES);
     let mut rules = docs_rules(&mut reader);
     run(
@@ -320,20 +299,17 @@ fn an_engine_following_a_live_database_reads_its_row_security_and_tables() {
         SubscriptionRequest,
     };
 
-    assert_docker_available();
-    let database = stock_pg_database(18);
-    run(
-        &database,
-        &format!("{SERVED_SECURED} ALTER TABLE docs DISABLE ROW LEVEL SECURITY;"),
-    );
+    let database = pg_database();
+    database.apply(SERVED_SECURED);
+    let served = database.read();
+    database.apply("ALTER TABLE docs DISABLE ROW LEVEL SECURITY");
     let live = PgLiveCatalog::new(database.connect(), PUBLICATION)
         .load_tables(&[TargetName::parse("docs").unwrap()])
         .unwrap();
 
-    let served = ParserDB::parse(&PostgreSqlDialect {}, SERVED_SECURED).unwrap();
-    let docs = catalog_helpers::table_id::<Postgres, _>(&served, "docs").unwrap();
-    let notes = catalog_helpers::table_id::<Postgres, _>(&served, "notes").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    let docs = catalog_helpers::table_id::<Postgres>(&served, "docs").unwrap();
+    let notes = catalog_helpers::table_id::<Postgres>(&served, "notes").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
         SubscriptionEngine::new(served);
 
     let count = || SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM docs");

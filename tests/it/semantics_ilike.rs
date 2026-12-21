@@ -1,13 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
-/// `label` carries the database default collation, `strict` carries `C`.
-const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, label TEXT, \
+const PG_DDL: &str = "CREATE COLLATION locale_fold (provider = icu, locale = 'en-US');
+    CREATE TABLE t (id INT PRIMARY KEY, label TEXT COLLATE locale_fold, \
                       strict TEXT COLLATE \"C\")";
 
 /// Register `predicate`, insert one row whose text column holds `text`,
@@ -17,9 +15,9 @@ fn matched<V>(ddl: &str, predicate: &str, column: usize, text: &str) -> Option<b
 where
     V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
-    let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+    let database = crate::common::catalog(ddl);
+    let table = catalog_helpers::table_id::<Postgres>(&database, "t").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> =
         SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(7, predicate))
@@ -44,8 +42,8 @@ fn refusal<V>(ddl: &str, predicate: &str) -> Option<NotServed<V>>
 where
     V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+    let database = crate::common::catalog(ddl);
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> =
         SubscriptionEngine::new(database);
     engine
         .register(SubscriptionRequest::new(7, predicate))
@@ -64,7 +62,7 @@ fn ilike_is_restricted_to_a_reproducible_collation() {
     let refused = refusal::<Pg18>(PG_DDL, "SELECT * FROM t WHERE label ILIKE 'abc'");
     assert!(
         matches!(refused, Some(NotServed::CollationNotReproducible { .. })),
-        "the database default folds by locale, which is not reproducible, got {refused:?}"
+        "the locale fold is not reproducible, got {refused:?}"
     );
     assert!(
         refusal::<Pg18>(PG_DDL, "SELECT * FROM t WHERE strict ILIKE 'abc'",).is_none(),

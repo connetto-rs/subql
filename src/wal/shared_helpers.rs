@@ -1,7 +1,7 @@
 use crate::backend::{Pg18, PgVersion};
 use crate::table_resolution::{resolve_table_parts, TableResolutionError};
 use crate::{catalog_helpers, ColumnId, TableId};
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 
 use super::WalParseError;
 
@@ -11,12 +11,12 @@ use super::WalParseError;
 /// 1. If `schema.table` resolves, it is preferred.
 /// 2. If only `table` resolves, use it.
 /// 3. If both resolve to different IDs, return ambiguity instead of guessing.
-pub fn resolve_table<V: PgVersion + 'static, DB: DatabaseLike>(
+pub fn resolve_table<V: PgVersion + 'static>(
     schema: &str,
     table: &str,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<TableId, WalParseError> {
-    resolve_table_parts::<V, DB>((!schema.is_empty()).then_some(schema), table, database).map_err(
+    resolve_table_parts::<V>((!schema.is_empty()).then_some(schema), table, database).map_err(
         |err| match err {
             TableResolutionError::Ambiguous {
                 qualified,
@@ -39,14 +39,13 @@ pub fn resolve_table<V: PgVersion + 'static, DB: DatabaseLike>(
 }
 
 /// Compare full `pgoutput` row images by stored column name.
-pub fn changed_columns_by_name<DB, V, F>(
-    db: &DB,
+pub fn changed_columns_by_name<V, F>(
+    db: &PgDieselDatabase,
     table_id: TableId,
     arity: usize,
     lookup: F,
 ) -> Vec<ColumnId>
 where
-    DB: DatabaseLike,
     V: PartialEq,
     F: Fn(&str) -> (Option<V>, Option<V>),
 {
@@ -55,7 +54,7 @@ where
         let Ok(col) = ColumnId::try_from(idx) else {
             break;
         };
-        let Some(name) = catalog_helpers::column_name::<Pg18, DB>(db, table_id, col) else {
+        let Some(name) = catalog_helpers::column_name::<Pg18>(db, table_id, col) else {
             continue;
         };
         if let (Some(old), Some(new)) = lookup(&name) {

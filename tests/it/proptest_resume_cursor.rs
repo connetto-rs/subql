@@ -25,8 +25,6 @@ use std::collections::HashMap;
 
 use proptest::collection::vec;
 use proptest::prelude::*;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 
 use subql::backend::Pg18;
 use subql::testing::TestEvent;
@@ -37,18 +35,14 @@ const MAX_SUBS: u64 = 4;
 const MAX_CHECKPOINT_LEN: usize = 4;
 
 type SessionId = u64;
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 type Model = HashMap<(SessionId, SubscriptionId), OpaqueCheckpoint>;
 
 fn fresh_engine() -> Engine {
-    SubscriptionEngine::new(
-        ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY);",
-        )
-        .unwrap(),
-    )
+    SubscriptionEngine::new(crate::common::catalog(
+        "CREATE TABLE orders (id INT PRIMARY KEY);",
+    ))
 }
 
 #[derive(Debug, Clone)]

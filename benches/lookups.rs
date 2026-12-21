@@ -10,24 +10,17 @@ use pg_walstream::{
     encode_message, ColumnData, ColumnInfo, LogicalReplicationMessage, Lsn, PgOutputDecoder,
     TupleData,
 };
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use std::fmt::Write as _;
 use std::hint::black_box;
 use subql::backend::{CdcEvent, Pg18, Postgres};
+use subql::PgDieselDatabase;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 use subql::{PgChangeEvent, PgCommitPosition, PgLsn, PgXid};
 
 const WIDTH: usize = 40;
 
 /// A catalog holding one `wide` table of [`WIDTH`] integer columns.
-fn wide_catalog() -> ParserDB {
-    let mut ddl = String::from("CREATE TABLE wide (c0 INT PRIMARY KEY");
-    for column in 1..WIDTH {
-        let _ = write!(ddl, ", c{column} INT");
-    }
-    ddl.push_str(");");
-    ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("bench DDL parses")
+fn wide_catalog() -> PgDieselDatabase {
+    subql::testing::catalogs::lookups()
 }
 
 /// A `pgoutput` update carrying full images with `changed` cells moved.
@@ -77,12 +70,12 @@ fn pgoutput_update(changed: usize) -> PgChangeEvent {
 /// Resolving every column name of a wide table by ordinal.
 fn column_name_benchmark(c: &mut Criterion) {
     let db = wide_catalog();
-    let table = catalog_helpers::table_id::<Postgres, _>(&db, "wide").expect("wide resolves");
+    let table = catalog_helpers::table_id::<Postgres>(&db, "wide").expect("wide resolves");
     let mut group = c.benchmark_group("catalog_column_name");
     group.bench_function("wide_table_every_ordinal", |b| {
         b.iter(|| {
             for column in 0..u16::try_from(WIDTH).unwrap_or(0) {
-                black_box(catalog_helpers::column_name::<Pg18, _>(&db, table, column));
+                black_box(catalog_helpers::column_name::<Pg18>(&db, table, column));
             }
         });
     });
@@ -107,8 +100,7 @@ fn wire_dispatch_benchmark(c: &mut Criterion) {
     let mut group = c.benchmark_group("wire_dispatch");
     for predicates in [1usize, 16] {
         let db = wide_catalog();
-        let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(db);
+        let mut engine: SubscriptionEngine<PgChangeEvent, DefaultIds> = SubscriptionEngine::new(db);
         for subscription in 0..predicates {
             engine
                 .register(SubscriptionRequest::new(

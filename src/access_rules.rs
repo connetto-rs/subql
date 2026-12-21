@@ -8,6 +8,8 @@
 
 use crate::backend::{Backend, PgVersion, Postgres};
 use hashbrown::HashMap;
+use pg_diesel::model_metadata::PgTable;
+use pg_diesel::PgDieselDatabase;
 use sql_traits::prelude::DatabaseLike;
 use std::sync::Arc;
 
@@ -57,8 +59,8 @@ pub trait FollowedRules: Send + Sync {
 }
 
 /// The rules of `database`, its tables matched to the served catalog's.
-pub struct Followed<R> {
-    database: Arc<R>,
+pub struct Followed {
+    database: Arc<PgDieselDatabase>,
     /// Each matched served table's id in `database`.
     rules_ids: HashMap<TableId, TableId>,
     /// The inverse of `rules_ids`.
@@ -70,9 +72,9 @@ pub struct Followed<R> {
 /// written name resolves to under PostgreSQL comparison.
 ///
 /// A served table `database` lacks, or names ambiguously, is left out.
-pub fn matched_tables<V: PgVersion + 'static, DB: DatabaseLike, R: DatabaseLike>(
-    served: &DB,
-    database: &R,
+pub fn matched_tables<V: PgVersion + 'static>(
+    served: &PgDieselDatabase,
+    database: &PgDieselDatabase,
 ) -> HashMap<TableId, TableId> {
     served
         .tables()
@@ -90,13 +92,16 @@ pub fn matched_tables<V: PgVersion + 'static, DB: DatabaseLike, R: DatabaseLike>
         .collect()
 }
 
-impl<R: DatabaseLike> Followed<R> {
+impl Followed {
     /// Match every table of `served` to the table of `database` its written
     /// name resolves to under PostgreSQL comparison.
     ///
     /// A served table `database` lacks, or names ambiguously, stays unmatched.
-    pub fn new<V: PgVersion + 'static, DB: DatabaseLike>(served: &DB, database: Arc<R>) -> Self {
-        let rules_ids = matched_tables::<V, DB, R>(served, &*database);
+    pub fn new<V: PgVersion + 'static>(
+        served: &PgDieselDatabase,
+        database: Arc<PgDieselDatabase>,
+    ) -> Self {
+        let rules_ids = matched_tables::<V>(served, &database);
         #[cfg(feature = "membership-term")]
         let served_ids = rules_ids
             .iter()
@@ -111,18 +116,18 @@ impl<R: DatabaseLike> Followed<R> {
     }
 
     /// The table of these rules the served `table` was matched to.
-    fn rules_table(&self, table: TableId) -> Option<&R::Table> {
+    fn rules_table(&self, table: TableId) -> Option<&PgTable> {
         let rules_id = *self.rules_ids.get(&table)?;
         self.database.table_by_id(usize::try_from(rules_id).ok()?)
     }
 }
 
-impl<R: DatabaseLike> FollowedRules for Followed<R> {
+impl FollowedRules for Followed {
     fn table_has_rls(&self, table: TableId) -> Result<bool, CatalogError> {
         let rules_table = self
             .rules_table(table)
             .ok_or(CatalogError::UnknownTable(table))?;
-        catalog_helpers::rls_of(&*self.database, rules_table, table)
+        catalog_helpers::rls_of(&self.database, rules_table, table)
     }
 
     #[cfg(feature = "membership-term")]
@@ -136,7 +141,7 @@ impl<R: DatabaseLike> FollowedRules for Followed<R> {
         let Some(rules_table) = self.rules_table(table) else {
             return Ok(None);
         };
-        crate::read_rule::read_rule(&*self.database, deployment, rules_table, columns, request)
+        crate::read_rule::read_rule(&self.database, deployment, rules_table, columns, request)
     }
 
     #[cfg(feature = "membership-term")]
@@ -150,13 +155,8 @@ impl<R: DatabaseLike> FollowedRules for Followed<R> {
         let rules_table = self
             .rules_table(table)
             .ok_or(CatalogError::UnknownTable(table))?;
-        match crate::term_compile::describe(
-            &*self.database,
-            deployment,
-            rules_table,
-            expr,
-            request,
-        )? {
+        match crate::term_compile::describe(&self.database, deployment, rules_table, expr, request)?
+        {
             TermShape::Membership {
                 member_table,
                 pairs,
@@ -194,14 +194,14 @@ impl<R: DatabaseLike> FollowedRules for Followed<R> {
 }
 
 /// The rules an engine currently judges by.
-pub enum AccessRules<'a, DB> {
+pub enum AccessRules<'a> {
     /// The served catalog's own.
-    Served(&'a DB),
+    Served(&'a PgDieselDatabase),
     /// Rules a consumer handed the engine to follow.
     Followed(&'a dyn FollowedRules),
 }
 
-impl<DB: DatabaseLike> AccessRules<'_, DB> {
+impl AccessRules<'_> {
     /// Whether `table` has row-level security.
     ///
     /// # Errors
@@ -284,14 +284,14 @@ mod tests {
     /// Followed rules lacking a served table narrow no read of it.
     #[test]
     fn rules_lacking_a_table_narrow_no_read_of_it() {
-        let served = deployment::db(
+        let served = crate::testdb::deployment_database(
             "CREATE TABLE notes(id INTEGER PRIMARY KEY);
              CREATE TABLE drafts(id INTEGER PRIMARY KEY);",
         );
-        let drafts = catalog_helpers::table_id::<Postgres, _>(&served, "drafts").unwrap();
-        let rules = Followed::new::<Pg18, _>(
+        let drafts = catalog_helpers::table_id::<Postgres>(&served, "drafts").unwrap();
+        let rules = Followed::new::<Pg18>(
             &served,
-            Arc::new(deployment::db(
+            Arc::new(crate::testdb::deployment_database(
                 "CREATE TABLE notes(id INTEGER PRIMARY KEY);
                  ALTER TABLE notes ENABLE ROW LEVEL SECURITY;",
             )),

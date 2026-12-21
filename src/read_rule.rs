@@ -1,15 +1,18 @@
 //! The read rule a registration's request folds into its filter.
 
+use pg_diesel::model_metadata::PgTable;
+use pg_diesel::PgDieselDatabase;
 use rlsish::{Request, Rule};
-use sql_traits::prelude::{DatabaseLike, ExpressionScope, SemanticProofs};
+use sql_traits::prelude::{ExpressionScope, SemanticProofs};
 use sql_traits::structs::{Deployment, IdentifierCase};
 use sqlparser::ast::{
-    BinaryOperator, CastKind, DataType, Expr, InTarget, UnaryOperator, Value as SqlValue,
+    BinaryOperator, CastKind, DataType, Expr, InTarget, LikeKind, UnaryOperator, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 use sqlparser_canonicalize::{Canonicalizer, Site};
+use sqlparser_expr_eval::predicate::{self, Matching};
 
 use crate::RegisterError;
 
@@ -22,10 +25,10 @@ use crate::RegisterError;
 ///
 /// [`RegisterError::ReadRuleRefused`] when `rlsish` cannot compose or settle
 /// the rule, such as for a role the schema never declares.
-pub fn read_rule<DB: DatabaseLike>(
-    database: &DB,
+pub fn read_rule(
+    database: &PgDieselDatabase,
     deployment: &Deployment,
-    table: &DB::Table,
+    table: &PgTable,
     columns: &[&str],
     request: &Request,
 ) -> Result<Option<Expr>, RegisterError> {
@@ -74,7 +77,7 @@ const fn connective(clause: &Expr) -> bool {
 /// `clause` with each comparison PostgreSQL's deparse spells respelled as
 /// written, only where the semantic proofs give both spellings one canonical
 /// text, so a converting cast such as `(ch)::text` on a `char` column stays.
-fn written_spelling<DB: DatabaseLike>(clause: &Expr, table: &DB::Table, database: &DB) -> Expr {
+fn written_spelling(clause: &Expr, table: &PgTable, database: &PgDieselDatabase) -> Expr {
     replaced(clause, &mut |comparison| {
         if connective(comparison) {
             return None;
@@ -132,6 +135,7 @@ fn without_conversions(comparison: &Expr) -> Option<Expr> {
             negated: *negated,
             global: *global,
         },
+        Expr::BinaryOp { .. } => written_pattern_match(comparison)?,
         Expr::Like {
             negated,
             any,
@@ -163,6 +167,40 @@ fn without_conversions(comparison: &Expr) -> Option<Expr> {
         _ => return None,
     };
     (respelled != *comparison).then_some(respelled)
+}
+
+/// The pattern match PostgreSQL prints as `comparison`, such as `x ~~ p`,
+/// written as `LIKE`, `ILIKE` or `SIMILAR TO` with each operand without its
+/// conversion.
+fn written_pattern_match(comparison: &Expr) -> Option<Expr> {
+    let printed = predicate::pattern_match(comparison)?;
+    let negated = printed.negated;
+    let expr = Box::new(bare(printed.subject));
+    let pattern = Box::new(bare(printed.pattern));
+    let escape_char = printed.escape.map(|escape| Box::new(bare(escape)));
+    Some(match printed.matching {
+        Matching::Like => Expr::Like {
+            negated,
+            any: false,
+            kind: LikeKind::Like,
+            expr,
+            pattern,
+            escape_char,
+        },
+        Matching::ILike => Expr::ILike {
+            negated,
+            any: false,
+            expr,
+            pattern,
+            escape_char,
+        },
+        Matching::SimilarTo => Expr::SimilarTo {
+            negated,
+            expr,
+            pattern,
+            escape_char,
+        },
+    })
 }
 
 /// `tested IN (elements)`, each operand without its conversion.
@@ -244,11 +282,11 @@ fn number_literal(digits: &str) -> Option<Expr> {
 }
 
 /// Whether `respelled` and `deparsed` canonicalize alike over `table`.
-fn canonically_alike<DB: DatabaseLike>(
+fn canonically_alike(
     respelled: &Expr,
     deparsed: &Expr,
-    table: &DB::Table,
-    database: &DB,
+    table: &PgTable,
+    database: &PgDieselDatabase,
 ) -> bool {
     let canonical = |expr: &Expr| {
         let scope = ExpressionScope::Table(table);
@@ -273,11 +311,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use rlsish::Request;
-    use sql_traits::structs::{Deployment, ParserDB, SessionSetting};
+    use sql_traits::structs::{Deployment, SessionSetting};
     use sqlparser::ast::{Expr, Value};
-    use sqlparser::dialect::PostgreSqlDialect;
 
-    use super::read_rule;
+    use crate::access_rules::AccessRules;
     use crate::backend::Postgres;
     use crate::catalog_helpers;
 
@@ -286,14 +323,12 @@ mod tests {
     /// PostgreSQL refuses the read.
     #[test]
     fn an_open_table_adds_nothing_and_an_unreadable_one_admits_no_row() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE reader;
              CREATE TABLE open(id INTEGER PRIMARY KEY);
              CREATE TABLE closed(id INTEGER PRIMARY KEY);
              GRANT SELECT ON open TO reader;",
-        )
-        .unwrap();
+        );
         let deployment =
             Deployment::new("reader", ["reader"], Vec::<SessionSetting>::new()).unwrap();
         let request = Request {
@@ -301,15 +336,10 @@ mod tests {
             settings: BTreeMap::new(),
         };
         let rule = |name: &str| {
-            let table = catalog_helpers::table_id::<Postgres, _>(&database, name).unwrap();
-            read_rule(
-                &database,
-                &deployment,
-                catalog_helpers::lookup_table(&database, table).unwrap(),
-                &["\"id\""],
-                &request,
-            )
-            .unwrap()
+            let table = catalog_helpers::table_id::<Postgres>(&database, name).unwrap();
+            AccessRules::Served(&database)
+                .read_rule(&deployment, table, &["\"id\""], &request)
+                .unwrap()
         };
         assert_eq!(rule("open"), None);
         assert_eq!(

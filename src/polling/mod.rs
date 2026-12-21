@@ -48,7 +48,6 @@ use std::sync::Arc;
 
 use pg_walstream::error::ReplicationError;
 use pg_walstream::PgReplicationConnection;
-use sql_traits::prelude::DatabaseLike;
 
 use crate::wal::{PgChangeEvent, PgCommit, PgRelation, PgSourceItem, TransactionOrderError};
 use crate::PgCommitPosition;
@@ -199,9 +198,9 @@ impl PollingPgCdcSource {
     /// The engine resolves the events against its own catalog at dispatch
     /// time.
     #[allow(clippy::needless_pass_by_value)]
-    pub async fn connect<DB: DatabaseLike + 'static>(
+    pub async fn connect(
         config: PollingPgCdcConfig,
-        _catalog: DB,
+        _catalog: crate::PgDieselDatabase,
     ) -> Result<Self, PollingPgCdcError> {
         let slot_name_for_check = config.slot_name.clone();
         let url = config.url.clone();

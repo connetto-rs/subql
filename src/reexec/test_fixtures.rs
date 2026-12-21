@@ -18,9 +18,8 @@
 use crate::backend::Value;
 use crate::backend::{Pg18, Postgres};
 use crate::testing::TestEvent;
+use crate::PgDieselDatabase;
 use crate::TableId;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 
 /// Register `sql` for `consumer` and assert it landed on the scalar tier.
 ///
@@ -35,12 +34,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 /// message names the query, which identifies the site at every call and
 /// says more than "for MIN" did.
 pub(super) fn register_scalar_query<M>(
-    engine: &mut crate::reexec::AutoResolvingEngine<
-        TestEvent<Pg18>,
-        crate::DefaultIds,
-        ParserDB,
-        M,
-    >,
+    engine: &mut crate::reexec::AutoResolvingEngine<TestEvent<Pg18>, crate::DefaultIds, M>,
     consumer: u64,
     sql: &str,
 ) -> crate::SubscriptionId
@@ -65,12 +59,7 @@ where
 /// The seed is what makes a later delete of the matching row trigger a
 /// re-execution, so a test that forgets it measures nothing.
 pub(super) fn bootstrap_scalar_query<M>(
-    engine: &mut crate::reexec::AutoResolvingEngine<
-        TestEvent<Pg18>,
-        crate::DefaultIds,
-        ParserDB,
-        M,
-    >,
+    engine: &mut crate::reexec::AutoResolvingEngine<TestEvent<Pg18>, crate::DefaultIds, M>,
     consumer: u64,
     sql: &str,
     seed: f64,
@@ -97,12 +86,10 @@ where
 /// Four columns, chosen so that a test can change a column the predicate
 /// reads (`status`, position 3) or one it does not (`price`, position 1),
 /// and so that one column is absent from every projection.
-pub(super) fn catalog() -> ParserDB {
-    ParserDB::parse(
-        &PostgreSqlDialect {},
+pub(super) fn catalog() -> PgDieselDatabase {
+    crate::testdb::database(
         "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);",
     )
-    .expect("the fixture catalog parses")
 }
 
 /// One row of that table, with `quantity` and `status` fixed.

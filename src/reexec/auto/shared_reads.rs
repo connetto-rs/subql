@@ -306,111 +306,161 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{absorb_keyed_page, KeyedPage, SeenKeys};
-    use crate::backend::Value;
-    use crate::backend::{Pg18, Postgres};
-    use crate::reexec::RowPage;
+    use crate::backend::{Pg18, Postgres, ScalarFamily, Value};
+    use crate::reexec::{AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot, SyncMode};
+    use crate::testing::TestEvent;
+    use crate::{DefaultIds, NoCheckpoint, SubscriptionEngine, SubscriptionRequest};
 
-    /// The subscription these reads belong to. Which one it is does not
-    /// matter here; it only travels into the refusal.
-    const SUBSCRIPTION: crate::SubscriptionId = 1;
+    struct Pages {
+        pages: std::cell::RefCell<std::collections::VecDeque<RowPage<Pg18>>>,
+        queries: std::cell::RefCell<Vec<String>>,
+    }
 
-    /// One page holding `rows`, each row being one key column and one payload.
-    pub fn page(rows: &[i64], more: bool) -> RowPage<Pg18> {
+    impl Connector for Pages {
+        type AuthContext = ();
+        type Error = std::convert::Infallible;
+        type Checkpoint = NoCheckpoint;
+        type Version = Pg18;
+
+        fn failure_class(&self, _error: &Self::Error) -> crate::reexec::FailureClass {
+            crate::reexec::FailureClass::Permanent
+        }
+
+        fn execute_scalar(
+            &self,
+            _: &ReadQuery<'_, Pg18>,
+            _: ScalarFamily,
+            _authorization: &(),
+        ) -> Result<(Value<Postgres>, Option<std::convert::Infallible>), Self::Error> {
+            panic!("a keyed subscription does not read a scalar")
+        }
+
+        fn read_page(
+            &self,
+            query: &ReadQuery<'_, Pg18>,
+            _: usize,
+            _authorization: &(),
+        ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, Self::Error> {
+            self.queries.borrow_mut().push(query.sql().to_owned());
+            Ok(Snapshot {
+                value: self.pages.borrow_mut().pop_front().expect("a staged page"),
+                fence: None,
+            })
+        }
+    }
+
+    fn page(identifiers: &[i64], more: bool) -> RowPage<Pg18> {
         RowPage {
-            columns: vec![String::from("id"), String::from("status")],
-            rows: rows
+            columns: vec!["id".into(), "status".into()],
+            rows: identifiers
                 .iter()
-                .map(|id| vec![Value::Int(*id), Value::String("paid".into())])
+                .map(|identifier| vec![Value::Int(*identifier), Value::String("paid".into())])
                 .collect(),
             more,
         }
     }
 
-    /// The keys `ids` name, as a batch.
-    pub fn batch(ids: &[i64]) -> Vec<Vec<Value<Postgres>>> {
-        ids.iter().map(|id| vec![Value::Int(*id)]).collect()
+    #[test]
+    fn seen_keys_accumulate_across_pages() {
+        for ending in [page(&[3], false), page(&[], true), page(&[2], true)] {
+            let database =
+                crate::testdb::database("CREATE TABLE orders (id INT PRIMARY KEY, status TEXT);");
+            let table =
+                crate::catalog_helpers::table_id::<Postgres>(&database, "orders").expect("orders");
+            let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(database);
+            let connector = Pages {
+                pages: std::cell::RefCell::new([page(&[1], true), page(&[2], true), ending].into()),
+                queries: std::cell::RefCell::new(Vec::new()),
+            };
+            let mut engine = AutoResolvingEngine::new(inner, SyncMode(connector));
+            let registered = engine
+                .register(
+                    SubscriptionRequest::new(
+                        1u64,
+                        "SELECT * FROM orders WHERE lower(status) = 'paid'",
+                    ),
+                    (),
+                )
+                .expect("register");
+            for identifier in [1, 2, 3] {
+                engine
+                    .apply_leaving_reads_queued(
+                        &TestEvent::insert(
+                            table,
+                            vec![Value::Int(identifier), Value::String("paid".into())],
+                        )
+                        .with_pk_columns([0u16]),
+                    )
+                    .expect("dispatch");
+            }
+            let delivered = engine.resolve_collect().expect("resolve");
+            assert!(delivered
+                .row_deltas
+                .iter()
+                .all(|delta| delta.subscription_id == registered.subscription_id));
+            for identifier in [1, 2] {
+                assert!(delivered
+                    .row_deltas
+                    .iter()
+                    .any(|delta| delta.key == [Value::Int(identifier)] && delta.row.is_some()));
+            }
+            let queries = engine.connector().queries.borrow();
+            assert_eq!(queries.len(), 3);
+            assert!(queries[0].contains("IN (1, 2, 3)"));
+            assert!(queries[1].contains("IN (2, 3)"));
+            assert!(queries[2].contains("IN (3)"));
+            assert_eq!(engine.pending_read_count(), 0);
+        }
     }
 
-    /// The remaining set strictly shrinks across pages, which is what ends
-    /// the loop.
-    ///
-    /// `seen` accumulates rather than resetting per page. Resetting it
-    /// would let a key answered on an earlier page back into the next
-    /// statement, which delivers it twice and, with a stable row order,
-    /// never terminates: the remaining sets oscillate between the halves
-    /// of the batch.
     #[test]
-    pub fn seen_keys_accumulate_across_pages() {
-        let keys = batch(&[1, 2, 3]);
-        let mut columns = Vec::new();
-        let mut seen = SeenKeys::new();
-        let mut present = Vec::new();
-        let first = absorb_keyed_page::<Pg18, ()>(
-            SUBSCRIPTION,
-            page(&[1], true),
-            &keys,
-            &[0],
-            &mut columns,
-            &mut seen,
-            &mut present,
+    fn a_row_missing_a_key_column_is_refused() {
+        let database = crate::testdb::database(
+            "CREATE TABLE orders (id INT, tenant INT, status TEXT, PRIMARY KEY(id, tenant));",
         );
-        assert!(matches!(first, Ok(KeyedPage::Resume(_))));
-        let second = absorb_keyed_page::<Pg18, ()>(
-            SUBSCRIPTION,
-            page(&[2], true),
-            &keys,
-            &[0],
-            &mut columns,
-            &mut seen,
-            &mut present,
-        );
-        let Ok(KeyedPage::Resume(remaining)) = second else {
-            panic!("one key is still unanswered");
-        };
-        assert_eq!(
-            remaining,
-            batch(&[3]),
-            "the key answered on the first page does not come back"
-        );
-    }
-
-    /// A row that does not carry every key column is refused, because the
-    /// key that could be formed from it is not the key that was asked about:
-    /// absorbing it upserts a row under a key nobody named and deletes the
-    /// row that was named.
-    #[test]
-    pub fn a_row_missing_a_key_column_is_refused() {
-        let keys = batch(&[1, 2]);
-        let mut columns = Vec::new();
-        let mut seen = SeenKeys::new();
-        let mut present = Vec::new();
-        let short = RowPage {
-            columns: vec![String::from("id"), String::from("status")],
-            rows: vec![vec![Value::Int(1)]],
-            more: false,
-        };
-        let refused = absorb_keyed_page::<Pg18, ()>(
-            SUBSCRIPTION,
-            short,
-            &keys,
-            &[0, 1],
-            &mut columns,
-            &mut seen,
-            &mut present,
-        );
-        assert!(
-            matches!(
-                refused,
-                Err(crate::reexec::ReExecError::KeyedRowShape {
-                    subscription: SUBSCRIPTION,
-                    position: 1
-                })
+        let table =
+            crate::catalog_helpers::table_id::<Postgres>(&database, "orders").expect("orders");
+        let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(database);
+        let connector = Pages {
+            pages: std::cell::RefCell::new(
+                [RowPage {
+                    columns: vec!["id".into(), "tenant".into(), "status".into()],
+                    rows: vec![vec![Value::Int(1)]],
+                    more: false,
+                }]
+                .into(),
             ),
-            "the missing key column is named, got {refused:?}"
+            queries: std::cell::RefCell::new(Vec::new()),
+        };
+        let mut engine = AutoResolvingEngine::new(inner, SyncMode(connector));
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE lower(status) = 'paid'"),
+                (),
+            )
+            .expect("register");
+        engine
+            .apply_leaving_reads_queued(
+                &TestEvent::insert(
+                    table,
+                    vec![Value::Int(1), Value::Int(2), Value::String("paid".into())],
+                )
+                .with_pk_columns([0u16, 1]),
+            )
+            .expect("dispatch");
+        let refused = engine.resolve_collect().expect_err("missing key refused");
+        assert!(
+            matches!(refused, crate::reexec::ReExecError::KeyedRowShape {
+            subscription, position: 1
+        } if subscription == registered.subscription_id)
         );
-        assert!(present.is_empty(), "and no truncated key was absorbed");
+        assert_eq!(engine.pending_read_count(), 0);
+        assert!(engine
+            .resolve_collect()
+            .expect("no retry")
+            .row_deltas
+            .is_empty());
+        assert_eq!(engine.connector().queries.borrow().len(), 1);
     }
 }

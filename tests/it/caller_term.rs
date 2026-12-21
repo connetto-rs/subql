@@ -10,8 +10,6 @@
 //! nothing ever moves the set, because an identity does not change.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::{deployment, TestEvent};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
@@ -35,12 +33,12 @@ const DDL: &str = "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
 /// The caller comparison in the column-first spelling.
 const CALLER: &str = "SELECT * FROM notes WHERE owner = current_setting('app.user_id', true)";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn engine() -> (Engine, TableId) {
-    let db = deployment::db(DDL);
+    let db = crate::common::deployment_catalog(DDL);
     let notes =
-        catalog_helpers::table_id::<Postgres, _>(&db, "notes").expect("notes is in the catalog");
+        catalog_helpers::table_id::<Postgres>(&db, "notes").expect("notes is in the catalog");
     let engine = SubscriptionEngine::new(db)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
     (engine, notes)
@@ -76,6 +74,41 @@ fn an_update_moving_the_owner_reports_both_halves() {
     assert_eq!(notifs.inserted(), &[2], "the row moved to bob");
     assert_eq!(notifs.deleted(), &[1], "and away from alice, who is told");
     assert!(notifs.updated().is_empty(), "it changed for nobody else");
+    let mut unowned = note(2, "alice", 7);
+    unowned[1] = Value::Null;
+    assert_eq!(
+        engine
+            .consumers(&TestEvent::insert(notes, unowned))
+            .unwrap()
+            .inserted(),
+        [0_u64; 0]
+    );
+    let registered = engine.register_batch(vec![
+        subscribe(3, "alice"),
+        SubscriptionRequest::new(4, format!("{CALLER} AND project_id = 9"))
+            .subscriber(Value::String("alice".into())),
+    ]);
+    let first = registered
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap()
+        .subscription_id;
+    assert_eq!(
+        engine
+            .consumers(&TestEvent::insert(notes, note(3, "alice", 7)))
+            .unwrap()
+            .inserted(),
+        &[1, 3]
+    );
+    assert!(engine.unregister_subscription(first));
+    assert_eq!(
+        engine
+            .consumers(&TestEvent::insert(notes, note(4, "alice", 9)))
+            .unwrap()
+            .inserted(),
+        &[1, 4]
+    );
 }
 
 /// A caller comparison and a membership subquery compose in one filter, each
@@ -175,6 +208,14 @@ mod typed {
         assert_eq!(caller.caller, TermCaller::Subjects);
 
         engine.register(request()).unwrap();
+        engine
+            .register(
+                SubscriptionRequest::new(2u64, sql)
+                    .binds(binds)
+                    .subjects(std::iter::empty()),
+            )
+            .unwrap();
+        super::uuid_caller::subject_sets();
         let notifs = engine
             .consumers(&TestEvent::insert(notes_id, note(1, "key:a", 7)))
             .unwrap();
@@ -233,6 +274,22 @@ mod refusals {
                 "{sql} names the hazard: {reason}"
             );
         }
+        for sql in [
+            "SELECT * FROM notes WHERE NOT (owner = current_setting('app.user_id', true))",
+            "SELECT * FROM notes WHERE lower(owner) = current_setting('app.user_id', true)",
+        ] {
+            let (mut engine, _) = engine();
+            let registered = engine
+                .register(
+                    SubscriptionRequest::new(1, sql).subscriber(Value::String("alice".into())),
+                )
+                .unwrap();
+            assert!(!matches!(registered.tier, Tier::InProcess(_)));
+            assert!(matches!(
+                registered.not_served_because,
+                Some(subql::NotServed::UnsupportedSql(_))
+            ));
+        }
     }
 }
 
@@ -274,6 +331,25 @@ mod describe_terms {
             .expect("the caller comparison is described with its kind");
         assert_eq!(caller.column, "owner");
         assert_eq!(caller.kind, ScalarFamily::String);
+        let mut compiled = engine;
+        assert!(compiled
+            .register(
+                SubscriptionRequest::new(1, super::CALLER)
+                    .subscriber(subql::backend::Value::Float(1.0))
+            )
+            .is_err());
+        assert!(compiled
+            .describe_terms(&SubscriptionRequest::new(
+                1,
+                "SELECT * FROM notes WHERE owner = current_setting('app.undeclared', true)",
+            ))
+            .is_err());
+        let absent: super::Engine = subql::SubscriptionEngine::new(compiled.database().clone());
+        assert!(absent
+            .describe_terms(&SubscriptionRequest::new(1, super::CALLER))
+            .is_err());
+        compiled.register(super::subscribe(2, "alice")).unwrap();
+        super::uuid_caller::descriptions();
     }
 }
 
@@ -304,9 +380,9 @@ mod uuid_caller {
     ];
 
     fn engine() -> (Engine, TableId) {
-        let db = deployment::db(DDL);
-        let notes = catalog_helpers::table_id::<Postgres, _>(&db, "notes")
-            .expect("notes is in the catalog");
+        let db = crate::common::deployment_catalog(DDL);
+        let notes =
+            catalog_helpers::table_id::<Postgres>(&db, "notes").expect("notes is in the catalog");
         let engine = SubscriptionEngine::new(db).with_deployment(deployment::with_settings([
             SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
                 .expect("a caller setting"),
@@ -320,6 +396,52 @@ mod uuid_caller {
             .expect("a set setting"),
         ]));
         (engine, notes)
+    }
+
+    pub(super) fn descriptions() {
+        let (engine, _) = engine();
+        let correct =
+            "SELECT * FROM notes WHERE owner = current_setting('app.user_id', true)::uuid";
+        assert_eq!(described_caller(&engine, correct).kind, ScalarFamily::Uuid);
+        let wrong =
+            "SELECT * FROM notes WHERE owner = current_setting('app.user_id', true)::integer";
+        assert!(engine
+            .describe_terms(&SubscriptionRequest::new(1, wrong))
+            .is_err());
+        let membership = "SELECT * FROM notes WHERE project_id IN (SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true)::uuid)";
+        assert!(matches!(
+            engine
+                .describe_terms(&SubscriptionRequest::new(1, membership))
+                .unwrap()
+                .as_slice(),
+            [TermDescription::Membership(_)]
+        ));
+    }
+
+    #[cfg(feature = "diesel-typed")]
+    pub(super) fn subject_sets() {
+        let (mut engine, notes) = engine();
+        let statement = "SELECT * FROM notes WHERE owner = ANY(string_to_array(current_setting('app.subjects', true), ',')::uuid[])";
+        engine
+            .register(SubscriptionRequest::new(1, statement).subjects([uuid(ALICE)]))
+            .unwrap();
+        engine
+            .register(SubscriptionRequest::new(2, statement).subjects(std::iter::empty()))
+            .unwrap();
+        assert_eq!(
+            engine
+                .consumers(&TestEvent::insert(notes, note(1, ALICE)))
+                .unwrap()
+                .inserted(),
+            &[1]
+        );
+        assert_eq!(
+            engine
+                .consumers(&TestEvent::insert(notes, note(2, BOB)))
+                .unwrap()
+                .inserted(),
+            [0_u64; 0]
+        );
     }
 
     fn uuid(text: &str) -> Value<Postgres> {

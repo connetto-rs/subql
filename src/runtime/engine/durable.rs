@@ -5,7 +5,7 @@ use super::replay::{
     ReplayTable,
 };
 use super::state_codec;
-use super::{CdcEvent, DatabaseLike, IdTypes, SubscriptionEngine};
+use super::{CdcEvent, IdTypes, SubscriptionEngine};
 use crate::access_rules::FollowedRules;
 use crate::backend::{PgVersion, Postgres};
 use crate::{Checkpoint, SubscriptionRequest, SubscriptionScope, TableId};
@@ -228,15 +228,15 @@ impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> Clone for Snapshot<I, V,
 }
 
 /// An exact replay engine whose state publishes only after durable persistence.
-pub struct DurableEngine<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
-    compiler: SubscriptionEngine<E, I, DB>,
+pub struct DurableEngine<E: CdcEvent, I: IdTypes> {
+    compiler: SubscriptionEngine<E, I>,
     state: Snapshot<I, E::Version, E::Checkpoint>,
 }
 
 /// An unpublished operation holds exclusive access until persisted or dropped.
 #[must_use]
-pub struct PreparedDurable<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
-    engine: &'a mut DurableEngine<E, I, DB>,
+pub struct PreparedDurable<'a, E: CdcEvent, I: IdTypes> {
+    engine: &'a mut DurableEngine<E, I>,
     state: Snapshot<I, E::Version, E::Checkpoint>,
     commit: DurableCommit<I, E::Checkpoint>,
     /// The access rules the compiler follows once the receipt persists, `None` to keep its own.
@@ -246,21 +246,21 @@ pub struct PreparedDurable<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
 /// A durable engine about to follow other access rules, which it judges by once the receipt
 /// [`Self::prepare`] stages persists.
 #[must_use = "the engine follows the rules only once the prepared receipt persists"]
-pub struct DurableFollow<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
-    engine: &'a mut DurableEngine<E, I, DB>,
+pub struct DurableFollow<'a, E: CdcEvent, I: IdTypes> {
+    engine: &'a mut DurableEngine<E, I>,
     rules: Option<Box<dyn FollowedRules>>,
 }
 
 /// A compiler judging reads by the rules it was handed until dropped, when it takes its own
 /// back, on an early return or a panic too.
-struct Judging<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
-    compiler: &'a mut SubscriptionEngine<E, I, DB>,
+struct Judging<'a, E: CdcEvent, I: IdTypes> {
+    compiler: &'a mut SubscriptionEngine<E, I>,
     rules: &'a mut Option<Box<dyn FollowedRules>>,
 }
 
-impl<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> Judging<'a, E, I, DB> {
+impl<'a, E: CdcEvent, I: IdTypes> Judging<'a, E, I> {
     fn new(
-        compiler: &'a mut SubscriptionEngine<E, I, DB>,
+        compiler: &'a mut SubscriptionEngine<E, I>,
         rules: &'a mut Option<Box<dyn FollowedRules>>,
     ) -> Self {
         core::mem::swap(&mut compiler.followed_rules, rules);
@@ -268,7 +268,7 @@ impl<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike> Judging<'a, E, I, DB> {
     }
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> Drop for Judging<'_, E, I, DB> {
+impl<E: CdcEvent, I: IdTypes> Drop for Judging<'_, E, I> {
     fn drop(&mut self) {
         core::mem::swap(&mut self.compiler.followed_rules, self.rules);
     }
@@ -276,12 +276,12 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> Drop for Judging<'_, E, I, DB> {
 
 /// A restored engine and the stored instances it left out.
 #[must_use = "refused instances are gone from the engine and need their own retirement"]
-pub struct DurableRestore<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
-    pub engine: DurableEngine<E, I, DB>,
+pub struct DurableRestore<E: CdcEvent, I: IdTypes> {
+    pub engine: DurableEngine<E, I>,
     pub refused: Vec<DurableRefusal<I>>,
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> core::fmt::Debug for PreparedDurable<'_, E, I, DB> {
+impl<E: CdcEvent, I: IdTypes> core::fmt::Debug for PreparedDurable<'_, E, I> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PreparedDurable")
             .field("revision", &self.commit.revision)
@@ -290,7 +290,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> core::fmt::Debug for PreparedDur
     }
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> core::fmt::Debug for DurableFollow<'_, E, I, DB> {
+impl<E: CdcEvent, I: IdTypes> core::fmt::Debug for DurableFollow<'_, E, I> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DurableFollow")
             .field("revision", &self.engine.state.revision)
@@ -301,8 +301,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> core::fmt::Debug for DurableFoll
 
 /// Every table a healthy instance's declaration reads under the rules `compiler` judges by
 /// that its operator does not retain, in id order.
-fn uncaptured<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static>(
-    compiler: &SubscriptionEngine<E, I, DB>,
+fn uncaptured<E: CdcEvent, I: IdTypes>(
+    compiler: &SubscriptionEngine<E, I>,
     instances: &RedBlackTreeMapSync<u64, Arc<Instance<I, E::Version, E::Checkpoint>>>,
 ) -> Result<Vec<TableId>, DurableError> {
     let mut tables = BTreeSet::new();
@@ -332,8 +332,8 @@ fn uncaptured<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static>(
 /// they leave its plan unchanged.
 ///
 /// A failed instance retains its rows at its last valid boundary, so it takes no capture.
-fn refolded<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static>(
-    compiler: &SubscriptionEngine<E, I, DB>,
+fn refolded<E: CdcEvent, I: IdTypes>(
+    compiler: &SubscriptionEngine<E, I>,
     instance: &Instance<I, E::Version, E::Checkpoint>,
     captured: &[CapturedTable<E::Version>],
 ) -> Result<Option<Instance<I, E::Version, E::Checkpoint>>, ReplayError> {
@@ -358,7 +358,7 @@ fn refolded<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static>(
     Ok(Some(record))
 }
 
-impl<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableFollow<'a, E, I, DB> {
+impl<'a, E: CdcEvent, I: IdTypes> DurableFollow<'a, E, I> {
     /// The tables [`Self::prepare`] takes one [`ReplayTable`] each for, captured at the engine's
     /// published boundary or rewound to it by [`DurableEngine::rewind_capture`], in id order.
     ///
@@ -397,7 +397,7 @@ impl<'a, E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableFollow<'a, 
             u64,
             &SubscriptionRequest<I, E::Version>,
         ) -> Result<(), DurableAuthorizationError>,
-    ) -> Result<PreparedDurable<'a, E, I, DB>, DurableError> {
+    ) -> Result<PreparedDurable<'a, E, I>, DurableError> {
         let Self { engine, mut rules } = self;
         let mut state = engine.state.clone();
         let mut refused = Vec::new();
@@ -462,13 +462,13 @@ fn instance_bytes<I: IdTypes, V: PgVersion + 'static, C: Checkpoint>(
     )
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB> {
+impl<E: CdcEvent, I: IdTypes> DurableEngine<E, I> {
     /// Creates an empty durable registry at a consistent source boundary.
     ///
     /// # Errors
     /// Rejects empty context identities or a compiler with registered subscriptions.
     pub fn new(
-        compiler: SubscriptionEngine<E, I, DB>,
+        compiler: SubscriptionEngine<E, I>,
         context: DurableContext,
         at: E::Checkpoint,
     ) -> Result<Self, DurableError> {
@@ -508,7 +508,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB
     /// Rejects an incompatible context or receipt, an undecodable or inconsistent
     /// instance record, and an authorization service that cannot answer.
     pub fn restore(
-        compiler: SubscriptionEngine<E, I, DB>,
+        compiler: SubscriptionEngine<E, I>,
         context: DurableContext,
         revision: u64,
         at: E::Checkpoint,
@@ -517,7 +517,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB
             u64,
             &SubscriptionRequest<I, E::Version>,
         ) -> Result<(), DurableAuthorizationError>,
-    ) -> Result<DurableRestore<E, I, DB>, DurableError> {
+    ) -> Result<DurableRestore<E, I>, DurableError> {
         let mut engine = Self::new(compiler, context, at)?;
         let (mut state, remaining): (Snapshot<I, E::Version, E::Checkpoint>, _) =
             postcard::take_from_bytes(bytes)?;
@@ -589,10 +589,10 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB
     ///
     /// The engine judges by its earlier rules until the receipt [`DurableFollow::prepare`]
     /// stages persists, and dropping the follow or its preparation keeps them.
-    pub fn follow_access_rules<R: DatabaseLike + 'static>(
+    pub fn follow_access_rules(
         &mut self,
-        rules: Arc<R>,
-    ) -> DurableFollow<'_, E, I, DB> {
+        rules: Arc<crate::PgDieselDatabase>,
+    ) -> DurableFollow<'_, E, I> {
         let rules = Some(self.compiler.followed(rules));
         DurableFollow {
             engine: self,
@@ -674,7 +674,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB
         authorize: impl FnOnce(
             &SubscriptionRequest<I, E::Version>,
         ) -> Result<(), DurableAuthorizationError>,
-    ) -> Result<PreparedDurable<'_, E, I, DB>, DurableError> {
+    ) -> Result<PreparedDurable<'_, E, I>, DurableError> {
         if self.state.instances.contains_key(&instance) {
             return Err(DurableError::AlreadyExists(instance));
         }
@@ -748,7 +748,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB
         after: &E::Checkpoint,
         at: E::Checkpoint,
         events: &[E],
-    ) -> Result<Option<PreparedDurable<'_, E, I, DB>>, DurableError> {
+    ) -> Result<Option<PreparedDurable<'_, E, I>>, DurableError> {
         if source != self.state.context.source {
             return Err(DurableError::Context);
         }
@@ -873,7 +873,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB
         authorize: impl FnOnce(
             &SubscriptionRequest<I, E::Version>,
         ) -> Result<(), DurableAuthorizationError>,
-    ) -> Result<PreparedDurable<'_, E, I, DB>, DurableError> {
+    ) -> Result<PreparedDurable<'_, E, I>, DurableError> {
         let published = self
             .state
             .instances
@@ -906,7 +906,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB
         authorize: impl FnOnce(
             &SubscriptionRequest<I, E::Version>,
         ) -> Result<(), DurableAuthorizationError>,
-    ) -> Result<PreparedDurable<'_, E, I, DB>, DurableError> {
+    ) -> Result<PreparedDurable<'_, E, I>, DurableError> {
         let published = self
             .state
             .instances
@@ -933,7 +933,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB
         refused: Vec<DurableRefusal<I>>,
         operation: DurableOperation<E::Checkpoint>,
         rules: Option<Box<dyn FollowedRules>>,
-    ) -> Result<PreparedDurable<'_, E, I, DB>, DurableError> {
+    ) -> Result<PreparedDurable<'_, E, I>, DurableError> {
         state.revision = self
             .state
             .revision
@@ -1026,7 +1026,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> DurableEngine<E, I, DB
     clippy::result_large_err,
     reason = "returning the preparation preserves retryable ownership without allocation"
 )]
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> PreparedDurable<'_, E, I, DB> {
+impl<E: CdcEvent, I: IdTypes> PreparedDurable<'_, E, I> {
     /// The immutable receipt to persist before publishing this preparation.
     #[must_use]
     pub const fn commit(&self) -> &DurableCommit<I, E::Checkpoint> {

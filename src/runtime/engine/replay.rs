@@ -13,7 +13,6 @@ use core::{
 use hashbrown::{HashMap, HashSet};
 use rpds::{RedBlackTreeMapSync as RedBlackTreeMap, VectorSync};
 use serde::{Deserialize, Serialize};
-use sql_traits::prelude::DatabaseLike;
 
 use super::SubscriptionEngine;
 use crate::backend::{
@@ -36,7 +35,7 @@ use crate::types::{AggValue, EventKind, GroupIdentity};
 use crate::{catalog_helpers, ColumnId, IdTypes, RegisterError, SubscriptionRequest, TableId};
 
 /// The checkpoint format this module writes and verifies.
-const WIRE_FORMAT: u32 = 1;
+const WIRE_FORMAT: u32 = 2;
 
 /// One complete captured dependency input at the bootstrap boundary.
 pub struct ReplayTable<V: PgVersion + 'static> {
@@ -330,11 +329,11 @@ impl<V: PgVersion + 'static> Clone for InputBag<V> {
 }
 
 impl<V: PgVersion + 'static> InputBag<V> {
-    fn new<DB: DatabaseLike>(
+    fn new(
         rows: VectorSync<CkRow<V>>,
         pk: &[ColumnId],
         table: TableId,
-        db: &DB,
+        db: &crate::PgDieselDatabase,
         budget: usize,
     ) -> Result<Self, ReplayError> {
         let encoder = if pk.is_empty() {
@@ -342,9 +341,7 @@ impl<V: PgVersion + 'static> InputBag<V> {
         } else {
             let columns = pk
                 .iter()
-                .map(|column| {
-                    catalog_helpers::column_comparison::<Postgres<V>, DB>(db, table, *column)
-                })
+                .map(|column| catalog_helpers::column_comparison::<Postgres<V>>(db, table, *column))
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| {
                     ReplayError::Unsupported("the primary key has no comparison contract".into())
@@ -489,16 +486,15 @@ impl<V: PgVersion + 'static> InputBag<V> {
     }
 
     /// Undoes `event` on rows that stand just after it.
-    fn rewind<E2, DB2>(
+    fn rewind<E2>(
         &mut self,
         event: &E2,
-        db: &DB2,
+        db: &crate::PgDieselDatabase,
         pk: &[ColumnId],
         arity: usize,
     ) -> Result<(), ReplayError>
     where
         E2: CdcEvent<Version = V>,
-        DB2: DatabaseLike,
     {
         match event.kind() {
             EventKind::Insert => {
@@ -873,13 +869,13 @@ impl<V: PgVersion + 'static> ExtremeComparison<V> {
     }
 }
 
-fn extreme_comparison<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+fn extreme_comparison<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     table: TableId,
     column: ColumnId,
     has_having: bool,
 ) -> Result<ExtremeComparison<V>, ReplayError> {
-    let column = catalog_helpers::column_comparison::<Postgres<V>, DB>(database, table, column)
+    let column = catalog_helpers::column_comparison::<Postgres<V>>(database, table, column)
         .ok_or_else(|| {
             ReplayError::Unsupported("the extreme column has no comparison contract".into())
         })?;
@@ -965,11 +961,10 @@ struct ResolvedPlan<V: PgVersion + 'static> {
     term_plans: Vec<TermPlan>,
 }
 
-impl<E, I, DB> SubscriptionEngine<E, I, DB>
+impl<E, I> SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
 {
     /// Build a detector from complete dependency inputs at the acknowledged boundary.
     ///
@@ -1233,7 +1228,7 @@ where
                 > = groups
                     .iter()
                     .map(|column| {
-                        catalog_helpers::column_comparison::<Postgres<E::Version>, DB>(
+                        catalog_helpers::column_comparison::<Postgres<E::Version>>(
                             &self.database,
                             table,
                             *column,
@@ -1246,7 +1241,7 @@ where
                         "the group key cannot be encoded canonically".into(),
                     ));
                 };
-                let rule = catalog_helpers::grouped_fold_rule::<E::Version, DB>(
+                let rule = catalog_helpers::grouped_fold_rule::<E::Version>(
                     agg,
                     having.as_ref(),
                     &self.database,
@@ -1265,7 +1260,7 @@ where
         };
         match &tier {
             Tier::ScalarFold { spec, widens } | Tier::GroupedFold { spec, widens, .. } => {
-                validate_fold_carrier::<E::Version, DB>(spec, *widens, &self.database, table)?;
+                validate_fold_carrier::<E::Version>(spec, *widens, &self.database, table)?;
             }
             _ => {}
         }
@@ -1297,7 +1292,7 @@ where
                 let (program, term_plans) = self.owner_filter(spec, table, plan.where_program)?;
                 let deps = dependency_tables(table, &term_plans);
                 Ok(ResolvedPlan {
-                    extreme_comparison: Some(extreme_comparison::<E::Version, DB>(
+                    extreme_comparison: Some(extreme_comparison::<E::Version>(
                         &self.database,
                         table,
                         plan.agg_column,
@@ -1319,7 +1314,7 @@ where
                 let (program, term_plans) = self.owner_filter(spec, table, plan.where_program)?;
                 let deps = dependency_tables(table, &term_plans);
                 Ok(ResolvedPlan {
-                    extreme_comparison: Some(extreme_comparison::<E::Version, DB>(
+                    extreme_comparison: Some(extreme_comparison::<E::Version>(
                         &self.database,
                         table,
                         plan.agg_column,
@@ -1376,7 +1371,7 @@ where
                 &sqlparser::dialect::PostgreSqlDialect {},
             )
             .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
-            let columns_read = crate::ColumnsRead::of::<E::Version, DB>(&statement, &self.database);
+            let columns_read = crate::ColumnsRead::of::<E::Version>(&statement, &self.database);
             if let (Some(rule), Some(request)) = (
                 self.caller_read_rule(spec, table, columns_read.get(table))
                     .map_err(|error| ReplayError::InvalidState(error.to_string()))?,
@@ -1384,7 +1379,6 @@ where
             ) {
                 if let Ok((folded, terms)) = crate::compiler::parser::parse_table_and_where_terms::<
                     E::Version,
-                    DB,
                 >(
                     &spec.sql, &self.database, &spec.binds, Some(&rule)
                 ) {
@@ -1439,8 +1433,8 @@ fn dependency_tables(table: TableId, term_plans: &[TermPlan]) -> Vec<TableId> {
     deps
 }
 
-fn primary_keys<DB2: DatabaseLike>(
-    database: &DB2,
+fn primary_keys(
+    database: &crate::PgDieselDatabase,
     deps: &[TableId],
 ) -> Result<Vec<Vec<ColumnId>>, ReplayError> {
     deps.iter()
@@ -1470,8 +1464,8 @@ fn plan_signature_bytes<I: IdTypes, V: PgVersion + 'static>(
     })
 }
 
-fn fingerprints_of<DB2: DatabaseLike>(
-    database: &DB2,
+fn fingerprints_of(
+    database: &crate::PgDieselDatabase,
     deps: &[TableId],
 ) -> Result<Vec<WireFp>, ReplayError> {
     deps.iter()
@@ -1503,8 +1497,8 @@ pub(crate) struct CapturedTable<V: PgVersion + 'static> {
 /// `tables` as shared captures, refused unless they name each of `deps` exactly once and
 /// nothing else, with every row as wide as its table, no cell missing and no primary key
 /// supplied twice.
-pub(crate) fn captured_inputs<V: PgVersion + 'static, DB2: DatabaseLike>(
-    database: &DB2,
+pub(crate) fn captured_inputs<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     deps: &[TableId],
     tables: Vec<ReplayTable<V>>,
 ) -> Result<Vec<CapturedTable<V>>, ReplayError> {
@@ -1531,14 +1525,13 @@ pub(crate) fn captured_inputs<V: PgVersion + 'static, DB2: DatabaseLike>(
 /// `tables`, captured after `events`, as their rows stood before the first of them.
 ///
 /// Events of a table outside `tables` are skipped.
-pub(crate) fn rewind_capture<E2, DB2>(
-    database: &DB2,
+pub(crate) fn rewind_capture<E2>(
+    database: &crate::PgDieselDatabase,
     tables: Vec<ReplayTable<E2::Version>>,
     events: &[E2],
 ) -> Result<Vec<ReplayTable<E2::Version>>, ReplayError>
 where
     E2: CdcEvent,
-    DB2: DatabaseLike,
 {
     let arity = check_rows(database, &tables)?;
     let ids: Vec<TableId> = tables.iter().map(|table| table.table_id).collect();
@@ -1591,8 +1584,8 @@ enum DependencyRows<V: PgVersion + 'static> {
 
 /// One bag and one width per table of `deps`, filled from what `rows_of` answers for it,
 /// within a `budget` the bags share.
-fn dependency_bags<V: PgVersion + 'static, DB2: DatabaseLike>(
-    database: &DB2,
+fn dependency_bags<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     deps: &[TableId],
     pks: &[Vec<ColumnId>],
     budget: usize,
@@ -1627,8 +1620,8 @@ fn dependency_bags<V: PgVersion + 'static, DB2: DatabaseLike>(
     Ok((bags, arity))
 }
 
-fn validate_inputs<V: PgVersion + 'static, DB2: DatabaseLike>(
-    database: &DB2,
+fn validate_inputs<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     deps: &[TableId],
     pks: &[Vec<ColumnId>],
     mut tables: Vec<ReplayTable<V>>,
@@ -1653,8 +1646,8 @@ fn validate_inputs<V: PgVersion + 'static, DB2: DatabaseLike>(
 
 /// Refuses `tables` unless they name each of `deps` exactly once and nothing else, with every
 /// row as wide as its table and no cell missing.
-fn check_inputs<V: PgVersion + 'static, DB2: DatabaseLike>(
-    database: &DB2,
+fn check_inputs<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     deps: &[TableId],
     tables: &[ReplayTable<V>],
 ) -> Result<(), ReplayError> {
@@ -1674,8 +1667,8 @@ fn check_inputs<V: PgVersion + 'static, DB2: DatabaseLike>(
 
 /// The width of each of `tables`, refused unless no table is supplied twice and every row is
 /// as wide as its table with no cell missing.
-fn check_rows<V: PgVersion + 'static, DB2: DatabaseLike>(
-    database: &DB2,
+fn check_rows<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     tables: &[ReplayTable<V>],
 ) -> Result<Vec<usize>, ReplayError> {
     let mut seen = HashSet::new();
@@ -1808,10 +1801,10 @@ fn cell_read(
     })
 }
 
-fn validate_fold_carrier<V: PgVersion + 'static, DB: DatabaseLike>(
+fn validate_fold_carrier<V: PgVersion + 'static>(
     spec: &AggSpec,
     widens: bool,
-    database: &DB,
+    database: &crate::PgDieselDatabase,
     table: TableId,
 ) -> Result<(), ReplayError> {
     if !matches!(spec, AggSpec::Sum { .. }) && !widens {
@@ -1820,7 +1813,7 @@ fn validate_fold_carrier<V: PgVersion + 'static, DB: DatabaseLike>(
     let Some(column) = spec.column() else {
         return Ok(());
     };
-    let kind = catalog_helpers::column_comparison::<Postgres<V>, DB>(database, table, column)
+    let kind = catalog_helpers::column_comparison::<Postgres<V>>(database, table, column)
         .and_then(|column| column.kind.family());
     let supported = match kind {
         Some(ScalarFamily::Int | ScalarFamily::Float | ScalarFamily::Decimal) => true,
@@ -2025,14 +2018,13 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
     ///
     /// # Errors
     /// Evaluation and input errors preserve the published detector.
-    pub fn apply_transaction<E2, DB2>(
+    pub fn apply_transaction<E2>(
         &mut self,
         events: &[E2],
-        database: &DB2,
+        database: &crate::PgDieselDatabase,
     ) -> Result<bool, ReplayError>
     where
         E2: CdcEvent<Version = V>,
-        DB2: DatabaseLike,
     {
         let (staged, changed) = self.stage_transaction(events, database, usize::MAX)?;
         *self = staged;
@@ -2043,15 +2035,14 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
     ///
     /// # Errors
     /// Refuses inconsistent inputs, evaluation failures, or retained state exceeding `budget`.
-    pub fn apply_transaction_limited<E2, DB2>(
+    pub fn apply_transaction_limited<E2>(
         &mut self,
         events: &[E2],
-        database: &DB2,
+        database: &crate::PgDieselDatabase,
         budget: usize,
     ) -> Result<(bool, Vec<u8>), ReplayError>
     where
         E2: CdcEvent<Version = V>,
-        DB2: DatabaseLike,
     {
         let (staged, changed) = self.stage_transaction(events, database, budget)?;
         let bytes = staged.wire_bytes_limited(budget)?;
@@ -2059,15 +2050,14 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
         Ok((changed, bytes))
     }
 
-    fn stage_transaction<E2, DB2>(
+    fn stage_transaction<E2>(
         &self,
         events: &[E2],
-        database: &DB2,
+        database: &crate::PgDieselDatabase,
         budget: usize,
     ) -> Result<(Self, bool), ReplayError>
     where
         E2: CdcEvent<Version = V>,
-        DB2: DatabaseLike,
     {
         let mut staged = self.clone();
         let mut folds = BTreeMap::new();
@@ -2164,16 +2154,15 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
         })
     }
 
-    fn apply_event<E2, DB2>(
+    fn apply_event<E2>(
         &mut self,
         event: &E2,
-        db: &DB2,
+        db: &crate::PgDieselDatabase,
         budget: usize,
         folds: &mut BTreeMap<Vec<u8>, PendingFold<V>>,
     ) -> Result<(), ReplayError>
     where
         E2: CdcEvent<Version = V>,
-        DB2: DatabaseLike,
     {
         let table = event.table_id(db);
         let Some(dep) = self.plan.deps.iter().position(|t| *t == table) else {
@@ -2357,16 +2346,15 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
         Ok(())
     }
 
-    fn hydrate<E2, DB2>(
+    fn hydrate<E2>(
         &mut self,
         event: &E2,
-        db: &DB2,
+        db: &crate::PgDieselDatabase,
         dep: usize,
         budget: usize,
     ) -> Result<(Option<CkRow<V>>, Option<CkRow<V>>), ReplayError>
     where
         E2: CdcEvent<Version = V>,
-        DB2: DatabaseLike,
     {
         let arity = self.plan.arity[dep];
         let pk = &self.plan.pks[dep];
@@ -2502,9 +2490,9 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
         }
     }
 
-    fn seed_folds<DB2: DatabaseLike>(&mut self, db: &DB2) -> Result<(), ReplayError> {
+    fn seed_folds(&mut self, db: &crate::PgDieselDatabase) -> Result<(), ReplayError> {
         if let Tier::ScalarFold { spec, .. } = &self.plan.tier {
-            let rule = catalog_helpers::fold_rule::<V, DB2>(spec, db, self.plan.table);
+            let rule = catalog_helpers::fold_rule::<V>(spec, db, self.plan.table);
             self.fold = Some(AggAccumulator::from_spec(spec, rule));
         }
         let rows = self.bags[0].rows.clone();
@@ -2882,9 +2870,9 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
         clippy::too_many_lines,
         reason = "one exhaustive tier match validates native folds and retained candidates before publication"
     )]
-    fn restore_state<DB2: DatabaseLike>(
+    fn restore_state(
         &mut self,
-        db: &DB2,
+        db: &crate::PgDieselDatabase,
         wire: Wire<'_, V>,
     ) -> Result<(), ReplayError> {
         let plan = Arc::clone(&self.plan);
@@ -2900,7 +2888,7 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
                 .fold
                 .as_ref()
                 .ok_or_else(|| ReplayError::Restore("the fold snapshot is missing".into()))?;
-            let rule = catalog_helpers::fold_rule::<V, DB2>(spec, db, plan.table);
+            let rule = catalog_helpers::fold_rule::<V>(spec, db, plan.table);
             self.fold = Some(
                 AggAccumulator::from_snapshot(snapshot, spec, rule)
                     .map_err(|error| ReplayError::Restore(error.into()))?,
@@ -3147,16 +3135,15 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
     }
 }
 
-fn read_complete<E2, V, DB2>(
+fn read_complete<E2, V>(
     event: &E2,
-    db: &DB2,
+    db: &crate::PgDieselDatabase,
     row: RowKind,
     arity: usize,
 ) -> Result<Vec<Value<Postgres<V>>>, ReplayError>
 where
     E2: CdcEvent<Version = V>,
     V: PgVersion + 'static,
-    DB2: DatabaseLike,
 {
     let mut values = Vec::with_capacity(arity);
     for index in 0..arity {
@@ -3175,9 +3162,9 @@ where
     Ok(values)
 }
 
-fn merge_image<E2, V, DB2>(
+fn merge_image<E2, V>(
     event: &E2,
-    db: &DB2,
+    db: &crate::PgDieselDatabase,
     row: RowKind,
     retained: &[Value<Postgres<V>>],
     arity: usize,
@@ -3185,7 +3172,6 @@ fn merge_image<E2, V, DB2>(
 where
     E2: CdcEvent<Version = V>,
     V: PgVersion + 'static,
-    DB2: DatabaseLike,
 {
     (0..arity)
         .map(|index| {
@@ -3204,16 +3190,15 @@ where
 }
 
 /// The primary key of `event`, each cell from the first of `images` that carries it.
-fn pk_key<E2, V, DB2>(
+fn pk_key<E2, V>(
     event: &E2,
-    db: &DB2,
+    db: &crate::PgDieselDatabase,
     pk: &[ColumnId],
     images: &[RowKind],
 ) -> Result<Vec<Value<Postgres<V>>>, ReplayError>
 where
     E2: CdcEvent<Version = V>,
     V: PgVersion + 'static,
-    DB2: DatabaseLike,
 {
     let mut key = Vec::with_capacity(pk.len());
     for column in pk {
@@ -3238,16 +3223,15 @@ where
 
 /// The row an update replaced, its cells from the previous image and, where the new image
 /// leaves a cell missing as unchanged, from `current`.
-fn previous_image<E2, V, DB2>(
+fn previous_image<E2, V>(
     event: &E2,
-    db: &DB2,
+    db: &crate::PgDieselDatabase,
     current: &[Value<Postgres<V>>],
     arity: usize,
 ) -> Result<Vec<Value<Postgres<V>>>, ReplayError>
 where
     E2: CdcEvent<Version = V>,
     V: PgVersion + 'static,
-    DB2: DatabaseLike,
 {
     (0..arity)
         .map(|index| {

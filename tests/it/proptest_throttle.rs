@@ -22,7 +22,7 @@
     clippy::cast_precision_loss
 )]
 
-use core::time::Duration;
+use std::time::Duration;
 
 use crate::common::throttle::{delete_event, engine_with_first_n_queries, QUERIES};
 use proptest::prelude::*;

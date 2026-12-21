@@ -25,10 +25,7 @@ use crate::{
     catalog_helpers, compiler::sql_shape::QueryProjection, IdTypes, StorageError, TableId,
 };
 use serde::{Deserialize, Serialize};
-use sql_traits::{
-    prelude::DatabaseLike,
-    structs::{AlgorithmId, SchemaFingerprint},
-};
+use sql_traits::structs::{AlgorithmId, SchemaFingerprint};
 
 /// Shard format version, written into every shard header.
 ///
@@ -201,7 +198,7 @@ impl ShardHeader {
 
     /// Validate the header against a live catalog by computing this table's
     /// schema fingerprint and delegating to [`Self::validate_against`].
-    pub fn validate<DB: DatabaseLike>(&self, database: &DB) -> Result<(), StorageError> {
+    pub fn validate(&self, database: &crate::PgDieselDatabase) -> Result<(), StorageError> {
         let expected = expected_envelope(database, self.table_id)?;
         self.validate_against(&expected)
     }
@@ -358,10 +355,10 @@ impl<I: IdTypes> Clone for TermSeedData<I> {
 /// Serialize shard to bytes
 ///
 /// Returns full shard (header + compressed payload).
-pub fn serialize_shard<I: IdTypes, DB: DatabaseLike>(
+pub fn serialize_shard<I: IdTypes>(
     table_id: TableId,
     payload: &ShardPayload<I>,
-    database: &DB,
+    database: &crate::PgDieselDatabase,
 ) -> Result<Vec<u8>, StorageError> {
     let uncompressed = codec::serialize(payload)?;
 
@@ -400,8 +397,8 @@ pub fn serialize_shard<I: IdTypes, DB: DatabaseLike>(
 /// Compute the expected fingerprint envelope for `table_id` from a live
 /// catalog. This is the only place shard validation needs a `DatabaseLike`,
 /// so callers that already hold (or carry) the envelope can skip it.
-pub fn expected_envelope<DB: DatabaseLike>(
-    database: &DB,
+pub fn expected_envelope(
+    database: &crate::PgDieselDatabase,
     table_id: TableId,
 ) -> Result<ShardFingerprintEnvelope, StorageError> {
     let live = catalog_helpers::schema_fingerprint(database, table_id)
@@ -478,9 +475,9 @@ pub fn deserialize_shard_checked<I: IdTypes>(
 }
 
 /// Deserialize a shard, validating its fingerprint against a live catalog.
-pub fn deserialize_shard<I: IdTypes, DB: DatabaseLike>(
+pub fn deserialize_shard<I: IdTypes>(
     bytes: &[u8],
-    database: &DB,
+    database: &crate::PgDieselDatabase,
 ) -> Result<(ShardHeader, ShardPayload<I>), StorageError> {
     let header = decode_header(bytes)?;
     check_payload_size(&header)?;
@@ -492,16 +489,15 @@ pub fn deserialize_shard<I: IdTypes, DB: DatabaseLike>(
 #[allow(clippy::unwrap_used, clippy::unreadable_literal)]
 mod tests {
     use super::super::test_support::{
-        empty_shard_payload, make_catalog, make_divergent_catalog, shard_payload_with_consumers,
+        empty_shard_payload, make_catalog, shard_payload_with_consumers,
     };
     use super::*;
     use crate::backend::Postgres;
     use crate::{catalog_helpers, DefaultIds};
 
-    /// Resolve the single test-fixture table id from a [`ParserDB`].
-    fn fixture_table_id(db: &sql_traits::structs::ParserDB) -> TableId {
-        catalog_helpers::table_id::<Postgres, _>(db, "orders")
-            .expect("fixture table 'orders' exists")
+    /// Resolve the single test-fixture table id from a [`PgDieselDatabase`].
+    fn fixture_table_id(db: &pg_diesel::PgDieselDatabase) -> TableId {
+        catalog_helpers::table_id::<Postgres>(db, "orders").expect("fixture table 'orders' exists")
     }
 
     /// Serialize a shard, decode+mutate its header, and re-encode the tampered
@@ -521,8 +517,7 @@ mod tests {
         let payload = shard_payload_with_consumers(vec![10, 20, 30], 1_234_567_890);
 
         let bytes = serialize_shard(tid, &payload, &catalog).unwrap();
-        let (header, decoded_payload) =
-            deserialize_shard::<DefaultIds, _>(&bytes, &catalog).unwrap();
+        let (header, decoded_payload) = deserialize_shard::<DefaultIds>(&bytes, &catalog).unwrap();
 
         assert_eq!(header.table_id, tid);
         let expected = catalog_helpers::schema_fingerprint(&catalog, tid)
@@ -545,12 +540,17 @@ mod tests {
         let payload = shard_payload_with_consumers(vec![1, 2, 3], 1);
 
         let bytes = serialize_shard(tid, &payload, &catalog).unwrap();
-        let tampered = tamper_shard_header(&bytes, |hdr| {
-            hdr.compressed_size = hdr.compressed_size.saturating_add(1);
-        });
-
-        let result = deserialize_shard::<DefaultIds, _>(&tampered, &catalog);
-        assert!(matches!(result, Err(StorageError::Corrupt(_))));
+        let corruptions: [fn(&mut ShardHeader); 4] = [
+            |header| header.compressed_size += 1,
+            |header| header.uncompressed_size += 1,
+            |header| header.magic = *b"WRONG",
+            |header| header.table_id = u32::MAX,
+        ];
+        for corrupt in corruptions {
+            let tampered = tamper_shard_header(&bytes, corrupt);
+            let result = deserialize_shard::<DefaultIds>(&tampered, &catalog);
+            assert!(matches!(result, Err(StorageError::Corrupt(_))));
+        }
     }
 
     #[test]
@@ -564,7 +564,7 @@ mod tests {
             hdr.uncompressed_size = u64::MAX;
         });
 
-        let result = deserialize_shard::<DefaultIds, _>(&tampered, &catalog);
+        let result = deserialize_shard::<DefaultIds>(&tampered, &catalog);
         assert!(matches!(result, Err(StorageError::Corrupt(_))));
     }
 
@@ -592,12 +592,29 @@ mod tests {
         let payload = empty_shard_payload(1);
         let bytes = serialize_shard(tid, &payload, &catalog).unwrap();
 
-        for stored in [6_u16, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] {
+        for stored in [
+            6_u16,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            21,
+            u16::MAX,
+        ] {
             let tampered = tamper_shard_header(&bytes, |hdr| {
                 hdr.version = stored;
             });
 
-            let result = deserialize_shard::<DefaultIds, _>(&tampered, &catalog);
+            let result = deserialize_shard::<DefaultIds>(&tampered, &catalog);
             assert!(
                 matches!(
                     &result,
@@ -614,8 +631,12 @@ mod tests {
     /// digest differs even though all envelope metadata matches.
     #[test]
     fn test_envelope_mismatch_rejected() {
-        let writer = make_catalog();
-        let loader = make_divergent_catalog();
+        let database = crate::testdb::live_database(
+            "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
+        );
+        let writer = database.read();
+        database.apply("ALTER TABLE orders RENAME COLUMN amount TO total;");
+        let loader = database.read();
         let tid = fixture_table_id(&writer);
         assert_eq!(
             tid,
@@ -625,8 +646,18 @@ mod tests {
 
         let payload = empty_shard_payload(1);
         let bytes = serialize_shard(tid, &payload, &writer).unwrap();
+        let mismatches: [fn(&mut ShardHeader); 3] = [
+            |header| header.fingerprint.algorithm_id ^= 1,
+            |header| header.fingerprint.canonicalization_version += 1,
+            |header| header.fingerprint.profile_id += 1,
+        ];
+        for mismatch in mismatches {
+            let tampered = tamper_shard_header(&bytes, mismatch);
+            let result = deserialize_shard::<DefaultIds>(&tampered, &writer);
+            assert!(matches!(result, Err(StorageError::SchemaMismatch { .. })));
+        }
 
-        let result = deserialize_shard::<DefaultIds, _>(&bytes, &loader);
+        let result = deserialize_shard::<DefaultIds>(&bytes, &loader);
         assert!(matches!(result, Err(StorageError::SchemaMismatch { .. })));
     }
 }

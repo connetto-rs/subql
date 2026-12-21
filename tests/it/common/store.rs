@@ -4,14 +4,14 @@
 //! directory has to outlive every engine that reads it, which is what
 //! makes the pair worth holding together rather than repeating.
 
-use sql_traits::structs::ParserDB;
+use subql::PgDieselDatabase;
 
 use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RestoredReads, SubscriptionEngine};
 
 /// The engine shape every store-backed test in this suite uses.
-pub type StoredEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+pub type StoredEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 /// A store directory that lives as long as the test holding it.
 pub struct TempStore {
@@ -35,12 +35,15 @@ impl TempStore {
     ///
     /// For the first open, where nothing can come back, and for a reopen
     /// whose report the test does not read.
-    pub fn open(&self, database: ParserDB) -> StoredEngine {
+    pub fn open(&self, database: PgDieselDatabase) -> StoredEngine {
         self.open_reporting(database).0
     }
 
     /// Open an engine on it, keeping the report of what came back.
-    pub fn open_reporting(&self, database: ParserDB) -> (StoredEngine, RestoredReads<Pg18>) {
+    pub fn open_reporting(
+        &self,
+        database: PgDieselDatabase,
+    ) -> (StoredEngine, RestoredReads<Pg18>) {
         StoredEngine::with_storage(database, self.path())
             .expect("the store opens")
             .into_parts()

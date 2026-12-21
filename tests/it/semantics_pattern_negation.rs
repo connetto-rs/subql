@@ -2,8 +2,6 @@
 //!
 //! Both lower through one procedure, so the negation is asserted per keyword.
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
@@ -13,11 +11,10 @@ use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest
 const DDL: &str = "CREATE TABLE names (id INT PRIMARY KEY, name TEXT COLLATE \"C\")";
 
 fn notifies(predicate: &str, name: &str) -> bool {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
+    let db = crate::common::catalog(DDL);
     let table =
-        catalog_helpers::table_id::<Postgres, _>(&db, "names").expect("names is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+        catalog_helpers::table_id::<Postgres>(&db, "names").expect("names is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> = SubscriptionEngine::new(db);
     engine
         .register(SubscriptionRequest::new(1u64, predicate))
         .expect("the predicate registers");
@@ -31,6 +28,11 @@ fn notifies(predicate: &str, name: &str) -> bool {
 
 #[test]
 fn not_like_matches_exactly_the_rows_like_refuses() {
+    assert!(notifies(
+        "SELECT * FROM names WHERE name NOT LIKE 'a%'",
+        "ABC"
+    ));
+    assert!(!notifies("SELECT * FROM names WHERE name LIKE 'a%'", "ABC"));
     assert!(
         notifies("SELECT * FROM names WHERE name NOT LIKE 'a%'", "zed"),
         "a name outside the pattern passes the negated match"

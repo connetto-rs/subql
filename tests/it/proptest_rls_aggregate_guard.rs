@@ -10,11 +10,10 @@
 
 #![allow(clippy::unwrap_used)]
 
-use core::fmt::Write as _;
+use std::fmt::Write as _;
 
 use proptest::prelude::*;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+use subql::PgDieselDatabase;
 
 use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
@@ -22,7 +21,7 @@ use subql::{
     DefaultIds, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest, TableId, Tier,
 };
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 /// Aggregate flavors spanning both families. `engine_accepts` records
 /// whether a non-RLS acceptance is the delta-composable an in-process tier
@@ -88,8 +87,8 @@ fn build_ddl(rls_flags: &[bool]) -> String {
     ddl
 }
 
-fn table_id_of(catalog: &ParserDB, name: &str) -> TableId {
-    subql::catalog_helpers::table_id::<Postgres, _>(catalog, name).unwrap()
+fn table_id_of(catalog: &PgDieselDatabase, name: &str) -> TableId {
+    subql::catalog_helpers::table_id::<Postgres>(catalog, name).unwrap()
 }
 
 proptest! {
@@ -100,7 +99,7 @@ proptest! {
         rls_flags in proptest::collection::vec(any::<bool>(), 1..=6),
     ) {
         let ddl = build_ddl(&rls_flags);
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl).unwrap();
+        let catalog = crate::common::catalog(&ddl);
 
         // Expected table ids captured before the engine consumes the catalog.
         let expected: Vec<TableId> = (0..rls_flags.len())

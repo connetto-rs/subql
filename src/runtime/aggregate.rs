@@ -474,26 +474,11 @@ pub enum AggKind {
     StddevSamp,
 }
 
-/// How one subscription's fold answers, resolved once at registration.
-///
-/// Three facts that all follow from the summed column and the engine, and
-/// that a running value needs together: what a total accumulates in, what
-/// a mean answers, and how this engine divides. Carried as one descriptor
-/// because an accumulator is not generic over its backend.
+/// The accumulation type resolved at registration.
 #[derive(Clone, Copy, Debug)]
 pub struct FoldRule {
     /// What a total accumulates in.
     pub total: crate::backend::SumRule,
-    /// What a mean answers when the total is exact.
-    pub mean: crate::backend::MeanRule,
-    /// How this engine divides, which is what a mean is. Never read by a
-    /// fold that computes no mean, and registration refuses a mean whose
-    /// engine needs a setting it was not given.
-    pub quotient: crate::compiler::bytecode::Quotient,
-    /// Which shape this engine's variance seed arrives in.
-    pub variance_seed: crate::backend::VarianceSeed,
-    /// What this engine answers when a floating total leaves its range.
-    pub float_overflow: crate::backend::FloatSumOverflow,
 }
 
 /// A running total, in the type its engine sums into.
@@ -504,8 +489,6 @@ pub struct FoldRule {
 enum Total {
     Integer {
         value: i64,
-        promotes: bool,
-        reals: FloatParts,
     },
     /// Exact decimal, bounded by the engine's integer-digit ceiling when
     /// it has a reachable one.
@@ -517,66 +500,36 @@ enum Total {
     /// accumulates in. Every addition rounds the finite part, so the
     /// total is held at that width rather than rounded once on the way
     /// out.
-    Single(FloatParts, FloatBoundary),
+    Single(FloatParts),
     /// A double.
-    Double(FloatParts, FloatBoundary),
+    Double(FloatParts),
     /// PostgreSQL's interval total, which raises once a field's net total
     /// leaves its range or infinities of both signs are present.
     Interval(sql_values::postgres::IntervalSum),
 }
 
-/// What a floating accumulator does when its finite part leaves range.
-///
-/// Carried beside the parts rather than checked centrally, so the
-/// boundary travels with the number exactly as the exact accumulators'
-/// boundaries do.
-#[derive(Clone, Copy, Debug)]
-struct FloatBoundary(crate::backend::FloatSumOverflow);
-
-impl FloatBoundary {
-    /// Apply this engine's rule to a finite part that has just left
-    /// range, or leave it alone when it has not.
-    ///
-    /// Only the finite part is passed, and only ever finite values are
-    /// added to it: a non-finite contribution is counted apart, so it
-    /// cannot reach here. The mutation battery is what established that,
-    /// by surviving a guard against non-finite operands, which was
-    /// unreachable and is gone.
-    const fn settle(self, total: f64) -> Result<f64, SumOutOfRange> {
-        if total.is_finite() {
-            return Ok(total);
-        }
-        match self.0 {
-            crate::backend::FloatSumOverflow::Raises
-            | crate::backend::FloatSumOverflow::Unmaintainable => Err(SumOutOfRange),
-            crate::backend::FloatSumOverflow::Saturates => Ok(total),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SumOutOfRange;
 
+const fn finite_total(total: f64) -> Result<f64, SumOutOfRange> {
+    if total.is_finite() {
+        Ok(total)
+    } else {
+        Err(SumOutOfRange)
+    }
+}
+
 impl Total {
     /// An empty total under `rule`.
-    fn empty(rule: crate::backend::SumRule, boundary: FloatBoundary) -> Self {
+    fn empty(rule: crate::backend::SumRule) -> Self {
         match rule {
-            crate::backend::SumRule::Integer => Self::Integer {
-                value: 0,
-                promotes: false,
-                reals: FloatParts::EMPTY,
-            },
-            crate::backend::SumRule::IntegerPromotingToDouble => Self::Integer {
-                value: 0,
-                promotes: true,
-                reals: FloatParts::EMPTY,
-            },
+            crate::backend::SumRule::Integer => Self::Integer { value: 0 },
             crate::backend::SumRule::Decimal { integer_digits } => Self::Decimal {
                 value: bigdecimal::BigDecimal::from(0),
                 integer_digits,
             },
-            crate::backend::SumRule::Single => Self::Single(FloatParts::EMPTY, boundary),
-            crate::backend::SumRule::Double => Self::Double(FloatParts::EMPTY, boundary),
+            crate::backend::SumRule::Single => Self::Single(FloatParts::EMPTY),
+            crate::backend::SumRule::Double => Self::Double(FloatParts::EMPTY),
             crate::backend::SumRule::Interval => {
                 Self::Interval(sql_values::postgres::IntervalSum::default())
             }
@@ -590,22 +543,10 @@ impl Total {
     /// [`SumOutOfRange`] where the engine itself would raise.
     fn add(&mut self, delta: &TotalDelta) -> Result<(), SumOutOfRange> {
         match self {
-            Self::Integer {
-                value,
-                promotes,
-                reals,
-            } => match delta {
+            Self::Integer { value } => match delta {
                 TotalDelta::Integer(change) => {
                     let total = i128::from(*value) + change;
-                    // The exact half keeps its own boundary even while a
-                    // real value is live, so the boundary is back the
-                    // moment the last one leaves rather than gone for
-                    // good.
                     *value = i64::try_from(total).map_err(|_| SumOutOfRange)?;
-                    Ok(())
-                }
-                _ if *promotes => {
-                    reals.add(delta.float_parts());
                     Ok(())
                 }
                 _ => Err(SumOutOfRange),
@@ -641,16 +582,16 @@ impl Total {
             // this wide and a total rounded only once at the end is a
             // different number: measured, `16777216 + 1 + 1` keeps both
             // units in double and loses both in single.
-            Self::Single(parts, boundary) => {
+            Self::Single(parts) => {
                 parts.add(delta.float_parts());
                 #[allow(clippy::cast_possible_truncation)]
                 let rounded = f64::from(parts.finite as f32);
-                parts.finite = boundary.settle(rounded)?;
+                parts.finite = finite_total(rounded)?;
                 Ok(())
             }
-            Self::Double(parts, boundary) => {
+            Self::Double(parts) => {
                 parts.add(delta.float_parts());
-                parts.finite = boundary.settle(parts.finite)?;
+                parts.finite = finite_total(parts.finite)?;
                 Ok(())
             }
             // A total that keeps interval fields cannot absorb another
@@ -687,19 +628,9 @@ impl Total {
     fn seed<V: PgVersion + 'static>(&mut self, cell: &Value<Postgres<V>>) {
         use core::any::Any;
         match self {
-            Self::Integer { value, reals, .. } => {
-                *reals = FloatParts::EMPTY;
-                match cell {
-                    Value::Int(int) => {
-                        if let Some(int) = (int as &dyn Any).downcast_ref::<i64>() {
-                            *value = *int;
-                        }
-                    }
-                    Value::Float(_) => {
-                        *value = 0;
-                        *reals = FloatParts::of(AggAccumulator::seed_f64(cell).unwrap_or(0.0), 1);
-                    }
-                    _ => {}
+            Self::Integer { value } => {
+                if let Value::Int(integer) = cell {
+                    *value = *integer;
                 }
             }
             Self::Decimal { value, .. } => match cell {
@@ -715,12 +646,12 @@ impl Total {
                 }
                 _ => {}
             },
-            Self::Single(parts, _) => {
+            Self::Single(parts) => {
                 #[allow(clippy::cast_possible_truncation)]
                 let seeded = AggAccumulator::seed_f64(cell).unwrap_or(0.0) as f32;
                 *parts = FloatParts::of(f64::from(seeded), 1);
             }
-            Self::Double(parts, _) => {
+            Self::Double(parts) => {
                 *parts = FloatParts::of(AggAccumulator::seed_f64(cell).unwrap_or(0.0), 1);
             }
             // Seeded from its own four components by `seed_from_row`.
@@ -730,12 +661,9 @@ impl Total {
 
     fn clear(&mut self) {
         match self {
-            Self::Integer { value, reals, .. } => {
-                *value = 0;
-                *reals = FloatParts::EMPTY;
-            }
+            Self::Integer { value } => *value = 0,
             Self::Decimal { value, .. } => *value = bigdecimal::BigDecimal::from(0),
-            Self::Single(parts, _) | Self::Double(parts, _) => *parts = FloatParts::EMPTY,
+            Self::Single(parts) | Self::Double(parts) => *parts = FloatParts::EMPTY,
             Self::Interval(total) => *total = sql_values::postgres::IntervalSum::default(),
         }
     }
@@ -743,18 +671,12 @@ impl Total {
     /// The total as a caller reads it.
     fn value(&self) -> crate::NumericValue {
         match self {
-            #[allow(clippy::cast_precision_loss)]
-            Self::Integer { value, reals, .. } if !reals.is_zero() => {
-                crate::NumericValue::Double(*value as f64 + reals.value())
-            }
             Self::Integer { value, .. } => crate::NumericValue::Integer(*value),
             Self::Decimal { value, .. } => crate::NumericValue::Decimal(value.clone()),
             // Reported as a double, because that is the carrier a caller
             // reads a floating total through. The width belongs to the
             // accumulation, and widening an `f32` is exact.
-            Self::Single(parts, _) | Self::Double(parts, _) => {
-                crate::NumericValue::Double(parts.value())
-            }
+            Self::Single(parts) | Self::Double(parts) => crate::NumericValue::Double(parts.value()),
             // `add` refused every state without an answer, and an empty one
             // is reported through the count rather than read here.
             Self::Interval(total) => crate::NumericValue::Interval(
@@ -814,12 +736,6 @@ pub struct AggAccumulator {
     /// widened `HAVING` still read squares from it, which Phase D4 takes
     /// up.
     total: Total,
-    /// What a mean answers on this engine.
-    mean_rule: crate::backend::MeanRule,
-    /// Which shape a variance seed arrives in on this engine.
-    variance_seed: crate::backend::VarianceSeed,
-    /// How this engine divides, for the mean.
-    quotient_rule: crate::compiler::bytecode::Quotient,
 }
 
 impl AggAccumulator {
@@ -843,10 +759,7 @@ impl AggAccumulator {
             contributions: 0,
             sum: 0.0,
             spread: Spread::EMPTY,
-            total: Total::empty(rule.total, FloatBoundary(rule.float_overflow)),
-            mean_rule: rule.mean,
-            variance_seed: rule.variance_seed,
-            quotient_rule: rule.quotient,
+            total: Total::empty(rule.total),
         }
     }
 
@@ -917,7 +830,6 @@ impl AggAccumulator {
     }
 
     /// Seed spread components from the accumulator's typed bootstrap layout.
-    #[allow(clippy::cast_precision_loss)]
     fn seed_spread<V: PgVersion + 'static>(&mut self, row: &[Value<Postgres<V>>]) {
         let sum_index = if matches!(self.total, Total::Single(..)) {
             3
@@ -930,20 +842,10 @@ impl AggAccumulator {
             .unwrap_or(0.0);
         self.contributions = row.get(2).and_then(|v| Self::seed_i64(v)).unwrap_or(0);
         let component = row.get(1).and_then(|v| Self::seed_f64(v)).unwrap_or(0.0);
-        let squared_deviations = match self.variance_seed {
-            crate::backend::VarianceSeed::EnginesOwn => component,
-            // Derived, because this engine has no variance function to
-            // ask: the one place the cancellation survives, and only for
-            // an engine that cannot express the stable answer at all.
-            crate::backend::VarianceSeed::SumOfSquares if self.contributions > 0 => {
-                component - self.sum * self.sum / self.contributions as f64
-            }
-            crate::backend::VarianceSeed::SumOfSquares => 0.0,
-        };
         self.spread = Spread {
             rows: self.contributions,
             sum: self.sum,
-            squared_deviations,
+            squared_deviations: component,
             // A seed read from the engine reports over rows the engine
             // has already folded, so nothing here is pending as
             // non-finite: whatever it answered is the answer.
@@ -1099,54 +1001,36 @@ impl AggAccumulator {
         if self.contributions <= 0 {
             return None;
         }
-        let double = || crate::NumericValue::Double(self.sum / self.contributions as f64);
-        match (&self.total, self.mean_rule) {
+        match &self.total {
             // `add` has already checked the total has an answer.
-            (Total::Interval(total), _) => total
+            Total::Interval(total) => total
                 .avg()
                 .ok()
                 .flatten()
                 .map(|mean| crate::NumericValue::Interval(crate::backend::Interval::from(mean))),
             // The full-statistics spread retains the double sum beside `SUM(real)`.
-            (Total::Single(total, _), _) => {
+            Total::Single(total) => {
                 let mut wide = *total;
                 wide.finite = self.spread.sum;
                 Some(crate::NumericValue::Double(
                     wide.value() / self.contributions as f64,
                 ))
             }
-            (Total::Double(total, _), _) => Some(crate::NumericValue::Double(
+            Total::Double(total) => Some(crate::NumericValue::Double(
                 total.value() / self.contributions as f64,
             )),
-            (
-                Total::Integer {
-                    value,
-                    reals: FloatParts::EMPTY,
-                    ..
-                },
-                crate::backend::MeanRule::Double,
-            ) => Some(crate::NumericValue::Double(
-                crate::backend::widen_i64_to_f64(*value) / self.contributions as f64,
-            )),
-            (_, crate::backend::MeanRule::Double) => Some(double()),
-            (Total::Integer { value, .. }, crate::backend::MeanRule::Exact) => self
+            Total::Integer { value } => self
                 .quotient(&bigdecimal::BigDecimal::from(*value))
                 .map(crate::NumericValue::Decimal),
-            (Total::Decimal { value, .. }, crate::backend::MeanRule::Exact) => {
-                self.quotient(value).map(crate::NumericValue::Decimal)
-            }
+            Total::Decimal { value, .. } => self.quotient(value).map(crate::NumericValue::Decimal),
         }
     }
 
-    /// `total / count` as this engine divides, which registration resolved
-    /// into the quotient rule this carries.
     fn quotient(&self, total: &bigdecimal::BigDecimal) -> Option<bigdecimal::BigDecimal> {
-        crate::compiler::vm::arithmetic::quotient_by_rule(
-            total,
-            &bigdecimal::BigDecimal::from(self.contributions),
-            self.quotient_rule,
-        )
-        .ok()
+        let dividend = sql_values::postgres::PgNumeric::parse(&total.to_string()).ok()?;
+        let divisor = sql_values::postgres::PgNumeric::from(self.contributions);
+        let quotient = dividend.checked_div(&divisor).ok()?;
+        bigdecimal::BigDecimal::try_from(&quotient).ok()
     }
 
     /// The value a sibling family function reads from the held components.
@@ -1252,9 +1136,8 @@ impl AggAccumulator {
         {
             return Err("invalid fold function or counters");
         }
-        let total = fold_ck_to_total(&s.total, rule)?;
+        let total = fold_ck_to_total(&s.total)?;
         let compatible = match (&total, &expected.total) {
-            (Total::Integer { promotes: a, .. }, Total::Integer { promotes: b, .. }) => a == b,
             (
                 Total::Decimal {
                     integer_digits: a, ..
@@ -1263,7 +1146,8 @@ impl AggAccumulator {
                     integer_digits: b, ..
                 },
             ) => a == b,
-            (Total::Single(..), Total::Single(..))
+            (Total::Integer { .. }, Total::Integer { .. })
+            | (Total::Single(..), Total::Single(..))
             | (Total::Double(..), Total::Double(..))
             | (Total::Interval(_), Total::Interval(_)) => true,
             _ => false,
@@ -1278,9 +1162,6 @@ impl AggAccumulator {
             sum: s.sum,
             spread: s.spread,
             total,
-            mean_rule: rule.mean,
-            variance_seed: rule.variance_seed,
-            quotient_rule: rule.quotient,
         })
     }
 
@@ -1306,8 +1187,6 @@ pub struct FloatPartsCk {
 pub enum TotalCk {
     Integer {
         value: i64,
-        promotes: bool,
-        reals: FloatPartsCk,
     },
     Decimal {
         value: String,
@@ -1350,15 +1229,7 @@ const fn fold_ck_to_fp(ck: FloatPartsCk) -> FloatParts {
 
 fn fold_total_to_ck(t: &Total) -> TotalCk {
     match t {
-        Total::Integer {
-            value,
-            promotes,
-            reals,
-        } => TotalCk::Integer {
-            value: *value,
-            promotes: *promotes,
-            reals: fold_fp_to_ck(*reals),
-        },
+        Total::Integer { value } => TotalCk::Integer { value: *value },
         Total::Decimal {
             value,
             integer_digits,
@@ -1366,30 +1237,21 @@ fn fold_total_to_ck(t: &Total) -> TotalCk {
             value: value.to_string(),
             integer_digits: *integer_digits,
         },
-        Total::Single(parts, _) => TotalCk::Single(fold_fp_to_ck(*parts)),
-        Total::Double(parts, _) => TotalCk::Double(fold_fp_to_ck(*parts)),
+        Total::Single(parts) => TotalCk::Single(fold_fp_to_ck(*parts)),
+        Total::Double(parts) => TotalCk::Double(fold_fp_to_ck(*parts)),
         Total::Interval(total) => TotalCk::Interval(*total),
     }
 }
 
-fn fold_ck_to_total(ck: &TotalCk, rule: FoldRule) -> Result<Total, &'static str> {
+fn fold_ck_to_total(ck: &TotalCk) -> Result<Total, &'static str> {
     const fn parts(ck: FloatPartsCk) -> Result<FloatParts, &'static str> {
         if ck.positive_infinities < 0 || ck.negative_infinities < 0 || ck.nans < 0 {
             return Err("negative non-finite contribution count");
         }
         Ok(fold_ck_to_fp(ck))
     }
-    let boundary = FloatBoundary(rule.float_overflow);
     Ok(match ck {
-        TotalCk::Integer {
-            value,
-            promotes,
-            reals,
-        } => Total::Integer {
-            value: *value,
-            promotes: *promotes,
-            reals: parts(*reals)?,
-        },
+        TotalCk::Integer { value } => Total::Integer { value: *value },
         TotalCk::Decimal {
             value,
             integer_digits,
@@ -1397,8 +1259,8 @@ fn fold_ck_to_total(ck: &TotalCk, rule: FoldRule) -> Result<Total, &'static str>
             value: bigdecimal::BigDecimal::from_str(value).map_err(|_| "invalid decimal total")?,
             integer_digits: *integer_digits,
         },
-        TotalCk::Single(fp) => Total::Single(parts(*fp)?, boundary),
-        TotalCk::Double(fp) => Total::Double(parts(*fp)?, boundary),
+        TotalCk::Single(fp) => Total::Single(parts(*fp)?),
+        TotalCk::Double(fp) => Total::Double(parts(*fp)?),
         TotalCk::Interval(total) => {
             let total = Total::Interval(*total);
             total.answers().map_err(|_| "interval total out of range")?;
@@ -2222,100 +2084,107 @@ impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> GroupedAggregateTotal<I,
 
 #[cfg(test)]
 mod tests {
-    use super::{AggAccumulator, AggDelta, FoldRule};
-    use crate::compiler::sql_shape::AggSpec;
+    use crate::backend::{Pg18, Postgres, Value};
+    use crate::testing::TestEvent;
+    use crate::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
-    /// A fold rule that maintains every component, so both renderers have
-    /// something to disagree about.
-    const RULE: FoldRule = FoldRule {
-        total: crate::backend::SumRule::Integer,
-        mean: crate::backend::MeanRule::Double,
-        quotient: crate::compiler::bytecode::Quotient::FromTheOperands,
-        variance_seed: crate::backend::VarianceSeed::EnginesOwn,
-        float_overflow: crate::backend::FloatSumOverflow::Raises,
-    };
-
-    /// A fold that left the interval total's range keeps the refusal in its
-    /// snapshot, so a restore of it refuses too.
     #[test]
     fn an_interval_snapshot_out_of_range_refuses_to_restore() {
-        let rule = FoldRule {
-            total: crate::backend::SumRule::Interval,
-            ..RULE
-        };
-        let spec = AggSpec::Sum { column: 0 };
-        let mut accumulator = AggAccumulator::from_spec(&spec, rule);
-        let ceiling = AggDelta::Totalled {
-            value: super::TotalDelta::Interval(sql_values::postgres::IntervalSum::of(
-                sql_values::postgres::parse_interval("2147483647 days")
-                    .expect("the days fit the range"),
-                1,
-            )),
-            count_delta: 1,
-        };
-        assert!(accumulator.apply(&ceiling).is_ok(), "the ceiling fits");
-        let one_more = AggDelta::Totalled {
-            value: super::TotalDelta::Interval(sql_values::postgres::IntervalSum::of(
-                sql_values::postgres::parse_interval("1 days").expect("a day parses"),
-                1,
-            )),
-            count_delta: 1,
-        };
-        assert!(
-            accumulator.apply(&one_more).is_err(),
-            "one day past the days' ceiling leaves the range"
+        let database = crate::testdb::database(
+            "CREATE TABLE durations (id INTEGER PRIMARY KEY, elapsed INTERVAL);",
         );
-        assert_eq!(
-            AggAccumulator::from_snapshot(&accumulator.snapshot(), &spec, rule).err(),
-            Some("interval total out of range")
-        );
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod reported_kind_tests {
-    use super::{AggAccumulator, AggDelta, FoldRule, Spread};
-    use crate::compiler::sql_shape::AggSpec;
-
-    const RULE: FoldRule = FoldRule {
-        total: crate::backend::SumRule::Integer,
-        mean: crate::backend::MeanRule::Double,
-        quotient: crate::compiler::bytecode::Quotient::FromTheOperands,
-        variance_seed: crate::backend::VarianceSeed::EnginesOwn,
-        float_overflow: crate::backend::FloatSumOverflow::Raises,
-    };
-
-    fn over_five_and_seven(spec: &AggSpec) -> AggAccumulator {
-        let mut accumulator = AggAccumulator::from_spec(spec, RULE);
-        for (exact, real) in [(5_i128, 5.0), (7, 7.0)] {
-            accumulator
-                .apply(&AggDelta::Stats {
-                    value: super::TotalDelta::Integer(exact),
-                    added: Spread::of_one(real),
-                    removed: Spread::EMPTY,
-                })
-                .unwrap();
-        }
-        accumulator
+        let table = crate::catalog_helpers::table_id::<Postgres>(&database, "durations")
+            .expect("the table exists");
+        let engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::new(database);
+        let request = SubscriptionRequest::new(1, "SELECT SUM(elapsed) FROM durations");
+        let interval =
+            crate::backend::Interval::parse("2147483647 days").expect("the interval fits");
+        let detector = engine
+            .replay_detector(
+                &request,
+                vec![crate::ReplayTable {
+                    table_id: table,
+                    rows: vec![vec![Value::Int(1), Value::Interval(interval)]],
+                }],
+            )
+            .expect("the interval aggregate replays");
+        let checkpoint = detector.checkpoint().expect("the state encodes");
+        let mut state: ciborium::value::Value =
+            ciborium::de::from_reader(checkpoint.as_slice()).expect("the state decodes");
+        let field = |state: &mut ciborium::value::Value, name: &str| {
+            let entries = state.as_map_mut().expect("the state is a map");
+            entries
+                .iter()
+                .position(|(key, _)| key.as_text() == Some(name))
+                .expect("the field exists")
+        };
+        let fold_index = field(&mut state, "fold");
+        let fold = &mut state.as_map_mut().expect("the state is a map")[fold_index].1;
+        let total_index = field(fold, "total");
+        fold.as_map_mut().expect("the fold is a map")[total_index].1 =
+            ciborium::value::Value::serialized(&super::TotalCk::Interval(
+                sql_values::postgres::IntervalSum::of(
+                    sql_values::postgres::parse_interval("2147483647 days")
+                        .expect("the interval fits"),
+                    2,
+                ),
+            ))
+            .expect("the overflowing total encodes");
+        let mut corrupted = Vec::new();
+        ciborium::ser::into_writer(&state, &mut corrupted).expect("the state encodes");
+        assert!(matches!(
+            engine.restore_replay_detector(&request, &corrupted),
+            Err(crate::ReplayError::Restore(message)) if message == "interval total out of range"
+        ));
     }
 
-    /// A reported value says which aggregate produced it.
-    ///
-    /// `AggValue::Real` lumps all four of `VAR_POP`, `VAR_SAMP`,
-    /// `STDDEV_POP` and `STDDEV_SAMP`, so a consumer holding one cannot
-    /// tell a variance from a standard deviation. That is not a matter of
-    /// taste: for these two rows both answer 1, so the reported values are
-    /// byte-identical and no amount of care at the call site recovers
-    /// which was asked for.
     #[test]
     fn a_reported_value_names_the_aggregate_that_produced_it() {
-        let variance = over_five_and_seven(&AggSpec::VarPop { column: 0 }).value();
-        let deviation = over_five_and_seven(&AggSpec::StddevPop { column: 0 }).value();
-        assert_ne!(
-            variance, deviation,
-            "a population variance and a population standard deviation are \
-             different aggregates and must not report as the same value"
+        let database = crate::testdb::database(
+            "CREATE TABLE measurements (id INTEGER PRIMARY KEY, amount DOUBLE PRECISION);",
         );
+        let table = crate::catalog_helpers::table_id::<Postgres>(&database, "measurements")
+            .expect("the table exists");
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::new(database);
+        for (consumer, function) in [(1, "VAR_POP"), (2, "STDDEV_POP")] {
+            let registered = engine
+                .register(SubscriptionRequest::new(
+                    consumer,
+                    format!("SELECT {function}(amount) FROM measurements"),
+                ))
+                .expect("the aggregate registers");
+            crate::Install::install(
+                &mut engine,
+                registered.subscription_id,
+                crate::AggregateSeedInstall {
+                    rows: vec![vec![Value::Null, Value::Null, Value::Int(0)]],
+                    fence: None,
+                },
+            )
+            .expect("the empty aggregate seeds");
+        }
+        engine
+            .aggregate_updates(&TestEvent::insert(
+                table,
+                vec![Value::Int(1), Value::Float(5.0)],
+            ))
+            .expect("the first value folds");
+        let output = engine
+            .aggregate_updates(&TestEvent::insert(
+                table,
+                vec![Value::Int(2), Value::Float(7.0)],
+            ))
+            .expect("the second value folds");
+        assert_eq!(output.updates.len(), 2);
+        for update in output.updates {
+            let expected = match update.consumer {
+                1 => crate::AggValue::VarPop(Some(1.0)),
+                2 => crate::AggValue::StddevPop(Some(1.0)),
+                _ => panic!("the aggregate has an unknown consumer"),
+            };
+            assert_eq!(update.folded_value(), Some(expected));
+        }
     }
 }

@@ -1,41 +1,26 @@
-//! Docker-backed E2E test for [`subql::patchset::PgAdapter`] UUID
-//! dispatch.
-//!
-//! Exercises both wire flavors clients may pick for local UUID storage:
-//!
-//! * `Value::Blob(16 bytes)` (compact binary form).
-//! * `Value::Text("...")` (hyphenated canonical form).
-//!
-//! Both must land in a Postgres `UUID` column as the same
-//! [`uuid::Uuid`] value with no `CAST` wrapper. Additionally asserts
-//! that a `Value::Integer` bound to a `UUID` column is rejected with a
-//! [`diesel::result::Error::QueryBuilderError`] at apply time, rolling
-//! back the whole batch.
-//!
-//! Tests are `#[ignore]`d so default `cargo test` does not require
-//! Docker. Run with:
-//!
-//! ```sh
-//! cargo test --test it apply_patchset_pg_uuid_e2e:: --features apply-patchset-postgres -- --ignored --nocapture
-//! ```
+//! PostgreSQL uploads accept text and binary UUIDs.
 
 #![allow(clippy::unwrap_used)]
 
 use crate::common;
 
 use diesel::result::Error as DieselError;
-use diesel::{sql_query, QueryableByName, RunQueryDsl};
-use sql_traits::structs::ParserDB;
+use diesel::{sql_query, QueryDsl as _, QueryableByName, RunQueryDsl};
 use sqlite_diff_rs::{
     DiffOps, Insert, PatchDelete, PatchSet, PatchsetFormat, SimpleTable, Update, Value,
 };
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::drift::NoRefusals;
 use subql::patchset::{ApplyError, PgAdapter};
 use subql::{DefaultIds, PgChangeEvent, SubscriptionEngine};
 use uuid::Uuid;
 
-const DDL: &str = "CREATE TABLE things (id UUID PRIMARY KEY, tag TEXT);";
+diesel::table! {
+    things (id) {
+        id -> Uuid,
+        tag -> Text,
+    }
+}
+
 const PG_DDL: &str = "CREATE TABLE things (id UUID PRIMARY KEY, tag TEXT)";
 
 #[derive(QueryableByName, Debug, PartialEq)]
@@ -47,17 +32,14 @@ struct ThingRow {
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 #[allow(clippy::too_many_lines)]
 fn apply_patchset_uuid_roundtrip_blob_and_text_clients() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let mut conn = db.connect();
     sql_query(PG_DDL).execute(&mut conn).expect("create table");
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
-    let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog);
+    let catalog = db.read();
+    let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> = SubscriptionEngine::new(catalog);
 
     let things = SimpleTable::new("things", &[("id", ""), ("tag", "")], &[0]);
     let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
@@ -150,6 +132,25 @@ fn apply_patchset_uuid_roundtrip_blob_and_text_clients() {
     // Round 4 (strict-error path): INTEGER wire value on a UUID column is
     // refused at bind time with `Error::QueryBuilderError`, transaction
     // rolls back.
+    for malformed in [Value::Blob(vec![0; 15]), Value::Text("invalid-uuid".into())] {
+        let changes = PatchSet::<SimpleTable, String, Vec<u8>>::new().insert(
+            Insert::from(things.clone())
+                .set(0, malformed)
+                .unwrap()
+                .set(1, "invalid")
+                .unwrap(),
+        );
+        assert!(engine
+            .apply_patchset(&changes, &NoRefusals, &mut conn, &adapter)
+            .is_err());
+        assert_eq!(
+            things::table
+                .select((things::id, things::tag))
+                .load::<(Uuid, String)>(&mut conn)
+                .unwrap(),
+            vec![(uuid_blob_client, "relabeled".into())]
+        );
+    }
     let bad = PatchSet::<SimpleTable, String, Vec<u8>>::new().insert(
         Insert::from(things)
             .set(0, 42_i64)

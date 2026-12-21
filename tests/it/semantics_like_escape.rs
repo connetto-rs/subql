@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -22,6 +20,25 @@ fn pg_notifies(predicate: &str, name: &str) -> bool {
 /// The finding: an escaped wildcard is a literal wildcard character.
 #[test]
 fn like_backslash_escapes_a_wildcard() {
+    for (predicate, name, expected) in [
+        (r"SELECT * FROM names WHERE name LIKE 'a\zb'", "azb", true),
+        (r"SELECT * FROM names WHERE name LIKE 'a\\b'", r"a\b", true),
+        (r"SELECT * FROM names WHERE name LIKE 'a\\b'", "ab", false),
+    ] {
+        assert_eq!(pg_notifies(predicate, name), expected, "{predicate}");
+    }
+    let ddl = "CREATE TABLE names (id INT PRIMARY KEY, name TEXT COLLATE \"C\")";
+    for (name, expected) in [("A%B", true), ("AXXB", false)] {
+        assert_eq!(
+            crate::common::semantics::notifies::<Pg18>(
+                ddl,
+                "names",
+                r"SELECT * FROM names WHERE name ILIKE 'a\%b'",
+                vec![Value::Int(1), Value::String(name.into())],
+            ),
+            expected,
+        );
+    }
     assert!(
         pg_notifies(r"SELECT * FROM names WHERE name LIKE 'a\%b'", "a%b"),
         "the escaped percent sign matches a literal percent sign"
@@ -51,11 +68,10 @@ fn like_backslash_escapes_a_wildcard() {
 /// missing was a channel to report it, which the overflow work built.
 #[test]
 fn a_pattern_ending_with_the_escape_fails_the_subscription() {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
+    let db = crate::common::catalog(DDL);
     let table =
-        catalog_helpers::table_id::<Postgres, _>(&db, "names").expect("names is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+        catalog_helpers::table_id::<Postgres>(&db, "names").expect("names is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> = SubscriptionEngine::new(db);
     let subscription = engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -64,8 +80,7 @@ fn a_pattern_ending_with_the_escape_fails_the_subscription() {
         .expect("the predicate registers")
         .subscription_id;
 
-    let dispatch = |engine: &mut SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
-                    name: &str| {
+    let dispatch = |engine: &mut SubscriptionEngine<TestEvent<Pg18>, DefaultIds>, name: &str| {
         engine
             .consumers(&TestEvent::insert(
                 table,

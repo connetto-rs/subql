@@ -118,6 +118,44 @@ fn ordered_row_query_folds_in_process() {
         0,
         "an ordered row list reads nothing"
     );
+    for suffix in ["LIMIT 1", "OFFSET 1"] {
+        let registered = e
+            .register(
+                SubscriptionRequest::new(
+                    2u64,
+                    format!("SELECT * FROM orders ORDER BY price {suffix}"),
+                ),
+                (),
+            )
+            .unwrap();
+        assert!(matches!(registered.tier, Tier::WholeRows { .. }));
+        e.connector()
+            .cursor_pages
+            .borrow_mut()
+            .push(crate::reexec::RowPage {
+                columns: vec![
+                    "id".into(),
+                    "price".into(),
+                    "quantity".into(),
+                    "status".into(),
+                ],
+                rows: vec![row(2, 6.0)],
+                more: false,
+            });
+        let reads = e
+            .apply(&insert_event(tid, 2, 6.0))
+            .unwrap()
+            .resolve_collect()
+            .reads
+            .unwrap();
+        assert_eq!(reads.rows_updates.len(), 1);
+        assert_eq!(
+            reads.rows_updates[0].subscription_id,
+            registered.subscription_id
+        );
+        assert_eq!(reads.rows_updates[0].rows, vec![row(2, 6.0)]);
+        assert!(e.unregister_subscription(registered.subscription_id));
+    }
 }
 
 /// Each page reaches the sink before the next page is fetched, so

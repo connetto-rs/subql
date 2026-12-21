@@ -126,32 +126,31 @@ pub enum GroupedHavingCheck<V: PgVersion + 'static> {
 /// Returns `Err(UnsupportedSql)` for anything else (the caller surfaces the
 /// engine's original rejection message instead of this one). This is where the
 /// future `Total` plan will be built for JOIN/HAVING/multi-table queries.
-pub fn build_plan<V, DB>(
+pub fn build_plan<V>(
     query: &crate::reexec::BoundQuery<V>,
-    database: &DB,
+    database: &crate::PgDieselDatabase,
 ) -> Result<QueryPlan<V>, RegisterError>
 where
     V: PgVersion + 'static,
-    DB: DatabaseLike,
 {
     // Cheapest first. The scalar plan is the narrowest, then a filter over one
     // table whose changed rows can be asked about individually, then a whole
     // re-read for everything else. An intermediate tier's error only means the
     // query belongs to the next tier, so it surfaces only when every tier
     // refused, where each tier's own reason is the whole diagnosis.
-    let grouped = match grouped_scalar_plan::<V, DB>(query, database) {
+    let grouped = match grouped_scalar_plan::<V>(query, database) {
         Ok(plan) => return Ok(plan),
         Err(error) => error,
     };
-    let scalar = match scalar_plan::<V, DB>(query, database) {
+    let scalar = match scalar_plan::<V>(query, database) {
         Ok(plan) => return Ok(plan),
         Err(error) => error,
     };
-    let keyed = match keyed_plan::<V, DB>(query.sql(), database) {
+    let keyed = match keyed_plan::<V>(query.sql(), database) {
         Ok(plan) => return Ok(plan),
         Err(error) => error,
     };
-    total_plan::<V, DB>(query, database).map_err(|total| {
+    total_plan::<V>(query, database).map_err(|total| {
         RegisterError::UnsupportedSql(format!(
             "no read tier serves this statement: grouped extreme said \
              \"{grouped}\", scalar said \"{scalar}\", keyed said \"{keyed}\", \
@@ -164,15 +163,14 @@ where
 ///
 /// Aggregate transitions call this instead of [`build_plan`], whose cheapest
 /// first ordering would select the in-process aggregate tier again.
-pub fn build_whole_rows_plan<V, DB>(
+pub fn build_whole_rows_plan<V>(
     query: &crate::reexec::BoundQuery<V>,
-    database: &DB,
+    database: &crate::PgDieselDatabase,
 ) -> Result<TotalPlan<V>, RegisterError>
 where
     V: PgVersion + 'static,
-    DB: DatabaseLike,
 {
-    match total_plan::<V, DB>(query, database)? {
+    match total_plan::<V>(query, database)? {
         QueryPlan::Total(plan) => Ok(plan),
         QueryPlan::Partial(_) | QueryPlan::GroupedPartial(_) | QueryPlan::Keyed(_) => {
             unreachable!("total_plan returns Total")
@@ -186,13 +184,12 @@ where
 /// Deliberately weaker than [`scalar_plan`]: it neither compiles the WHERE
 /// clause nor constrains the statement's shape, because the shapes this serves
 /// are exactly the ones those checks refuse.
-fn total_plan<V, DB>(
+fn total_plan<V>(
     query: &crate::reexec::BoundQuery<V>,
-    database: &DB,
+    database: &crate::PgDieselDatabase,
 ) -> Result<QueryPlan<V>, RegisterError>
 where
     V: PgVersion + 'static,
-    DB: DatabaseLike,
 {
     use core::ops::ControlFlow;
 
@@ -222,7 +219,7 @@ where
         if resolved.iter().any(|(seen, _)| *seen == name) {
             continue;
         }
-        let id = crate::table_resolution::SqlTableName::new(&name)?.resolve::<V, DB>(database)?;
+        let id = crate::table_resolution::SqlTableName::new(&name)?.resolve::<V>(database)?;
         if !resolved.iter().any(|(_, table)| *table == id) {
             resolved.push((name, id));
         }
@@ -263,7 +260,7 @@ where
             None
         };
         match table {
-            Some(table) => expand_wildcard_projection::<V, DB>(select, database, table)?,
+            Some(table) => expand_wildcard_projection::<V>(select, database, table)?,
             None => false,
         }
     } else {
@@ -280,22 +277,18 @@ where
     }))
 }
 
-fn grouped_scalar_plan<V, DB>(
+fn grouped_scalar_plan<V>(
     query: &crate::reexec::BoundQuery<V>,
-    database: &DB,
+    database: &crate::PgDieselDatabase,
 ) -> Result<QueryPlan<V>, RegisterError>
 where
     V: PgVersion + 'static,
-    DB: DatabaseLike,
 {
-    let parsed = parser::parse_table_and_where_deps::<V, DB>(query.sql(), database, query.binds())?;
-    let projection =
-        extract_grouped_extreme::<V, DB>(&parsed.statement, parsed.table_id, database)?
-            .ok_or_else(|| {
-                RegisterError::UnsupportedSql(
-                    "query is not a grouped single-table MIN/MAX".to_string(),
-                )
-            })?;
+    let parsed = parser::parse_table_and_where_deps::<V>(query.sql(), database, query.binds())?;
+    let projection = extract_grouped_extreme::<V>(&parsed.statement, parsed.table_id, database)?
+        .ok_or_else(|| {
+            RegisterError::UnsupportedSql("query is not a grouped single-table MIN/MAX".to_string())
+        })?;
     let agg_kind =
         crate::catalog_helpers::column_scalar_family(database, parsed.table_id, projection.column)
             .ok_or_else(|| {
@@ -308,7 +301,7 @@ where
         .groups
         .iter()
         .map(|column| {
-            crate::catalog_helpers::column_comparison::<Postgres<V>, _>(
+            crate::catalog_helpers::column_comparison::<Postgres<V>>(
                 database,
                 parsed.table_id,
                 *column,
@@ -327,9 +320,9 @@ where
             )
         })?;
     let (group_kinds, group_idents) =
-        grouped_column_metadata::<V, DB>(&projection.groups, parsed.table_id, database)?;
+        grouped_column_metadata::<V>(&projection.groups, parsed.table_id, database)?;
     let agg_name =
-        crate::catalog_helpers::column_name::<V, DB>(database, parsed.table_id, projection.column)
+        crate::catalog_helpers::column_name::<V>(database, parsed.table_id, projection.column)
             .ok_or_else(|| RegisterError::UnknownColumn {
                 table_id: parsed.table_id,
                 column: format!("column {}", projection.column),
@@ -387,14 +380,13 @@ where
     })))
 }
 
-fn grouped_column_metadata<V, DB>(
+fn grouped_column_metadata<V>(
     columns: &[crate::ColumnId],
     table_id: crate::TableId,
-    database: &DB,
+    database: &crate::PgDieselDatabase,
 ) -> Result<(Vec<crate::backend::ScalarFamily>, Vec<Ident>), RegisterError>
 where
     V: PgVersion + 'static,
-    DB: DatabaseLike,
 {
     let mut kinds = Vec::with_capacity(columns.len());
     let mut idents = Vec::with_capacity(columns.len());
@@ -405,7 +397,7 @@ where
                     "a grouped extreme column has no supported decode kind".to_string(),
                 )
             })?;
-        let name = crate::catalog_helpers::column_name::<V, DB>(database, table_id, *column)
+        let name = crate::catalog_helpers::column_name::<V>(database, table_id, *column)
             .ok_or_else(|| RegisterError::UnknownColumn {
                 table_id,
                 column: format!("column {column}"),
@@ -604,15 +596,14 @@ pub fn render_grouped_scalar_read<V: PgVersion + 'static>(
     Ok(crate::reexec::BoundQuery::new(statement.to_string(), binds))
 }
 
-fn scalar_plan<V, DB>(
+fn scalar_plan<V>(
     query: &crate::reexec::BoundQuery<V>,
-    database: &DB,
+    database: &crate::PgDieselDatabase,
 ) -> Result<QueryPlan<V>, RegisterError>
 where
     V: PgVersion + 'static,
-    DB: DatabaseLike,
 {
-    let parsed = parser::parse_table_and_where_deps::<V, DB>(query.sql(), database, query.binds())?;
+    let parsed = parser::parse_table_and_where_deps::<V>(query.sql(), database, query.binds())?;
     // The shared parse admits `HAVING` because the grouped plan serves it.
     // A scalar read takes one value and cannot honour the clause, so a
     // statement carrying one falls through to the whole re-read, which
@@ -626,7 +617,7 @@ where
     }
 
     let Some((kind, agg_column)) =
-        extract_scalar_aggregate::<V, DB>(&parsed.statement, parsed.table_id, database)?
+        extract_scalar_aggregate::<V>(&parsed.statement, parsed.table_id, database)?
     else {
         return Err(RegisterError::UnsupportedSql(
             "query is not a single-table scalar MIN/MAX; cannot re-execute".to_string(),
@@ -737,10 +728,12 @@ pub struct KeyedPlan {
 /// The filter is deliberately unconstrained: a filter the in-process language
 /// cannot compile is the reason the query is here, and the database evaluates
 /// it either way.
-fn keyed_plan<V, DB>(sql: &str, database: &DB) -> Result<QueryPlan<V>, RegisterError>
+fn keyed_plan<V>(
+    sql: &str,
+    database: &crate::PgDieselDatabase,
+) -> Result<QueryPlan<V>, RegisterError>
 where
     V: PgVersion + 'static,
-    DB: DatabaseLike,
 {
     let mut statement = crate::compiler::sql_shape::parse_single_statement(
         sql,
@@ -751,7 +744,7 @@ where
     let (select, table_name, order_by) =
         crate::compiler::sql_shape::extract_ungrouped_select_and_table(&mut statement)?;
     let name = crate::table_resolution::SqlTableName::new(&table_name)?;
-    let table = name.resolve::<V, DB>(database)?;
+    let table = name.resolve::<V>(database)?;
 
     let key_columns = crate::catalog_helpers::primary_key_columns(database, table)?;
     if key_columns.is_empty() {
@@ -759,8 +752,7 @@ where
             "a keyed read needs a primary key to identify a delivered row by".to_string(),
         ));
     }
-    let Some(key_positions) =
-        key_projection_positions::<V, _>(select, table, &key_columns, database)
+    let Some(key_positions) = key_projection_positions::<V>(select, table, &key_columns, database)
     else {
         return Err(RegisterError::UnsupportedSql(
             "a keyed read needs the projection to carry the primary key, since that key is \
@@ -794,7 +786,7 @@ where
 
     let mut key_idents = Vec::with_capacity(key_columns.len());
     for column in &key_columns {
-        let name = crate::catalog_helpers::column_name::<V, DB>(database, table, *column)
+        let name = crate::catalog_helpers::column_name::<V>(database, table, *column)
             .ok_or_else(|| RegisterError::UnknownTable(name.written()))?;
         key_idents.push(crate::compiler::quoted_ident(
             &sqlparser::dialect::PostgreSqlDialect {},
@@ -808,7 +800,7 @@ where
         .collect();
 
     // The rewrite keeps key positions valid, so its result goes unused.
-    expand_wildcard_projection::<V, DB>(select, database, table)?;
+    expand_wildcard_projection::<V>(select, database, table)?;
 
     Ok(QueryPlan::Keyed(Box::new(KeyedPlan {
         table,
@@ -896,23 +888,20 @@ fn statement_reads_more_than(
 /// # Errors
 ///
 /// When the catalog cannot supply the table's columns.
-fn expand_wildcard_projection<V, DB>(
+fn expand_wildcard_projection<V>(
     select: &mut Select,
-    database: &DB,
+    database: &crate::PgDieselDatabase,
     table: TableId,
 ) -> Result<bool, RegisterError>
 where
     V: PgVersion + 'static,
-    DB: DatabaseLike,
 {
     if select.from.len() != 1 || !select.from[0].joins.is_empty() || select.projection.len() != 1 {
         return Ok(false);
     }
     let item = &select.projection[0];
     if !matches!(item, SelectItem::Wildcard(_))
-        && !crate::compiler::sql_shape::wildcard_of_read_table::<V, DB>(
-            item, select, table, database,
-        )
+        && !crate::compiler::sql_shape::wildcard_of_read_table::<V>(item, select, table, database)
     {
         return Ok(false);
     }
@@ -935,17 +924,17 @@ where
 /// column's table ordinal is the wrong answer for a non-wildcard projection,
 /// and comparing names under anything looser than the engine's rule can put
 /// a different column's value in the key slot.
-fn key_projection_positions<V: PgVersion + 'static, DB: DatabaseLike>(
+fn key_projection_positions<V: PgVersion + 'static>(
     select: &Select,
     table: TableId,
     key_columns: &[ColumnId],
-    database: &DB,
+    database: &crate::PgDieselDatabase,
 ) -> Option<Vec<usize>> {
     // A wildcard, or one qualified by the table read, returns the table's
     // columns in the table's own order, so a key column's ordinal is its position.
     if select.projection.iter().any(|item| {
         matches!(item, SelectItem::Wildcard(_))
-            || crate::compiler::sql_shape::wildcard_of_read_table::<V, DB>(
+            || crate::compiler::sql_shape::wildcard_of_read_table::<V>(
                 item, select, table, database,
             )
     }) {
@@ -1159,8 +1148,7 @@ fn key_predicate(plan: &KeyedPlan) -> Expr {
 #[allow(clippy::unwrap_used)]
 mod scoped_read_tests {
     use super::{KeyedPlan, ScopedRead};
-    use crate::backend::Value;
-    use crate::backend::{Pg18, Postgres};
+    use crate::backend::{Pg18, Value};
 
     /// A plan over `sql` whose key columns are `columns`, rendered unquoted.
     fn plan_keyed(sql: &str, columns: &[&str]) -> KeyedPlan {
@@ -1181,68 +1169,6 @@ mod scoped_read_tests {
         }
     }
 
-    /// One render of `plan` over `keys`.
-    fn render(plan: &KeyedPlan, keys: &[Vec<Value<Postgres>>]) -> Option<String> {
-        ScopedRead::new(plan).unwrap().render::<Pg18>(keys).unwrap()
-    }
-
-    /// An `OR` filter is bracketed before the key restriction is `AND`-ed on.
-    /// Without the brackets `a OR b AND keys` binds as `a OR (b AND keys)`,
-    /// which widens the answer to every row satisfying `a` instead of
-    /// narrowing it to the changed ones.
-    #[test]
-    fn an_or_filter_is_bracketed_so_the_keys_narrow_rather_than_widen() {
-        let plan = plan_keyed("SELECT * FROM t WHERE a = 1 OR b = 2", &["id"]);
-        let sql = render(&plan, &[vec![Value::Int(1)]]).unwrap();
-        assert!(
-            sql.contains("(a = 1 OR b = 2) AND id IN (1)"),
-            "the filter must be bracketed: {sql}"
-        );
-    }
-
-    /// A composite key reads as a tuple comparison, which is what lets one
-    /// read cover several changed rows of a compound-keyed table.
-    #[test]
-    fn a_composite_key_reads_as_a_tuple() {
-        let plan = plan_keyed("SELECT * FROM t", &["country", "code"]);
-        let sql = render(
-            &plan,
-            &[
-                vec![Value::String("it".into()), Value::Int(1)],
-                vec![Value::String("fr".into()), Value::Int(2)],
-            ],
-        )
-        .unwrap();
-        assert!(
-            sql.contains("(country, code) IN (('it', 1), ('fr', 2))"),
-            "{sql}"
-        );
-    }
-
-    /// Quoting is sqlparser's, not subql's. A key carrying a quote must come
-    /// back escaped rather than closing the literal, which is the difference
-    /// between a filter and an injection.
-    #[test]
-    fn a_key_containing_a_quote_is_escaped_by_the_parser() {
-        let plan = plan_keyed("SELECT * FROM t", &["name"]);
-        let sql = render(
-            &plan,
-            &[vec![Value::String("o'brien'; DROP TABLE t --".into())]],
-        )
-        .unwrap();
-        assert!(
-            sql.contains("'o''brien''; DROP TABLE t --'"),
-            "the quote must be doubled, got {sql}"
-        );
-        // And the statement still parses as one statement, so nothing escaped
-        // the literal.
-        let reparsed = crate::compiler::sql_shape::parse_single_statement(
-            &sql,
-            &sqlparser::dialect::PostgreSqlDialect {} as &dyn sqlparser::dialect::Dialect,
-        );
-        assert!(reparsed.is_ok(), "round trip: {sql}");
-    }
-
     /// A row whose key arity disagrees with the table's is refused, because
     /// building a tuple comparison from it would compare the wrong columns.
     #[test]
@@ -1255,74 +1181,241 @@ mod scoped_read_tests {
     }
 }
 
-#[cfg(test)]
-mod key_projection_tests {
-    use super::key_projection_positions;
-    use crate::backend::{Pg18, Postgres};
-    use sql_traits::structs::ParserDB;
+#[cfg(all(test, feature = "executor-diesel-postgres"))]
+mod live_plan_tests {
+    use crate::backend::{Pg18, Postgres, Value};
+    use crate::reexec::{AutoResolvingEngine, PgDieselConnector, SyncMode};
+    use crate::testing::TestEvent;
+    use crate::{DefaultIds, SubscriptionEngine, SubscriptionRequest, Tier};
 
-    fn statement(
-        dialect: &dyn sqlparser::dialect::Dialect,
-        sql: &str,
-    ) -> sqlparser::ast::Statement {
-        crate::compiler::sql_shape::parse_single_statement(sql, dialect).expect("parses")
+    type Engine = AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, SyncMode<PgDieselConnector>>;
+
+    fn changed(table: crate::TableId, row: Vec<Value<Postgres>>, keys: &[u16]) -> TestEvent<Pg18> {
+        TestEvent::update(table, row.clone(), row).with_pk_columns(keys.iter().copied())
+    }
+
+    #[test]
+    fn an_or_filter_is_bracketed_so_the_keys_narrow_rather_than_widen() {
+        let database = crate::testdb::live_database(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);
+             INSERT INTO t VALUES (1, 0, 2), (2, 1, 0), (3, 0, 0)",
+        );
+        let catalog = database.read();
+        let table = crate::catalog_helpers::table_id::<Postgres>(&catalog, "t").expect("table");
+        let mut engine = Engine::new(
+            SubscriptionEngine::new(catalog),
+            SyncMode(PgDieselConnector::new(database.connect())),
+        );
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(
+                    1_u64,
+                    "SELECT * FROM t WHERE lower(a::text) = '1' OR b = 2",
+                ),
+                (),
+            )
+            .expect("register");
+        assert!(matches!(registered.tier, Tier::KeyedRows { .. }));
+        for (identifier, expected) in [(1, true), (3, false)] {
+            let reads = engine
+                .apply(&changed(
+                    table,
+                    vec![Value::Int(identifier), Value::Int(0), Value::Int(0)],
+                    &[0],
+                ))
+                .expect("apply")
+                .resolve_collect()
+                .reads
+                .expect("resolve");
+            assert_eq!(reads.row_deltas.len(), 1);
+            assert_eq!(reads.row_deltas[0].key, vec![Value::Int(identifier)]);
+            assert_eq!(reads.row_deltas[0].row.is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn a_composite_key_reads_as_a_tuple() {
+        let database = crate::testdb::live_database(
+            "CREATE TABLE t (country TEXT, code INT, PRIMARY KEY (country, code));
+             INSERT INTO t VALUES ('it', 1), ('fr', 2), ('it', 2), ('fr', 1)",
+        );
+        let catalog = database.read();
+        let table = crate::catalog_helpers::table_id::<Postgres>(&catalog, "t").expect("table");
+        let mut engine = Engine::new(
+            SubscriptionEngine::new(catalog),
+            SyncMode(PgDieselConnector::new(database.connect())),
+        );
+        engine
+            .register(
+                SubscriptionRequest::new(1_u64, "SELECT * FROM t WHERE lower(country) <> ''"),
+                (),
+            )
+            .expect("register");
+        let expected = vec![
+            vec![Value::String("it".into()), Value::Int(1)],
+            vec![Value::String("fr".into()), Value::Int(2)],
+        ];
+        for row in &expected {
+            engine
+                .apply_leaving_reads_queued(&changed(table, row.clone(), &[0, 1]))
+                .expect("queue");
+        }
+        let reads = engine.resolve_collect().expect("resolve");
+        assert_eq!(reads.row_deltas.len(), 2);
+        for row in expected {
+            assert!(reads
+                .row_deltas
+                .iter()
+                .any(|delta| delta.key == row && delta.row.as_ref() == Some(&row)));
+        }
+    }
+
+    #[test]
+    fn a_key_containing_a_quote_is_escaped_by_the_parser() {
+        let database = crate::testdb::live_database(
+            "CREATE TABLE t (name TEXT PRIMARY KEY);
+             INSERT INTO t VALUES ('o''brien''; DROP TABLE t --'), ('other')",
+        );
+        let catalog = database.read();
+        let table = crate::catalog_helpers::table_id::<Postgres>(&catalog, "t").expect("table");
+        let mut engine = Engine::new(
+            SubscriptionEngine::new(catalog),
+            SyncMode(PgDieselConnector::new(database.connect())),
+        );
+        engine
+            .register(
+                SubscriptionRequest::new(1_u64, "SELECT * FROM t WHERE lower(name) <> ''"),
+                (),
+            )
+            .expect("register");
+        for name in ["o'brien'; DROP TABLE t --", "other"] {
+            let row = vec![Value::String(name.into())];
+            let reads = engine
+                .apply(&changed(table, row.clone(), &[0]))
+                .expect("apply")
+                .resolve_collect()
+                .reads
+                .expect("resolve");
+            assert_eq!(reads.row_deltas.len(), 1);
+            assert_eq!(reads.row_deltas[0].row.as_ref(), Some(&row));
+        }
     }
 
     #[test]
     fn a_quoted_projection_name_does_not_reach_the_bare_key() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            r#"CREATE TABLE t (id INT PRIMARY KEY, "Id" INT);"#,
-        )
-        .expect("DDL parses");
-        let table = crate::catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t exists");
-        let positions = |sql: &str| {
-            let stmt = statement(&sqlparser::dialect::PostgreSqlDialect {}, sql);
-            key_projection_positions::<Pg18, _>(
-                crate::compiler::sql_shape::select_of(&stmt).expect("a plain select"),
-                table,
-                &[0],
-                &db,
-            )
-        };
-        assert_eq!(positions("SELECT id FROM t"), Some(vec![0]));
-        assert_eq!(positions("SELECT \"id\" FROM t"), Some(vec![0]));
-        // `"Id"` names the second column, so the projection carries no key
-        // and a keyed read would ask about the wrong row.
-        assert_eq!(positions("SELECT \"Id\" FROM t"), None);
-    }
-}
-
-#[cfg(test)]
-mod quoted_table_tests {
-    use super::{build_plan, QueryPlan};
-    use crate::backend::{Pg18, Postgres};
-    use crate::reexec::BoundQuery;
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
-
-    /// `reports` and `"Reports"` are two PostgreSQL tables.
-    const TWINS: &str = r#"CREATE TABLE reports (id INT PRIMARY KEY, title TEXT);
-        CREATE TABLE "Reports" (id INT PRIMARY KEY, title TEXT);"#;
-
-    fn plan(sql: &str, database: &ParserDB) -> QueryPlan<Pg18> {
-        build_plan::<Pg18, _>(&BoundQuery::new(sql.into(), Vec::new()), database)
-            .expect("a read tier serves the statement")
+        let database = crate::testdb::live_database(
+            r#"CREATE TABLE t (id INT PRIMARY KEY, "Id" INT);
+               CREATE TABLE nonleading (payload TEXT, id INT PRIMARY KEY);
+               INSERT INTO t VALUES (1, 91);
+               INSERT INTO nonleading VALUES ('kept', 7)"#,
+        );
+        let catalog = database.read();
+        let table = crate::catalog_helpers::table_id::<Postgres>(&catalog, "t").expect("table");
+        let nonleading =
+            crate::catalog_helpers::table_id::<Postgres>(&catalog, "nonleading").expect("table");
+        let mut engine = Engine::new(
+            SubscriptionEngine::new(catalog),
+            SyncMode(PgDieselConnector::new(database.connect())),
+        );
+        for (identifier, query, keyed, event, expected) in [
+            (
+                1,
+                "SELECT id FROM t WHERE lower(id::text) = '1'",
+                true,
+                changed(table, vec![Value::Int(1), Value::Int(91)], &[0]),
+                vec![Value::Int(1)],
+            ),
+            (
+                2,
+                "SELECT \"id\" FROM t WHERE lower(id::text) = '1'",
+                true,
+                changed(table, vec![Value::Int(1), Value::Int(91)], &[0]),
+                vec![Value::Int(1)],
+            ),
+            (
+                3,
+                "SELECT \"Id\" FROM t WHERE lower(id::text) = '1'",
+                false,
+                changed(table, vec![Value::Int(1), Value::Int(91)], &[0]),
+                vec![Value::Int(91)],
+            ),
+            (
+                4,
+                "SELECT nonleading.* FROM nonleading WHERE lower(payload) = 'kept'",
+                true,
+                changed(
+                    nonleading,
+                    vec![Value::String("kept".into()), Value::Int(7)],
+                    &[1],
+                ),
+                vec![Value::String("kept".into()), Value::Int(7)],
+            ),
+        ] {
+            let registered = engine
+                .register(SubscriptionRequest::new(identifier, query), ())
+                .expect("register");
+            assert_eq!(matches!(registered.tier, Tier::KeyedRows { .. }), keyed);
+            let reads = engine
+                .apply(&event)
+                .expect("apply")
+                .resolve_collect()
+                .reads
+                .expect("resolve");
+            if keyed {
+                assert_eq!(reads.row_deltas.len(), 1);
+                assert_eq!(reads.row_deltas[0].row.as_ref(), Some(&expected));
+            } else {
+                assert_eq!(reads.rows_updates.len(), 1);
+                assert_eq!(reads.rows_updates[0].rows, vec![expected]);
+            }
+            assert!(engine.unregister_subscription(registered.subscription_id));
+        }
     }
 
     #[test]
     fn a_read_tier_reads_the_quoted_table_and_not_its_folded_twin() {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, TWINS).expect("DDL parses");
-        let quoted = crate::catalog_helpers::table_id::<Postgres, _>(&database, r#""Reports""#)
-            .expect("Reports is in the catalog");
-
-        assert!(matches!(
-            plan(r#"SELECT id, title FROM "Reports" WHERE title = 'x'"#, &database),
-            QueryPlan::Keyed(keyed) if keyed.table == quoted
-        ));
-        assert!(matches!(
-            plan(r#"SELECT DISTINCT title FROM "Reports""#, &database),
-            QueryPlan::Total(total) if total.tables == [quoted]
-        ));
+        let database = crate::testdb::live_database(
+            r#"CREATE TABLE reports (id INT PRIMARY KEY, title TEXT);
+               CREATE TABLE "Reports" (id INT PRIMARY KEY, title TEXT);
+               INSERT INTO reports VALUES (1, 'lower');
+               INSERT INTO "Reports" VALUES (1, 'upper')"#,
+        );
+        let catalog = database.read();
+        let lower =
+            crate::catalog_helpers::table_id::<Postgres>(&catalog, "reports").expect("lower");
+        let upper =
+            crate::catalog_helpers::table_id::<Postgres>(&catalog, "\"Reports\"").expect("upper");
+        let mut engine = Engine::new(
+            SubscriptionEngine::new(catalog),
+            SyncMode(PgDieselConnector::new(database.connect())),
+        );
+        for (identifier, query) in [
+            (1, "SELECT * FROM reports WHERE lower(title) <> ''"),
+            (2, "SELECT * FROM \"reports\" WHERE lower(title) <> ''"),
+            (3, "SELECT * FROM \"Reports\" WHERE lower(title) <> ''"),
+        ] {
+            engine
+                .register(SubscriptionRequest::new(identifier, query), ())
+                .expect("register");
+        }
+        for (table, title, consumers) in [(lower, "lower", vec![1, 2]), (upper, "upper", vec![3])] {
+            let row = vec![Value::Int(1), Value::String(title.into())];
+            let reads = engine
+                .apply(&changed(table, row.clone(), &[0]))
+                .expect("apply")
+                .resolve_collect()
+                .reads
+                .expect("resolve");
+            let mut delivered = reads
+                .row_deltas
+                .iter()
+                .map(|delta| {
+                    assert_eq!(delta.row.as_ref(), Some(&row));
+                    delta.consumer_id
+                })
+                .collect::<Vec<_>>();
+            delivered.sort_unstable();
+            assert_eq!(delivered, consumers);
+        }
     }
 }

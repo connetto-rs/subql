@@ -2,9 +2,9 @@
 
 use core::fmt::Write as _;
 
+use crate::PgDieselDatabase;
 use arbitrary::{Arbitrary, Unstructured};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use sql_traits::structs::ParserDB;
 use sql_values::postgres::{PgDate, PgJsonb, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
 use uuid::Uuid;
 
@@ -92,6 +92,62 @@ pub enum PgColumn {
 }
 
 impl PgColumn {
+    const ALL: [Self; 20] = [
+        Self::Bool,
+        Self::Int2,
+        Self::Int4,
+        Self::Int8,
+        Self::Float4,
+        Self::Float8,
+        Self::Numeric,
+        Self::Numeric20x6,
+        Self::Text,
+        Self::Varchar40,
+        Self::Char8,
+        Self::Bytea,
+        Self::Uuid,
+        Self::Timestamp,
+        Self::TimestampTz,
+        Self::Date,
+        Self::Time,
+        Self::TimeTz,
+        Self::Json,
+        Self::Jsonb,
+    ];
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|column| *column == self)
+            .expect("a known column type")
+    }
+
+    fn column_name(self, slot: usize) -> String {
+        let suffix = [
+            "bool",
+            "int2",
+            "int4",
+            "int8",
+            "float4",
+            "float8",
+            "numeric",
+            "numeric20x6",
+            "text",
+            "varchar40",
+            "char8",
+            "bytea",
+            "uuid",
+            "timestamp",
+            "timestamptz",
+            "date",
+            "time",
+            "timetz",
+            "json",
+            "jsonb",
+        ][self.index()];
+        format!("c{slot}_{suffix}")
+    }
+
     /// The type's declaration and `format_type` name.
     const fn names(self) -> (&'static str, &'static str) {
         match self {
@@ -763,48 +819,37 @@ pub fn decoder_roundtrip(data: &[u8]) -> DecoderCoverage {
     coverage
 }
 
-fn ddl<'a>(types: impl Iterator<Item = &'a str>) -> String {
-    let columns: Vec<String> = types
-        .enumerate()
-        .map(|(i, ty)| format!(", c{i} {ty}"))
-        .collect();
-    format!(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY{});",
-        columns.concat()
-    )
-}
-
 /// Require each decoded cell to be one its expectation allows.
 fn require<V: PgVersion + 'static>(
     source: &str,
     event: &impl CdcEvent<Version = V>,
-    db: &ParserDB,
-    cells: &[(&str, &str, &Expect<V>)],
+    db: &PgDieselDatabase,
+    cells: &[(ColumnId, &str, &str, &Expect<V>)],
 ) {
-    for (i, (ty, spelled, expect)) in cells.iter().enumerate() {
-        let column = ColumnId::try_from(i + 1).expect("at most eight columns");
-        let got = event.value_at(db, RowKind::New, column);
+    for (column, column_type, spelled, expect) in cells {
+        let got = event.value_at(db, RowKind::New, *column);
         assert!(
             expect.allows(&got),
-            "{source} decodes {ty} cell {spelled} as {got:?} where {expect:?} is allowed"
+            "{source} decodes {column_type} cell {spelled} as {got:?} where {expect:?} is allowed"
         );
     }
 }
 
 fn check_postgres(source: Source, cells: &[PgCell]) {
-    let db = ParserDB::parse(
-        &sqlparser::dialect::PostgreSqlDialect {},
-        &ddl(cells.iter().map(|cell| cell.column.ddl())),
-    )
-    .expect("the generated table parses");
+    let db = crate::testing::catalogs::decoder_roundtrip();
     let spelled: Vec<String> = cells
         .iter()
         .map(|cell| format!("{:?}", cell.text))
         .collect();
-    let expectations: Vec<(&str, &str, &Expect<Pg18>)> = cells
+    let expectations: Vec<(ColumnId, &str, &str, &Expect<Pg18>)> = cells
         .iter()
         .zip(&spelled)
-        .map(|(cell, spelled)| (cell.column.ddl(), spelled.as_str(), &cell.expect))
+        .enumerate()
+        .map(|(slot, (cell, spelled))| {
+            let column = ColumnId::try_from(1 + slot * PgColumn::ALL.len() + cell.column.index())
+                .expect("eight slots of twenty columns");
+            (column, cell.column.ddl(), spelled.as_str(), &cell.expect)
+        })
         .collect();
     match source {
         Source::PgOutput => {
@@ -823,16 +868,20 @@ fn pgoutput_insert(cells: &[PgCell]) -> crate::PgChangeEvent {
     };
 
     let mut columns = vec![ColumnInfo::new(1, String::from("id"), 23, -1)];
-    columns.extend(cells.iter().enumerate().map(|(i, cell)| {
-        let (oid, modifier) = cell.column.oid();
-        ColumnInfo::new(0, format!("c{i}"), oid, modifier)
-    }));
     let mut tuple = vec![ColumnData::text(b"1".to_vec())];
-    tuple.extend(cells.iter().map(|cell| {
-        cell.text.as_ref().map_or_else(ColumnData::null, |text| {
-            ColumnData::text(text.as_bytes().to_vec())
-        })
-    }));
+    for slot in 0..8 {
+        for column in PgColumn::ALL {
+            let (oid, modifier) = column.oid();
+            columns.push(ColumnInfo::new(0, column.column_name(slot), oid, modifier));
+            let text = cells
+                .get(slot)
+                .filter(|cell| cell.column == column)
+                .and_then(|cell| cell.text.as_ref());
+            tuple.push(text.map_or_else(ColumnData::null, |text| {
+                ColumnData::text(text.as_bytes().to_vec())
+            }));
+        }
+    }
     let mut decoder = PgOutputDecoder::with_protocol_version(1);
     let mut decode = |message: &LogicalReplicationMessage| {
         let mut buf = bytes::BytesMut::new();

@@ -1,8 +1,6 @@
 //! `NUMERIC` aggregates fold changes after their seed.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -14,13 +12,13 @@ const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, amount NUMERIC, \
                    whole INT, approx DOUBLE PRECISION)";
 
 type Event = TestEvent<Pg18, PgLsn>;
-type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<Event, DefaultIds>;
 
 /// Register `sql`, assert the engine serves it in process, and seed it
 /// empty so that every number the test sees came from a fold.
 fn served(sql: &str, components: Vec<Value<Postgres>>) -> (Engine, TableId) {
-    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
+    let database = crate::common::catalog(DDL);
+    let table = catalog_helpers::table_id::<Postgres>(&database, "t").unwrap();
 
     let mut engine: Engine = SubscriptionEngine::new(database);
     let registered = engine
@@ -49,8 +47,13 @@ fn served(sql: &str, components: Vec<Value<Postgres>>) -> (Engine, TableId) {
 }
 
 /// `(id, amount, whole, approx)`.
-fn row(amount: Value<Postgres>) -> Vec<Value<Postgres>> {
-    vec![Value::Int(1), amount, Value::Int(1), Value::Float(1.0)]
+fn row(identifier: i64, amount: Value<Postgres>) -> Vec<Value<Postgres>> {
+    vec![
+        Value::Int(identifier),
+        amount,
+        Value::Int(1),
+        Value::Float(1.0),
+    ]
 }
 
 fn inserted(
@@ -59,7 +62,7 @@ fn inserted(
     amount: Value<Postgres>,
     lsn: u64,
 ) -> Option<AggValue> {
-    let event = TestEvent::insert(table, row(amount))
+    let event = TestEvent::insert(table, row(i64::try_from(lsn).unwrap(), amount))
         .with_pk_columns([0u16])
         .with_checkpoint(PgLsn(lsn));
     engine
@@ -88,9 +91,15 @@ fn a_decimal_row_folds_exactly() {
     assert_eq!(
         inserted(&mut engine, table, decimal("9007199254740993.25"), 10),
         Some(AggValue::Sum(Some(NumericValue::Decimal(
-            crate::common::decimal("9007199254740993.25")
+            "9007199254740993.25".parse().expect("decimal result")
         )))),
         "the cell is added as itself rather than through a double"
+    );
+    assert_eq!(
+        inserted(&mut engine, table, decimal("0.75"), 20),
+        Some(AggValue::Sum(Some(NumericValue::Decimal(
+            "9007199254740994.00".parse().expect("decimal result")
+        )))),
     );
 }
 
@@ -98,11 +107,7 @@ fn a_decimal_row_folds_exactly() {
 /// reason on the registration, rather than being served and then skipped.
 #[test]
 fn an_unfoldable_column_is_refused_rather_than_ignored() {
-    let database = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE u (id INT PRIMARY KEY, label TEXT)",
-    )
-    .unwrap();
+    let database = crate::common::catalog("CREATE TABLE u (id INT PRIMARY KEY, label TEXT)");
     let mut engine: Engine = SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(7, "SELECT SUM(label) FROM u"))

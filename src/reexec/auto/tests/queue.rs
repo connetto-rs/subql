@@ -62,48 +62,82 @@ fn assert_dispatch_deliveries(use_sink: bool) {
     assert_eq!(e.pending_read_count(), 0, "the drain emptied the queue");
 }
 
-/// T4.1 + T4.2: a batch of 3 events that displace the same captured
-/// query's extreme produces ONE connector call (dedup), and engine
-/// notifications come back in input order.
 #[test]
 fn applied_burst_coalesces_repeated_triggers() {
-    // Connector serves a single value, which is what we expect since
-    // the trigger should be deduplicated to one call.
-    let (mut e, tid) = engine_with_values(vec![Value::Float(99.0)]);
-    // Bootstrap: extreme is 5.0.
-    crate::reexec::test_fixtures::bootstrap_scalar_query(
-        &mut e,
-        1u64,
-        "SELECT MIN(price) FROM orders",
-        5.0,
-    );
-
-    // Three DELETEs of the current extreme. Each one in isolation
-    // would emit a trigger, the batch should collapse them.
-    let events = [
-        delete_event(tid, 1, 5.0),
-        delete_event(tid, 2, 5.0),
-        delete_event(tid, 3, 5.0),
-    ];
-
-    let per_event: Vec<_> = events
+    let (mut engine, table) = engine_with_values(vec![Value::Float(99.0), Value::Float(88.0)]);
+    for (consumer, query) in [
+        (1, "SELECT MIN(price) FROM orders"),
+        (2, "SELECT MAX(price) FROM orders"),
+    ] {
+        crate::reexec::test_fixtures::bootstrap_scalar_query(&mut engine, consumer, query, 5.0);
+    }
+    let grouped = engine
+        .register(
+            SubscriptionRequest::new(
+                3u64,
+                "SELECT status, MIN(price) FROM orders GROUP BY status",
+            ),
+            (),
+        )
+        .unwrap()
+        .subscription_id;
+    crate::Install::install(
+        &mut engine,
+        grouped,
+        crate::GroupedScalarSeedInstall {
+            rows: ["paid", "open"]
+                .into_iter()
+                .map(|status| {
+                    vec![
+                        Value::String(status.into()),
+                        Value::Float(5.0),
+                        Value::Int(5),
+                    ]
+                })
+                .collect(),
+            fence: None,
+        },
+    )
+    .unwrap();
+    for _ in 0..2 {
+        engine.connector().push_page(crate::reexec::RowPage {
+            columns: vec!["v".into(), "c1".into()],
+            rows: vec![vec![Value::Float(9.0), Value::Int(1)]],
+            more: false,
+        });
+    }
+    for identifier in [1, 2, 3] {
+        let dispatched = engine
+            .apply_leaving_reads_queued(&delete_event(table, identifier, 5.0))
+            .unwrap();
+        assert_eq!(dispatched.outstanding, 3);
+    }
+    let mut cells = row(4, 5.0);
+    cells[3] = Value::String("open".into());
+    let dispatched = engine
+        .apply_leaving_reads_queued(
+            &TestEvent::<Pg18>::delete(table, cells).with_pk_columns([0u16]),
+        )
+        .unwrap();
+    assert_eq!(dispatched.outstanding, 4);
+    let resolved = engine.resolve_collect().unwrap();
+    assert_eq!(engine.connector().call_count(), 2);
+    assert_eq!(engine.connector().page_queries.borrow().len(), 2);
+    assert_eq!(resolved.scalar_updates.len(), 2);
+    assert!(resolved
+        .scalar_updates
         .iter()
-        .map(|ev| e.apply_leaving_reads_queued(ev).unwrap())
-        .collect();
-    let resolve_outcome = e.resolve_collect().unwrap();
-    assert_eq!(
-        per_event.len(),
-        3,
-        "per_event must align positionally with input"
-    );
-    assert_eq!(
-        e.connector().call_count(),
-        1,
-        "three displacing events must collapse to one connector call"
-    );
-    assert_eq!(resolve_outcome.scalar_updates.len(), 1);
-    assert_eq!(resolve_outcome.scalar_updates[0].value, Value::Float(99.0));
-    assert_eq!(e.pending_read_count(), 0, "auto-resolving drains reads");
+        .any(|update| update.value == Value::Float(99.0)));
+    assert!(resolved
+        .scalar_updates
+        .iter()
+        .any(|update| update.value == Value::Float(88.0)));
+    assert_eq!(resolved.aggregate_updates.len(), 2);
+    assert!(resolved
+        .aggregate_updates
+        .iter()
+        .all(|update| update.subscription == grouped));
+    assert_eq!(engine.pending_read_count(), 0);
 }
 
 /// An install failure is deterministic: the database answer does not

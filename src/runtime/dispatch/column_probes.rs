@@ -1,6 +1,5 @@
 use crate::backend::{CdcEvent, RowKind, Value};
 use crate::runtime::{agg::AggCellRead, indexes::IndexableCell, partition::ColumnProbe};
-use sql_traits::prelude::DatabaseLike;
 
 /// Probe column `col` at the `row` view of `event` for the equality /
 /// range / null indexes tracked by [`TablePartition::select_candidates`].
@@ -10,12 +9,12 @@ use sql_traits::prelude::DatabaseLike;
 /// [`IndexableCell`] variants. Every other scalar returns
 /// [`ColumnProbe::present`] with `value: None`, causing the caller to
 /// consult only the fallback index for that column.
-pub(super) fn probe_column_for_index<E: CdcEvent, DB: DatabaseLike>(
+pub(super) fn probe_column_for_index<E: CdcEvent>(
     event: &E,
     row: RowKind,
     col: crate::ColumnId,
     arity: usize,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> ColumnProbe {
     if usize::from(col) >= arity {
         return ColumnProbe::missing();
@@ -34,12 +33,12 @@ pub(super) fn probe_column_for_index<E: CdcEvent, DB: DatabaseLike>(
 /// Downcasts the scalar payload to `f64` when the column carries a
 /// numeric type (`Value::Int` or `Value::Float`). Every other scalar is
 /// reported as [`AggCellRead::NonNumeric`] when present.
-pub(super) fn probe_column_for_agg<E: CdcEvent, DB: DatabaseLike>(
+pub(super) fn probe_column_for_agg<E: CdcEvent>(
     event: &E,
     row: RowKind,
     col: crate::ColumnId,
     arity: usize,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> Result<AggCellRead, crate::ValueError> {
     use core::any::Any;
     if usize::from(col) >= arity {

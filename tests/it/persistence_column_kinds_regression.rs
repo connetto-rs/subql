@@ -10,16 +10,15 @@
 //! desync it. This test guards that behavior end to end.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
+use subql::PgDieselDatabase;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
-fn catalog() -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
+fn catalog() -> PgDieselDatabase {
+    crate::common::catalog(DDL)
 }
 
 fn insert_event(table_id: subql::TableId, id: i64, amount: i64) -> TestEvent<Pg18> {
@@ -38,12 +37,12 @@ fn insert_event(table_id: subql::TableId, id: i64, amount: i64) -> TestEvent<Pg1
 fn restore_populates_column_kinds_cache() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_path_buf();
-    let orders = catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders").unwrap();
+    let orders = catalog_helpers::table_id::<Postgres>(&catalog(), "orders").unwrap();
 
     // Register a range predicate; the prefilter emits a `Range` atom for
     // `amount > 100`, so `arity` matters at dispatch time.
     {
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
             SubscriptionEngine::with_storage(catalog(), path.clone())
                 .expect("with_storage")
                 .into_parts()
@@ -57,7 +56,7 @@ fn restore_populates_column_kinds_cache() {
         engine.snapshot_table(orders).expect("snapshot");
     }
 
-    let mut restored: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    let mut restored: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
         SubscriptionEngine::with_storage(catalog(), path)
             .expect("restore with_storage")
             .into_parts()

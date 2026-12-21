@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 
 use arbitrary::{Arbitrary, Unstructured};
 use pg_walstream::{Lsn, PgOutputDecoder};
-use sql_traits::structs::ParserDB;
 
 use crate::backend::{CdcEvent, Pg18, Postgres};
 use crate::testing::TestEvent;
@@ -158,15 +157,15 @@ pub fn harness_snapshot_restore_roundtrip(data: &[u8]) {
     let workdir = store.path().to_path_buf();
 
     let database = agg_catalog();
-    let Some(table_id) = catalog_helpers::table_id::<Postgres, _>(&database, "orders") else {
+    let Some(table_id) = catalog_helpers::table_id::<Postgres>(&database, "orders") else {
         return;
     };
-    let pk_col = match catalog_helpers::column_id::<Postgres, _>(&database, table_id, "id") {
+    let pk_col = match catalog_helpers::column_id::<Postgres>(&database, table_id, "id") {
         Some(c) => c,
         None => return,
     };
 
-    let mut engine_a: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    let mut engine_a: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
         match SubscriptionEngine::with_storage(agg_catalog(), workdir.clone()) {
             // The oracle compares the in-process half, which needs no read,
             // so the answers are taken apart rather than adopted.
@@ -192,7 +191,7 @@ pub fn harness_snapshot_restore_roundtrip(data: &[u8]) {
         return;
     }
 
-    let mut engine_b: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    let mut engine_b: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
         match SubscriptionEngine::with_storage(database, workdir) {
             Ok(restored) => restored.into_parts().0,
             Err(_) => return,

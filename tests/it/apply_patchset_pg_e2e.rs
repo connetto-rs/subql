@@ -1,46 +1,27 @@
-//! Docker-backed E2E test for [`subql::SubscriptionEngine::apply_patchset`].
-//!
-//! Spins up a real Postgres, creates a `things (id INT PK, active BOOL)`
-//! table, builds an SQLite session patchset with INSERT / UPDATE / DELETE
-//! ops that touch the `active` column, applies the patchset through
-//! `apply_patchset` with the [`PgAdapter`](subql::patchset::PgAdapter),
-//! and asserts the rows land in PG with the correct `bool` values (no
-//! `CAST` wrapper, no wire-format bind-type mismatch).
-//!
-//! Tests are `#[ignore]`d so default `cargo test` does not require
-//! Docker. Run with:
-//!
-//! ```sh
-//! cargo test --test it apply_patchset_pg_e2e:: --features apply-patchset-postgres -- --ignored --nocapture
-//! ```
+//! PostgreSQL uploads preserve boolean rows.
 
 #![allow(clippy::unwrap_used)]
 
 use crate::common;
 
 use diesel::{sql_query, RunQueryDsl};
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::drift::NoRefusals;
 use subql::patchset::PgAdapter;
 use subql::{DefaultIds, PgChangeEvent, SubscriptionEngine};
 
-const DDL: &str = "CREATE TABLE things (id INT PRIMARY KEY, active BOOLEAN);";
 const PG_DDL: &str = "CREATE TABLE things (id INT PRIMARY KEY, active BOOLEAN)";
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
+
 fn apply_patchset_bool_roundtrip_insert_update_delete() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let mut conn = db.connect();
     sql_query(PG_DDL).execute(&mut conn).expect("create table");
 
     // subql catalog mirrors the PG DDL so the adapter can resolve
     // "things.active -> BOOLEAN" for dispatch.
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
-    let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog);
+    let catalog = db.read();
+    let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> = SubscriptionEngine::new(catalog);
     let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
 
     let (inserts, updates, deletes) = common::patchset::bool_roundtrip_ops();
@@ -80,4 +61,35 @@ fn apply_patchset_bool_roundtrip_insert_update_delete() {
         common::patchset::load_all(&mut conn),
         common::patchset::expected_after_delete()
     );
+    #[cfg(feature = "apply-patchset-postgres-async")]
+    {
+        use diesel_async::AsyncConnection as _;
+        drop(conn);
+        drop(db);
+        let database = common::pg_database();
+        database.apply(PG_DDL);
+        let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> =
+            SubscriptionEngine::new(database.read());
+        let adapter = PgAdapter::new(engine.database()).unwrap();
+        let mut verify = database.connect();
+        common::multi_thread_rt().block_on(async {
+            let mut connection = diesel_async::AsyncPgConnection::establish(&database.url())
+                .await
+                .unwrap();
+            for (changes, affected, expected) in [
+                (&inserts, 2, common::patchset::expected_after_inserts()),
+                (&updates, 1, common::patchset::expected_after_update()),
+                (&deletes, 1, common::patchset::expected_after_delete()),
+            ] {
+                assert_eq!(
+                    engine
+                        .apply_patchset_async(changes, &NoRefusals, &mut connection, &adapter)
+                        .await
+                        .unwrap(),
+                    affected
+                );
+                assert_eq!(common::patchset::load_all(&mut verify), expected);
+            }
+        });
+    }
 }

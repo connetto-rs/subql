@@ -1,0 +1,3 @@
+CREATE ROLE app_user LOGIN;
+ALTER DEFAULT PRIVILEGES GRANT ALL PRIVILEGES ON TABLES TO app_user;
+CREATE TABLE docs(id INTEGER PRIMARY KEY, owner TEXT, score INTEGER, project1 INTEGER, project2 INTEGER, project3 INTEGER, project4 INTEGER); ALTER TABLE docs ENABLE ROW LEVEL SECURITY; CREATE POLICY docs_read ON docs FOR ALL USING (owner = current_setting('app.user_id', true));

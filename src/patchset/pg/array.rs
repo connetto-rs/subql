@@ -373,7 +373,12 @@ fn encode_bool(value: &Json) -> Option<Vec<u8>> {
 
 /// A decimal element in `numeric`'s binary send format.
 fn encode_decimal(value: &Json) -> Option<Vec<u8>> {
-    let numeric = PgNumeric::from(decimal_element::<BigDecimal>(value)?);
+    let text = match value {
+        Json::String(text) => text.as_str(),
+        Json::Number(number) => number.as_str(),
+        _ => return None,
+    };
+    let numeric = PgNumeric::from(text.parse::<BigDecimal>().ok()?);
     let sign: u16 = if matches!(numeric, PgNumeric::Negative { .. }) {
         0x4000
     } else {
@@ -471,21 +476,16 @@ mod tests {
     use serde_json::json;
 
     use crate::backend::{IntWidth, ScalarKind, TextWidth};
-
-    fn kind(declared: DeclaredType) -> ScalarKindOf<Postgres> {
-        ScalarKind::Builtin(declared)
-    }
+    use crate::catalog_helpers::{column_array_element_kind, resolve_table};
 
     const BIGINT: DeclaredType = DeclaredType::Int(IntWidth::SixtyFour);
 
-    /// Each family's elements read as the values its array bind sends.
-    #[test]
-    fn every_builtin_family_reads_its_replica_elements() {
+    fn replica_cases() -> [(DeclaredType, &'static str, Value<Postgres>); 14] {
         let date = parse_date("2024-03-04").unwrap();
         let time = parse_time("05:06:07").unwrap();
         let stamp = parse_timestamp("2024-03-04 05:06:07").unwrap();
         let instant = parse_timestamp_tz("2024-03-04 05:06:07+00").unwrap();
-        let cases: [(DeclaredType, &str, Value<Postgres>); 14] = [
+        [
             (DeclaredType::Bool, "[0]", Value::Bool(false)),
             (BIGINT, "[-2]", Value::Int(-2)),
             (
@@ -540,13 +540,69 @@ mod tests {
                 "[\"00:15:00\"]",
                 Value::Interval(Interval::parse("00:15:00").unwrap()),
             ),
-        ];
-        for (declared, text, expected) in cases {
+        ]
+    }
+
+    /// Each family's elements read as the values its array bind sends.
+    #[test]
+    fn every_builtin_family_reads_its_replica_elements() {
+        let database = crate::testdb::live_database(
+            "CREATE TABLE replica_arrays (id BIGINT PRIMARY KEY, \
+             flags BOOLEAN[], integers BIGINT[], doubles DOUBLE PRECISION[], singles REAL[], \
+             decimals NUMERIC[], numbers NUMERIC[], labels CHAR(2)[], dates DATE[], times TIME[], \
+             stamps TIMESTAMP[], instants TIMESTAMPTZ[], documents JSON[], \
+             binary_documents JSONB[], spans INTERVAL[]);",
+        );
+        let catalog = database.read();
+        let columns = resolve_table::<Pg18, _>(
+            &catalog,
+            "replica_arrays",
+            &[
+                "flags",
+                "integers",
+                "doubles",
+                "singles",
+                "decimals",
+                "numbers",
+                "labels",
+                "dates",
+                "times",
+                "stamps",
+                "instants",
+                "documents",
+                "binary_documents",
+                "spans",
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        for (column, (declared, text, expected)) in
+            columns.column_ids.into_iter().zip(replica_cases())
+        {
+            let element =
+                column_array_element_kind::<Postgres>(&catalog, columns.table_id, column).unwrap();
+            assert_eq!(element, ScalarKind::Builtin(declared));
             assert_eq!(
-                replica_array_cell(0, kind(declared), text),
+                crate::patchset::replica_array_cell(column, element, text),
                 Ok(ArrayCell::Elements(vec![expected])),
                 "{declared:?} {text}"
             );
+            assert_eq!(
+                crate::patchset::replica_array_cell(column, element, "[null]"),
+                Ok(ArrayCell::Elements(vec![Value::Null])),
+                "{declared:?}"
+            );
+            assert_eq!(
+                crate::patchset::replica_array_cell(column, element, "[]"),
+                Ok(ArrayCell::Elements(vec![])),
+                "{declared:?}"
+            );
+            for refused in ["null", "{}", "[[null],[null,null]]", "[{}]"] {
+                assert!(
+                    crate::patchset::replica_array_cell(column, element, refused).is_err(),
+                    "{declared:?} {refused}"
+                );
+            }
         }
     }
 }

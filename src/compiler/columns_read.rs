@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use core::ops::ControlFlow;
 use std::collections::BTreeMap;
 
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 use sql_traits::structs::TargetName;
 use sql_traits::utils::walk::walk;
 use sqlparser::ast::{
@@ -56,14 +56,14 @@ impl ColumnsRead {
 
     /// The columns `statement` references, per table, resolved against
     /// `database`.
-    pub(crate) fn of<V: PgVersion + 'static, DB: DatabaseLike>(
+    pub(crate) fn of<V: PgVersion + 'static>(
         statement: &Statement,
-        database: &DB,
+        database: &PgDieselDatabase,
     ) -> Self {
         let Statement::Query(query) = statement else {
             return Self::default();
         };
-        let mut references = References::<V, DB> {
+        let mut references = References::<V> {
             charges: Charges {
                 database,
                 read: BTreeMap::new(),
@@ -124,8 +124,8 @@ impl Scope {
 ///
 /// Breaks on the first reference it cannot resolve, which discards the
 /// whole answer rather than reporting a partial set.
-struct References<'d, V, DB> {
-    charges: Charges<'d, V, DB>,
+struct References<'d, V> {
+    charges: Charges<'d, V>,
     scopes: Vec<Scope>,
     /// Identifiers that name something other than a column: an `ORDER BY`
     /// output name and a field after a dot. Compared by address only.
@@ -133,13 +133,13 @@ struct References<'d, V, DB> {
 }
 
 /// The columns charged so far, per table.
-struct Charges<'d, V, DB> {
-    database: &'d DB,
+struct Charges<'d, V> {
+    database: &'d PgDieselDatabase,
     read: BTreeMap<TableId, Vec<ColumnId>>,
     backend: PhantomData<V>,
 }
 
-impl<V: PgVersion + 'static, DB: DatabaseLike> Charges<'_, V, DB> {
+impl<V: PgVersion + 'static> Charges<'_, V> {
     fn charge(&mut self, table: TableId, column: ColumnId) {
         self.read.entry(table).or_default().push(column);
     }
@@ -149,9 +149,7 @@ impl<V: PgVersion + 'static, DB: DatabaseLike> Charges<'_, V, DB> {
     fn charge_every(&mut self, bindings: &[Binding], column: &Ident) -> bool {
         let mut found = false;
         for binding in bindings {
-            if let Some(id) =
-                written_column::<Postgres<V>, DB>(self.database, binding.table, column)
-            {
+            if let Some(id) = written_column::<Postgres<V>>(self.database, binding.table, column) {
                 self.charge(binding.table, id);
                 found = true;
             }
@@ -169,7 +167,7 @@ impl<V: PgVersion + 'static, DB: DatabaseLike> Charges<'_, V, DB> {
 
     /// Bind the table `factor` names into `scope`.
     fn bind(&mut self, scope: &mut Scope, factor: &TableFactor) -> ControlFlow<()> {
-        let Some(binding) = binding::<V, DB>(self.database, factor) else {
+        let Some(binding) = binding::<V>(self.database, factor) else {
             return ControlFlow::Break(());
         };
         self.read.entry(binding.table).or_default();
@@ -276,8 +274,8 @@ pub(super) const fn join_constraint(operator: &JoinOperator) -> Option<&JoinCons
 
 /// The binding of the catalog table `factor` names, or `None` when it names
 /// anything a written column name would not resolve against.
-pub(super) fn binding<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub(super) fn binding<V: PgVersion + 'static>(
+    database: &PgDieselDatabase,
     factor: &TableFactor,
 ) -> Option<Binding> {
     let TableFactor::Table {
@@ -295,9 +293,8 @@ pub(super) fn binding<V: PgVersion + 'static, DB: DatabaseLike>(
     {
         return None;
     }
-    let table = written_table_name(name).and_then(|target| {
-        catalog_helpers::table_id_for_name::<Postgres<V>, DB>(database, target)
-    })?;
+    let table = written_table_name(name)
+        .and_then(|target| catalog_helpers::table_id_for_name::<Postgres<V>>(database, target))?;
     let arity = ColumnId::try_from(catalog_helpers::table_arity(database, table).ok()?).ok()?;
     let own = name.0.last().and_then(ObjectNamePart::as_ident)?;
     let (name, aliased) = alias
@@ -311,7 +308,7 @@ pub(super) fn binding<V: PgVersion + 'static, DB: DatabaseLike>(
     })
 }
 
-impl<V: PgVersion + 'static, DB: DatabaseLike> References<'_, V, DB> {
+impl<V: PgVersion + 'static> References<'_, V> {
     /// Resolve an unqualified name: a column of the innermost level that reads
     /// one by that name, else a whole-row reference to a table bound there,
     /// else the same at each enclosing level.
@@ -351,7 +348,7 @@ impl<V: PgVersion + 'static, DB: DatabaseLike> References<'_, V, DB> {
             [schema, name, column] => {
                 let target = TargetName::new(&name.value, name.quote_style.is_some())
                     .with_schema(&schema.value, schema.quote_style.is_some());
-                let Some(table) = catalog_helpers::table_id_for_name::<Postgres<V>, DB>(
+                let Some(table) = catalog_helpers::table_id_for_name::<Postgres<V>>(
                     self.charges.database,
                     target,
                 ) else {
@@ -370,7 +367,7 @@ impl<V: PgVersion + 'static, DB: DatabaseLike> References<'_, V, DB> {
             }
             _ => return ControlFlow::Break(()),
         };
-        match written_column::<Postgres<V>, DB>(self.charges.database, table, column) {
+        match written_column::<Postgres<V>>(self.charges.database, table, column) {
             Some(id) => {
                 self.charges.charge(table, id);
                 ControlFlow::Continue(())
@@ -396,7 +393,7 @@ impl<V: PgVersion + 'static, DB: DatabaseLike> References<'_, V, DB> {
     }
 }
 
-impl<V: PgVersion + 'static, DB: DatabaseLike> Visitor for References<'_, V, DB> {
+impl<V: PgVersion + 'static> Visitor for References<'_, V> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
@@ -424,12 +421,8 @@ impl<V: PgVersion + 'static, DB: DatabaseLike> Visitor for References<'_, V, DB>
             for expr in exprs {
                 if let Expr::Identifier(name) = expr {
                     let input = scope.bindings.iter().any(|binding| {
-                        written_column::<Postgres<V>, DB>(
-                            self.charges.database,
-                            binding.table,
-                            name,
-                        )
-                        .is_some()
+                        written_column::<Postgres<V>>(self.charges.database, binding.table, name)
+                            .is_some()
                     });
                     if !input && scope.outputs_name::<V>(name) {
                         self.not_columns.push(core::ptr::from_ref(expr));
@@ -541,7 +534,6 @@ mod tests {
     use super::ColumnsRead;
     use crate::backend::{Pg18, Postgres};
     use crate::{catalog_helpers, ColumnId};
-    use sql_traits::structs::ParserDB;
     use sqlparser::dialect::{
         ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, PostgreSqlDialect,
         SnowflakeDialect,
@@ -556,11 +548,11 @@ mod tests {
     /// The columns of `docs` and of `members` that `sql`, parsed by `dialect`,
     /// references.
     fn read(dialect: &dyn Dialect, sql: &str) -> (Option<Vec<ColumnId>>, Option<Vec<ColumnId>>) {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-        let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
-        let members = catalog_helpers::table_id::<Postgres, _>(&db, "members").unwrap();
+        let db = crate::testdb::database(DDL);
+        let docs = catalog_helpers::table_id::<Postgres>(&db, "docs").unwrap();
+        let members = catalog_helpers::table_id::<Postgres>(&db, "members").unwrap();
         let statements = sqlparser::parser::Parser::parse_sql(dialect, sql).unwrap();
-        let read = ColumnsRead::of::<Pg18, _>(&statements[0], &db);
+        let read = ColumnsRead::of::<Pg18>(&statements[0], &db);
         (
             read.get(docs).map(<[ColumnId]>::to_vec),
             read.get(members).map(<[ColumnId]>::to_vec),

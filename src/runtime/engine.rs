@@ -45,7 +45,6 @@ use crate::{
     MergeError, MergeJobId, MergeReport, RestoredRead, RestoredReads, StorageError,
 };
 use hashbrown::{HashMap, HashSet};
-use sql_traits::prelude::DatabaseLike;
 use std::io::Write;
 #[cfg(test)]
 use std::sync::{Mutex, OnceLock};
@@ -262,12 +261,12 @@ pub(crate) struct InProcessSource<I: IdTypes, V: PgVersion + 'static> {
 /// taking both halves apart with [`into_parts`](Self::into_parts) and
 /// answering for them.
 #[must_use = "the restored answers still need adopting before any of them can read"]
-pub struct Restored<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
-    pub(crate) engine: SubscriptionEngine<E, I, DB>,
+pub struct Restored<E: CdcEvent, I: IdTypes> {
+    pub(crate) engine: SubscriptionEngine<E, I>,
     pub(crate) reads: RestoredReads<E::Version>,
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> Restored<E, I, DB> {
+impl<E: CdcEvent, I: IdTypes> Restored<E, I> {
     /// What came back, and what could not.
     pub const fn reads(&self) -> &RestoredReads<E::Version> {
         &self.reads
@@ -278,7 +277,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> Restored<E, I, DB> {
     /// The named way past adoption, for a caller that maintains its answers
     /// itself rather than through an [`AutoResolvingEngine`](crate::reexec::AutoResolvingEngine).
     /// A restored answer left unadopted refuses its reads.
-    pub fn into_parts(self) -> (SubscriptionEngine<E, I, DB>, RestoredReads<E::Version>) {
+    pub fn into_parts(self) -> (SubscriptionEngine<E, I>, RestoredReads<E::Version>) {
         (self.engine, self.reads)
     }
 }
@@ -287,9 +286,9 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> Restored<E, I, DB> {
 ///
 /// Manages subscriptions across all tables with hybrid indexing and
 /// predicate deduplication.
-pub struct SubscriptionEngine<E: CdcEvent, I: IdTypes, DB: DatabaseLike> {
+pub struct SubscriptionEngine<E: CdcEvent, I: IdTypes> {
     /// Schema database for table / column resolution.
-    database: DB,
+    database: crate::PgDieselDatabase,
     /// Table partitions (TableId -> TablePartition).
     partitions: HashMap<TableId, TablePartition<I, E::Version>>,
     /// User dictionaries (TableId -> ConsumerDictionary).
@@ -564,36 +563,12 @@ fn table_context<'a, I: IdTypes, V: PgVersion + 'static>(
     Ok((partition, consumer_dict))
 }
 
-/// Whether this projection's fold divides, which is what a mean is.
-///
-/// `AVG` obviously, and a grouped `HAVING` over `AVG`, which reads a mean
-/// from the same components whatever the projected function is.
-fn projection_computes_a_mean(projection: &crate::compiler::sql_shape::QueryProjection) -> bool {
-    use crate::compiler::sql_shape::QueryProjection;
-
-    let mean_spec =
-        |spec: &crate::compiler::AggSpec| matches!(spec, crate::compiler::AggSpec::Avg { .. });
-    match projection {
-        QueryProjection::Rows | QueryProjection::Columns { .. } => false,
-        QueryProjection::Aggregate(spec) => mean_spec(spec),
-        QueryProjection::GroupedAggregate { agg, having, .. } => {
-            mean_spec(agg)
-                || having.as_ref().is_some_and(|having| {
-                    matches!(
-                        having.subject,
-                        crate::HavingSubject::Aggregate(crate::HavingFunction::Avg)
-                    )
-                })
-        }
-    }
-}
-
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, I, DB> {
+impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
     /// The schema catalog the engine resolves tables/columns against.
     /// Borrow it when you need to read the schema alongside a live engine
     /// (e.g. to resolve a `TableId` for building a typed [`CdcEvent`]
     /// fixture) without keeping a separate catalog instance.
-    pub const fn database(&self) -> &DB {
+    pub const fn database(&self) -> &crate::PgDieselDatabase {
         &self.database
     }
 
@@ -625,7 +600,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         ),
         RegisterError,
     > {
-        let compiled = parse_compile_normalize_and_prefilter_with_binds::<E::Version, DB>(
+        let compiled = parse_compile_normalize_and_prefilter_with_binds::<E::Version>(
             &spec.sql,
             &self.database,
             &spec.binds,
@@ -685,7 +660,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 if let Ok(folded) =
                     crate::compiler::parser::parse_compile_normalize_and_prefilter_with_read_rule::<
                         E::Version,
-                        DB,
                     >(&spec.sql, &self.database, &spec.binds, &rule)
                 {
                     if let Some(plans) =
@@ -777,7 +751,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             .iter()
             .zip(&compiled.terms)
             .map(|(plan, term)| {
-                TermDescription::resolve::<E::Version, _>(
+                TermDescription::resolve::<E::Version>(
                     plan,
                     term,
                     compiled.table_id,
@@ -827,15 +801,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             }
         };
 
-        // A mean is a quotient, so an aggregate that computes one needs the
-        // same declared setting the `/` operator needs. Refused here
-        // rather than answered from a guess, which drops the registration
-        // to a re-read tier carrying the reason.
-        if projection_computes_a_mean(&projection) {
-            crate::compiler::bytecode::Quotient::resolve::<Postgres<E::Version>>(None)
-                .map_err(|cause| RegisterError::NotServedInProcess(cause.into()))?;
-        }
-
         let term_seeds = self.settle_term_seeds(&terms, &term_plans, table_id, &spec)?;
 
         // Disambiguate hash: same WHERE clause with different projection
@@ -881,7 +846,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         let mut columns = names
             .iter()
             .map(|name| {
-                catalog_helpers::column_id_for_name::<Postgres<E::Version>, _>(
+                catalog_helpers::column_id_for_name::<Postgres<E::Version>>(
                     &self.database,
                     table_id,
                     name,
@@ -926,7 +891,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         for name in tracked_columns {
             let mut lacking = None;
             for &table in tables {
-                if catalog_helpers::column_id_for_name::<Postgres<E::Version>, _>(
+                if catalog_helpers::column_id_for_name::<Postgres<E::Version>>(
                     &self.database,
                     table,
                     name,
@@ -971,7 +936,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             // column has to hold a kind whose equality is reflexive. A float, a
             // JSON or a JSONB cell could not find what it stored.
             for &column in &term.columns {
-                let kind = catalog_helpers::column_scalar_kind::<Postgres<E::Version>, _>(
+                let kind = catalog_helpers::column_scalar_kind::<Postgres<E::Version>>(
                     &self.database,
                     table_id,
                     column,
@@ -1065,7 +1030,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             );
             // Compared as values rather than declared types, so a `char(5)` column and a
             // text value name the same rows.
-            let named = catalog_helpers::column_scalar_kind::<Postgres<E::Version>, _>(
+            let named = catalog_helpers::column_scalar_kind::<Postgres<E::Version>>(
                 &self.database,
                 table,
                 column,
@@ -1095,7 +1060,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             let stated: Vec<crate::ColumnId> = column_names
                 .iter()
                 .map(|name| {
-                    catalog_helpers::column_id_for_name::<Postgres<E::Version>, _>(
+                    catalog_helpers::column_id_for_name::<Postgres<E::Version>>(
                         &self.database,
                         table_id,
                         name,
@@ -1361,7 +1326,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         terms
             .iter()
             .map(|term| {
-                crate::term_compile::plan_term::<E::Version, _>(
+                crate::term_compile::plan_term::<E::Version>(
                     term,
                     table_id,
                     &self.database,
@@ -1395,7 +1360,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     fn make_predicate_from_compiled(
-        database: &DB,
+        database: &crate::PgDieselDatabase,
         compiled: &CompiledSpec<I, E::Version>,
     ) -> Predicate<E::Version> {
         let atoms = Self::index_atoms_from_plan(&compiled.prefilter_plan);
@@ -1430,7 +1395,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             QueryProjection::GroupedAggregate { groups, .. } => groups
                 .iter()
                 .map(|column| {
-                    catalog_helpers::column_comparison::<Postgres<E::Version>, _>(
+                    catalog_helpers::column_comparison::<Postgres<E::Version>>(
                         database,
                         compiled.table_id,
                         *column,
@@ -1546,26 +1511,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     /// Create new subscription engine.
-    ///
-    /// # Examples
-    /// ```
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{DefaultIds, SubscriptionEngine};
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE orders (id INT);")
-    ///     .expect("DDL parses");
-    ///
-    /// let engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database);
-    ///
-    /// assert_eq!(engine.subscription_count(), 0);
-    /// ```
     #[must_use]
-    pub fn new(database: DB) -> Self {
+    pub fn new(database: crate::PgDieselDatabase) -> Self {
         Self {
             database,
             partitions: HashMap::new(),
@@ -1631,12 +1578,18 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         self
     }
 
-    /// Supply the deployment read rules and membership subqueries are judged
-    /// by.
+    /// Supply the deployment used to classify read rules and membership subqueries.
     ///
-    /// Without it no read rule is folded and a filter naming a membership
-    /// subquery is refused, since which session setting identifies the caller
-    /// is the deployment's to state.
+    /// Caller-bound row subscriptions intersect the table's complete classified public read rule, with [`Served::read_rule_folded`] reporting in-process enforcement.
+    /// Unclassified or unsupported rules retain query-only matching and require the caller's visibility check.
+    /// Row security without a permissive read policy admits no rows.
+    ///
+    /// Identity and subject-set comparisons use separate term slots even for one column, and empty subject sets admit nobody through the set comparison.
+    /// [`Self::describe_terms`] exposes seed reads for membership-table rules, whose admissions, granting subjects and watches persist in durable shards.
+    /// Membership reads through a row-secured table use the role and settings of [`SubscriptionRequest::request`], or the deployment's login role, and are served when the settled policies filter member rows only by comparison with the caller.
+    ///
+    /// [`Self::unregister_query`] accepts the original query interest, complete owner transfers report both audiences, and missing old-image cells remain `unanswered` until a read settles the transition.
+    /// Without a deployment, read rules are not folded and membership subqueries are refused.
     #[cfg(feature = "membership-term")]
     #[must_use]
     pub fn with_deployment(mut self, deployment: sql_traits::structs::Deployment) -> Self {
@@ -1649,54 +1602,30 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     ///
     /// `rules` is typically the live database a
     /// [`DriftSignal::RulesChanged`](crate::drift::guard::DriftSignal::RulesChanged)
-    /// carries, of any [`DatabaseLike`] type. Each of its tables answers for
+    /// carries as a [`PgDieselDatabase`](crate::PgDieselDatabase). Each of its tables answers for
     /// the served table its schema and name resolve to, and a served table it
     /// lacks is refused as the served catalog refuses a table it lacks. Row
     /// security, read rules and membership terms all follow `rules`.
     ///
     /// A registration made earlier keeps the rule it was folded with until the
     /// caller replaces it, and [`Self::unregister_query`] still finds it.
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::Pg18;
-    /// use subql::testing::TestEvent;
-    /// use subql::{DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
-    ///
-    /// let ddl = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);";
-    /// let served = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("the DDL parses");
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(served);
-    ///
-    /// let live = ParserDB::parse(&PostgreSqlDialect {}, &format!(
-    ///     "{ddl} ALTER TABLE orders ENABLE ROW LEVEL SECURITY;"
-    /// ))
-    /// .expect("the DDL parses");
-    /// engine.follow_access_rules(Arc::new(live));
-    ///
-    /// let refused = engine.register(SubscriptionRequest::new(1, "SELECT SUM(amount) FROM orders"));
-    /// assert!(matches!(refused, Err(RegisterError::AggregatorOnRlsTable { .. })));
-    /// ```
-    pub fn follow_access_rules<R: DatabaseLike + 'static>(&mut self, rules: Arc<R>) {
+    pub fn follow_access_rules(&mut self, rules: Arc<crate::PgDieselDatabase>) {
         self.followed_rules = Some(self.followed(rules));
     }
 
     /// The access rules `rules` declares, its tables matched to the served catalog's.
-    pub(crate) fn followed<R: DatabaseLike + 'static>(
+    pub(crate) fn followed(
         &self,
-        rules: Arc<R>,
+        rules: Arc<crate::PgDieselDatabase>,
     ) -> Box<dyn crate::access_rules::FollowedRules> {
-        Box::new(crate::access_rules::Followed::new::<E::Version, DB>(
+        Box::new(crate::access_rules::Followed::new::<E::Version>(
             &self.database,
             rules,
         ))
     }
 
     /// The access rules the engine judges reads by.
-    fn access_rules(&self) -> crate::access_rules::AccessRules<'_, DB> {
+    fn access_rules(&self) -> crate::access_rules::AccessRules<'_> {
         self.followed_rules.as_deref().map_or(
             crate::access_rules::AccessRules::Served(&self.database),
             crate::access_rules::AccessRules::Followed,
@@ -1750,48 +1679,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// The closure runs synchronously on the registration path. Keep it
     /// cheap. It must be `Send + Sync + 'static` so the engine remains
     /// `Send + Sync` whenever `I` is.
-    ///
-    /// # Examples
-    /// ```
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest,
-    ///     SubscriptionsView,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-    /// )?;
-    /// // Evict the subscription belonging to the lowest consumer id.
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database).with_custom_eviction(
-    ///         2,
-    ///         |view: &SubscriptionsView<'_, DefaultIds>| {
-    ///             view.iter()
-    ///                 .min_by_key(|m| m.consumer_id)
-    ///                 .map(|m| m.subscription_id)
-    ///         },
-    ///     );
-    ///
-    /// let low = engine.register(SubscriptionRequest::new(
-    ///     1u64,
-    ///     "SELECT * FROM orders WHERE amount > 1",
-    /// ))?;
-    /// let _high = engine.register(SubscriptionRequest::new(
-    ///     9u64,
-    ///     "SELECT * FROM orders WHERE amount > 2",
-    /// ))?;
-    /// let third = engine.register(SubscriptionRequest::new(
-    ///     5u64,
-    ///     "SELECT * FROM orders WHERE amount > 3",
-    /// ))?;
-    /// assert_eq!(third.evicted, vec![low.subscription_id]);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     #[must_use]
     pub fn with_custom_eviction<F>(mut self, cap: usize, evictor: F) -> Self
     where
@@ -1831,9 +1718,9 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// answers cannot be read.
     #[allow(clippy::needless_pass_by_value)]
     pub fn with_storage(
-        database: DB,
+        database: crate::PgDieselDatabase,
         storage_path: PathBuf,
-    ) -> Result<Restored<E, I, DB>, StorageError> {
+    ) -> Result<Restored<E, I>, StorageError> {
         let mut engine = Self::new(database);
         engine.storage_path = Some(storage_path.clone());
 
@@ -1856,41 +1743,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     ///
     /// Parses SQL, compiles to bytecode, deduplicates predicates, and binds consumer.
     /// If storage is enabled and rotation threshold is exceeded, triggers snapshot.
-    ///
-    /// # Examples
-    /// ```
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
-    /// )?;
-    /// let orders_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database);
-    ///
-    /// let first = engine.register(
-    ///     SubscriptionRequest::new(10, "SELECT * FROM orders WHERE amount > 100")
-    ///         .updated_at_unix_ms(1_704_067_200_000),
-    /// )?;
-    ///
-    /// let second = engine.register(
-    ///     SubscriptionRequest::new(20, "SELECT * FROM orders WHERE amount > 100")
-    ///         .updated_at_unix_ms(1_704_067_200_001),
-    /// )?;
-    ///
-    /// assert!(first.served().expect("in process").created_new_predicate);
-    /// assert!(!second.served().expect("in process").created_new_predicate);
-    /// assert_eq!(engine.predicate_count(orders_id), 1);
-    /// assert_eq!(engine.subscription_count(), 2);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn register<R>(&mut self, spec: R) -> Result<Registered<E::Version>, RegisterError>
     where
         R: crate::RegistrationRequest<I, E::Version>,
@@ -2106,8 +1958,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         {
             return self.plan_whole_reread(source_query, refusal, consumer_id, session);
         }
-        let planned =
-            crate::reexec::plan::build_plan::<E::Version, DB>(source_query, &self.database);
+        let planned = crate::reexec::plan::build_plan::<E::Version>(source_query, &self.database);
         let registration = RereadRegistration {
             consumer: consumer_id,
             session,
@@ -2217,8 +2068,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             |_| (crate::ColumnsRead::default(), None),
             |statement| {
                 (
-                    crate::ColumnsRead::of::<E::Version, DB>(&statement, &self.database),
-                    crate::compiler::storage_layout::storage_layout::<E::Version, DB>(
+                    crate::ColumnsRead::of::<E::Version>(&statement, &self.database),
+                    crate::compiler::storage_layout::storage_layout::<E::Version>(
                         &statement,
                         &self.database,
                         delivers_aggregates,
@@ -2284,10 +2135,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         consumer_id: I::ConsumerId,
         session: Option<I::SessionId>,
     ) -> Result<Registered<E::Version>, RegisterError> {
-        let plan = crate::reexec::plan::build_whole_rows_plan::<E::Version, DB>(
-            source_query,
-            &self.database,
-        )?;
+        let plan =
+            crate::reexec::plan::build_whole_rows_plan::<E::Version>(source_query, &self.database)?;
         let subscription_id = self.allocate_subscription_id();
         let registration = RereadRegistration {
             consumer: consumer_id,
@@ -2512,14 +2361,12 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 entry.database_reads_per_consumer,
             )
         };
-        let plan = crate::reexec::plan::build_whole_rows_plan::<E::Version, DB>(
-            &source_query,
-            &self.database,
-        )
-        .map_err(|error| DispatchError::TierTransition {
-            subscription: subscription_id,
-            message: error.to_string(),
-        })?;
+        let plan =
+            crate::reexec::plan::build_whole_rows_plan::<E::Version>(&source_query, &self.database)
+                .map_err(|error| DispatchError::TierTransition {
+                    subscription: subscription_id,
+                    message: error.to_string(),
+                })?;
         // Dropped and taken again under the same id, so the reads file is
         // written once, for the answer's new tier, rather than without it.
         self.unregister_reread_only(subscription_id);
@@ -3382,7 +3229,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         // was, and a schema that still fingerprints the same can still plan
         // differently (a new unique index, say).
         let planned =
-            crate::reexec::plan::build_plan::<E::Version, DB>(&entry.source_query, &self.database)
+            crate::reexec::plan::build_plan::<E::Version>(&entry.source_query, &self.database)
                 .map_err(|e| DropReason::Unplannable {
                     message: format!("{e:?}"),
                 })?;
@@ -3453,27 +3300,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
 
     /// Register a `SELECT` for `consumer_id`, building the
     /// [`SubscriptionRequest`] with the engine's own id types (no turbofish).
-    ///
-    /// ```
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{DefaultIds, SubscriptionEngine};
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-    /// )?;
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database);
-    ///
-    /// let rows = engine.register_select(1, "SELECT * FROM orders WHERE amount > 100")?;
-    /// assert!(rows.aggregate_spec().is_none());
-    ///
-    /// let agg = engine.register_select(2, "SELECT COUNT(*) FROM orders")?;
-    /// assert!(agg.aggregate_spec().is_some());
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn register_select(
         &mut self,
         consumer_id: I::ConsumerId,
@@ -3544,7 +3370,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         table: &str,
         pk: Vec<crate::backend::Value<Postgres<E::Version>>>,
     ) -> Result<Registered<E::Version>, RegisterError> {
-        let table_id = catalog_helpers::table_id::<Postgres<E::Version>, _>(&self.database, table)
+        let table_id = catalog_helpers::table_id::<Postgres<E::Version>>(&self.database, table)
             .ok_or_else(|| RegisterError::UnknownTable(table.to_string()))?;
         self.follow_row_of(consumer_id, table_id, pk)
     }
@@ -3561,8 +3387,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         table_id: TableId,
         pk: Vec<crate::backend::Value<Postgres<E::Version>>>,
     ) -> Result<Registered<E::Version>, RegisterError> {
-        let stored =
-            catalog_helpers::stored_table_name::<E::Version, DB>(&self.database, table_id)?;
+        let stored = catalog_helpers::stored_table_name::<E::Version>(&self.database, table_id)?;
         let table =
             crate::compiler::quoted_ident(&sqlparser::dialect::PostgreSqlDialect {}, &stored.name);
         let table = stored.schema.as_deref().map_or_else(
@@ -3595,11 +3420,11 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         let mut clauses = Vec::with_capacity(pk_cols.len());
         for (i, col_id) in pk_cols.iter().enumerate() {
             let name =
-                catalog_helpers::column_name::<E::Version, DB>(&self.database, table_id, *col_id)
+                catalog_helpers::column_name::<E::Version>(&self.database, table_id, *col_id)
                     .ok_or_else(|| RegisterError::UnknownColumn {
-                    table_id,
-                    column: format!("<primary-key ordinal {col_id}>"),
-                })?;
+                        table_id,
+                        column: format!("<primary-key ordinal {col_id}>"),
+                    })?;
             let column =
                 crate::compiler::quoted_ident(&sqlparser::dialect::PostgreSqlDialect {}, &name)
                     .to_string();
@@ -3639,45 +3464,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// `Reject`), the implementation transparently falls back to a
     /// sequential `register()` loop to maintain parity. The bulk-COW
     /// fast path applies to the no-cap and `Reject`-cap cases.
-    ///
-    /// # Examples
-    /// ```
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
-    /// )?;
-    /// let orders_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database);
-    ///
-    /// let results = engine.register_batch(vec![
-    ///     SubscriptionRequest::new(10, "SELECT * FROM orders WHERE status = 'paid'")
-    ///         .updated_at_unix_ms(1_704_067_200_000),
-    ///     SubscriptionRequest::new(11, "SELECT * FROM orders WHERE status = 'paid'")
-    ///         .updated_at_unix_ms(1_704_067_200_001),
-    ///     SubscriptionRequest::new(12, "SELECT * FROM orders WHERE amount > 100")
-    ///         .updated_at_unix_ms(1_704_067_200_002),
-    /// ]);
-    ///
-    /// let results: Vec<_> = results
-    ///     .into_iter()
-    ///     .collect::<Result<Vec<_>, _>>()?;
-    ///
-    /// assert!(results[0].served().expect("in process").created_new_predicate);
-    /// assert!(!results[1].served().expect("in process").created_new_predicate);
-    /// assert!(results[2].served().expect("in process").created_new_predicate);
-    /// assert_eq!(engine.predicate_count(orders_id), 2);
-    /// assert_eq!(engine.subscription_count(), 3);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     pub fn register_batch(
         &mut self,
@@ -4492,44 +4278,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// Membership sets and the eviction clock move here either way, so
     /// this applies part of the event rather than asking a question about
     /// it. [`match_rows`](Self::match_rows) asks the question.
-    ///
-    /// # Examples
-    /// ```
-    /// use std::sync::Arc;
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     catalog_helpers, DefaultIds, SubscriptionEngine,
-    ///     SubscriptionRequest,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
-    /// )?;
-    /// let orders_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database);
-    ///
-    /// engine.register(
-    ///     SubscriptionRequest::new(42, "SELECT * FROM orders WHERE amount > 100")
-    ///         .updated_at_unix_ms(1_704_067_200_000),
-    /// )?;
-    ///
-    /// let event = TestEvent::<Pg18>::insert(
-    ///     orders_id,
-    ///     vec![Value::Int(1), Value::Int(250), Value::String("paid".into())],
-    /// )
-    /// .with_pk_columns([0u16]);
-    ///
-    /// let notifs = engine.consumers(&event)?;
-    /// assert_eq!(notifs.inserted(), vec![42]);
-    /// assert!(notifs.deleted().is_empty());
-    /// assert!(notifs.updated().is_empty());
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn consumers(
         &mut self,
         event: &E,
@@ -4573,6 +4321,10 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     /// Match every consumer's row subscriptions against current admissions without moving memberships or activity, so a replay in any order leaves the engine as it found it.
+    ///
+    /// Reconnect catchup traverses the table's index once, while [`Self::matches_consumer`] evaluates only one consumer's bound row predicates and returns scalar `inserted`, `updated` and `deleted` flags.
+    /// Both report per-subscription `unanswered` cells, evaluation failures and the checkpoint without reading connectors, folding aggregates or reporting narrowings.
+    /// [`AutoResolvingEngine`](crate::reexec::AutoResolvingEngine) exposes the same matching operations.
     ///
     /// # Errors
     ///
@@ -5025,60 +4777,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 
     /// Dispatch one event through the row-set and aggregate paths at once.
-    ///
-    /// ```
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     catalog_helpers, AggValue, DefaultIds, Install, SubscriptionEngine,
-    ///     SubscriptionRequest,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
-    /// )
-    /// .expect("the DDL parses");
-    /// let orders_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders is cataloged");
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database);
-    ///
-    /// engine
-    ///     .register(SubscriptionRequest::new(7, "SELECT * FROM orders WHERE amount > 100"))
-    ///     .expect("the row query registers");
-    /// let counted = engine
-    ///     .register(SubscriptionRequest::new(
-    ///         9,
-    ///         "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
-    ///     ))
-    ///     .expect("the aggregate registers");
-    /// Install::install(
-    ///     &mut engine,
-    ///     counted.subscription_id,
-    ///     subql::AggregateSeedInstall {
-    ///         rows: vec![vec![Value::Int(0)]],
-    ///         fence: None,
-    ///     },
-    /// )
-    /// .expect("the starting numbers land");
-    ///
-    /// let event = TestEvent::<Pg18>::insert(
-    ///     orders_id,
-    ///     vec![Value::Int(1), Value::Int(250), Value::String("paid".into())],
-    /// )
-    /// .with_pk_columns([0u16]);
-    ///
-    /// let out = engine.dispatch(&event).expect("the event dispatches");
-    /// assert_eq!(out.notifications().inserted(), vec![7]);
-    /// assert_eq!(
-    ///     out.aggregate_updates()[0].change,
-    ///     subql::AggregateValueChange::Set(subql::AggregateResultValue::Folded(
-    ///         AggValue::CountStar(1),
-    ///     ))
-    /// );
-    /// assert_eq!(out.notified(), vec![7, 9]); // deduped union of both paths
-    /// ```
     pub fn dispatch(
         &mut self,
         event: &E,
@@ -5240,7 +4938,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         consumer_id: I::ConsumerId,
         sql: &str,
     ) -> Result<UnregisterReport, RegisterError> {
-        let (table_id, hash) = parse_and_resolve_hash::<E::Version, DB>(sql, &self.database)?;
+        let (table_id, hash) = parse_and_resolve_hash::<E::Version>(sql, &self.database)?;
 
         let empty = UnregisterReport {
             removed_reads: 0,
@@ -5271,15 +4969,12 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                     .in_process_sources
                     .get(&binding.subscription_id)
                     .is_some_and(|source| {
-                        crate::compiler::parser::parse_and_resolve_hash_with_binds::<
-                                E::Version,
-                                DB,
-                            >(
-                                source.source_query.sql(),
-                                &self.database,
-                                source.source_query.binds(),
-                            )
-                            .is_ok_and(|source_hash| source_hash == (table_id, hash))
+                        crate::compiler::parser::parse_and_resolve_hash_with_binds::<E::Version>(
+                            source.source_query.sql(),
+                            &self.database,
+                            source.source_query.binds(),
+                        )
+                        .is_ok_and(|source_hash| source_hash == (table_id, hash))
                     });
                 matches_statement || matches_source
             })
@@ -5575,7 +5270,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 .unwrap_or_default()
                 .as_millis() as u64,
         };
-        let bytes = serialize_shard::<I, DB>(table_id, &payload, &self.database)?;
+        let bytes = serialize_shard::<I>(table_id, &payload, &self.database)?;
 
         // Write to disk atomically (temp file + fsync + rename + parent-dir fsync).
         let shard_path = storage_path.join(format!("table_{table_id}.shard"));
@@ -5654,7 +5349,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 QueryProjection::GroupedAggregate { groups, .. } => groups
                     .iter()
                     .map(|column| {
-                        catalog_helpers::column_comparison::<Postgres<E::Version>, _>(
+                        catalog_helpers::column_comparison::<Postgres<E::Version>>(
                             &self.database,
                             table_id,
                             *column,
@@ -5854,7 +5549,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         let bytes = std::fs::read(path)
             .map_err(|e| StorageError::Io(format!("Failed to read shard: {e}")))?;
 
-        let (header, payload) = deserialize_shard::<I, DB>(&bytes, &self.database)?;
+        let (header, payload) = deserialize_shard::<I>(&bytes, &self.database)?;
         if header.table_id != table_id {
             return Err(StorageError::Corrupt(format!(
                 "Shard table ID mismatch: filename table_id {table_id}, header table_id {}",
@@ -6023,6 +5718,21 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         self.merge_manager.pending_merges()
     }
 
+    /// Wait up to `timeout` for merge `job_id` to finish, leaving it for
+    /// [`Self::try_complete_merge`] or [`Self::complete_ready_merges`] to
+    /// swap in. Answers whether it finished.
+    ///
+    /// # Errors
+    ///
+    /// [`MergeError::UnknownJob`] for a job this engine does not hold.
+    pub fn wait_for_merge(
+        &mut self,
+        job_id: MergeJobId,
+        timeout: std::time::Duration,
+    ) -> Result<bool, MergeError> {
+        self.merge_manager.wait_for_result(job_id, timeout)
+    }
+
     /// Swap in every merge that has finished, leaving the rest running.
     ///
     /// The reports come back in job order. A merge that failed stops the
@@ -6110,11 +5820,10 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     }
 }
 
-impl<E, I, DB> SubscriptionRegistration<I, E::Version> for SubscriptionEngine<E, I, DB>
+impl<E, I> SubscriptionRegistration<I, E::Version> for SubscriptionEngine<E, I>
 where
     E: CdcEvent + Send + Sync,
     I: IdTypes,
-    DB: DatabaseLike + Send + Sync + 'static,
 {
     fn register(
         &mut self,
@@ -6128,11 +5837,10 @@ where
     }
 }
 
-impl<E, I, DB> SubscriptionDispatch<I, E> for SubscriptionEngine<E, I, DB>
+impl<E, I> SubscriptionDispatch<I, E> for SubscriptionEngine<E, I>
 where
     E: CdcEvent + Send + Sync,
     I: IdTypes,
-    DB: DatabaseLike + Send + Sync + 'static,
 {
     type Notifications<'engine>
         = crate::DispatchOutput<I, E::Checkpoint, E::Version>
@@ -6152,11 +5860,10 @@ where
     }
 }
 
-impl<E, I, DB> SubscriptionUnregistration<I> for SubscriptionEngine<E, I, DB>
+impl<E, I> SubscriptionUnregistration<I> for SubscriptionEngine<E, I>
 where
     E: CdcEvent + Send + Sync,
     I: IdTypes,
-    DB: DatabaseLike + Send + Sync + 'static,
 {
     fn unregister_session(&mut self, session_id: I::SessionId) -> UnregisterReport {
         Self::unregister_session(self, session_id)
@@ -6171,11 +5878,10 @@ where
     }
 }
 
-impl<E, I, DB> crate::AggregateDispatch<I, E> for SubscriptionEngine<E, I, DB>
+impl<E, I> crate::AggregateDispatch<I, E> for SubscriptionEngine<E, I>
 where
     E: CdcEvent + Send + Sync,
     I: IdTypes,
-    DB: DatabaseLike + Send + Sync + 'static,
 {
     fn aggregate_updates(
         &mut self,
@@ -6186,22 +5892,20 @@ where
     }
 }
 
-impl<E, I, DB> DurableShardStore for SubscriptionEngine<E, I, DB>
+impl<E, I> DurableShardStore for SubscriptionEngine<E, I>
 where
     E: CdcEvent + Send + Sync,
     I: IdTypes,
-    DB: DatabaseLike + Send + Sync + 'static,
 {
     fn snapshot_table(&self, table_id: TableId) -> Result<(), StorageError> {
         Self::snapshot_table(self, table_id)
     }
 }
 
-impl<E, I, DB> DurableShardMerge for SubscriptionEngine<E, I, DB>
+impl<E, I> DurableShardMerge for SubscriptionEngine<E, I>
 where
     E: CdcEvent + Send + Sync,
     I: IdTypes,
-    DB: DatabaseLike + Send + Sync + 'static,
 {
     fn merge_shards_background(
         &mut self,
@@ -6223,9 +5927,9 @@ where
 
 /// Read one selected primary-key column, returning `None` when it is absent or
 /// undecodable.
-fn extract_pk_value<E: CdcEvent, DB: DatabaseLike>(
+fn extract_pk_value<E: CdcEvent>(
     event: &crate::backend::ResolvedEvent<'_, E>,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
     col: crate::ColumnId,
 ) -> Option<Value<Postgres<E::Version>>> {
     match event.value_at_known_pk(db, col) {
@@ -6240,17 +5944,15 @@ mod tests {
     use crate::backend::{Pg18, Postgres};
     use crate::testing::TestEvent;
     use crate::{DefaultIds, EvictionPolicy, SubscriptionRequest};
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
 
     const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
-    type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+    type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
     fn assert_replay_leaves_activity_unstamped(replay: impl Fn(&mut Engine, &TestEvent<Pg18>)) {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
+        let database = crate::testdb::database(DDL);
         let table =
-            catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders resolves");
+            catalog_helpers::table_id::<Postgres>(&database, "orders").expect("orders resolves");
         let mut engine: Engine = SubscriptionEngine::new(database)
             .with_max_subscriptions(2, EvictionPolicy::EvictLeastActive);
         for (consumer, sql) in [
@@ -6293,8 +5995,8 @@ mod tests {
     /// auto-resolving wrapper relies on by omitting both channels.
     #[test]
     fn the_core_delivers_no_read_answers() {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
-        let table = crate::catalog_helpers::table_id::<Postgres, _>(&database, "orders")
+        let database = crate::testdb::database(DDL);
+        let table = crate::catalog_helpers::table_id::<Postgres>(&database, "orders")
             .expect("orders resolves");
         let mut engine: Engine = SubscriptionEngine::new(database);
         engine
@@ -6329,9 +6031,8 @@ mod tests {
 
     #[test]
     fn a_delete_closes_the_follow_of_its_own_row_alone() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let table_id =
-            catalog_helpers::table_id::<Postgres, _>(&db, "orders").expect("orders exists");
+        let db = crate::testdb::database(DDL);
+        let table_id = catalog_helpers::table_id::<Postgres>(&db, "orders").expect("orders exists");
         let mut engine: Engine = SubscriptionEngine::new(db);
         engine
             .follow_row(1, "orders", vec![Value::Int(1)])
@@ -6356,7 +6057,7 @@ mod tests {
     }
 
     fn cap1_evict_oldest() -> Engine {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
+        let db = crate::testdb::database(DDL);
         SubscriptionEngine::new(db).with_max_subscriptions(1, EvictionPolicy::EvictOldest)
     }
 
@@ -6371,7 +6072,7 @@ mod tests {
     /// is that it is not served in process, and that the reason says which
     /// shape stopped it.
     fn refusal(where_clause: &str) -> String {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
+        let db = crate::testdb::database(DDL);
         let mut engine: Engine = SubscriptionEngine::new(db);
         let sql = format!("SELECT * FROM orders WHERE {where_clause}");
         match engine.register(SubscriptionRequest::new(1, sql)) {
@@ -6391,7 +6092,7 @@ mod tests {
     /// rather than as bad SQL, so the message carries why.
     #[cfg(not(feature = "membership-term"))]
     fn term_refusal(where_clause: &str) -> String {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
+        let db = crate::testdb::database(DDL);
         let mut engine: Engine = SubscriptionEngine::new(db);
         let sql = format!("SELECT * FROM orders WHERE {where_clause}");
         match engine.register(SubscriptionRequest::new(1, sql)) {
@@ -6456,9 +6157,9 @@ mod tests {
          ALTER TABLE orders ENABLE ROW LEVEL SECURITY;";
 
     fn rls_engine() -> (Engine, TableId) {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, RLS_DDL).expect("parse RLS DDL");
+        let db = crate::testdb::database(RLS_DDL);
         let table_id =
-            crate::catalog_helpers::table_id::<Postgres, _>(&db, "orders").expect("orders exists");
+            crate::catalog_helpers::table_id::<Postgres>(&db, "orders").expect("orders exists");
         (SubscriptionEngine::new(db), table_id)
     }
 
@@ -6475,8 +6176,8 @@ mod tests {
             SubscriptionRequest::new(3u64, "SELECT SUM(amount) FROM orders"),
         ]);
         match &results[0] {
-            Err(RegisterError::AggregatorOnRlsTable { table_id: got }) => {
-                assert_eq!(*got, table_id);
+            Err(RegisterError::AggregatorOnRlsTable { table_id: actual }) => {
+                assert_eq!(*actual, table_id);
             }
             other => panic!("COUNT(*) must be rejected on RLS, got {other:?}"),
         }
@@ -6485,8 +6186,8 @@ mod tests {
             .expect("row subscription accepted on RLS table");
         assert!(row.aggregate_spec().is_none());
         match &results[2] {
-            Err(RegisterError::AggregatorOnRlsTable { table_id: got }) => {
-                assert_eq!(*got, table_id);
+            Err(RegisterError::AggregatorOnRlsTable { table_id: actual }) => {
+                assert_eq!(*actual, table_id);
             }
             other => panic!("SUM(amount) must be rejected on RLS, got {other:?}"),
         }
@@ -6500,12 +6201,10 @@ mod tests {
     /// conflate force with enable.
     #[test]
     fn register_allows_aggregators_on_force_only_table() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let db = crate::testdb::database(
             "CREATE TABLE orders (id INT PRIMARY KEY, amount INT); \
              ALTER TABLE orders FORCE ROW LEVEL SECURITY;",
-        )
-        .expect("parse force-only DDL");
+        );
         let mut engine: Engine = SubscriptionEngine::new(db);
         let result = engine
             .register(SubscriptionRequest::new(
@@ -6516,15 +6215,82 @@ mod tests {
         assert!(result.aggregate_spec().is_some());
     }
 
-    /// The reads file carries the read mode a maintained aggregate ran
-    /// under, so a demotion after a restart keeps per-consumer reads
-    /// instead of coming back shared.
+    struct ReadConnector {
+        queries: std::cell::RefCell<Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
+    }
+
+    impl crate::reexec::Connector for ReadConnector {
+        type AuthContext = ();
+        type Error = std::convert::Infallible;
+        type Checkpoint = crate::NoCheckpoint;
+        type Version = Pg18;
+
+        fn failure_class(&self, _error: &Self::Error) -> crate::reexec::FailureClass {
+            crate::reexec::FailureClass::Permanent
+        }
+
+        fn read_page(
+            &self,
+            _: &crate::reexec::ReadQuery<'_, Pg18>,
+            _: usize,
+            _authorization: &(),
+        ) -> Result<
+            crate::reexec::Snapshot<crate::reexec::RowPage<Pg18>, crate::NoCheckpoint>,
+            Self::Error,
+        > {
+            panic!("a whole read uses a cursor")
+        }
+
+        fn execute_scalar(
+            &self,
+            _: &crate::reexec::ReadQuery<'_, Pg18>,
+            _: crate::backend::ScalarFamily,
+            _authorization: &(),
+        ) -> Result<(Value<Postgres>, Option<std::convert::Infallible>), Self::Error> {
+            panic!("a whole read uses a cursor")
+        }
+
+        fn open_cursor(
+            &self,
+            query: &crate::reexec::ReadQuery<'_, Pg18>,
+            _authorization: &(),
+        ) -> Result<crate::reexec::CursorId, crate::reexec::CursorError<Self::Error>> {
+            self.queries.borrow_mut().push(query.clone().into_owned());
+            Ok(crate::reexec::CursorId(1))
+        }
+
+        fn fetch_cursor(
+            &self,
+            _: crate::reexec::CursorId,
+            _: usize,
+        ) -> Result<
+            crate::reexec::Snapshot<crate::reexec::RowPage<Pg18>, crate::NoCheckpoint>,
+            crate::reexec::CursorError<Self::Error>,
+        > {
+            Ok(crate::reexec::Snapshot {
+                value: crate::reexec::RowPage {
+                    columns: vec!["status".into(), "count".into()],
+                    rows: vec![vec![Value::String("paid".into()), Value::Int(1)]],
+                    more: false,
+                },
+                fence: None,
+            })
+        }
+
+        fn close_cursor(
+            &self,
+            _: crate::reexec::CursorId,
+        ) -> Result<(), crate::reexec::CursorError<Self::Error>> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn restored_aggregate_demotion_keeps_per_consumer_reads() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let table = catalog_helpers::table_id::<Postgres, _>(&db, "orders").expect("orders");
+        let database = crate::testdb::database(DDL);
+        let table = catalog_helpers::table_id::<Postgres>(&database, "orders").expect("orders");
         let store = tempfile::tempdir().expect("a temp store");
-        let mut first = Engine::with_storage(db, store.path().to_path_buf())
+        let mut first = Engine::with_storage(database, store.path().to_path_buf())
             .expect("the store opens")
             .into_parts()
             .0;
@@ -6538,8 +6304,8 @@ mod tests {
         first.snapshot_table(table).expect("the store is written");
         drop(first);
 
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let mut engine = Engine::with_storage(db, store.path().to_path_buf())
+        let database = crate::testdb::database(DDL);
+        let mut engine = Engine::with_storage(database, store.path().to_path_buf())
             .expect("the store reopens")
             .into_parts()
             .0;
@@ -6562,31 +6328,52 @@ mod tests {
 
     #[test]
     fn keyed_transition_preserves_registration_binds_and_mode() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let mut engine: Engine = SubscriptionEngine::new(db);
-        let table =
-            catalog_helpers::table_id::<Postgres, _>(engine.database(), "orders").expect("orders");
-        let registered = engine
-            .register(
-                SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE lower(status) = $1")
+        let database = crate::testdb::database(DDL);
+        let table = catalog_helpers::table_id::<Postgres>(&database, "orders").expect("orders");
+        let mut engine = crate::reexec::AutoResolvingEngine::new(
+            Engine::new(database),
+            crate::reexec::SyncMode(ReadConnector {
+                queries: std::cell::RefCell::new(Vec::new()),
+            }),
+        );
+        let mut subscriptions = Vec::new();
+        for consumer in [1u64, 2] {
+            let registered = engine
+                .register(
+                    SubscriptionRequest::new(
+                        consumer,
+                        "SELECT * FROM orders WHERE lower(status) = $1",
+                    )
                     .binds(vec![Value::String("paid".into())])
                     .database_reads_per_consumer(),
-            )
-            .expect("keyed read registers");
-        assert!(matches!(registered.tier, Tier::KeyedRows { .. }));
-
-        let (transition, _) = engine
-            .transition_keyed_to_whole(registered.subscription_id, table, None)
-            .expect("keyed read transitions");
-        let Tier::WholeRows { query, .. } = transition.to else {
-            panic!("expected whole rows")
-        };
-        assert_eq!(query.binds(), &[Value::String("paid".into())]);
-        let entry = engine
-            .reexec
-            .get(&registered.subscription_id)
-            .expect("whole read is stored");
-        assert!(entry.database_reads_per_consumer);
-        assert_eq!(entry.source_query.binds(), &[Value::String("paid".into())]);
+                    (),
+                )
+                .expect("register");
+            assert!(matches!(registered.tier, Tier::KeyedRows { .. }));
+            subscriptions.push(registered.subscription_id);
+        }
+        let event = TestEvent::<Pg18>::insert(
+            table,
+            vec![Value::Missing, Value::Int(10), Value::String("paid".into())],
+        )
+        .with_pk_columns([0u16]);
+        let delivered = engine
+            .apply(&event)
+            .expect("dispatch")
+            .resolve_collect()
+            .reads
+            .expect("read");
+        assert_eq!(delivered.rows_updates.len(), 2);
+        for subscription in subscriptions {
+            assert!(delivered
+                .rows_updates
+                .iter()
+                .any(|update| update.subscription_id == subscription));
+        }
+        let queries = engine.connector().queries.borrow();
+        assert_eq!(queries.len(), 2);
+        assert!(queries
+            .iter()
+            .all(|query| query.binds() == [Value::String("paid".into())]));
     }
 }

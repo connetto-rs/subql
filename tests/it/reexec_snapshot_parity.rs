@@ -1,28 +1,12 @@
-//! Priming a subscription answers the same thing in both modes.
-//!
-//! `snapshot` exists so a caller registering against a quiet database is
-//! told the answer it already holds. A row filter the stream answers is
-//! the one tier with nothing to prime: it keeps its own query for the
-//! case the stream cannot answer, a cell the event did not carry, which
-//! is a report-driven read rather than a snapshot.
-//!
-//! The sync engine returned `Ok(None)` for it and the async engine did
-//! not. `InProcessKind::StreamServedFilter` sets `whole_result`, so the
-//! async path reached its whole-result branch first and issued a read
-//! the sync path never issues, answering `ReExecError::Cursor` where its
-//! twin answers nothing at all.
-//!
-//! Both modes now read one predicate on the shared `ResolveContext`, so
-//! there is no second copy to drift. These tests hold the pair together
-//! by asking the same question of each, through a connector that fails
-//! every read: a snapshot with nothing to prime never reaches it.
+//! Stream-served filters require no snapshot read in either resolver mode.
 #![allow(clippy::unwrap_used)]
 
-use core::future::Future;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+use std::future::Future;
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
-use subql::reexec::{AsyncConnector, AsyncMode, AutoResolvingEngine, ReadQuery, RowPage, Snapshot};
+use subql::reexec::{
+    AsyncConnector, AsyncMode, AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot,
+    SyncMode,
+};
 use subql::testing::TestEvent;
 use subql::{DefaultIds, NoCheckpoint, SubscriptionEngine, SubscriptionRequest};
 
@@ -81,35 +65,91 @@ impl AsyncConnector for Refusing {
     }
 }
 
-fn inner() -> SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> {
-    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
+fn inner() -> SubscriptionEngine<TestEvent<Pg18>, DefaultIds> {
+    let database = crate::common::catalog(DDL);
     SubscriptionEngine::new(database)
 }
 
 /// And so does the async engine, which is what drifted.
 #[test]
 fn async_snapshot_of_a_stream_served_filter_reads_nothing() {
-    let mut engine: AutoResolvingEngine<
-        TestEvent<Pg18>,
-        DefaultIds,
-        ParserDB,
-        AsyncMode<Refusing>,
-    > = AutoResolvingEngine::new(inner(), AsyncMode::new(Refusing));
-    let registered = engine
-        .register(
-            SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, SERVED),
-            (),
-        )
-        .expect("the filter registers");
-    assert!(registered.not_served_because.is_none());
-    let snapshot = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a current-thread runtime builds")
-        .block_on(engine.snapshot(registered.subscription_id))
-        .expect("a stream-served filter needs no read, so nothing can fail");
-    assert!(
-        snapshot.is_none(),
-        "the same answer as its twin, which is the whole point of this file"
-    );
+    {
+        let mut engine: AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, AsyncMode<Refusing>> =
+            AutoResolvingEngine::new(inner(), AsyncMode::new(Refusing));
+        let registered = engine
+            .register(
+                SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, SERVED),
+                (),
+            )
+            .expect("the filter registers");
+        assert!(registered.not_served_because.is_none());
+        let snapshot = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime builds")
+            .block_on(engine.snapshot(registered.subscription_id))
+            .expect("a stream-served filter needs no read, so nothing can fail");
+        assert!(
+            snapshot.is_none(),
+            "the same answer as its twin, which is the whole point of this file"
+        );
+    }
+
+    {
+        let mut engine: AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, SyncMode<Refusing>> =
+            AutoResolvingEngine::new(inner(), SyncMode(Refusing));
+        let registered = engine
+            .register(
+                SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, SERVED),
+                (),
+            )
+            .expect("the filter registers");
+        assert!(
+            registered.not_served_because.is_none(),
+            "this filter is served in process, and it was refused: {:?}",
+            registered.not_served_because
+        );
+        let snapshot = engine
+            .snapshot(registered.subscription_id)
+            .expect("a stream-served filter needs no read, so nothing can fail");
+        assert!(
+            snapshot.is_none(),
+            "there is nothing to prime, so there is nothing to report"
+        );
+    }
+}
+
+impl Connector for Refusing {
+    type AuthContext = ();
+    type Error = RefusingError;
+    type Checkpoint = NoCheckpoint;
+    type Version = Pg18;
+
+    fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
+        subql::reexec::FailureClass::Transient
+    }
+
+    fn execute_scalar(
+        &self,
+        _query: &ReadQuery<'_, Pg18>,
+        _kind: ScalarFamily,
+        _auth: &(),
+    ) -> Result<
+        (
+            Value<Postgres>,
+            Option<<NoCheckpoint as subql::Checkpoint>::Fence>,
+        ),
+        RefusingError,
+    > {
+        Err(RefusingError::ReadIssued)
+    }
+
+    fn read_page(
+        &self,
+        _query: &ReadQuery<'_, Pg18>,
+        _max_bytes: usize,
+        _auth: &(),
+    ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, RefusingError> {
+        Err(RefusingError::ReadIssued)
+    }
 }

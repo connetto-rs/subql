@@ -1,8 +1,7 @@
 //! The engine reached through its traits, and the rotation boundary.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+use subql::PgDieselDatabase;
 
 use subql::backend::Postgres;
 use subql::testing::TestEvent;
@@ -13,12 +12,12 @@ const FILTER: &str = "SELECT * FROM orders WHERE status = 'paid'";
 
 use crate::common::store::TempStore;
 
-fn catalog() -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
+fn catalog() -> PgDieselDatabase {
+    crate::common::catalog(DDL)
 }
 
 fn orders() -> subql::TableId {
-    catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders").expect("orders")
+    catalog_helpers::table_id::<Postgres>(&catalog(), "orders").expect("orders")
 }
 
 /// Merging through the trait starts and completes a job.
@@ -39,15 +38,11 @@ fn the_merge_trait_runs_a_merge() {
         .expect("the trait starts a merge");
     let outstanding = engine.active_merge_jobs();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut report = None;
-    while std::time::Instant::now() < deadline {
-        report = DurableShardMerge::try_complete_merge(&mut engine, job).expect("the trait polls");
-        if report.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    assert!(engine
+        .wait_for_merge(job, std::time::Duration::from_secs(10))
+        .unwrap());
+    let report =
+        DurableShardMerge::try_complete_merge(&mut engine, job).expect("the trait completes");
     let report = report.expect("the trait completes the merge rather than polling forever");
     assert_eq!(
         (before, outstanding, engine.active_merge_jobs()),

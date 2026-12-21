@@ -9,8 +9,6 @@
 //! register/dispatch, session teardown, and the snapshot/restore round-trip.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use uuid::Uuid;
 
 use subql::backend::{Pg18, Postgres, Value};
@@ -31,8 +29,8 @@ impl IdTypes for UuidIds {
     type SessionId = Uuid;
 }
 
-fn catalog() -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
+fn catalog() -> subql::PgDieselDatabase {
+    crate::common::catalog(DDL)
 }
 
 /// `orders.id` is the PK; columns are `id=0, amount=1, status=2`.
@@ -51,8 +49,8 @@ fn insert_event(table_id: TableId, id: i64, amount: i64) -> TestEvent<Pg18> {
 #[test]
 fn uuid_session_scope_unregister() {
     let database = catalog();
-    let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, UuidIds, ParserDB> =
+    let orders = catalog_helpers::table_id::<Postgres>(&database, "orders").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, UuidIds> =
         SubscriptionEngine::new(database);
 
     let consumer = Uuid::from_u128(0x0000_AAAA);
@@ -95,12 +93,13 @@ fn uuid_session_scope_unregister() {
 fn uuid_consumer_ids_survive_snapshot_restore() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_path_buf();
-    let orders = catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders").unwrap();
+    let database = catalog();
+    let orders = catalog_helpers::table_id::<Postgres>(&database, "orders").unwrap();
     let consumer = Uuid::from_u128(0x00C0_FFEE);
 
     {
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, UuidIds, ParserDB> =
-            SubscriptionEngine::with_storage(catalog(), path.clone())
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, UuidIds> =
+            SubscriptionEngine::with_storage(database.clone(), path.clone())
                 .expect("with_storage")
                 .into_parts()
                 .0;
@@ -114,8 +113,8 @@ fn uuid_consumer_ids_survive_snapshot_restore() {
     }
 
     // Fresh engine over the same directory restores the binding from disk.
-    let mut restored: SubscriptionEngine<TestEvent<Pg18>, UuidIds, ParserDB> =
-        SubscriptionEngine::with_storage(catalog(), path)
+    let mut restored: SubscriptionEngine<TestEvent<Pg18>, UuidIds> =
+        SubscriptionEngine::with_storage(database, path)
             .expect("restore with_storage")
             .into_parts()
             .0;

@@ -1,11 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::{catalog_helpers, NotServed};
 
-const PG_DDL: &str = "CREATE TABLE people (id INT PRIMARY KEY, name TEXT)";
+const PG_DDL: &str = "CREATE COLLATION locale_order (provider = icu, locale = 'en-US');
+    CREATE TABLE people (id INT PRIMARY KEY, name TEXT COLLATE locale_order)";
 const PG_C_DDL: &str = "CREATE TABLE people (id INT PRIMARY KEY, name TEXT COLLATE \"C\")";
 
 /// Ordering under a locale collation is not byte ordering, and nothing here
@@ -19,13 +18,10 @@ fn locale_ordering_is_classified_not_served() {
         registered.served().is_none(),
         "byte ordering answers 'a' < 'B' false where the server answers true"
     );
-    let column = catalog_helpers::column_id::<Postgres, _>(
-        &ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses"),
-        catalog_helpers::table_id::<Postgres, _>(
-            &ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses"),
-            "people",
-        )
-        .expect("people is in the catalog"),
+    let column = catalog_helpers::column_id::<Postgres>(
+        &crate::common::catalog(PG_DDL),
+        catalog_helpers::table_id::<Postgres>(&crate::common::catalog(PG_DDL), "people")
+            .expect("people is in the catalog"),
         "name",
     )
     .expect("name is in the catalog");
@@ -33,9 +29,9 @@ fn locale_ordering_is_classified_not_served() {
         registered.not_served_because,
         Some(NotServed::CollationNotReproducible {
             column,
-            collation: None,
+            collation: Some("locale_order".into()),
         }),
-        "the cause names the column, and the database default has no name"
+        "the cause names the column and collation"
     );
 }
 

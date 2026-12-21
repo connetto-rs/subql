@@ -17,15 +17,13 @@ use crate::common;
 use std::time::Duration;
 
 use diesel::{sql_query, RunQueryDsl};
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{CdcEvent, Pg18, RowKind, Value};
+use subql::PgDieselDatabase;
 use subql::{
     CdcSource, ColumnId, EventKind, PgCommit, PgStreamingCdcSource, PgStreamingConfig,
     PollingPgCdcConfig, PollingPgCdcSource, SourceItem, TableId,
 };
 
-const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT);";
 const PG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price DOUBLE PRECISION)";
 
 fn current_thread_rt() -> tokio::runtime::Runtime {
@@ -61,7 +59,7 @@ enum CanonicalCell {
 
 fn canonicalize_cell<E: CdcEvent<Version = Pg18>>(
     ev: &E,
-    db: &ParserDB,
+    db: &PgDieselDatabase,
     row: RowKind,
     col: ColumnId,
 ) -> CanonicalCell {
@@ -81,7 +79,7 @@ fn canonicalize_cell<E: CdcEvent<Version = Pg18>>(
 }
 fn row_present<E: CdcEvent<Version = Pg18>>(
     ev: &E,
-    db: &ParserDB,
+    db: &PgDieselDatabase,
     row: RowKind,
     cols: &[ColumnId],
 ) -> Option<Vec<CanonicalCell>> {
@@ -96,7 +94,7 @@ fn row_present<E: CdcEvent<Version = Pg18>>(
     }
 }
 
-fn canonicalize<E: CdcEvent<Version = Pg18>>(ev: &E, db: &ParserDB) -> CanonicalEvent {
+fn canonicalize<E: CdcEvent<Version = Pg18>>(ev: &E, db: &PgDieselDatabase) -> CanonicalEvent {
     let all_cols: Vec<ColumnId> = (0..=1).collect();
     let pk_columns: Vec<ColumnId> = ev.pk_columns(db);
     let pk_ints: Vec<Option<i64>> = pk_columns
@@ -155,10 +153,8 @@ where
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 #[allow(clippy::too_many_lines)]
 fn push_and_poll_observe_identical_event_streams() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let mut setup = db.connect();
     let mut dml = db.connect();
@@ -174,7 +170,7 @@ fn push_and_poll_observe_identical_event_streams() {
     common::create_pgoutput_slot(&mut setup, &push_slot);
     common::create_pgoutput_slot(&mut setup, &poll_slot);
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
+    let catalog = db.read();
     let push_config = PgStreamingConfig::new(db.url(), &push_slot, publication);
     let poll_config = PollingPgCdcConfig::new(db.url(), &poll_slot, publication)
         .poll_interval(Duration::from_millis(50));
@@ -184,13 +180,13 @@ fn push_and_poll_observe_identical_event_streams() {
     const N_DELETES: usize = 2;
     const N_TOTAL: usize = N_INSERTS + N_UPDATES + N_DELETES;
 
-    current_thread_rt().block_on(async move {
+    current_thread_rt().block_on(async {
         let mut push_source = PgStreamingCdcSource::connect(push_config, catalog)
             .await
             .expect("connect push source");
         let mut poll_source = PollingPgCdcSource::connect(
             poll_config,
-            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL"),
+            db.read(),
         )
         .await
         .expect("connect poll source");
@@ -228,7 +224,7 @@ fn push_and_poll_observe_identical_event_streams() {
         );
 
         let canon_catalog =
-            ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL for canonicalize");
+            db.read();
         let push_canon: Vec<CanonicalEvent> =
             push_events.iter().map(|e| canonicalize(e, &canon_catalog)).collect();
         let poll_canon: Vec<CanonicalEvent> =

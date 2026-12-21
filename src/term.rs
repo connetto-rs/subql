@@ -14,7 +14,7 @@
 //! [`ScalarCore`]: crate::backend::ScalarCore
 
 use crate::backend::{Backend, PgVersion, Postgres};
-use sql_traits::prelude::DatabaseLike;
+
 use sql_values::postgres::{
     PgDate, PgInterval, PgNumeric, PgTime, PgTimestamp, PgTimestampTz, PgUuid,
 };
@@ -263,18 +263,18 @@ impl TermDescription {
     /// [`RegisterError::MembershipTermRefused`] when the catalog does not name
     /// one of the plan's ids, or when the term was lifted from a shape whose
     /// seed read cannot be named.
-    pub(crate) fn resolve<V: PgVersion + 'static, DB: DatabaseLike>(
+    pub(crate) fn resolve<V: PgVersion + 'static>(
         plan: &TermPlan,
         term: &CompiledTerm,
         table: TableId,
-        database: &DB,
+        database: &crate::PgDieselDatabase,
         dialect: &dyn sqlparser::dialect::Dialect,
     ) -> Result<Self, RegisterError> {
         // A caller comparison seeds itself, so the kind its values are built at is all it needs.
         let Some(movement) = &plan.moved_by else {
-            let compared = kind::<V, DB>(database, table, plan.columns[0])?;
+            let compared = kind::<V>(database, table, plan.columns[0])?;
             return Ok(Self::Caller(CallerTermDescription {
-                column: name::<V, DB>(database, table, plan.columns[0])?,
+                column: name::<V>(database, table, plan.columns[0])?,
                 caller: plan.caller,
                 kind: carrier_of::<V>(compared),
                 custom: custom_name::<V>(compared),
@@ -285,17 +285,16 @@ impl TermDescription {
         // whose shapes the compiler already checked. A shape a later compiler
         // lifts a term from is refused rather than served with no seed read,
         // since an unseeded term admits nobody in silence.
-        let member_subject =
-            name::<V, DB>(database, movement.member_table, movement.member_subject)?;
-        let seed_sql = seed_sql::<V, DB>(term, table, database, &member_subject, dialect)?;
+        let member_subject = name::<V>(database, movement.member_table, movement.member_subject)?;
+        let seed_sql = seed_sql::<V>(term, table, database, &member_subject, dialect)?;
 
-        let subject = kind::<V, DB>(database, movement.member_table, movement.member_subject)?;
+        let subject = kind::<V>(database, movement.member_table, movement.member_subject)?;
         let mut pairs = Vec::with_capacity(plan.columns.len());
         for (compared, member_key) in plan.columns.iter().zip(&movement.member_keys) {
-            let compared_kind = kind::<V, DB>(database, table, *compared)?;
+            let compared_kind = kind::<V>(database, table, *compared)?;
             pairs.push(TermColumnPair {
-                column: name::<V, DB>(database, table, *compared)?,
-                member_key: name::<V, DB>(database, movement.member_table, *member_key)?,
+                column: name::<V>(database, table, *compared)?,
+                member_key: name::<V>(database, movement.member_table, *member_key)?,
                 kind: carrier_of::<V>(compared_kind),
                 custom: custom_name::<V>(compared_kind),
             });
@@ -306,7 +305,7 @@ impl TermDescription {
                     .dependencies
                     .iter()
                     .map(|dependency| {
-                        catalog_helpers::stored_table_name::<V, DB>(database, *dependency)
+                        catalog_helpers::stored_table_name::<V>(database, *dependency)
                             .map(catalog_helpers::StoredTableName::into_owned)
                     })
                     .collect::<Result<Vec<_>, _>>()?,
@@ -316,11 +315,8 @@ impl TermDescription {
         };
         Ok(Self::Membership(MembershipTermDescription {
             pairs,
-            member_table: catalog_helpers::stored_table_name::<V, DB>(
-                database,
-                movement.member_table,
-            )?
-            .into_owned(),
+            member_table: catalog_helpers::stored_table_name::<V>(database, movement.member_table)?
+                .into_owned(),
             dependencies,
             reads_clock,
             member_subject,
@@ -338,10 +334,10 @@ impl TermDescription {
 ///
 /// [`RegisterError::MembershipTermRefused`] when the term was lifted from a
 /// shape whose seed read cannot be named.
-pub(crate) fn seed_sql<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(crate) fn seed_sql<V: PgVersion + 'static>(
     term: &CompiledTerm,
     table: TableId,
-    database: &DB,
+    database: &crate::PgDieselDatabase,
     member_subject: &str,
     dialect: &dyn sqlparser::dialect::Dialect,
 ) -> Result<String, RegisterError> {
@@ -358,7 +354,7 @@ pub(crate) fn seed_sql<V: PgVersion + 'static, DB: DatabaseLike>(
                 )
             }),
         Expr::Exists { subquery, .. } => {
-            crate::compiler::sql_shape::exists_seed_select::<V, DB>(subquery, table, database)
+            crate::compiler::sql_shape::exists_seed_select::<V>(subquery, table, database)
                 .ok_or_else(|| {
                     RegisterError::MembershipTermRefused(
                         "this membership term's EXISTS lost its recognized shape, so SubQL cannot \
@@ -379,12 +375,12 @@ pub(crate) fn seed_sql<V: PgVersion + 'static, DB: DatabaseLike>(
 const CANNOT_SAY: &str = "so SubQL cannot say what seeds the membership subquery comparing it";
 
 /// A column's stored name, or the refusal for a column the catalog forgot.
-fn name<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+fn name<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     table: TableId,
     column: ColumnId,
 ) -> Result<String, RegisterError> {
-    catalog_helpers::column_name::<V, DB>(database, table, column).ok_or_else(|| {
+    catalog_helpers::column_name::<V>(database, table, column).ok_or_else(|| {
         RegisterError::MembershipTermRefused(format!(
             "column {column} of table {table} is not in the catalog under a name, {CANNOT_SAY}"
         ))
@@ -409,18 +405,16 @@ fn custom_name<V: PgVersion + 'static>(kind: ScalarKindOf<Postgres<V>>) -> Optio
 }
 
 /// A column's scalar kind, or the refusal for one the catalog cannot type.
-fn kind<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+fn kind<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     table: TableId,
     column: ColumnId,
 ) -> Result<ScalarKindOf<Postgres<V>>, RegisterError> {
-    catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(database, table, column).ok_or_else(
-        || {
-            RegisterError::MembershipTermRefused(format!(
-                "column {column} of table {table} holds a SQL type SubQL cannot read, {CANNOT_SAY}"
-            ))
-        },
-    )
+    catalog_helpers::column_scalar_kind::<Postgres<V>>(database, table, column).ok_or_else(|| {
+        RegisterError::MembershipTermRefused(format!(
+            "column {column} of table {table} holds a SQL type SubQL cannot read, {CANNOT_SAY}"
+        ))
+    })
 }
 
 /// A changed row’s link value used as a subscriber lookup key.
@@ -639,13 +633,6 @@ mod tests {
         ));
     }
 
-    /// The registration gate and the runtime conversion agree on which kinds
-    /// can key, for **every** kind. If they disagreed, a term would be accepted
-    /// and then never match, or refused for a column that would have worked.
-    ///
-    /// Exhaustive on purpose. The `match` inside `kind_can_key` already makes it
-    /// impossible to forget a kind, but nothing stops one being classified the
-    /// wrong way, and a partial list here would not notice.
     #[test]
     fn the_registration_gate_matches_what_the_conversion_accepts() {
         let epoch = parse_timestamp("1970-01-01 00:00:00").expect("the Unix epoch is a timestamp");
@@ -679,23 +666,35 @@ mod tests {
                 Value::Jsonb(PgJsonb::parse("null").expect("null is a jsonb document")),
             ),
         ];
-        assert_eq!(cases.len(), 13, "every builtin kind must appear here");
-        for (kind, value) in cases {
-            let lookup = TermLookup::of(value);
-            let keyed = matches!(lookup, TermLookup::Key(_));
-            assert_eq!(
-                kind_can_key::<Pg18>(kind.into()),
-                keyed,
-                "{kind:?} disagrees between the gate and the conversion"
+        let interval = crate::backend::Interval::parse("1 mon").expect("the interval parses");
+        for (kind, value) in cases
+            .into_iter()
+            .chain([(ScalarFamily::Interval, Value::Interval(interval))])
+        {
+            let supported = matches!(
+                kind,
+                ScalarFamily::Bool
+                    | ScalarFamily::Int
+                    | ScalarFamily::String
+                    | ScalarFamily::Bytes
+                    | ScalarFamily::Uuid
+                    | ScalarFamily::Timestamp
+                    | ScalarFamily::TimestampTz
+                    | ScalarFamily::Date
+                    | ScalarFamily::Time
+                    | ScalarFamily::Decimal
+                    | ScalarFamily::Interval
             );
-            // The key's own kind is the kind the value was built at, which is
-            // what the caller-comparison refusal compares against the column.
+            assert_eq!(kind_can_key::<Pg18>(kind.into()), supported, "{kind:?}");
+            let lookup = TermLookup::of(value.clone());
+            assert_eq!(matches!(lookup, TermLookup::Key(_)), supported, "{kind:?}");
             if let TermLookup::Key(key) = lookup {
-                assert_eq!(
-                    key.scalar_kind::<Pg18>(),
-                    kind.into(),
-                    "the key changed kind in transit"
-                );
+                assert_eq!(key.scalar_kind::<Pg18>(), kind.into());
+                let subscribers: HashMap<TermKey, u64> = HashMap::from([(key, 7)]);
+                let TermLookup::Key(probe) = TermLookup::of(value) else {
+                    panic!("the supported value must key")
+                };
+                assert_eq!(subscribers.get(&probe), Some(&7), "{kind:?}");
             }
         }
     }

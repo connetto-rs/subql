@@ -39,7 +39,6 @@
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
-use sql_traits::structs::ParserDB;
 use subql::backend::{Backend, Value};
 use subql::backend::{PgVersion, Postgres};
 use subql::compiler::Tri;
@@ -83,24 +82,19 @@ impl Case {
     }
 
     /// What subql answers for it, in process.
-    fn subql_says<O>(&self) -> SubqlAnswer
+    fn subql_says<O>(&self, database: &subql::PgDieselDatabase) -> SubqlAnswer
     where
         O: Oracle,
         O::Version: PgVersion + 'static,
         <Postgres<O::Version> as Backend>::Bool: From<bool>,
         <Postgres<O::Version> as Backend>::Bytes: From<Vec<u8>>,
     {
-        let catalog_ddl = self.schema.join(";\n");
-        let Ok(database) = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, &catalog_ddl)
-        else {
+        let Some(table) = catalog_helpers::table_id::<Postgres>(database, "t") else {
             return SubqlAnswer::Unparsed;
         };
-        let Some(table) = catalog_helpers::table_id::<Postgres, _>(&database, "t") else {
-            return SubqlAnswer::Unparsed;
-        };
-        let arity = catalog_helpers::table_arity(&database, table).unwrap_or(0);
-        let mut engine: SubscriptionEngine<TestEvent<O::Version>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database);
+        let arity = catalog_helpers::table_arity(database, table).unwrap_or(0);
+        let mut engine: SubscriptionEngine<TestEvent<O::Version>, DefaultIds> =
+            SubscriptionEngine::new(database.clone());
         let registered = match engine.register(SubscriptionRequest::new(
             1u64,
             format!("SELECT * FROM t WHERE {}", self.predicate),
@@ -270,6 +264,7 @@ pub fn case_strategy(engine: Engine, predicate: String) -> impl Strategy<Value =
 /// so on every failure; naming the file is what that default wants.
 pub fn sweep<O>(
     oracle: &mut O,
+    catalog: &subql::PgDieselDatabase,
     engine: Engine,
     rows_per_form: u32,
     regressions: &'static str,
@@ -297,7 +292,7 @@ where
         });
         outcome = runner.run(&case_strategy(engine, predicate), |case| {
             let engine_verdict = case.engine_says(*shared.borrow_mut());
-            let subql_answer = case.subql_says::<O>();
+            let subql_answer = case.subql_says::<O>(catalog);
             let mut counts = counts.borrow_mut();
             match (&engine_verdict, &subql_answer) {
                 (OracleVerdict::SetupFailed(reason), _) => {
@@ -422,6 +417,22 @@ mod tests {
     use crate::differential::generators::schema_statements;
     use crate::differential::oracle::Engine;
 
+    /// The catalog of the PostgreSQL schema and an oracle on the database it
+    /// holds, leased after the catalog is read, since a test holding a
+    /// cluster never waits for another.
+    fn postgres_oracle() -> (
+        subql::PgDieselDatabase,
+        crate::common::pg::PgDatabase,
+        crate::differential::oracle::PgOracle,
+    ) {
+        let catalog = crate::common::catalog(&schema_statements(Engine::Postgres).join(";\n"));
+        let db = crate::common::pg_database();
+        let oracle = crate::differential::oracle::PgOracle {
+            connection: db.connect(),
+        };
+        (catalog, db, oracle)
+    }
+
     /// Every form `engine` serves in process produced a compared row.
     fn assert_served_forms_compared(found: &super::Sweep, engine: Engine) {
         for form in crate::differential::generators::served_forms(engine) {
@@ -436,13 +447,16 @@ mod tests {
     /// that engine has are reachable: its NaN total order, its `jsonb`
     /// ordering, its `numeric` scale.
     #[test]
-    #[ignore = "requires Docker; run with --ignored"]
+
     fn the_postgres_sweep_agrees_and_says_how_often() {
-        let db = crate::common::pg_database();
-        let mut oracle = crate::differential::oracle::PgOracle {
-            connection: db.connect(),
-        };
-        let found = sweep(&mut oracle, Engine::Postgres, rows_per_form(), REGRESSIONS);
+        let (catalog, _db, mut oracle) = postgres_oracle();
+        let found = sweep(
+            &mut oracle,
+            &catalog,
+            Engine::Postgres,
+            rows_per_form(),
+            REGRESSIONS,
+        );
         assert!(
             found.failure.is_none(),
             "the sweep found a divergence: {}",
@@ -466,6 +480,11 @@ mod tests {
             "flag OR narrow = 3",
             "narrow = 3 OR flag",
             "NOT flag",
+            "flag IS TRUE",
+            "flag IS NOT FALSE",
+            "flag IS UNKNOWN",
+            "narrow IS DISTINCT FROM wide",
+            "narrow IS NOT DISTINCT FROM wide",
             "NOT (flag AND narrow = 3)",
             "(narrow = 3 OR flag) IS NOT TRUE",
         ];
@@ -509,8 +528,12 @@ mod tests {
     /// Enumerated rather than generated: a pairing with both sides `NULL`
     /// is the one a lookalike built from `=` gets wrong, and sampling may
     /// not draw it.
-    fn assert_null_pairings_agree<O>(oracle: &mut O, engine: Engine, forms: &[&str])
-    where
+    fn assert_null_pairings_agree<O>(
+        oracle: &mut O,
+        catalog: &subql::PgDieselDatabase,
+        engine: Engine,
+        forms: &[&str],
+    ) where
         O: crate::differential::oracle::Oracle,
         O::Version: PgVersion + 'static,
         <Postgres<O::Version> as subql::backend::Backend>::Bool: From<bool>,
@@ -545,7 +568,7 @@ mod tests {
                 let OracleVerdict::Answered(said) = case.engine_says(oracle) else {
                     panic!("{engine:?} did not answer:\n{}", case.reproduction());
                 };
-                let answered = case.subql_says::<O>();
+                let answered = case.subql_says::<O>(catalog);
                 assert_eq!(
                     answered,
                     super::SubqlAnswer::Answered(if said == Tri::True {
@@ -561,36 +584,33 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Docker; run with --ignored"]
+
     fn bare_booleans_agree_with_postgres_on_every_null_pairing() {
-        let db = crate::common::pg_database();
-        let mut oracle = crate::differential::oracle::PgOracle {
-            connection: db.connect(),
-        };
+        let (catalog, _db, mut oracle) = postgres_oracle();
         assert_null_pairings_agree(
             &mut oracle,
+            &catalog,
             Engine::Postgres,
             &bare_boolean_forms(Engine::Postgres),
         );
     }
 
     #[test]
-    #[ignore = "requires Docker; run with --ignored"]
+
     fn coalesce_agrees_with_postgres_on_every_null_pairing() {
-        let db = crate::common::pg_database();
-        let mut oracle = crate::differential::oracle::PgOracle {
-            connection: db.connect(),
-        };
-        assert_null_pairings_agree(&mut oracle, Engine::Postgres, &coalesce_forms());
+        let (catalog, _db, mut oracle) = postgres_oracle();
+        assert_null_pairings_agree(&mut oracle, &catalog, Engine::Postgres, &coalesce_forms());
     }
 
     #[test]
-    #[ignore = "requires Docker; run with --ignored"]
+
     fn row_value_in_agrees_with_postgres_on_every_null_pairing() {
-        let db = crate::common::pg_database();
-        let mut oracle = crate::differential::oracle::PgOracle {
-            connection: db.connect(),
-        };
-        assert_null_pairings_agree(&mut oracle, Engine::Postgres, &row_value_in_forms());
+        let (catalog, _db, mut oracle) = postgres_oracle();
+        assert_null_pairings_agree(
+            &mut oracle,
+            &catalog,
+            Engine::Postgres,
+            &row_value_in_forms(),
+        );
     }
 }

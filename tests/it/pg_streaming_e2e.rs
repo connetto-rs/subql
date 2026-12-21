@@ -1,12 +1,4 @@
-//! Docker-backed end-to-end tests for [`PgStreamingCdcSource`].
-//!
-//! Each test is `#[ignore]` so default `cargo test` does not require
-//! Docker. Run with:
-//!
-//! ```sh
-//! cargo test --test it pg_streaming_e2e:: --features pg-streaming \
-//!     -- --ignored --nocapture
-//! ```
+//! PostgreSQL streaming preserves source positions and cluster identity.
 
 #![allow(
     clippy::unwrap_used,
@@ -28,8 +20,6 @@ use diesel::{sql_query, Connection, ExpressionMethods, PgConnection, RunQueryDsl
 use pg_walstream::{
     error::ReplicationError, AlignedSnapshot, ColumnValue, EventType, ReplicaIdentity,
 };
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::CdcEvent;
 use subql::{
     BoundedCdcSource, CdcSource, EventKind, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn,
@@ -77,18 +67,21 @@ fn current_thread_rt() -> tokio::runtime::Runtime {
 
 #[test]
 fn invalid_connection_parameters_are_reported_as_postgres_errors() {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(
         "subql_invalid_option=1",
         "unused_slot",
         "unused_publication",
     );
+    let catalog = crate::common::catalog(DDL);
     let error = current_thread_rt().block_on(async move {
-        tokio::time::timeout(ARRIVAL, PgStreamingCdcSource::connect(config, catalog))
-            .await
-            .expect("invalid parameters are refused promptly")
-            .err()
-            .expect("an invalid connection option must fail")
+        tokio::time::timeout(
+            ARRIVAL,
+            PgStreamingCdcSource::connect(config, catalog.clone()),
+        )
+        .await
+        .expect("invalid parameters are refused promptly")
+        .err()
+        .expect("an invalid connection option must fail")
     });
     assert!(matches!(error, PgStreamingError::Postgres(_)), "{error:?}");
 }
@@ -117,85 +110,147 @@ fn confirmed_flush_lsn(conn: &mut diesel::PgConnection, slot: &str) -> Option<Pg
 /// message, which states the table's definition ahead of its first change,
 /// and re-states it after the server changes the definition.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn a_fresh_slot_delivers_the_tables_relation_first() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    sql_query(PG_DDL).execute(&mut setup).expect("create table");
-    let slot = db.slot("subql_pg_streaming_relation");
-    let publication = "subql_pg_streaming_relation_pub";
-    common::create_publication(&mut setup, publication, "orders");
-    common::create_pgoutput_slot(&mut setup, &slot);
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_relation");
+        let publication = "subql_pg_streaming_relation_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    let config = PgStreamingConfig::new(db.url(), &slot, publication);
+        let config = PgStreamingConfig::new(db.url(), &slot, publication);
 
-    current_thread_rt().block_on(async move {
-        let mut source = PgStreamingCdcSource::connect(config, catalog)
-            .await
-            .expect("connect");
-        sql_query("INSERT INTO orders VALUES (1, 5.0)")
-            .execute(&mut dml)
-            .expect("insert");
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let mut source = PgStreamingCdcSource::connect(config, catalog.clone())
+                .await
+                .expect("connect");
+            sql_query("INSERT INTO orders VALUES (1, 5.0)")
+                .execute(&mut dml)
+                .expect("insert");
 
-        let first = next_item(&mut source).await;
-        let relation: PgRelation = first
-            .into_relation()
-            .expect("the first item is the table's relation");
-        assert_eq!(relation.schema(), "public");
-        assert_eq!(relation.table(), "orders");
-        assert_eq!(relation.replica_identity(), ReplicaIdentity::Default);
-        let names: Vec<&str> = relation
-            .columns()
-            .iter()
-            .map(PgRelationColumn::name)
-            .collect();
-        assert_eq!(names, vec!["id", "price"]);
+            let first = next_item(&mut source).await;
+            let relation: PgRelation = first
+                .into_relation()
+                .expect("the first item is the table's relation");
+            assert_eq!(relation.schema(), "public");
+            assert_eq!(relation.table(), "orders");
+            assert_eq!(relation.replica_identity(), ReplicaIdentity::Default);
+            let names: Vec<&str> = relation
+                .columns()
+                .iter()
+                .map(PgRelationColumn::name)
+                .collect();
+            assert_eq!(names, vec!["id", "price"]);
 
-        let event = next_item(&mut source).await;
-        assert!(
-            event.into_event().is_some(),
-            "the insert follows its table's relation"
-        );
-        let commit = next_item(&mut source).await;
-        assert!(commit.into_commit().is_some(), "the commit follows");
+            let event = next_item(&mut source).await;
+            assert!(
+                event.into_event().is_some(),
+                "the insert follows its table's relation"
+            );
+            let commit = next_item(&mut source).await;
+            assert!(commit.into_commit().is_some(), "the commit follows");
+            sql_query("ALTER TABLE orders ADD COLUMN status TEXT")
+                .execute(&mut dml)
+                .expect("add a column the catalog lacks");
+            sql_query("INSERT INTO orders VALUES (2, 25.0, 'paid')")
+                .execute(&mut dml)
+                .expect("second insert");
 
-        // A definition change re-states the relation ahead of the next
-        // change, with the new column and the identity unchanged.
-        sql_query("ALTER TABLE orders ADD COLUMN status TEXT")
-            .execute(&mut dml)
-            .expect("add a column the catalog lacks");
-        sql_query("INSERT INTO orders VALUES (2, 25.0, 'paid')")
-            .execute(&mut dml)
-            .expect("second insert");
+            let restated = next_item(&mut source).await;
+            let relation: PgRelation = restated
+                .into_relation()
+                .expect("the change re-states the relation");
+            let names: Vec<&str> = relation
+                .columns()
+                .iter()
+                .map(PgRelationColumn::name)
+                .collect();
+            assert_eq!(
+                names,
+                vec!["id", "price", "status"],
+                "the restated relation carries the new column"
+            );
+            assert_eq!(relation.replica_identity(), ReplicaIdentity::Default);
 
-        let restated = next_item(&mut source).await;
-        let relation: PgRelation = restated
-            .into_relation()
-            .expect("the change re-states the relation");
-        let names: Vec<&str> = relation
-            .columns()
-            .iter()
-            .map(PgRelationColumn::name)
-            .collect();
-        assert_eq!(
-            names,
-            vec!["id", "price", "status"],
-            "the restated relation carries the new column"
-        );
-        assert_eq!(relation.replica_identity(), ReplicaIdentity::Default);
+            let event = next_item(&mut source).await;
+            assert!(
+                event.into_event().is_some(),
+                "the second insert follows its restated relation"
+            );
+            let commit = next_item(&mut source).await;
+            assert!(commit.into_commit().is_some(), "its commit follows");
+        });
+        common::drop_slot(&mut setup, &slot);
+    }
 
-        let event = next_item(&mut source).await;
-        assert!(
-            event.into_event().is_some(),
-            "the second insert follows its restated relation"
-        );
-        let commit = next_item(&mut source).await;
-        assert!(commit.into_commit().is_some(), "its commit follows");
-    });
-    common::drop_slot(&mut setup, &slot);
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        sql_query("ALTER TABLE orders REPLICA IDENTITY FULL")
+            .execute(&mut setup)
+            .expect("REPLICA IDENTITY FULL");
+        let slot = db.slot("subql_pg_streaming_next_item");
+        let publication = "subql_pg_streaming_next_item_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+
+        const STATUS_INTERVAL: Duration = Duration::from_secs(30);
+        const CEILING: Duration = Duration::from_secs(5);
+
+        let config =
+            PgStreamingConfig::new(db.url(), &slot, publication).status_interval(STATUS_INTERVAL);
+
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let mut source = PgStreamingCdcSource::connect(config, catalog.clone())
+                .await
+                .expect("connect");
+
+            let commit_at = Instant::now();
+            sql_query("INSERT INTO orders VALUES (1, 5.0)")
+                .execute(&mut dml)
+                .expect("insert");
+
+            let _relation = tokio::time::timeout(CEILING, source.next_item())
+                .await
+                .expect("the relation must arrive on the wire, not on the status interval")
+                .expect("next_item must not error")
+                .and_then(SourceItem::into_relation)
+                .expect("the fresh slot states its table first");
+            let event = tokio::time::timeout(CEILING, source.next_item())
+                .await
+                .expect("the event must arrive on the wire, not on the status interval")
+                .expect("next_item must not error")
+                .and_then(SourceItem::into_event)
+                .expect("the row arrives before its commit");
+            let observed_latency = commit_at.elapsed();
+
+            assert_eq!(
+                event.kind(),
+                EventKind::Insert,
+                "first event must be the INSERT we just issued, got {:?}",
+                event.kind()
+            );
+            println!(
+                "COMMIT-to-event latency: {}us (ceiling: {}s, status interval: {}s)",
+                observed_latency.as_micros(),
+                CEILING.as_secs(),
+                STATUS_INTERVAL.as_secs()
+            );
+        });
+
+        common::drop_slot(&mut setup, &slot);
+    }
 }
 
 type Item = SourceItem<PgChangeEvent, PgCommit, PgRelation>;
@@ -234,11 +289,13 @@ async fn next_commit(source: &mut PgStreamingCdcSource) -> PgCommit {
 
 /// Connect, waiting out the walsender of a source just dropped, which holds
 /// the slot until it notices.
-async fn connect_when_free(config: &PgStreamingConfig) -> PgStreamingCdcSource {
+async fn connect_when_free(
+    config: &PgStreamingConfig,
+    catalog: subql::PgDieselDatabase,
+) -> PgStreamingCdcSource {
     let deadline = Instant::now() + ARRIVAL;
     loop {
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let error = match PgStreamingCdcSource::connect(config.clone(), catalog).await {
+        let error = match PgStreamingCdcSource::connect(config.clone(), catalog.clone()).await {
             Ok(source) => return source,
             Err(error) => error,
         };
@@ -310,9 +367,7 @@ async fn flushed_after_ack(
 /// its commit with the same end, from the last row, the commit alone, and
 /// from the commit, the next transaction.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn resuming_from_a_position_delivers_exactly_the_items_after_it() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let mut setup = db.connect();
     let mut dml = db.connect();
@@ -325,8 +380,9 @@ fn resuming_from_a_position_delivers_exactly_the_items_after_it() {
         PgStreamingConfig::new(db.url(), &slot, publication).start(start)
     };
 
+    let catalog = db.read();
     current_thread_rt().block_on(async move {
-        let mut source = connect_when_free(&config(None)).await;
+        let mut source = connect_when_free(&config(None), catalog.clone()).await;
         insert(&mut dml, &[1, 2, 3]);
         let rows = [
             next_row(&mut source).await.position(),
@@ -336,7 +392,7 @@ fn resuming_from_a_position_delivers_exactly_the_items_after_it() {
         let commit = next_commit(&mut source).await;
         drop(source);
 
-        let mut source = connect_when_free(&config(Some(rows[0]))).await;
+        let mut source = connect_when_free(&config(Some(rows[0])), catalog.clone()).await;
         let rest = [
             next_row(&mut source).await.position(),
             next_row(&mut source).await.position(),
@@ -355,7 +411,7 @@ fn resuming_from_a_position_delivers_exactly_the_items_after_it() {
         );
         drop(source);
 
-        let mut source = connect_when_free(&config(Some(rows[2]))).await;
+        let mut source = connect_when_free(&config(Some(rows[2])), catalog.clone()).await;
         assert_eq!(
             next_commit(&mut source).await,
             commit,
@@ -363,7 +419,7 @@ fn resuming_from_a_position_delivers_exactly_the_items_after_it() {
         );
         drop(source);
 
-        let mut source = connect_when_free(&config(Some(commit.position()))).await;
+        let mut source = connect_when_free(&config(Some(commit.position())), catalog.clone()).await;
         assert_eq!(
             next_row(&mut source).await.position(),
             next,
@@ -377,76 +433,308 @@ fn resuming_from_a_position_delivers_exactly_the_items_after_it() {
 /// Resuming from an unacknowledged row must not release any WAL before the
 /// consumer acknowledges the transaction's commit.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn resuming_from_an_unacknowledged_row_releases_nothing_until_the_commit_is_acked() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    db.set("wal_sender_timeout", "1s");
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    let mut probe = db.connect();
-    sql_query(PG_DDL).execute(&mut setup).expect("create table");
-    let slot = db.slot("subql_pg_streaming_resume_retention");
-    let publication = "subql_pg_streaming_resume_retention_pub";
-    common::create_publication(&mut setup, publication, "orders");
-    common::create_pgoutput_slot(&mut setup, &slot);
-    let config = |start: Option<PgCommitPosition>| {
-        PgStreamingConfig::new(db.url(), &slot, publication)
-            .start(start)
-            .status_interval(Duration::from_millis(100))
-    };
-    let slot_inner = slot.clone();
+    {
+        let db = common::pg_database();
+        db.set("wal_sender_timeout", "1s");
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        let mut probe = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_resume_retention");
+        let publication = "subql_pg_streaming_resume_retention_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let config = |start: Option<PgCommitPosition>| {
+            PgStreamingConfig::new(db.url(), &slot, publication)
+                .start(start)
+                .status_interval(Duration::from_millis(100))
+        };
+        let slot_inner = slot.clone();
 
-    current_thread_rt().block_on(async move {
-        let mut source = connect_when_free(&config(None)).await;
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let mut source = connect_when_free(&config(None), catalog.clone()).await;
+            insert(&mut dml, &[1, 2]);
+            let first = next_row(&mut source).await.position();
+            let second = next_row(&mut source).await.position();
+            let commit = next_commit(&mut source).await;
+            let base = confirmed_flush_lsn(&mut probe, &slot_inner).expect("the slot exists");
+            drop(source);
+
+            let mut source = connect_when_free(&config(Some(first)), catalog.clone()).await;
+            assert_eq!(
+                next_row(&mut source).await.position(),
+                second,
+                "the resume starts at the rest of the unacknowledged transaction"
+            );
+            assert_eq!(
+                next_commit(&mut source).await,
+                commit,
+                "still unacknowledged"
+            );
+            drive_idle(&mut source, Duration::from_secs(1)).await;
+            assert_eq!(
+                confirmed_flush_lsn(&mut probe, &slot_inner),
+                Some(base),
+                "resuming from an unacknowledged row must not release WAL on its own"
+            );
+
+            source.ack(commit.position()).await.expect("ack the commit");
+            let flushed = flushed_after_ack(
+                &mut source,
+                |lsn| lsn >= commit.end_lsn(),
+                &mut probe,
+                &slot_inner,
+            )
+            .await;
+            assert_eq!(flushed, commit.end_lsn());
+        });
+
+        common::drop_slot(&mut setup, &slot);
+    }
+
+    {
+        let db = common::pg_database();
+        db.set("wal_sender_timeout", "1s");
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        let mut probe = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_ack");
+        let publication = "subql_pg_streaming_ack_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let config = PgStreamingConfig::new(db.url(), &slot, publication)
+            .status_interval(Duration::from_millis(100));
+        let slot_inner = slot.clone();
+
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let mut source = connect_when_free(&config, catalog.clone()).await;
+            insert(&mut dml, &[1]);
+            let row = next_row(&mut source).await;
+            let commit = next_commit(&mut source).await;
+            assert_eq!(
+                commit.position(),
+                PgCommitPosition::at_commit(row.position().commit_lsn(), row.position().xid()),
+                "the commit follows its row"
+            );
+            assert!(commit.end_lsn() > row.position().commit_lsn());
+
+            source.ack(commit.position()).await.expect("ack the commit");
+            let flushed = flushed_after_ack(
+                &mut source,
+                |lsn| lsn >= commit.end_lsn(),
+                &mut probe,
+                &slot_inner,
+            )
+            .await;
+            assert_eq!(flushed, commit.end_lsn());
+            assert_eq!(source.acknowledged_position(), Some(commit.end_lsn()));
+        });
+
+        common::drop_slot(&mut setup, &slot);
+    }
+
+    {
+        let db = common::pg_database();
+        db.set("wal_sender_timeout", "1s");
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        let mut probe = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_early_ack");
+        let publication = "subql_pg_streaming_early_ack_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let config = PgStreamingConfig::new(db.url(), &slot, publication)
+            .status_interval(Duration::from_millis(100));
+        let slot_inner = slot.clone();
+
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let base = confirmed_flush_lsn(&mut probe, &slot_inner).expect("the slot exists");
+            let mut source = connect_when_free(&config, catalog.clone()).await;
+            insert(&mut dml, &[1, 2]);
+            let first = next_row(&mut source).await;
+            let position =
+                PgCommitPosition::at_commit(first.position().commit_lsn(), first.position().xid());
+            tokio::time::timeout(ARRIVAL, source.ack(position))
+                .await
+                .expect("the acknowledgement responds")
+                .expect("queue the early acknowledgement");
+            assert_eq!(source.acknowledged_position(), Some(base));
+            assert_eq!(confirmed_flush_lsn(&mut probe, &slot_inner), Some(base));
+
+            let second = next_row(&mut source).await;
+            assert!(first.position() < second.position());
+            assert_eq!(second.position().commit_lsn(), position.commit_lsn());
+            assert_eq!(source.acknowledged_position(), Some(base));
+            let commit = next_commit(&mut source).await;
+            assert_eq!(commit.position(), position);
+            assert_eq!(source.acknowledged_position(), Some(commit.end_lsn()));
+            let flushed = flushed_after_ack(
+                &mut source,
+                |lsn| lsn >= commit.end_lsn(),
+                &mut probe,
+                &slot_inner,
+            )
+            .await;
+            assert_eq!(flushed, commit.end_lsn());
+        });
+
+        common::drop_slot(&mut setup, &slot);
+    }
+
+    {
+        const STATUS_INTERVAL: Duration = Duration::from_millis(100);
+
+        let db = common::pg_database();
+        db.set("wal_sender_timeout", "1s");
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        let mut probe = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_rows_only");
+        let publication = "subql_pg_streaming_rows_only_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let config =
+            PgStreamingConfig::new(db.url(), &slot, publication).status_interval(STATUS_INTERVAL);
+        let slot_inner = slot.clone();
+
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let started = confirmed_flush_lsn(&mut probe, &slot_inner).expect("the slot exists");
+            let mut source = connect_when_free(&config, catalog.clone()).await;
+            insert(&mut dml, &[1, 2]);
+            next_row(&mut source).await;
+            let last = next_row(&mut source).await;
+            next_commit(&mut source).await;
+
+            source.ack(last.position()).await.expect("ack the last row");
+            drive_idle(&mut source, Duration::from_millis(500)).await;
+            assert_eq!(
+                confirmed_flush_lsn(&mut probe, &slot_inner),
+                Some(started),
+                "rows alone must not release their transaction"
+            );
+            assert_eq!(source.acknowledged_position(), Some(started));
+        });
+
+        common::drop_slot(&mut setup, &slot);
+    }
+
+    {
+        let db = common::pg_database();
+        db.set("wal_sender_timeout", "1s");
+        let mut setup = db.connect();
+        let mut older = db.connect();
+        let mut newer = db.connect();
+        let mut probe = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_interleaved_ack");
+        let publication = "subql_pg_streaming_interleaved_ack_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let config = PgStreamingConfig::new(db.url(), &slot, publication)
+            .status_interval(Duration::from_millis(100));
+        let slot_inner = slot.clone();
+
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let mut source = connect_when_free(&config, catalog.clone()).await;
+            interleave(&mut older, &mut newer, 1);
+            next_row(&mut source).await;
+            let first = next_commit(&mut source).await;
+            next_row(&mut source).await;
+            let second = next_commit(&mut source).await;
+            assert!(first.end_lsn() < second.end_lsn());
+
+            source
+                .ack(first.position())
+                .await
+                .expect("ack the first commit");
+            let flushed = flushed_after_ack(
+                &mut source,
+                |lsn| lsn >= first.end_lsn(),
+                &mut probe,
+                &slot_inner,
+            )
+            .await;
+            assert_eq!(flushed, first.end_lsn());
+        });
+
+        common::drop_slot(&mut setup, &slot);
+    }
+
+    {
+        let db = common::pg_database();
+        db.set("wal_sender_timeout", "1s");
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        let mut probe = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_partial_ack");
+        let publication = "subql_pg_streaming_partial_ack_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let config = PgStreamingConfig::new(db.url(), &slot, publication)
+            .status_interval(Duration::from_millis(100));
+        let slot_inner = slot.clone();
+
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+        let mut source = connect_when_free(&config, catalog.clone()).await;
         insert(&mut dml, &[1, 2]);
         let first = next_row(&mut source).await.position();
         let second = next_row(&mut source).await.position();
         let commit = next_commit(&mut source).await;
-        let base = confirmed_flush_lsn(&mut probe, &slot_inner).expect("the slot exists");
+
+        source.ack(first).await.expect("ack the first row");
+        let flushed = flushed_after_ack(&mut source, |_| true, &mut probe, &slot_inner).await;
+        assert!(
+            flushed < first.commit_lsn(),
+            "the slot passed a transaction the consumer holds half of: {flushed:?} against {first:?}"
+        );
         drop(source);
-
-        let mut source = connect_when_free(&config(Some(first))).await;
-        assert_eq!(
+        let mut source = connect_when_free(&config, catalog.clone()).await;
+        let again = [
             next_row(&mut source).await.position(),
-            second,
-            "the resume starts at the rest of the unacknowledged transaction"
-        );
+            next_row(&mut source).await.position(),
+        ];
         assert_eq!(
-            next_commit(&mut source).await,
-            commit,
-            "still unacknowledged"
+            again,
+            [first, second],
+            "the half-acknowledged transaction must come back whole"
         );
-
-        // Let several feedback intervals elapse. An automatic release of the
-        // resume position would have reached the server by now.
-        drive_idle(&mut source, Duration::from_secs(1)).await;
-        assert_eq!(
-            confirmed_flush_lsn(&mut probe, &slot_inner),
-            Some(base),
-            "resuming from an unacknowledged row must not release WAL on its own"
-        );
+        assert_eq!(next_commit(&mut source).await, commit, "with the same end");
 
         source.ack(commit.position()).await.expect("ack the commit");
-        let flushed = flushed_after_ack(
-            &mut source,
-            |lsn| lsn >= commit.end_lsn(),
-            &mut probe,
-            &slot_inner,
-        )
-        .await;
-        assert_eq!(flushed, commit.end_lsn());
+        flushed_after_ack(&mut source, |lsn| lsn >= commit.end_lsn(), &mut probe, &slot_inner).await;
+        drop(source);
+        let mut source = connect_when_free(&config, catalog.clone()).await;
+        insert(&mut dml, &[3]);
+        let after = next_row(&mut source).await.position();
+        assert!(
+            after > commit.position(),
+            "the acknowledged transaction must not come back, got {after:?}"
+        );
     });
 
-    common::drop_slot(&mut setup, &slot);
+        common::drop_slot(&mut setup, &slot);
+    }
 }
 
 /// A read cancelled by its deadline keeps the WAL progress it saw, and the
 /// reader still delivers normally afterwards.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn a_cancelled_read_retains_wal_progress_above_the_slot_seed() {
-    common::assert_docker_available();
     let db = common::pg_database();
     db.set("wal_sender_timeout", "3s");
     let mut setup = db.connect();
@@ -461,12 +749,12 @@ fn a_cancelled_read_retains_wal_progress_above_the_slot_seed() {
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_millis(100));
 
+    let catalog = db.read();
     current_thread_rt().block_on(async move {
-        let mut source = PgStreamingCdcSource::connect(config, catalog)
+        let mut source = PgStreamingCdcSource::connect(config, catalog.clone())
             .await
             .expect("connect");
         assert_eq!(
@@ -511,9 +799,7 @@ fn a_cancelled_read_retains_wal_progress_above_the_slot_seed() {
 /// Idle through an impatient server's `wal_sender_timeout` while the reader
 /// is polled, and confirm a freshly issued row still delivers.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn connection_survives_wal_sender_timeout() {
-    common::assert_docker_available();
     let db = common::pg_database();
     db.set("wal_sender_timeout", "3s");
     let mut setup = db.connect();
@@ -524,12 +810,12 @@ fn connection_survives_wal_sender_timeout() {
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_millis(500));
 
+    let catalog = db.read();
     current_thread_rt().block_on(async move {
-        let mut source = PgStreamingCdcSource::connect(config, catalog)
+        let mut source = PgStreamingCdcSource::connect(config, catalog.clone())
             .await
             .expect("connect");
 
@@ -563,66 +849,87 @@ fn connection_survives_wal_sender_timeout() {
 /// A slow consumer that pauses between reads still receives every row and
 /// every commit, each exactly once, in commit order.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn a_slow_consumer_still_receives_every_item_in_commit_order() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    sql_query(PG_DDL).execute(&mut setup).expect("create table");
-    let slot = db.slot("subql_pg_streaming_slow_consumer");
-    let publication = "subql_pg_streaming_slow_consumer_pub";
-    common::create_publication(&mut setup, publication, "orders");
-    common::create_pgoutput_slot(&mut setup, &slot);
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_slow_consumer");
+        let publication = "subql_pg_streaming_slow_consumer_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    let config = PgStreamingConfig::new(db.url(), &slot, publication)
-        .status_interval(Duration::from_millis(500));
+        let config = PgStreamingConfig::new(db.url(), &slot, publication)
+            .status_interval(Duration::from_millis(500));
 
-    const N: i32 = 100;
+        const N: i32 = 100;
 
-    current_thread_rt().block_on(async move {
-        let mut source = PgStreamingCdcSource::connect(config, catalog)
-            .await
-            .expect("connect");
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let mut source = PgStreamingCdcSource::connect(config, catalog.clone())
+                .await
+                .expect("connect");
+            for id in 1..=N {
+                sql_query(format!("INSERT INTO orders VALUES ({id}, {id}.0)"))
+                    .execute(&mut dml)
+                    .unwrap_or_else(|e| panic!("insert id={id}: {e}"));
+            }
 
-        // One transaction per row, all committed before the first read.
-        for id in 1..=N {
-            sql_query(format!("INSERT INTO orders VALUES ({id}, {id}.0)"))
-                .execute(&mut dml)
-                .unwrap_or_else(|e| panic!("insert id={id}: {e}"));
-        }
+            let schema = catalog.clone();
+            for id in 1..=N {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let row = next_row(&mut source).await;
+                let row_id = match row
+                    .value_at(&schema, subql::backend::RowKind::New, 0)
+                    .unwrap()
+                {
+                    subql::backend::Value::Int(v) => v,
+                    other => panic!("expected int id, got {other:?}"),
+                };
+                assert_eq!(
+                    row_id,
+                    i64::from(id),
+                    "the slow consumer must miss nothing and reorder nothing"
+                );
+                next_commit(&mut source).await;
+            }
+        });
 
-        let schema = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        for id in 1..=N {
-            // A deliberate pause between reads, so the consumer lags the wire.
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let row = next_row(&mut source).await;
-            let row_id = match row
-                .value_at(&schema, subql::backend::RowKind::New, 0)
-                .unwrap()
-            {
-                subql::backend::Value::Int(v) => v,
-                other => panic!("expected int id, got {other:?}"),
-            };
-            assert_eq!(
-                row_id,
-                i64::from(id),
-                "the slow consumer must miss nothing and reorder nothing"
-            );
-            next_commit(&mut source).await;
-        }
-    });
+        common::drop_slot(&mut setup, &slot);
+    }
 
-    common::drop_slot(&mut setup, &slot);
+    {
+        let items = interleaved_items(1);
+        let shape: Vec<bool> = items
+            .iter()
+            .map(|item| matches!(item, SourceItem::Commit(_)))
+            .collect();
+        assert_eq!(
+            shape,
+            [false, true, false, true],
+            "row, commit, row, commit: {items:?}"
+        );
+        assert!(
+            item_position(&items[0]) < item_position(&items[2]),
+            "the newer transaction committed first, so its row must order first: {items:?}"
+        );
+    }
+
+    {
+        let positions: Vec<PgCommitPosition> =
+            interleaved_items(2).iter().map(item_position).collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "positions must strictly increase in delivery order: {positions:?}"
+        );
+    }
 }
 
 /// Dropping the source closes its replication connection, frees the slot's
 /// backend, and leaves the slot reusable.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn drop_source_closes_the_connection_and_frees_the_slot() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let mut setup = db.connect();
     let mut dml = db.connect();
@@ -632,7 +939,7 @@ fn drop_source_closes_the_connection_and_frees_the_slot() {
     let publication = "subql_pg_streaming_shutdown_pub";
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
+
     let config = PgStreamingConfig::new(db.url(), &slot, publication)
         .status_interval(Duration::from_millis(100));
     let slot_inner = slot.clone();
@@ -641,8 +948,9 @@ fn drop_source_closes_the_connection_and_frees_the_slot() {
         "the slot starts free"
     );
 
+    let catalog = db.read();
     let mut probe = current_thread_rt().block_on(async move {
-        let source = PgStreamingCdcSource::connect(config, catalog)
+        let source = PgStreamingCdcSource::connect(config, catalog.clone())
             .await
             .expect("connect");
         let deadline = Instant::now() + ARRIVAL;
@@ -667,8 +975,10 @@ fn drop_source_closes_the_connection_and_frees_the_slot() {
     }
 
     let config = PgStreamingConfig::new(db.url(), &slot, publication);
+
+    let catalog = db.read();
     current_thread_rt().block_on(async move {
-        let mut source = connect_when_free(&config).await;
+        let mut source = connect_when_free(&config, catalog.clone()).await;
         insert(&mut dml, &[1]);
         let row = next_row(&mut source).await;
         assert_eq!(row.kind(), EventKind::Insert);
@@ -681,134 +991,208 @@ fn drop_source_closes_the_connection_and_frees_the_slot() {
 /// An acknowledgement whose feedback the dead connection refuses makes the
 /// source terminal.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn an_acknowledgement_the_connection_cannot_send_makes_the_source_terminal() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut probe = db.connect();
-    sql_query(PG_DDL).execute(&mut setup).expect("create table");
-    let slot = db.slot("subql_pg_streaming_dead_ack");
-    let publication = "subql_pg_streaming_dead_ack_pub";
-    common::create_publication(&mut setup, publication, "orders");
-    common::create_pgoutput_slot(&mut setup, &slot);
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        let mut probe = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_dead_ack");
+        let publication = "subql_pg_streaming_dead_ack_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let router = EndpointRouter::start(
+            loopback_port(&db.url()),
+            loopback_port(&db.url()),
+            Duration::ZERO,
+            Instant::now() + Duration::from_mins(2),
+            None,
+        );
+        let config = PgStreamingConfig::new(router.url(&db), &slot, publication)
+            .status_interval(Duration::from_hours(1));
+        let slot_inner = slot.clone();
 
-    // Closing the router's sockets resets the client side, which the
-    // server's own proxy would only half-close.
-    let router = EndpointRouter::start(
-        loopback_port(&db.url()),
-        loopback_port(&db.url()),
-        Duration::ZERO,
-        Instant::now() + Duration::from_mins(2),
-        None,
-    );
-    let config = PgStreamingConfig::new(router.url(db.name()), &slot, publication)
-        .status_interval(Duration::from_hours(1));
-    let slot_inner = slot.clone();
+        let catalog = db.read();
+        let mut setup = current_thread_rt().block_on(async move {
+            let mut source = connect_when_free(&config, catalog.clone()).await;
+            let mut commits = Vec::new();
+            for id in 1..=3 {
+                insert(&mut setup, &[id]);
+                next_row(&mut source).await;
+                commits.push(next_commit(&mut source).await);
+            }
 
-    let mut setup = current_thread_rt().block_on(async move {
-        let mut source = connect_when_free(&config).await;
-        let mut commits = Vec::new();
-        for id in 1..=3 {
-            insert(&mut setup, &[id]);
-            next_row(&mut source).await;
-            commits.push(next_commit(&mut source).await);
-        }
-
-        router.finish();
-
-        // The first write to the closed socket can still be buffered, and
-        // the reset it provokes refuses the next one.
-        let mut refused = None;
-        for commit in &commits {
-            match tokio::time::timeout(ARRIVAL, source.ack(commit.position()))
-                .await
-                .expect("the acknowledgement responds")
-            {
-                Ok(()) => tokio::time::sleep(Duration::from_millis(100)).await,
-                Err(error) => {
-                    refused = Some(error);
-                    break;
+            router.finish();
+            let mut refused = None;
+            for commit in &commits {
+                match tokio::time::timeout(ARRIVAL, source.ack(commit.position()))
+                    .await
+                    .expect("the acknowledgement responds")
+                {
+                    Ok(()) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    Err(error) => {
+                        refused = Some(error);
+                        break;
+                    }
                 }
             }
-        }
-        let error = refused.expect("feedback to a closed connection fails");
-        assert!(
-            !matches!(error, PgStreamingError::SourceClosed),
-            "{error:?}"
-        );
-        let last = commits.last().expect("three commits").position();
-        let error = tokio::time::timeout(ARRIVAL, source.ack(last))
-            .await
-            .expect("the terminal source refuses acknowledgements promptly")
-            .expect_err("a source whose feedback failed accepts no acknowledgement");
-        assert!(matches!(error, PgStreamingError::SourceClosed), "{error:?}");
-        let error = tokio::time::timeout(ARRIVAL, source.next_item())
-            .await
-            .expect("the terminal source keeps responding")
-            .expect_err("no automatic reconnect");
-        assert!(matches!(error, PgStreamingError::SourceClosed), "{error:?}");
-        let deadline = Instant::now() + ARRIVAL;
-        while slot_is_active(&mut probe, &slot_inner) {
-            assert!(Instant::now() < deadline, "the walsender never exited");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        setup
-    });
+            let error = refused.expect("feedback to a closed connection fails");
+            assert!(
+                !matches!(error, PgStreamingError::SourceClosed),
+                "{error:?}"
+            );
+            let last = commits.last().expect("three commits").position();
+            let error = tokio::time::timeout(ARRIVAL, source.ack(last))
+                .await
+                .expect("the terminal source refuses acknowledgements promptly")
+                .expect_err("a source whose feedback failed accepts no acknowledgement");
+            assert!(matches!(error, PgStreamingError::SourceClosed), "{error:?}");
+            let error = tokio::time::timeout(ARRIVAL, source.next_item())
+                .await
+                .expect("the terminal source keeps responding")
+                .expect_err("no automatic reconnect");
+            assert!(matches!(error, PgStreamingError::SourceClosed), "{error:?}");
+            let deadline = Instant::now() + ARRIVAL;
+            while slot_is_active(&mut probe, &slot_inner) {
+                assert!(Instant::now() < deadline, "the walsender never exited");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            setup
+        });
 
-    common::drop_slot(&mut setup, &slot);
+        common::drop_slot(&mut setup, &slot);
+    }
+
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        let mut probe = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_killed");
+        let publication = "subql_pg_streaming_killed_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+
+        let config = PgStreamingConfig::new(db.url(), &slot, publication)
+            .status_interval(Duration::from_millis(100));
+        let slot_inner = slot.clone();
+
+        let catalog = db.read();
+        let mut setup = current_thread_rt().block_on(async move {
+            let mut source = PgStreamingCdcSource::connect(config, catalog.clone())
+                .await
+                .expect("connect");
+            insert(&mut setup, &[1]);
+            next_row(&mut source).await;
+            let commit = next_commit(&mut source).await;
+
+            sql_query(format!(
+                "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots \
+             WHERE slot_name = '{slot_inner}' AND active_pid IS NOT NULL"
+            ))
+            .execute(&mut setup)
+            .expect("terminate the slot's backend");
+
+            tokio::time::timeout(ARRIVAL, source.next_item())
+                .await
+                .expect("the reader reports the death promptly")
+                .expect_err("next_item must report the dead connection");
+            let error = tokio::time::timeout(ARRIVAL, source.next_item())
+                .await
+                .expect("the terminal source keeps responding")
+                .expect_err("no automatic reconnect");
+            assert!(matches!(error, PgStreamingError::SourceClosed), "{error:?}");
+            let error = tokio::time::timeout(ARRIVAL, source.ack(commit.position()))
+                .await
+                .expect("the terminal source refuses acknowledgements promptly")
+                .expect_err("a dead source must not accept an acknowledgement");
+            assert!(matches!(error, PgStreamingError::SourceClosed), "{error:?}");
+            assert!(
+                !slot_is_active(&mut probe, &slot_inner),
+                "the server never saw a replacement connection"
+            );
+            setup
+        });
+
+        common::drop_slot(&mut setup, &slot);
+    }
 }
 
 /// Reconnecting at a saved resume position after the slot was dropped must
 /// fail with a typed slot error rather than create a replacement slot.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn reopening_a_source_whose_slot_was_dropped_fails_typed() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    let mut probe = db.connect();
-    sql_query(PG_DDL).execute(&mut setup).expect("create table");
-    let slot = db.slot("subql_pg_streaming_slot_dropped");
-    let publication = "subql_pg_streaming_slot_dropped_pub";
-    common::create_publication(&mut setup, publication, "orders");
-    common::create_pgoutput_slot(&mut setup, &slot);
-    let config = PgStreamingConfig::new(db.url(), &slot, publication);
-    let slot_inner = slot.clone();
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        let mut probe = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_slot_dropped");
+        let publication = "subql_pg_streaming_slot_dropped_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let config = PgStreamingConfig::new(db.url(), &slot, publication);
+        let slot_inner = slot.clone();
 
-    let resume = current_thread_rt().block_on(async {
-        // A first, valid connect, so the consumer holds a resume position.
-        let mut source = connect_when_free(&config).await;
-        insert(&mut dml, &[1]);
-        let position = next_row(&mut source).await.position();
-        next_commit(&mut source).await;
-        position
-    });
+        let catalog = db.read();
+        let resume = current_thread_rt().block_on(async {
+            let mut source = connect_when_free(&config, catalog.clone()).await;
+            insert(&mut dml, &[1]);
+            let position = next_row(&mut source).await.position();
+            next_commit(&mut source).await;
+            position
+        });
+        common::drop_slot(&mut setup, &slot_inner);
+        insert(&mut setup, &[2]);
 
-    // The operator drops the slot and the database moves on.
-    common::drop_slot(&mut setup, &slot_inner);
-    insert(&mut setup, &[2]);
+        let catalog = db.read();
+        let err = current_thread_rt().block_on(async move {
+            match PgStreamingCdcSource::connect(config.start(Some(resume)), catalog).await {
+                Ok(_) => panic!("a dropped slot must refuse the reconnect"),
+                Err(error) => error,
+            }
+        });
+        assert!(
+            matches!(
+                err,
+                PgStreamingError::Postgres(ReplicationError::ReplicationSlot(..))
+            ),
+            "the missing slot must surface as a typed slot error, got {err:?}",
+        );
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    let err = current_thread_rt().block_on(async move {
-        match PgStreamingCdcSource::connect(config.start(Some(resume)), catalog).await {
-            Ok(_) => panic!("a dropped slot must refuse the reconnect"),
-            Err(error) => error,
-        }
-    });
-    assert!(
-        matches!(
-            err,
-            PgStreamingError::Postgres(ReplicationError::ReplicationSlot(..))
-        ),
-        "the missing slot must surface as a typed slot error, got {err:?}",
-    );
+        assert!(
+            confirmed_flush_lsn(&mut probe, &slot).is_none(),
+            "the reader must not have created a replacement slot"
+        );
+    }
 
-    assert!(
-        confirmed_flush_lsn(&mut probe, &slot).is_none(),
-        "the reader must not have created a replacement slot"
-    );
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_physical");
+        let publication = "subql_pg_streaming_physical_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        sql_query(format!(
+            "SELECT pg_create_physical_replication_slot('{slot}')"
+        ))
+        .execute(&mut setup)
+        .expect("create physical slot");
+
+        let config = PgStreamingConfig::new(db.url(), &slot, publication);
+        let catalog = db.read();
+        let result = current_thread_rt().block_on(PgStreamingCdcSource::connect(config, catalog));
+        assert!(
+            result.is_err(),
+            "a physical slot cannot feed logical decoding"
+        );
+        common::drop_slot(&mut setup, &slot);
+    }
 }
 
 #[derive(diesel::QueryableByName)]
@@ -849,204 +1233,20 @@ fn raw_history_switches(content: &str) -> Vec<TimelineSwitch> {
         .collect()
 }
 
-fn docker(args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("docker")
-        .args(args)
-        .output()
-        .unwrap_or_else(|e| panic!("docker {}: {e}", args.join(" ")));
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    } else {
-        Err(format!(
-            "docker {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr)
-        ))
-    }
+/// The raw `00000002.history` of the cluster `connection` reaches.
+fn raw_history(connection: &mut PgConnection) -> String {
+    diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
+        "pg_read_file('pg_wal/00000002.history')",
+    ))
+    .get_result(connection)
+    .expect("the promoted cluster keeps its timeline history")
 }
 
-fn docker_ok(args: &[&str]) -> String {
-    docker(args).unwrap_or_else(|err| panic!("{err}"))
-}
-
-fn wait_until(what: &str, mut probe: impl FnMut() -> bool) {
-    let deadline = Instant::now() + ARRIVAL;
-    while !probe() {
-        assert!(
-            Instant::now() < deadline,
-            "{what} did not happen within {ARRIVAL:?}"
-        );
-        std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-/// Drop the physical slot a backup reserved, ending the walsender still holding
-/// it if waiting does not free it.
-///
-/// A physical slot is cluster-wide, so one left behind retains WAL for every
-/// test sharing the server. Function calls the DSL cannot express.
-fn drop_backup_slot(source: &mut PgConnection, slot: &str) -> Result<(), String> {
-    let started = Instant::now();
-    loop {
-        // Selecting from the view drops the slot only if it is there, so a
-        // success means it is gone either way.
-        let dropped = sql_query(format!(
-            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
-             WHERE slot_name = '{slot}'"
-        ))
-        .execute(source);
-        let Err(err) = dropped else {
-            return Ok(());
-        };
-        if started.elapsed() > ARRIVAL {
-            return Err(format!(
-                "physical slot {slot} is still on the shared server, retaining its WAL: {err}"
-            ));
-        }
-        if started.elapsed() > Duration::from_secs(5) {
-            let _ = sql_query(format!(
-                "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots \
-                 WHERE slot_name = '{slot}' AND active_pid IS NOT NULL"
-            ))
-            .execute(source);
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-/// A promoted point-in-time clone of the shared server.
-struct PitrCluster {
-    container: String,
-    volume: String,
-    port: u16,
-}
-
-impl PitrCluster {
-    /// Clone the shared server with `pg_basebackup`, recover to the backup's consistency point and promote to timeline 2.
-    fn promoted(name: &str, source_container: &str, source: &mut PgConnection) -> Self {
-        let mut clone = Self {
-            container: format!("subql-pitr-{name}"),
-            volume: format!("subql-pitr-{name}-vol"),
-            port: 0,
-        };
-        let image = common::pg_image_ref();
-        docker_ok(&["volume", "create", &clone.volume]);
-        // Reserved before the backup starts, so the shared server cannot recycle
-        // WAL the backup has yet to stream. Function calls the DSL cannot express.
-        let slot = format!("subql_pitr_{name}");
-        sql_query(format!(
-            "SELECT pg_create_physical_replication_slot('{slot}', true)"
-        ))
-        .execute(source)
-        .expect("reserve WAL for the backup");
-        // Postgres refuses an immediate target without a restore_command, and consistency never consults it.
-        let seed = format!(
-            r#"pg_basebackup -h 127.0.0.1 -U subql_test -D /dst -X stream -S {slot} \
-               && printf "recovery_target = 'immediate'\nrestore_command = 'false'\n" >> /dst/postgresql.auto.conf \
-               && touch /dst/recovery.signal"#
-        );
-        let seeded = docker(&[
-            "run",
-            "--rm",
-            "--network",
-            &format!("container:{source_container}"),
-            "-v",
-            &format!("{}:/dst", clone.volume),
-            "-e",
-            "PGPASSWORD=subql_test",
-            &image,
-            "sh",
-            "-c",
-            &seed,
-        ]);
-        // The walsender can still hold the slot for a moment after the backup exits.
-        match (seeded, drop_backup_slot(source, &slot)) {
-            (Ok(_), Ok(())) => {}
-            (Ok(_), Err(slot_err)) => panic!("{slot_err}"),
-            (Err(backup_err), Ok(())) => panic!("{backup_err}"),
-            (Err(backup_err), Err(slot_err)) => panic!("{backup_err}\n{slot_err}"),
-        }
-        let data = format!("{}:/var/lib/postgresql/data", clone.volume);
-        let mut run = vec![
-            "run",
-            "-d",
-            "--name",
-            &clone.container,
-            "-v",
-            &data,
-            "-p",
-            "127.0.0.1:0:5432",
-            "-e",
-            "POSTGRES_USER=subql_test",
-            "-e",
-            "POSTGRES_PASSWORD=subql_test",
-            &image,
-        ];
-        run.extend(common::pg::PG_COMMAND);
-        docker_ok(&run);
-        // PG16 pauses at the recovery target, and resuming promotes.
-        let in_recovery = |want: &str| {
-            let out = std::process::Command::new("docker")
-                .args([
-                    "exec",
-                    &clone.container,
-                    "psql",
-                    "user=subql_test dbname=postgres",
-                    "-tAc",
-                    "SELECT pg_is_in_recovery()",
-                ])
-                .output()
-                .expect("docker runs");
-            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == want
-        };
-        wait_until("clone reached the paused recovery point", || {
-            in_recovery("t")
-        });
-        docker_ok(&[
-            "exec",
-            &clone.container,
-            "psql",
-            "user=subql_test dbname=postgres",
-            "-c",
-            "SELECT pg_wal_replay_resume()",
-        ]);
-        wait_until("clone promoted", || in_recovery("f"));
-        let mapped = docker_ok(&["port", &clone.container, "5432/tcp"]);
-        clone.port = mapped
-            .lines()
-            .next()
-            .and_then(|line| line.rsplit(':').next())
-            .and_then(|p| p.parse().ok())
-            .expect("mapped port");
-        clone
-    }
-
-    /// libpq URL of the test database on the clone.
-    fn url(&self, database: &str) -> String {
-        common::pg::PgDatabase::url_at(self.port, database)
-    }
-
-    /// The clone's raw `00000002.history`, read off its disk.
-    fn raw_history(&self) -> String {
-        docker_ok(&[
-            "exec",
-            &self.container,
-            "sh",
-            "-c",
-            "find /var/lib/postgresql/data/pg_wal -name 00000002.history -exec cat {} +",
-        ])
-    }
-}
-
-impl Drop for PitrCluster {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new("docker")
-            .args(["rm", "-f", &self.container])
-            .output();
-        let _ = std::process::Command::new("docker")
-            .args(["volume", "rm", &self.volume])
-            .output();
-    }
+/// Delete the `00000002.history` of the cluster `connection` reaches.
+fn remove_history(connection: &mut PgConnection) {
+    sql_query("COPY (SELECT) TO PROGRAM 'rm pg_wal/00000002.history'")
+        .execute(connection)
+        .expect("the timeline history is removed");
 }
 
 struct RouterState {
@@ -1162,8 +1362,11 @@ impl EndpointRouter {
         }
     }
 
-    fn url(&self, database: &str) -> String {
-        common::PgDatabase::url_at(self.port, database)
+    fn url(&self, database: &common::PgDatabase) -> String {
+        let url = database.url();
+        let (authority, name) = url.rsplit_once('/').expect("database URL");
+        let (host, _) = authority.rsplit_once(':').expect("database port");
+        format!("{host}:{}/{name}", self.port)
     }
 
     fn stalled_handshakes(&self) -> u64 {
@@ -1266,124 +1469,240 @@ fn inserted_id(event: &PgChangeEvent) -> i32 {
 
 /// Metadata and unacknowledged feedback belong to the endpoint delivering the row.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn a_foreign_baseline_cannot_advance_a_foreign_slot() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    db.set("wal_sender_timeout", "1s");
-    let mut setup = db.connect();
-    sql_query(PG_DDL).execute(&mut setup).expect("create table");
-    sql_query("ALTER TABLE orders REPLICA IDENTITY FULL")
-        .execute(&mut setup)
-        .expect("REPLICA IDENTITY FULL");
-    let slot = db.slot("subql_pg_streaming_foreign_seed");
-    let publication = "subql_pg_streaming_foreign_seed_pub";
-    // Recovery discards restored logical slots.
-    common::create_publication(&mut setup, publication, "orders");
-    common::create_pgoutput_slot(&mut setup, &slot);
+    {
+        let db = common::pg_database();
+        db.set("wal_sender_timeout", "1s");
+        let mut setup = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        sql_query("ALTER TABLE orders REPLICA IDENTITY FULL")
+            .execute(&mut setup)
+            .expect("REPLICA IDENTITY FULL");
+        let slot = db.slot("subql_pg_streaming_foreign_seed");
+        let publication = "subql_pg_streaming_foreign_seed_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
 
-    let clone = PitrCluster::promoted(db.name(), db.container(), &mut setup);
-    let mut on_clone =
-        diesel::PgConnection::establish(&clone.url(db.name())).expect("connect to the clone");
-    common::create_pgoutput_slot(&mut on_clone, &slot);
-    let clone_baseline = confirmed_flush_lsn(&mut on_clone, &slot).expect("the clone slot exists");
-
-    // A foreign seed must exceed the clone's retained position.
-    insert(&mut setup, &[1]);
-    let advance = PgStreamingConfig::new(db.url(), &slot, publication)
-        .status_interval(Duration::from_millis(100));
-    let mut probe = db.connect();
-    let slot_name = slot.clone();
-    current_thread_rt().block_on(async move {
-        let mut source = connect_when_free(&advance).await;
-        next_row(&mut source).await;
-        let commit = next_commit(&mut source).await;
-        source
-            .ack(commit.position())
-            .await
-            .expect("ack the advance commit");
-        flushed_after_ack(
-            &mut source,
-            |lsn| lsn >= commit.end_lsn(),
-            &mut probe,
-            &slot_name,
-        )
-        .await;
-    });
-    let primary_baseline = confirmed_flush_lsn(&mut setup, &slot).expect("the primary slot exists");
-    assert!(
-        primary_baseline > clone_baseline,
-        "the primary must lead the clone for a foreign seed to be observable: \
+        let clone = db.promoted_clone();
+        let mut on_clone = clone.connect();
+        common::create_pgoutput_slot(&mut on_clone, &slot);
+        let clone_baseline =
+            confirmed_flush_lsn(&mut on_clone, &slot).expect("the clone slot exists");
+        insert(&mut setup, &[1]);
+        let advance = PgStreamingConfig::new(db.url(), &slot, publication)
+            .status_interval(Duration::from_millis(100));
+        let mut probe = db.connect();
+        let slot_name = slot.clone();
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let mut source = connect_when_free(&advance, catalog.clone()).await;
+            next_row(&mut source).await;
+            let commit = next_commit(&mut source).await;
+            source
+                .ack(commit.position())
+                .await
+                .expect("ack the advance commit");
+            flushed_after_ack(
+                &mut source,
+                |lsn| lsn >= commit.end_lsn(),
+                &mut probe,
+                &slot_name,
+            )
+            .await;
+        });
+        let primary_baseline =
+            confirmed_flush_lsn(&mut setup, &slot).expect("the primary slot exists");
+        assert!(
+            primary_baseline > clone_baseline,
+            "the primary must lead the clone for a foreign seed to be observable: \
          {primary_baseline:?} against {clone_baseline:?}"
-    );
+        );
 
-    insert(&mut setup, &[100]);
-    insert(&mut on_clone, &[200]);
+        insert(&mut setup, &[100]);
+        insert(&mut on_clone, &[200]);
 
-    let router = EndpointRouter::start(
-        loopback_port(&db.url()),
-        clone.port,
-        Duration::ZERO,
-        Instant::now() + Duration::from_mins(2),
-        None,
-    );
-    let config = PgStreamingConfig::new(router.url(db.name()), &slot, publication)
-        .status_interval(Duration::from_millis(100));
+        let router = EndpointRouter::start(
+            loopback_port(&db.url()),
+            loopback_port(&clone.url()),
+            Duration::ZERO,
+            Instant::now() + Duration::from_mins(2),
+            None,
+        );
+        let config = PgStreamingConfig::new(router.url(&db), &slot, publication)
+            .status_interval(Duration::from_millis(100));
 
-    current_thread_rt().block_on(async {
-        let mut source = connect_when_free(&config).await;
-        let streamed_the_clone = match inserted_id(&next_row(&mut source).await) {
-            100 => false,
-            200 => true,
-            id => panic!("unexpected endpoint marker {id}"),
+        let catalog = db.read();
+        current_thread_rt().block_on(async {
+            let mut source = connect_when_free(&config, catalog.clone()).await;
+            let streamed_the_clone = match inserted_id(&next_row(&mut source).await) {
+                100 => false,
+                200 => true,
+                id => panic!("unexpected endpoint marker {id}"),
+            };
+            let (system_id, timeline) = if streamed_the_clone {
+                control_system(&mut on_clone)
+            } else {
+                control_system(&mut setup)
+            };
+            let expected_history = if streamed_the_clone {
+                raw_history_switches(&raw_history(&mut on_clone))
+            } else {
+                Vec::new()
+            };
+            let identity = source.cluster_identity();
+            assert_eq!(
+                identity.system_id, system_id,
+                "the identity names the streamed cluster"
+            );
+            assert_eq!(
+                identity.timeline, timeline,
+                "the identity names the streamed timeline"
+            );
+            assert_eq!(
+                identity.history, expected_history,
+                "the identity carries the streamed history"
+            );
+
+            next_commit(&mut source).await;
+            drive_idle(&mut source, Duration::from_secs(2)).await;
+        });
+
+        router.finish();
+        assert_eq!(
+            confirmed_flush_lsn(&mut setup, &slot).expect("the primary slot exists"),
+            primary_baseline,
+            "the primary slot must hold its baseline without an acknowledgement"
+        );
+        assert_eq!(
+            confirmed_flush_lsn(&mut on_clone, &slot).expect("the clone slot exists"),
+            clone_baseline,
+            "the clone slot must hold its baseline without a foreign seed"
+        );
+        common::drop_slot(&mut setup, &slot);
+    }
+
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_identity");
+        let publication = "subql_pg_streaming_identity_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let (system_id, timeline) = control_system(&mut setup);
+
+        let config = PgStreamingConfig::new(db.url(), &slot, publication);
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let source = PgStreamingCdcSource::connect(config, catalog.clone())
+                .await
+                .expect("connect");
+            let identity = source.cluster_identity();
+            assert_eq!(identity.system_id, system_id);
+            assert_eq!(identity.timeline, timeline);
+            assert_eq!(identity.history, Vec::<TimelineSwitch>::new());
+        });
+
+        common::drop_slot(&mut setup, &slot);
+    }
+
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let publication = "subql_pg_streaming_pitr_pub";
+        common::create_publication(&mut setup, publication, "orders");
+
+        let clone = db.promoted_clone();
+        let mut on_clone = clone.connect();
+        let slot = db.slot("subql_pg_streaming_pitr");
+        common::create_pgoutput_slot(&mut on_clone, &slot);
+        let (system_id, _) = control_system(&mut on_clone);
+        let expected = raw_history_switches(&raw_history(&mut on_clone));
+        assert!(!expected.is_empty(), "history file names the branch");
+
+        let connect = |config: PgStreamingConfig| {
+            let catalog = db.read();
+            current_thread_rt().block_on(PgStreamingCdcSource::connect(config, catalog))
         };
-        let (system_id, timeline) = if streamed_the_clone {
-            control_system(&mut on_clone)
-        } else {
-            control_system(&mut setup)
-        };
-        let expected_history = if streamed_the_clone {
-            raw_history_switches(&clone.raw_history())
-        } else {
-            Vec::new()
-        };
+        let config = PgStreamingConfig::new(clone.url(), &slot, publication);
+        let source = connect(config.clone()).expect("connect to promoted clone");
         let identity = source.cluster_identity();
-        assert_eq!(
-            identity.system_id, system_id,
-            "the identity names the streamed cluster"
-        );
-        assert_eq!(
-            identity.timeline, timeline,
-            "the identity names the streamed timeline"
-        );
-        assert_eq!(
-            identity.history, expected_history,
-            "the identity carries the streamed history"
-        );
+        assert_eq!(identity.timeline, 2);
+        assert_eq!(identity.history, expected);
+        assert_eq!(identity.system_id, system_id);
+        drop(source);
 
-        next_commit(&mut source).await;
-        drive_idle(&mut source, Duration::from_secs(2)).await;
-    });
+        remove_history(&mut on_clone);
+        let deadline = Instant::now() + ARRIVAL;
+        let error = loop {
+            match connect(config.clone()) {
+                Err(error)
+                    if error.to_string().contains("is active") && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => break error,
+                Ok(_) => panic!("a clone without its timeline history must not report an identity"),
+            }
+        };
+        assert!(
+            !matches!(error, PgStreamingError::SourceClosed),
+            "{error:?}"
+        );
+    }
 
-    router.finish();
-    assert_eq!(
-        confirmed_flush_lsn(&mut setup, &slot).expect("the primary slot exists"),
-        primary_baseline,
-        "the primary slot must hold its baseline without an acknowledgement"
-    );
-    assert_eq!(
-        confirmed_flush_lsn(&mut on_clone, &slot).expect("the clone slot exists"),
-        clone_baseline,
-        "the clone slot must hold its baseline without a foreign seed"
-    );
-    common::drop_slot(&mut setup, &slot);
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_aligned_elsewhere");
+        let publication = "subql_pg_streaming_aligned_elsewhere_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let clone = db.promoted_clone();
+
+        let router = EndpointRouter::start(
+            loopback_port(&db.url()),
+            loopback_port(&clone.url()),
+            Duration::ZERO,
+            Instant::now() + Duration::from_mins(2),
+            None,
+        );
+        let config = PgStreamingConfig::new(router.url(&db), &slot, publication)
+            .status_interval(Duration::from_millis(100));
+
+        let catalog = db.read();
+        current_thread_rt().block_on(async {
+            let mut source = connect_when_free(&config, catalog.clone()).await;
+            let refused = source.capture_aligned(&[("public", "orders")]).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(PgStreamingError::Postgres(
+                        ReplicationError::PermanentConnection(..)
+                    ))
+                ),
+                "a capture on the clone's timeline must fail, got {:?}",
+                refused.map(|capture| capture.consistent_point())
+            );
+            insert(&mut dml, &[1]);
+            assert_eq!(inserted_id(&next_row(&mut source).await), 1);
+        });
+
+        router.finish();
+        common::drop_slot(&mut setup, &slot);
+    }
 }
 
 /// Each delayed startup handshake leaves the current-thread heartbeat running.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn startup_never_blocks_the_current_thread_runtime() {
-    common::assert_docker_available();
     let db = common::pg_database();
     db.set("wal_sender_timeout", "1s");
     let mut setup = db.connect();
@@ -1407,9 +1726,10 @@ fn startup_never_blocks_the_current_thread_runtime() {
         Instant::now() + Duration::from_mins(1),
         Some(Arc::clone(&heartbeat)),
     );
-    let config = PgStreamingConfig::new(router.url(db.name()), &slot, publication)
+    let config = PgStreamingConfig::new(router.url(&db), &slot, publication)
         .status_interval(Duration::from_millis(100));
 
+    let catalog = db.read();
     current_thread_rt().block_on(async {
         let ticks = Arc::clone(&heartbeat);
         tokio::task::spawn(async move {
@@ -1419,7 +1739,7 @@ fn startup_never_blocks_the_current_thread_runtime() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
-        let mut source = connect_when_free(&config).await;
+        let mut source = connect_when_free(&config, catalog.clone()).await;
         let (system_id, timeline) = control_system(&mut setup);
         let identity = source.cluster_identity();
         assert_eq!(identity.system_id, system_id);
@@ -1469,45 +1789,145 @@ async fn read_before(source: &mut PgStreamingCdcSource, boundary: PgLsn) -> Vec<
 /// committed before the capture and ends, leaving the one committed after it
 /// to the next read.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn a_bounded_read_ends_before_the_first_transaction_committed_after_the_capture() {
-    common::assert_docker_available();
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_before");
+        let publication = "subql_pg_streaming_before_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let config = PgStreamingConfig::new(db.url(), &slot, publication)
+            .status_interval(Duration::from_millis(100));
+
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let mut source = connect_when_free(&config, catalog.clone()).await;
+            insert(&mut dml, &[1]);
+            let (_capture, boundary) = capture_point(&source).await;
+            insert(&mut dml, &[2]);
+
+            let delivered = read_before(&mut source, boundary).await;
+            let [SourceItem::Relation(_), SourceItem::Event(row), SourceItem::Commit(commit)] =
+                delivered.as_slice()
+            else {
+                panic!(
+                    "the relation, the row and the commit before the capture, got {delivered:?}"
+                );
+            };
+            assert!(row.position().commit_lsn() < boundary);
+            assert_eq!(commit.position().commit_lsn(), row.position().commit_lsn());
+
+            let after = next_row(&mut source).await;
+            assert!(
+                after.position().commit_lsn() >= boundary,
+                "the transaction after the capture waits for the next read"
+            );
+            assert_eq!(
+                next_commit(&mut source).await.position().commit_lsn(),
+                after.position().commit_lsn()
+            );
+        });
+
+        common::drop_slot(&mut setup, &slot);
+    }
+
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        let mut dml = db.connect();
+        sql_query(PG_DDL).execute(&mut setup).expect("create table");
+        let slot = db.slot("subql_pg_streaming_idle_before");
+        let publication = "subql_pg_streaming_idle_before_pub";
+        common::create_publication(&mut setup, publication, "orders");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let config = PgStreamingConfig::new(db.url(), &slot, publication)
+            .status_interval(Duration::from_millis(100));
+
+        let catalog = db.read();
+        current_thread_rt().block_on(async move {
+            let mut source = connect_when_free(&config, catalog.clone()).await;
+            insert(&mut dml, &[1]);
+            next_row(&mut source).await;
+            let drained = next_commit(&mut source).await;
+            source
+                .ack(drained.position())
+                .await
+                .expect("ack the commit");
+
+            let (capture, boundary) = capture_point(&source).await;
+            assert!(drained.position().commit_lsn() < boundary);
+            let delivered = read_before(&mut source, boundary).await;
+            assert!(
+                delivered.is_empty(),
+                "nothing committed between the drained commit and the capture, got {delivered:?}"
+            );
+            drop(capture);
+
+            insert(&mut dml, &[2]);
+            let row = next_row(&mut source).await;
+            assert!(
+                row.position().commit_lsn() >= boundary,
+                "a transaction after the capture commits at or past its point"
+            );
+        });
+
+        common::drop_slot(&mut setup, &slot);
+    }
+}
+
+fn interleave(older: &mut PgConnection, newer: &mut PgConnection, rows_in_the_older: usize) {
+    let older_ids: Vec<i32> = (0..rows_in_the_older)
+        .map(|id| 100 + i32::try_from(id).expect("few rows"))
+        .collect();
+    older
+        .transaction::<_, diesel::result::Error, _>(|older| {
+            insert(older, &older_ids);
+            insert(newer, &[1]);
+            Ok(())
+        })
+        .expect("commit the older");
+}
+
+fn interleaved_items(rows_in_the_older: usize) -> Vec<Item> {
     let db = common::pg_database();
     let mut setup = db.connect();
-    let mut dml = db.connect();
+    let mut older = db.connect();
+    let mut newer = db.connect();
     sql_query(PG_DDL).execute(&mut setup).expect("create table");
-    let slot = db.slot("subql_pg_streaming_before");
-    let publication = "subql_pg_streaming_before_pub";
+    let slot = db.slot("subql_pg_streaming_commit_order");
+    let publication = "subql_pg_streaming_commit_order_pub";
     common::create_publication(&mut setup, publication, "orders");
     common::create_pgoutput_slot(&mut setup, &slot);
-    let config = PgStreamingConfig::new(db.url(), &slot, publication)
-        .status_interval(Duration::from_millis(100));
+    let config = PgStreamingConfig::new(db.url(), &slot, publication);
 
-    current_thread_rt().block_on(async move {
-        let mut source = connect_when_free(&config).await;
-        insert(&mut dml, &[1]);
-        let (_capture, boundary) = capture_point(&source).await;
-        insert(&mut dml, &[2]);
-
-        let delivered = read_before(&mut source, boundary).await;
-        let [SourceItem::Relation(_), SourceItem::Event(row), SourceItem::Commit(commit)] =
-            delivered.as_slice()
-        else {
-            panic!("the relation, the row and the commit before the capture, got {delivered:?}");
-        };
-        assert!(row.position().commit_lsn() < boundary);
-        assert_eq!(commit.position().commit_lsn(), row.position().commit_lsn());
-
-        let after = next_row(&mut source).await;
+    let catalog = db.read();
+    let items = current_thread_rt().block_on(async move {
+        let mut source = connect_when_free(&config, catalog.clone()).await;
+        interleave(&mut older, &mut newer, rows_in_the_older);
+        let mut items = Vec::new();
+        let first = next_item(&mut source).await;
         assert!(
-            after.position().commit_lsn() >= boundary,
-            "the transaction after the capture waits for the next read"
+            matches!(first, SourceItem::Relation(_)),
+            "the fresh slot states its table first, got {first:?}"
         );
-        assert_eq!(
-            next_commit(&mut source).await.position().commit_lsn(),
-            after.position().commit_lsn()
-        );
+        for _ in 0..rows_in_the_older + 3 {
+            items.push(next_item(&mut source).await);
+        }
+        items
     });
-
     common::drop_slot(&mut setup, &slot);
+    items
+}
+
+fn item_position(item: &Item) -> PgCommitPosition {
+    match item {
+        SourceItem::Event(event) => event.position(),
+        SourceItem::Commit(commit) => commit.position(),
+        SourceItem::Relation(_) => {
+            panic!("a relation has no commit position, got {item:?}")
+        }
+    }
 }

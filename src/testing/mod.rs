@@ -13,7 +13,9 @@
 use crate::backend::{ArrayCell, CdcEvent, PgVersion, Postgres, RowKind, Value};
 use crate::checkpoint::{Checkpoint, NoCheckpoint};
 use crate::{ColumnId, EventKind, TableId};
-use sql_traits::prelude::DatabaseLike;
+
+#[cfg(feature = "testing")]
+pub mod catalogs;
 
 #[cfg(feature = "testing")]
 pub mod dispatch_fixtures;
@@ -180,22 +182,22 @@ impl<V: PgVersion + 'static, C: Checkpoint> CdcEvent for TestEvent<V, C> {
     fn kind(&self) -> EventKind {
         self.kind
     }
-    fn table_id<DB: DatabaseLike>(&self, _db: &DB) -> TableId {
+    fn table_id(&self, _db: &crate::PgDieselDatabase) -> TableId {
         self.table_id
     }
     fn checkpoint(&self) -> Option<C> {
         self.checkpoint.clone()
     }
-    fn pk_columns<DB: DatabaseLike>(&self, _db: &DB) -> Vec<ColumnId> {
+    fn pk_columns(&self, _db: &crate::PgDieselDatabase) -> Vec<ColumnId> {
         self.pk_columns.clone()
     }
-    fn changed_columns<DB: DatabaseLike>(&self, _db: &DB) -> Vec<ColumnId> {
+    fn changed_columns(&self, _db: &crate::PgDieselDatabase) -> Vec<ColumnId> {
         self.changed_columns.clone()
     }
 
-    fn value_at<DB: DatabaseLike>(
+    fn value_at(
         &self,
-        _db: &DB,
+        _db: &crate::PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
@@ -204,9 +206,9 @@ impl<V: PgVersion + 'static, C: Checkpoint> CdcEvent for TestEvent<V, C> {
 
     const LENDS_CELLS: bool = true;
 
-    fn cell_at<DB: DatabaseLike>(
+    fn cell_at(
         &self,
-        _db: &DB,
+        _db: &crate::PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<std::borrow::Cow<'_, Value<Postgres<Self::Version>>>, crate::ValueError> {
@@ -217,9 +219,9 @@ impl<V: PgVersion + 'static, C: Checkpoint> CdcEvent for TestEvent<V, C> {
     }
 
     /// A test event holds scalar cells only, so it carries no array.
-    fn list_at<DB: DatabaseLike>(
+    fn list_at(
         &self,
-        _db: &DB,
+        _db: &crate::PgDieselDatabase,
         _row: RowKind,
         _col: ColumnId,
     ) -> Result<ArrayCell<Self::Version>, crate::ValueError> {

@@ -113,14 +113,24 @@ proptest! {
     fn applying_delta_reconstructs_next_composite_pk(
         prev in arb_composite_pk_set(),
         next in arb_composite_pk_set(),
+        composite in any::<bool>(),
+        unchanged in any::<bool>(),
     ) {
-        let delta = row_set_delta(&prev, &next, PK_COLS_COMPOSITE);
-        let rebuilt = apply_delta(&prev, &delta, PK_COLS_COMPOSITE);
+        let primary_key = if composite { PK_COLS_COMPOSITE } else { &[0] };
+        let unique = |rows: Vec<Row<Pg18>>| {
+            rows.into_iter()
+                .map(|row| (pk_of(&row, primary_key), row))
+                .collect::<BTreeMap<_, _>>()
+                .into_values()
+                .collect::<Vec<_>>()
+        };
+        let prev = unique(prev);
+        let next = if unchanged { prev.clone() } else { unique(next) };
+        let delta = row_set_delta(&prev, &next, primary_key);
+        let rebuilt = apply_delta(&prev, &delta, primary_key);
         let expected: BTreeMap<Vec<i64>, Row<Pg18>> = next
-
-
             .iter()
-            .map(|r| (pk_of(r, PK_COLS_COMPOSITE), Arc::clone(r)))
+            .map(|row| (pk_of(row, primary_key), Arc::clone(row)))
             .collect();
 
         prop_assert_eq!(rebuilt.len(), expected.len());

@@ -1,8 +1,6 @@
 //! Columns a subscription tracks without projecting them, reported when they alone change.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
@@ -11,11 +9,11 @@ const DDL: &str =
     "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT); \
                    CREATE TABLE bag (a INT, b INT, c INT)";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn engine() -> (Engine, subql::TableId) {
-    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
+    let database = crate::common::catalog(DDL);
+    let table = catalog_helpers::table_id::<Postgres>(&database, "orders").unwrap();
     (SubscriptionEngine::new(database), table)
 }
 
@@ -39,15 +37,27 @@ fn subscriptions_over_one_statement_report_only_their_own_tracked_columns() {
     let (mut engine, table) = engine();
     let sql = "SELECT id, status FROM orders WHERE status = 'open'";
     for (consumer, tracked) in [(1u64, vec!["quantity"]), (2, vec!["price"]), (3, vec![])] {
-        let registered = engine
+        engine
             .register(SubscriptionRequest::new(consumer, sql).tracked_columns(tracked))
             .unwrap();
-        assert!(
-            registered.served().unwrap().created_new_predicate,
-            "consumer {consumer} shares a predicate tracking other columns"
-        );
     }
     let before = row(1.0, 2, "open");
+    assert_eq!(
+        updated(
+            &mut engine,
+            &TestEvent::update(table, before.clone(), before.clone())
+        ),
+        [] as [u64; 0],
+    );
+    let mut renamed = before.clone();
+    renamed[0] = Value::Int(3);
+    assert_eq!(
+        updated(
+            &mut engine,
+            &TestEvent::update(table, before.clone(), renamed)
+        ),
+        [1, 2, 3],
+    );
     assert_eq!(
         updated(
             &mut engine,
@@ -68,8 +78,8 @@ fn subscriptions_over_one_statement_report_only_their_own_tracked_columns() {
 /// replica identity sends it, cannot show the column unchanged.
 #[test]
 fn an_old_image_lacking_a_tracked_cell_reports_the_update() {
-    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let bag = catalog_helpers::table_id::<Postgres, _>(&database, "bag").unwrap();
+    let database = crate::common::catalog(DDL);
+    let bag = catalog_helpers::table_id::<Postgres>(&database, "bag").unwrap();
     let mut engine: Engine = SubscriptionEngine::new(database);
     engine
         .register(SubscriptionRequest::new(1u64, "SELECT a FROM bag").tracked_columns(["c"]))

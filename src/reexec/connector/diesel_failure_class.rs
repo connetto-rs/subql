@@ -85,17 +85,19 @@ fn postgres_sqlstate_failure_class(sqlstate: Option<&str>) -> FailureClass {
         feature = "pgoutput-binary"
     )
 ))]
+#[cfg(feature = "executor-diesel-postgres")]
 mod tests {
 
-    use super::{DatabaseErrorKind, DieselFailureClass, Error};
-    use crate::reexec::FailureClass;
+    use super::{DatabaseErrorKind, Error};
+    use crate::reexec::{Connector, FailureClass, PgDieselConnector, ReadQuery};
 
-    fn assert_classes<B: DieselFailureClass>(
+    fn assert_classes(
+        connector: &PgDieselConnector,
         cases: impl IntoIterator<Item = Error>,
         expected: FailureClass,
     ) {
         for error in cases {
-            assert_eq!(B::failure_class(&error), expected, "{error:?}");
+            assert_eq!(connector.failure_class(&error), expected, "{error:?}");
         }
     }
 
@@ -105,8 +107,9 @@ mod tests {
     }
 
     /// Errors whose class every backend shares.
-    fn assert_shared_classes<B: DieselFailureClass>() {
-        assert_classes::<B>(
+    fn assert_shared_classes(connector: &PgDieselConnector) {
+        assert_classes(
+            connector,
             [
                 Error::BrokenTransactionManager,
                 Error::RollbackTransaction,
@@ -122,7 +125,8 @@ mod tests {
             ],
             FailureClass::Transient,
         );
-        assert_classes::<B>(
+        assert_classes(
+            connector,
             [
                 Error::NotFound,
                 Error::QueryBuilderError("query".into()),
@@ -145,10 +149,14 @@ mod tests {
     ))]
     #[test]
     fn postgres_classifies_by_the_npgsql_sqlstate_list() {
-        use super::postgres_sqlstate_failure_class;
-
-        assert_shared_classes::<diesel::pg::Pg>();
-        assert_classes::<diesel::pg::Pg>(
+        let database = crate::testdb::live_database(
+            "CREATE FUNCTION fail_read(code TEXT) RETURNS INT LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION USING ERRCODE = code; END $$",
+        );
+        let connector = PgDieselConnector::new(database.connect());
+        assert_shared_classes(&connector);
+        assert_classes(
+            &connector,
             [uncoded(DatabaseErrorKind::Unknown)],
             FailureClass::Transient,
         );
@@ -169,11 +177,11 @@ mod tests {
             ),
         ] {
             for sqlstate in sqlstates {
-                assert_eq!(
-                    postgres_sqlstate_failure_class(Some(sqlstate)),
-                    expected,
-                    "{sqlstate}"
-                );
+                let query = ReadQuery::owned(format!("SELECT fail_read('{sqlstate}')"), Vec::new());
+                let error = connector
+                    .read_page(&query, usize::MAX, &())
+                    .expect_err("the server raises the requested error");
+                assert_eq!(connector.failure_class(&error), expected, "{sqlstate}");
             }
         }
     }

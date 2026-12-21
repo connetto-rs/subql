@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-
 use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
@@ -24,8 +22,8 @@ const AMBIGUOUS: [&str; 7] = [
 #[test]
 fn postgres_refuses_arithmetic_over_null_alone() {
     for predicate in AMBIGUOUS {
-        let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL).unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        let db = crate::common::catalog(DDL);
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
             SubscriptionEngine::new(db);
         match engine.register(SubscriptionRequest::new(
             1u64,

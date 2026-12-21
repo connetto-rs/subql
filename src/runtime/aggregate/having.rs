@@ -23,28 +23,21 @@ impl GroupHaving {
     }
 
     pub(crate) fn comparisons_served<V: PgVersion + 'static>(&self, rule: FoldRule) -> bool {
-        use crate::backend::{MeanRule, SumRule};
-        let mut promoted = None;
+        use crate::backend::SumRule;
         let family = match self.subject {
             HavingSubject::RowCount | HavingSubject::Aggregate(HavingFunction::CountColumn) => {
                 ScalarFamily::Int
             }
             HavingSubject::Aggregate(HavingFunction::Sum) => match rule.total {
                 SumRule::Integer => ScalarFamily::Int,
-                SumRule::IntegerPromotingToDouble => {
-                    promoted = Some(ScalarFamily::Float);
-                    ScalarFamily::Int
-                }
                 SumRule::Decimal { .. } => ScalarFamily::Decimal,
                 SumRule::Single | SumRule::Double => ScalarFamily::Float,
                 SumRule::Interval => ScalarFamily::Interval,
             },
-            HavingSubject::Aggregate(HavingFunction::Avg) => match (rule.total, rule.mean) {
-                (SumRule::Interval, _) => ScalarFamily::Interval,
-                (SumRule::Single | SumRule::Double, _) | (_, MeanRule::Double) => {
-                    ScalarFamily::Float
-                }
-                (_, MeanRule::Exact) => ScalarFamily::Decimal,
+            HavingSubject::Aggregate(HavingFunction::Avg) => match rule.total {
+                SumRule::Interval => ScalarFamily::Interval,
+                SumRule::Single | SumRule::Double => ScalarFamily::Float,
+                SumRule::Integer | SumRule::Decimal { .. } => ScalarFamily::Decimal,
             },
             HavingSubject::Aggregate(
                 HavingFunction::VarPop
@@ -54,7 +47,6 @@ impl GroupHaving {
             ) => ScalarFamily::Float,
         };
         self.threshold.widening::<V>(family).is_some()
-            && promoted.is_none_or(|family| self.threshold.widening::<V>(family).is_some())
     }
 
     pub(crate) fn passes<V: PgVersion + 'static>(
@@ -72,12 +64,9 @@ impl GroupHaving {
                     return Ok(false);
                 }
                 match &accumulator.total {
-                    Total::Integer { value, reals, .. } if reals.is_zero() => {
-                        self.threshold.integer::<V>(*value)
-                    }
-                    Total::Integer { .. } => self.threshold.number::<V>(&accumulator.total.value()),
+                    Total::Integer { value } => self.threshold.integer::<V>(*value),
                     Total::Decimal { value, .. } => self.threshold.decimal::<V>(value),
-                    Total::Single(parts, _) | Total::Double(parts, _) => {
+                    Total::Single(parts) | Total::Double(parts) => {
                         self.threshold.float::<V>(parts.value())
                     }
                     // A numeric threshold never compares with an interval,
@@ -173,14 +162,11 @@ impl NumericThreshold {
         }
     }
 
-    fn float_width<V: PgVersion + 'static>(
-        &self,
-        left: f64,
-    ) -> Result<Option<Ordering>, SumOutOfRange> {
+    fn float_width(&self, left: f64) -> Result<Option<Ordering>, SumOutOfRange> {
         if self.family != ScalarFamily::Float && !self.float.is_finite() {
             return Err(SumOutOfRange);
         }
-        Ok(Postgres::<V>::FLOAT_ORDER.compare(left, self.float))
+        Ok(Some(crate::backend::float_order(left, self.float)))
     }
 
     fn integer<V: PgVersion + 'static>(
@@ -189,10 +175,10 @@ impl NumericThreshold {
     ) -> Result<Option<Ordering>, SumOutOfRange> {
         match self.widening::<V>(ScalarFamily::Int) {
             Some(NumericWidening::AtFloatWidth) => {
-                self.float_width::<V>(crate::backend::widen_i64_to_f64(left))
+                self.float_width(crate::backend::widen_i64_to_f64(left))
             }
             Some(NumericWidening::Exact) => Ok(self.integer.as_ref().map_or_else(
-                || Postgres::<V>::FLOAT_ORDER.compare(0.0, self.float),
+                || Some(crate::backend::float_order(0.0, self.float)),
                 |threshold| Some(threshold.compare(left)),
             )),
             None => Ok(None),
@@ -209,10 +195,10 @@ impl NumericThreshold {
                     .to_f64()
                     .filter(|value| value.is_finite())
                     .ok_or(SumOutOfRange)?;
-                self.float_width::<V>(left)
+                self.float_width(left)
             }
             Some(NumericWidening::Exact) => Ok(self.exact.as_ref().map_or_else(
-                || Postgres::<V>::FLOAT_ORDER.compare(0.0, self.float),
+                || Some(crate::backend::float_order(0.0, self.float)),
                 |right| Some(left.cmp(right)),
             )),
             None => Ok(None),
@@ -221,11 +207,11 @@ impl NumericThreshold {
 
     fn float<V: PgVersion + 'static>(&self, left: f64) -> Result<Option<Ordering>, SumOutOfRange> {
         match self.widening::<V>(ScalarFamily::Float) {
-            Some(NumericWidening::AtFloatWidth) => self.float_width::<V>(left),
+            Some(NumericWidening::AtFloatWidth) => self.float_width(left),
             // Break rounded equality using the constant's exact boundary.
-            Some(NumericWidening::Exact) => Ok(Postgres::<V>::FLOAT_ORDER
-                .compare(left, self.float)
-                .map(|ordering| ordering.then(self.float_residual))),
+            Some(NumericWidening::Exact) => Ok(Some(
+                crate::backend::float_order(left, self.float).then(self.float_residual),
+            )),
             None => Ok(None),
         }
     }
@@ -284,47 +270,158 @@ impl IntegerThreshold {
 
 #[cfg(test)]
 mod tests {
-    use super::{NumericThreshold, SumOutOfRange};
-    use crate::backend::{Pg18, PgVersion};
-    use crate::NumericValue;
-    use core::cmp::Ordering;
+    use crate::backend::{Pg18, Postgres, Value};
+    use crate::testing::TestEvent;
+    use crate::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
-    fn compare<V: PgVersion + 'static>(value: &NumericValue, literal: &str) -> Option<Ordering> {
-        NumericThreshold::new::<V>(literal)
-            .expect("the numeric literal parses")
-            .number::<V>(value)
-            .expect("the comparison stays in range")
+    /// Register a grouped `SUM(amount) {comparison} {literal}` on `totals`
+    /// and seed it with no groups.
+    fn register_unseeded(
+        engine: &mut SubscriptionEngine<TestEvent<Pg18>, DefaultIds>,
+        comparison: &str,
+        literal: &str,
+    ) -> crate::SubscriptionId {
+        let registered = engine
+            .register(SubscriptionRequest::new(
+                7,
+                format!("SELECT category, SUM(amount) FROM totals GROUP BY category HAVING SUM(amount) {comparison} {literal}"),
+            ))
+            .expect("the grouped aggregate registers");
+        crate::Install::install(
+            engine,
+            registered.subscription_id,
+            crate::AggregateSeedInstall {
+                rows: vec![],
+                fence: None,
+            },
+        )
+        .expect("the empty groups seed");
+        registered.subscription_id
     }
 
     #[test]
     fn integer_comparisons_preserve_fractional_and_range_boundaries() {
-        for (integer, literal, ordering) in [
-            (9_007_199_254_740_993, "9007199254740992", Ordering::Greater),
-            (
-                9_007_199_254_740_993,
-                "9007199254740992.5",
-                Ordering::Greater,
-            ),
-            (i64::MAX, "9223372036854775807", Ordering::Equal),
-            (i64::MAX, "9223372036854775807.5", Ordering::Less),
-            (i64::MIN, "-9223372036854775808.5", Ordering::Greater),
-            (i64::MIN, "-9223372036854775807.5", Ordering::Less),
-            (0, "1e-10000", Ordering::Less),
-            (0, "-1e-10000", Ordering::Greater),
-            (i64::MAX, "1e10000", Ordering::Less),
-            (i64::MIN, "-1e10000", Ordering::Greater),
+        let database = crate::testdb::database(
+            "CREATE TABLE totals (id INTEGER PRIMARY KEY, category INTEGER, amount BIGINT);",
+        );
+        let table = crate::catalog_helpers::table_id::<Postgres>(&database, "totals")
+            .expect("the table exists");
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::new(database);
+        for (integer, literal, operator) in [
+            (9_007_199_254_740_993_i64, "9007199254740992", ">"),
+            (9_007_199_254_740_993, "9007199254740992.5", ">"),
+            (i64::MAX, "9223372036854775807", "="),
+            (i64::MAX, "9223372036854775807.5", "<"),
+            (i64::MIN, "-9223372036854775808.5", ">"),
+            (i64::MIN, "-9223372036854775807.5", "<"),
+            (0, "1e-10000", "<"),
+            (0, "-1e-10000", ">"),
+            (i64::MAX, "1e10000", "<"),
+            (i64::MIN, "-1e10000", ">"),
         ] {
+            for (comparison, visible) in [
+                (operator, true),
+                (
+                    match operator {
+                        ">" => "<=",
+                        "<" => ">=",
+                        _ => "<>",
+                    },
+                    false,
+                ),
+            ] {
+                let subscription = register_unseeded(&mut engine, comparison, literal);
+                let output = engine
+                    .aggregate_updates(&TestEvent::insert(
+                        table,
+                        vec![Value::Int(1), Value::Int(1), Value::Int(integer)],
+                    ))
+                    .expect("the boundary comparison folds");
+                assert_eq!(output.transitions, []);
+                assert_eq!(
+                    output.updates.len(),
+                    usize::from(visible),
+                    "{integer} {comparison} {literal}"
+                );
+                if visible {
+                    assert_eq!(
+                        output.updates[0].folded_value(),
+                        Some(crate::AggValue::Sum(Some(crate::NumericValue::Decimal(
+                            integer.into()
+                        )),))
+                    );
+                }
+                assert!(engine.unregister_subscription(subscription));
+            }
+        }
+        let database = crate::testdb::database(
+            "CREATE TABLE totals (id INTEGER PRIMARY KEY, category INTEGER, amount DOUBLE PRECISION);",
+        );
+        let table = crate::catalog_helpers::table_id::<Postgres>(&database, "totals")
+            .expect("the table exists");
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::new(database);
+        for (number, literal, comparison) in [
+            (1.5, "1.25", ">"),
+            (9_007_199_254_740_992.0, "9007199254740993", "="),
+            (1e20, "1e19", ">"),
+        ] {
+            let subscription = register_unseeded(&mut engine, comparison, literal);
+            let output = engine
+                .aggregate_updates(&TestEvent::insert(
+                    table,
+                    vec![Value::Int(1), Value::Int(1), Value::Float(number)],
+                ))
+                .expect("the floating comparison folds");
+            assert_eq!(output.transitions, []);
+            assert_eq!(output.updates.len(), 1);
             assert_eq!(
-                compare::<Pg18>(&NumericValue::Integer(integer), literal),
-                Some(ordering),
-                "{integer} against {literal}"
+                output.updates[0].folded_value(),
+                Some(crate::AggValue::Sum(Some(crate::NumericValue::Double(
+                    number
+                )),))
             );
+            assert!(engine.unregister_subscription(subscription));
         }
     }
 
     #[test]
     fn overflowing_float_coercion_fails_instead_of_comparing_infinities() {
-        let threshold = NumericThreshold::new::<Pg18>("1e10000").expect("an exact literal");
-        assert_eq!(threshold.float::<Pg18>(1.0), Err(SumOutOfRange));
+        let database = crate::testdb::database(
+            "CREATE TABLE totals (id INTEGER PRIMARY KEY, category INTEGER, amount DOUBLE PRECISION);",
+        );
+        let table = crate::catalog_helpers::table_id::<Postgres>(&database, "totals")
+            .expect("the table exists");
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::new(database);
+        let registered = engine.register(SubscriptionRequest::new(7,
+            "SELECT category, SUM(amount) FROM totals GROUP BY category HAVING SUM(amount) < 1e10000",
+        )).expect("the grouped aggregate registers");
+        crate::Install::install(
+            &mut engine,
+            registered.subscription_id,
+            crate::AggregateSeedInstall {
+                rows: vec![],
+                fence: None,
+            },
+        )
+        .expect("the empty groups seed");
+        let output = engine
+            .aggregate_updates(&TestEvent::insert(
+                table,
+                vec![Value::Int(1), Value::Int(1), Value::Float(1.0)],
+            ))
+            .expect("the comparison stops maintenance");
+        assert!(output.updates.is_empty());
+        assert_eq!(output.transitions.len(), 1);
+        assert_eq!(
+            output.transitions[0].subscription_id,
+            registered.subscription_id
+        );
+        assert_eq!(
+            output.transitions[0].reason,
+            crate::MaintenanceStopReason::SumOutOfRange { table_id: table }
+        );
     }
 }

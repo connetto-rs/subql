@@ -1,27 +1,4 @@
-//! Inbound round trip for a primary-key-changing UPDATE carried as a
-//! SQLite session changeset (the client-to-server half of the loop).
-//!
-//! A patchset cannot represent a primary-key change, so this exercises the
-//! changeset path instead. A SQLite replica holds the server's rows, the
-//! client relocates a row's primary key with `UPDATE ... SET id = new
-//! WHERE id = old` (and changes a non-key column too), the SQLite session
-//! extension records the mutation as a changeset, and subql applies it to
-//! Postgres through [`SubscriptionEngine::apply_diffset_bytes`] with a
-//! plain [`PgAdapter`]. The server row must end up relocated to the new
-//! key, which proves the real `session.changeset()` bytes carry the old
-//! key and the diesel apply renders `SET id = new WHERE id = old` with no
-//! SQL cast.
-//!
-//! This is the inbound half only, so it seeds both sides directly rather
-//! than draining CDC. Every column rides `sqlite_diff_rs::DefaultBinder`.
-//!
-//! Docker-backed. Run with:
-//!
-//! ```sh
-//! cargo test --test it round_trip_pg_pk_change_changeset_e2e:: \
-//!     --features "apply-patchset-postgres apply-patchset-sqlite" \
-//!     -- --ignored --nocapture
-//! ```
+//! SQLite changesets relocate PostgreSQL primary keys.
 
 #![allow(clippy::unwrap_used)]
 
@@ -29,14 +6,11 @@ use crate::common;
 
 use diesel::{sql_query, Connection, PgConnection, QueryableByName, RunQueryDsl, SqliteConnection};
 use diesel_sqlite_session::SqliteSessionExt;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::drift::NoRefusals;
 use subql::patchset::PgAdapter;
 use subql::{DefaultIds, PgChangeEvent, SubscriptionEngine};
 
 const PG_DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, label TEXT, qty INT)";
-const SUBQL_PG_DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, label TEXT, qty INT);";
 const SQLITE_DDL: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, qty INTEGER);";
 
 #[derive(QueryableByName, Debug, PartialEq)]
@@ -82,9 +56,7 @@ fn final_rows() -> Vec<Item> {
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn round_trip_pk_change_via_changeset() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let mut pg = db.connect();
 
@@ -119,8 +91,8 @@ fn round_trip_pk_change_via_changeset() {
     assert!(!changeset.is_empty(), "session recorded no changes");
 
     // Apply the client changeset to the server
-    let pg_engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, SUBQL_PG_DDL).unwrap());
+    let pg_engine: SubscriptionEngine<PgChangeEvent, DefaultIds> =
+        SubscriptionEngine::new(db.read());
     let pg_adapter = PgAdapter::new(pg_engine.database()).expect("the catalog indexes");
     pg_engine
         .apply_diffset_bytes(&changeset, &NoRefusals, &mut pg, &pg_adapter)

@@ -1,10 +1,10 @@
 //! Membership terms whose member policies read other tables or the clock.
 #![allow(clippy::unwrap_used)]
 
-use core::convert::Infallible;
+use std::convert::Infallible;
 use std::sync::Arc;
 
-use sql_traits::structs::{Deployment, ParserDB};
+use sql_traits::structs::Deployment;
 
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{
@@ -45,14 +45,14 @@ const CLOCK_DDL: &str = "CREATE TABLE team_members(team_id INTEGER, user_id TEXT
 
 const QUERY: &str = "SELECT * FROM docs";
 
-type Engine<C = NoCheckpoint> = SubscriptionEngine<TestEvent<Pg18, C>, DefaultIds, ParserDB>;
+type Engine<C = NoCheckpoint> = SubscriptionEngine<TestEvent<Pg18, C>, DefaultIds>;
 
 fn deployment() -> Deployment {
     deployment::with_settings([deployment::set("app.subjects")])
 }
 
-fn table_id(database: &ParserDB, name: &str) -> TableId {
-    catalog_helpers::table_id::<Postgres, _>(database, name).unwrap()
+fn table_id(database: &subql::PgDieselDatabase, name: &str) -> TableId {
+    catalog_helpers::table_id::<Postgres>(database, name).unwrap()
 }
 
 struct Tables {
@@ -62,7 +62,7 @@ struct Tables {
 }
 
 fn tables() -> Tables {
-    let database = deployment::db(DEPENDENT_DDL);
+    let database = crate::common::deployment_catalog(DEPENDENT_DDL);
     let database = &database;
     Tables {
         teams: table_id(database, "teams"),
@@ -89,7 +89,7 @@ fn reader(consumer: u64, user: &str, teams: &[i64]) -> SubscriptionRequest<Defau
 }
 
 fn served<C: Checkpoint>(ddl: &str) -> Engine<C> {
-    SubscriptionEngine::new(deployment::db(ddl)).with_deployment(deployment())
+    SubscriptionEngine::new(crate::common::deployment_catalog(ddl)).with_deployment(deployment())
 }
 
 fn doc<C: Checkpoint>(docs: TableId, id: i64, team: i64) -> TestEvent<Pg18, C> {
@@ -327,7 +327,7 @@ fn followed_member_policies_reading_an_unserved_table_are_refused() {
                            PRIMARY KEY(team_id, user_id));";
     const DOCS: &str = "CREATE TABLE docs(id INTEGER PRIMARY KEY, team_id INTEGER, title TEXT);";
     let mut engine = served::<NoCheckpoint>(&format!("{MEMBERS} {DOCS}"));
-    engine.follow_access_rules(Arc::new(deployment::db(&format!(
+    engine.follow_access_rules(Arc::new(crate::common::deployment_catalog(&format!(
         "CREATE TABLE teams(id INTEGER PRIMARY KEY, active BOOLEAN); {MEMBERS} {DOCS}
          ALTER TABLE team_members ENABLE ROW LEVEL SECURITY;
          CREATE POLICY members_p ON team_members FOR SELECT USING (
@@ -471,9 +471,9 @@ impl AsyncConnector for AsyncScripted {
         _query: &subql::reexec::ReadQuery<'_, Pg18>,
         _kind: ScalarFamily,
         _auth: &Self::AuthContext,
-    ) -> impl core::future::Future<Output = Result<(Value<Postgres>, Option<PgLsn>), Self::Error>> + Send
+    ) -> impl std::future::Future<Output = Result<(Value<Postgres>, Option<PgLsn>), Self::Error>> + Send
     {
-        core::future::poll_fn(|_| unreachable!("no scalar is registered"))
+        std::future::poll_fn(|_| unreachable!("no scalar is registered"))
     }
 
     fn read_page(
@@ -481,44 +481,44 @@ impl AsyncConnector for AsyncScripted {
         _query: &subql::reexec::ReadQuery<'_, Pg18>,
         _max_bytes: usize,
         _auth: &Self::AuthContext,
-    ) -> impl core::future::Future<Output = Result<Snapshot<RowPage<Pg18>, PgLsn>, Self::Error>> + Send
+    ) -> impl std::future::Future<Output = Result<Snapshot<RowPage<Pg18>, PgLsn>, Self::Error>> + Send
     {
-        core::future::poll_fn(|_| unreachable!("whole reads go through cursors"))
+        std::future::poll_fn(|_| unreachable!("whole reads go through cursors"))
     }
 
     fn open_cursor(
         &self,
         query: &subql::reexec::ReadQuery<'_, Pg18>,
         auth: &Self::AuthContext,
-    ) -> impl core::future::Future<Output = Result<CursorId, CursorError<Self::Error>>> + Send {
-        core::future::ready(Ok(self.0.open(query, auth)))
+    ) -> impl std::future::Future<Output = Result<CursorId, CursorError<Self::Error>>> + Send {
+        std::future::ready(Ok(self.0.open(query, auth)))
     }
 
     fn fetch_cursor(
         &self,
         cursor: CursorId,
         _max_bytes: usize,
-    ) -> impl core::future::Future<
+    ) -> impl std::future::Future<
         Output = Result<Snapshot<RowPage<Pg18>, PgLsn>, CursorError<Self::Error>>,
     > + Send {
-        core::future::ready(Ok(self.0.fetch(cursor)))
+        std::future::ready(Ok(self.0.fetch(cursor)))
     }
 
     fn close_cursor(
         &self,
         _cursor: CursorId,
-    ) -> impl core::future::Future<Output = Result<(), CursorError<Self::Error>>> + Send {
-        core::future::ready(Ok(()))
+    ) -> impl std::future::Future<Output = Result<(), CursorError<Self::Error>>> + Send {
+        std::future::ready(Ok(()))
     }
 }
 
 #[test]
 fn the_wrapper_reads_the_seed_as_the_subscriber_and_delivers_its_narrowings() {
-    let database = deployment::db(CLOCK_DDL);
+    let database = crate::common::deployment_catalog(CLOCK_DDL);
     let docs = table_id(&database, "docs");
     let reads = Arc::new(ScriptedReads::new(vec![seed_row(7), seed_row(9)]));
     let mut engine = AutoResolvingEngine::new(
-        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(database)
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(database)
             .with_deployment(deployment()),
         SyncMode(Scripted(Arc::clone(&reads))),
     );
@@ -615,7 +615,7 @@ fn the_wrapper_reads_the_seed_of_a_session_registered_while_its_consumer_awaits(
 fn an_adopted_engine_rereads_every_restated_term() {
     let store = TempStore::new();
     let mut engine = crate::common::store::StoredEngine::with_storage(
-        deployment::db(DEPENDENT_DDL),
+        crate::common::deployment_catalog(DEPENDENT_DDL),
         store.path(),
     )
     .unwrap()
@@ -629,7 +629,7 @@ fn an_adopted_engine_rereads_every_restated_term() {
 
     let reads = Arc::new(ScriptedReads::new(vec![seed_row(9)]));
     let restored = crate::common::store::StoredEngine::with_storage(
-        deployment::db(DEPENDENT_DDL),
+        crate::common::deployment_catalog(DEPENDENT_DDL),
         store.path(),
     )
     .unwrap();

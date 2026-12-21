@@ -3,8 +3,6 @@
 #![allow(clippy::cast_sign_loss)]
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, SamplingMode};
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use std::hint::black_box;
 use std::time::Duration;
 use subql::backend::{Pg18, Postgres, Value};
@@ -75,11 +73,9 @@ fn scaling_tree_sql(seed: u64) -> String {
     }
 }
 
-fn build_scaling_engine(
-    predicate_count: usize,
-) -> SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> {
+fn build_scaling_engine(predicate_count: usize) -> SubscriptionEngine<TestEvent<Pg18>, DefaultIds> {
     let catalog = bench_catalog_folded();
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
         SubscriptionEngine::new(catalog);
 
     for i in 0..predicate_count {
@@ -253,7 +249,7 @@ fn index_efficiency_benchmark(c: &mut Criterion) {
 
     let mut equality_engine = {
         let catalog = bench_catalog_folded();
-        let mut engine = SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog);
+        let mut engine = SubscriptionEngine::<_, DefaultIds>::new(catalog);
 
         // Register 1000 equality-dominant trees.
         for i in 0_u64..1_000 {
@@ -284,7 +280,7 @@ fn index_efficiency_benchmark(c: &mut Criterion) {
 
     let mut range_engine = {
         let catalog = bench_catalog_folded();
-        let mut engine = SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog);
+        let mut engine = SubscriptionEngine::<_, DefaultIds>::new(catalog);
 
         // Register 1000 range-heavy trees.
         for i in 0_u64..1_000 {
@@ -314,7 +310,7 @@ fn index_efficiency_benchmark(c: &mut Criterion) {
 
     let mut complex_engine = {
         let catalog = bench_catalog_folded();
-        let mut engine = SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog);
+        let mut engine = SubscriptionEngine::<_, DefaultIds>::new(catalog);
 
         // Register 1000 fallback-heavy trees.
         for i in 0_u64..1_000 {
@@ -362,8 +358,7 @@ fn registration_benchmark(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let catalog = bench_catalog_folded();
-                let engine =
-                    SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog);
+                let engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(catalog);
                 let seed = next_seed;
                 next_seed = next_seed.wrapping_add(1);
                 (engine, seed)
@@ -382,8 +377,7 @@ fn registration_benchmark(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let catalog = bench_catalog_folded();
-                let mut engine =
-                    SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog);
+                let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(catalog);
 
                 // Pre-register one predicate so the measured operation always
                 // takes the dedup/reuse path against a stable engine state.
@@ -443,7 +437,7 @@ fn deduplication_benchmark(c: &mut Criterion) {
 
     let mut high_dedup_engine = {
         let catalog = bench_catalog_folded();
-        let mut engine = SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog);
+        let mut engine = SubscriptionEngine::<_, DefaultIds>::new(catalog);
 
         // Register same realistic tree for 1000 users.
         let shared_sql = mixed_tree_sql(13_579);
@@ -475,7 +469,7 @@ fn deduplication_benchmark(c: &mut Criterion) {
 
     let mut low_dedup_engine = {
         let catalog = bench_catalog_folded();
-        let mut engine = SubscriptionEngine::<_, DefaultIds, ParserDB>::new(catalog);
+        let mut engine = SubscriptionEngine::<_, DefaultIds>::new(catalog);
 
         // Register unique realistic tree per user.
         for i in 0_u64..1_000 {
@@ -527,7 +521,7 @@ fn pattern_dispatch_benchmark(c: &mut Criterion) {
 
     for (label, operator) in [("like", "LIKE"), ("ilike", "ILIKE")] {
         let catalog = bench_catalog_folded();
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
             SubscriptionEngine::new(catalog);
         for i in 0..1_000_u64 {
             engine
@@ -560,15 +554,11 @@ fn pattern_dispatch_benchmark(c: &mut Criterion) {
 fn shared_predicate_engine(
     subscriber_count: u64,
 ) -> (
-    SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
+    SubscriptionEngine<TestEvent<Pg18>, DefaultIds>,
     TestEvent<Pg18>,
 ) {
-    let catalog = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL, label TEXT);",
-    )
-    .unwrap();
-    let table = subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "items").unwrap();
+    let catalog = subql::testing::catalogs::dispatch_shared();
+    let table = subql::catalog_helpers::table_id::<Postgres>(&catalog, "items").unwrap();
     let mut engine = SubscriptionEngine::new(catalog);
     for consumer in 0..subscriber_count {
         engine

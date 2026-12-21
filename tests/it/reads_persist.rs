@@ -2,10 +2,10 @@
 //! their value, and are dropped one at a time when their table moves.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+use diesel::RunQueryDsl as _;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
+use subql::PgDieselDatabase;
 use subql::{
     catalog_helpers, DefaultIds, DropReason, SubscriptionEngine, SubscriptionRequest, Tier,
 };
@@ -19,10 +19,10 @@ const WIDER_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, s
                          note TEXT);\
                          CREATE TABLE managers (id INT PRIMARY KEY);";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
-fn catalog(ddl: &str) -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("parse DDL")
+fn catalog(ddl: &str) -> PgDieselDatabase {
+    crate::common::catalog(ddl)
 }
 
 const EXTREME: &str = "SELECT MIN(price) FROM orders";
@@ -59,63 +59,98 @@ fn save_then_restore(restore_ddl: &str) -> (subql::RestoredReads, Engine) {
 
 #[test]
 fn restored_fixed_tiers_report_exact_executable_queries() {
+    let database = crate::common::pg_database();
+    database.apply(DDL);
+    database.apply("INSERT INTO orders VALUES (1, 7.0, 'paid'), (2, 2.0, 'void'), (3, 9.0, 'paid'); INSERT INTO managers VALUES (3);");
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().to_path_buf();
-    let (mut engine, _) = Engine::with_storage(catalog(DDL), path.clone())
+    let (mut engine, _) = Engine::with_storage(database.read(), path.clone())
         .expect("open store")
         .into_parts();
     let bind = Value::String("paid".into());
-    let scalar = engine
-        .register(
-            SubscriptionRequest::new(1u64, "SELECT MIN(price) FROM orders WHERE status = $1")
-                .binds(vec![bind.clone()]),
-        )
-        .expect("scalar registers");
-    let keyed = engine
-        .register(
-            SubscriptionRequest::new(2u64, "SELECT * FROM orders WHERE lower(status) = $1")
-                .binds(vec![bind.clone()]),
-        )
-        .expect("keyed read registers");
-    let whole_sql = "SELECT * FROM orders WHERE lower(status) = $1 \
-                     AND id IN (SELECT id FROM managers)";
-    let whole = engine
-        .register(SubscriptionRequest::new(3u64, whole_sql).binds(vec![bind.clone()]))
-        .expect("whole read registers");
+    let mut identities = Vec::new();
+    for (consumer, sql) in [
+        (1, "SELECT MIN(price) FROM orders WHERE status = $1"),
+        (2, "SELECT * FROM orders WHERE lower(status) = $1"),
+        (
+            3,
+            "SELECT * FROM orders WHERE lower(status) = $1 AND id IN (SELECT id FROM managers)",
+        ),
+        (
+            4,
+            "SELECT status, MIN(price) FROM orders WHERE status = $1 GROUP BY status HAVING MIN(price) > 5",
+        ),
+    ] {
+        identities.push(
+            engine
+                .register(SubscriptionRequest::new(consumer, sql).binds(vec![bind.clone()]))
+                .expect("read registers")
+                .subscription_id,
+        );
+    }
     drop(engine);
-
-    let (_engine, report) = Engine::with_storage(catalog(DDL), path)
-        .expect("reopen store")
-        .into_parts();
-    let expected = [
-        (
-            scalar.subscription_id,
-            "SELECT MIN(price) AS v FROM orders WHERE status = $1",
-        ),
-        (
-            keyed.subscription_id,
-            "SELECT \"id\", \"price\", \"status\" FROM orders WHERE lower(status) = $1",
-        ),
-        (
-            whole.subscription_id,
-            "SELECT \"id\", \"price\", \"status\" FROM orders WHERE lower(status) = $1 \
-             AND id IN (SELECT id FROM managers)",
-        ),
-    ];
-    for (subscription_id, sql) in expected {
-        let restored = report
+    let restored = Engine::with_storage(database.read(), path).expect("reopen store");
+    assert_eq!(restored.reads().dropped, []);
+    for identity in &identities {
+        let read = restored
+            .reads()
             .restored
             .iter()
-            .find(|read| read.subscription_id == subscription_id)
-            .expect("registered read restores");
-        let query = match &restored.tier {
+            .find(|read| read.subscription_id == *identity)
+            .expect("the read retains its identity");
+        let query = match &read.tier {
             Tier::Scalar { query, .. }
             | Tier::KeyedRows { query, .. }
             | Tier::WholeRows { query, .. } => query,
-            other => panic!("expected fixed read tier, got {other:?}"),
+            Tier::GroupedScalar { bootstrap } => &bootstrap.query,
+            other @ Tier::InProcess(_) => panic!("expected a read tier, got {other:?}"),
         };
-        assert_eq!(query.sql(), sql);
         assert_eq!(query.binds(), std::slice::from_ref(&bind));
+        // Execute the generated query rather than compare its formatting.
+        diesel::sql_query(format!("EXPLAIN {}", query.sql()))
+            .bind::<diesel::sql_types::Text, _>("paid")
+            .execute(&mut database.connect())
+            .expect("the restored read is executable");
+    }
+    #[cfg(feature = "executor-diesel-postgres")]
+    {
+        use subql::reexec::{AutoResolvingEngine, PgDieselConnector, SnapshotResult, SyncMode};
+        let mut engine = AutoResolvingEngine::adopt(
+            restored,
+            SyncMode(PgDieselConnector::new(database.connect())),
+            |_| (),
+            |_| (),
+        );
+        for (index, identity) in identities.into_iter().enumerate() {
+            let answer = engine
+                .snapshot(identity)
+                .expect("snapshot resolves")
+                .expect("read exists");
+            match (index, answer) {
+                (0, SnapshotResult::Scalar(value, _)) => assert_eq!(value, Value::Float(7.0)),
+                (1 | 2, SnapshotResult::Rows { rows, .. }) => {
+                    let mut keys: Vec<_> = rows
+                        .iter()
+                        .map(|row| match row[0] {
+                            Value::Int(key) => key,
+                            ref other => panic!("unexpected key {other:?}"),
+                        })
+                        .collect();
+                    keys.sort_unstable();
+                    assert_eq!(keys, if index == 1 { vec![1, 3] } else { vec![3] });
+                }
+                (3, SnapshotResult::GroupedAggregate { updates, .. }) => {
+                    assert_eq!(updates.len(), 1);
+                    assert_eq!(
+                        updates[0].change,
+                        subql::AggregateValueChange::Set(subql::AggregateResultValue::Scalar(
+                            Value::Float(7.0)
+                        ),)
+                    );
+                }
+                (_, other) => panic!("unexpected snapshot {other:?}"),
+            }
+        }
     }
 }
 
@@ -131,7 +166,7 @@ fn a_restored_answer_asks_before_it_answers() {
         .expect("the extreme came back");
 
     let table =
-        catalog_helpers::table_id::<Postgres, _>(&catalog(DDL), "orders").expect("orders resolves");
+        catalog_helpers::table_id::<Postgres>(&catalog(DDL), "orders").expect("orders resolves");
     let event = TestEvent::<Pg18>::insert(
         table,
         vec![
@@ -171,7 +206,7 @@ fn an_answer_whose_table_moved_is_dropped_and_named() {
     );
     assert_eq!(engine.reread_count(), 0, "and neither is live");
 
-    let table = catalog_helpers::table_id::<Postgres, _>(&catalog(WIDER_DDL), "orders")
+    let table = catalog_helpers::table_id::<Postgres>(&catalog(WIDER_DDL), "orders")
         .expect("orders resolves");
     let mut dropped: Vec<u64> = report.dropped.iter().map(|d| d.subscription_id).collect();
     dropped.sort_unstable();

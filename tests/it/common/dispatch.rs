@@ -146,7 +146,7 @@ fn query_error(message: impl Into<String>) -> DieselError {
     DieselError::QueryBuilderError(message.into().into())
 }
 
-pub use schema_dml_fixtures::{create_schema, finish_loop, mutate_dml, seed_dml, subql_catalog};
+pub use schema_dml_fixtures::{create_schema, finish_loop, mutate_dml, seed_dml};
 
 mod schema_dml_fixtures {
     use super::{Mood, MoodBinding, MoodType, Sku, SkuBinding, SkuType};
@@ -157,9 +157,9 @@ mod schema_dml_fixtures {
         sql_query, Connection, PgConnection, QueryableByName, RunQueryDsl, SqliteConnection,
     };
     use diesel_sqlite_session::SqliteSessionExt;
-    use sql_traits::structs::ParserDB;
     use sqlite_diff_rs::PatchSet;
-    use sqlparser::dialect::PostgreSqlDialect;
+    use subql::PgDieselDatabase;
+
     use subql::backend::Pg18;
 
     use subql::drift::NoRefusals;
@@ -173,9 +173,6 @@ mod schema_dml_fixtures {
     const PG_CREATE_MOOD: &str = "CREATE TYPE mood AS ENUM ('happy', 'sad', 'neutral')";
     const PG_CREATE_SKU: &str = "CREATE DOMAIN sku AS TEXT";
     const PG_DDL: &str = "CREATE TABLE orders (id UUID PRIMARY KEY, amount INT, status TEXT, active BOOLEAN, token UUID, code sku, feeling mood, note TEXT, price NUMERIC(12,4), ts TIMESTAMP, tstz TIMESTAMPTZ, d DATE, t TIME, js JSON, jb JSONB, dp DOUBLE PRECISION, bin BYTEA)";
-    /// The subql catalog only needs the table shape. `sku` and `mood` are
-    /// unknown scalars, so subql treats their columns as text on the wire.
-    const SUBQL_PG_DDL: &str = "CREATE TABLE orders (id UUID PRIMARY KEY, amount INT, status TEXT, active BOOLEAN, token UUID, code sku, feeling mood, note TEXT, price NUMERIC(12,4), ts TIMESTAMP, tstz TIMESTAMPTZ, d DATE, t TIME, js JSON, jb JSONB, dp DOUBLE PRECISION, bin BYTEA);";
     const SQLITE_DDL: &str = "CREATE TABLE orders (id BLOB PRIMARY KEY, amount INTEGER, status TEXT, active INTEGER, token BLOB, code TEXT, feeling TEXT, note TEXT, price INTEGER, ts TEXT, tstz TEXT, d TEXT, t TEXT, js TEXT, jb TEXT, dp REAL, bin BLOB);";
 
     const ID_A: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -443,10 +440,10 @@ mod schema_dml_fixtures {
         }
     }
 
-    /// The subql catalog mirroring the Postgres table shape.
+    /// The catalog of the source connection.
     #[must_use]
-    pub fn subql_catalog() -> ParserDB {
-        ParserDB::parse(&PostgreSqlDialect {}, SUBQL_PG_DDL).unwrap()
+    pub fn subql_catalog(connection: &mut PgConnection) -> PgDieselDatabase {
+        crate::common::read_catalog(connection)
     }
 
     /// Create the enum, domain, and table on the source, with `REPLICA
@@ -506,8 +503,8 @@ mod schema_dml_fixtures {
         // Outgoing: seed then mutate the SQLite replica
         let mut sqlite = SqliteConnection::establish(":memory:").unwrap();
         sql_query(SQLITE_DDL).execute(&mut sqlite).unwrap();
-        let sqlite_catalog = subql_catalog();
-        let sqlite_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        let sqlite_catalog = subql_catalog(pg);
+        let sqlite_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
             SubscriptionEngine::new(sqlite_catalog);
         let sqlite_adapter =
             SqliteAdapter::new(sqlite_engine.database()).expect("the catalog indexes");
@@ -544,8 +541,8 @@ mod schema_dml_fixtures {
         // inbound API, which reconstructs the ops from the raw bytes.
         sql_query("TRUNCATE orders").execute(pg).unwrap();
 
-        let pg_engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(subql_catalog());
+        let pg_engine: SubscriptionEngine<PgChangeEvent, DefaultIds> =
+            SubscriptionEngine::new(sqlite_engine.database().clone());
         let pg_adapter = CustomTypePgAdapter::new(pg_engine.database())
             .expect("the catalog indexes")
             .register("mood", MoodBinding)

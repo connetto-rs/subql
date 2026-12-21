@@ -1,20 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
-type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 const PG_DDL: &str = "CREATE TABLE readings (id INT PRIMARY KEY, value DOUBLE PRECISION, \
                       whole INT, exact NUMERIC)";
 
 fn pg_engine() -> (PgEngine, TableId) {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<Postgres, _>(&db, "readings")
-        .expect("readings is in the catalog");
+    let db = crate::common::catalog(PG_DDL);
+    let table =
+        catalog_helpers::table_id::<Postgres>(&db, "readings").expect("readings is in the catalog");
     (SubscriptionEngine::new(db), table)
 }
 
@@ -68,6 +66,15 @@ fn pg_nan_outranks_a_widened_operand() {
         "value >= whole",
         "value > exact",
         "value >= exact",
+        "value = value",
+        "value = 'NaN'",
+        "value >= 'NaN'",
+        "whole < value",
+        "exact < value",
+        "whole <= value",
+        "exact <= value",
+        "value > 0",
+        "value >= 1",
     ] {
         assert!(
             pg_notifies(&format!("SELECT * FROM readings WHERE {predicate}")),
@@ -75,7 +82,20 @@ fn pg_nan_outranks_a_widened_operand() {
              the engine widens to a double"
         );
     }
-    for predicate in ["value < whole", "value <= whole", "value < exact"] {
+    for predicate in [
+        "value < whole",
+        "value <= whole",
+        "value < exact",
+        "value <> value",
+        "value < 'NaN'",
+        "value > 'NaN'",
+        "whole > value",
+        "exact > value",
+        "whole >= value",
+        "exact >= value",
+        "value < 0",
+        "value <= 1",
+    ] {
         assert!(
             !pg_notifies(&format!("SELECT * FROM readings WHERE {predicate}")),
             "`{predicate}` is false for a NaN row: nothing is above NaN"

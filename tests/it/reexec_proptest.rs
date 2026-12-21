@@ -15,11 +15,10 @@
 #![allow(clippy::unwrap_used, clippy::cast_precision_loss)]
 
 use proptest::prelude::*;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use std::collections::BTreeMap;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
+use subql::PgDieselDatabase;
 use subql::{
     ColumnId, DefaultIds, Registered, SubscriptionEngine, SubscriptionRequest, TableId, Tier,
 };
@@ -27,16 +26,14 @@ use subql::{
 const PRICE: ColumnId = 1;
 const STATUS: ColumnId = 3;
 
-fn catalog() -> ParserDB {
-    ParserDB::parse(
-        &PostgreSqlDialect {},
+fn catalog() -> PgDieselDatabase {
+    crate::common::catalog(
         "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);",
     )
-    .unwrap()
 }
 
-fn orders_id(database: &ParserDB) -> TableId {
-    subql::catalog_helpers::table_id::<Postgres, _>(database, "orders").expect("orders table")
+fn orders_id(database: &PgDieselDatabase) -> TableId {
+    subql::catalog_helpers::table_id::<Postgres>(database, "orders").expect("orders table")
 }
 
 // orders columns: id=0, price=1, quantity=2, status=3.
@@ -88,7 +85,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     ]
 }
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 const fn value(price: i64) -> Value<Postgres> {
     Value::Float(price as f64)
@@ -175,19 +172,19 @@ fn dispatch_and_service(
 proptest! {
     /// MIN: correctness + triggers fire iff the op removed/displaced the extreme.
     #[test]
-    fn min_partial(ops in prop::collection::vec(op_strategy(), 0..40)) {
+    fn min_partial(ops in prop::collection::vec(op_strategy(), 0..40), is_min in any::<bool>()) {
         let database = catalog();
         let tid = orders_id(&database);
-        let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(
+        let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(
 
             database,
 
         );
         let mut engine = inner;
-        let qid = register(&mut engine, true);
+        let qid = register(&mut engine, is_min);
         let mut current: Value<Postgres> = Value::Null;
         let mut model: BTreeMap<i64, i64> = BTreeMap::new();
-        prop_assert_eq!(&current, &extremum(&model, true));
+        prop_assert_eq!(&current, &extremum(&model, is_min));
 
         for op in ops {
             let cur = current.clone();
@@ -198,14 +195,14 @@ proptest! {
                     if model.contains_key(&id) { continue; }
                     model.insert(id, price);
                     let (_u, t) = dispatch_and_service(
-                        &mut engine, qid, &insert_event(tid, id, price), &model, true, &mut current);
+                        &mut engine, qid, &insert_event(tid, id, price), &model, is_min, &mut current);
                     prop_assert_eq!(t, 0, "insert must not trigger");
                 }
                 Op::Delete { id } => {
                     let Some(p) = model.remove(&id) else { continue };
                     let expect_trigger = displaces(p);
                     let (_u, t) = dispatch_and_service(
-                        &mut engine, qid, &delete_event(tid, id, p), &model, true, &mut current);
+                        &mut engine, qid, &delete_event(tid, id, p), &model, is_min, &mut current);
                     prop_assert_eq!(t, usize::from(expect_trigger),
                         "delete triggers iff it removes the current extreme");
                 }
@@ -215,7 +212,7 @@ proptest! {
                     model.insert(id, price);
                     let (_u, t) = dispatch_and_service(
                         &mut engine, qid, &update_event(tid, id, old, price, &[PRICE]),
-                        &model, true, &mut current);
+                        &model, is_min, &mut current);
                     prop_assert_eq!(t, usize::from(expect_trigger),
                         "price update triggers iff it displaces the extreme");
                 }
@@ -225,12 +222,12 @@ proptest! {
                     // skip optimization must hold (no update, no trigger).
                     let (u, t) = dispatch_and_service(
                         &mut engine, qid, &update_event(tid, id, p, p, &[STATUS]),
-                        &model, true, &mut current);
+                        &model, is_min, &mut current);
                     prop_assert_eq!(u, 0);
                     prop_assert_eq!(t, 0, "unrelated-column update must not trigger");
                 }
             }
-            prop_assert_eq!(&current, &extremum(&model, true));
+            prop_assert_eq!(&current, &extremum(&model, is_min));
         }
     }
 

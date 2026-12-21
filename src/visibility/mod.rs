@@ -79,11 +79,10 @@ mod tests {
     use super::{EventRow, RowView, RowWrite, Verdict, VisibilityPolicy, WriteOp};
     use crate::backend::{CdcEvent, Pg18, Postgres, RowKind, Value};
     use crate::testing::{block_on, TestEvent, YieldOnce};
+    use crate::PgDieselDatabase;
     use crate::{catalog_helpers, TableId};
     use core::future::Future;
     use pg_walstream::{ChangeEvent, ColumnValue, EventType, Lsn, RowData};
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
 
     /// `change` as the first row of transaction 3, committing at `0x10`.
     fn positioned(change: ChangeEvent) -> crate::PgChangeEvent {
@@ -93,14 +92,10 @@ mod tests {
         )
     }
 
-    fn catalog() -> (ParserDB, TableId) {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);",
-        )
-        .expect("catalog DDL parses");
+    fn catalog() -> (PgDieselDatabase, TableId) {
+        let db = crate::testdb::database("CREATE TABLE docs (id INT PRIMARY KEY, owner INT);");
         let docs =
-            catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
+            catalog_helpers::table_id::<Postgres>(&db, "docs").expect("docs is in the catalog");
         (db, docs)
     }
 
@@ -238,13 +233,9 @@ mod tests {
         assert!(EventRow::new(&truncate, &db, RowKind::Pk).is_none());
     }
 
-    /// A table the catalog does not know must not produce a view either.
-    /// A name-resolving event reports `TableId::MAX` for one, which is
-    /// the sentinel the engine turns into `UnknownTableId` and which a
-    /// policy must never be handed as though it were a real table.
     #[test]
     fn no_view_for_a_table_the_catalog_does_not_know() {
-        let (db, _docs) = catalog();
+        let (database, _docs) = catalog();
         let stranger = positioned(ChangeEvent {
             event_type: EventType::Insert {
                 schema: "public".into(),
@@ -256,15 +247,8 @@ mod tests {
             metadata: None,
             xid: None,
         });
-        assert_eq!(
-            stranger.table_id(&db),
-            TableId::MAX,
-            "the event itself still reports the sentinel"
-        );
-        assert!(
-            EventRow::current(&stranger, &db).is_none(),
-            "the view refuses the sentinel rather than passing it to a policy"
-        );
+        assert_eq!(stranger.table_id(&database), TableId::MAX);
+        assert!(EventRow::current(&stranger, &database).is_none());
     }
 
     /// A cell that was carried but cannot be decoded is an error, not an

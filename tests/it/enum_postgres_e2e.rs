@@ -1,6 +1,4 @@
-//! Docker-backed reads of a PostgreSQL enumerated column through the
-//! re-execution connectors: a label reads back as its text, through every
-//! read path, and a user-declared type that is not enumerated stays refused.
+//! PostgreSQL enum labels decode through each connector.
 
 #![allow(clippy::unwrap_used)]
 
@@ -34,9 +32,7 @@ fn expected_roles() -> Vec<Vec<Value<Postgres>>> {
 /// A page, a scalar, and a cursor of the PostgreSQL connector each read a
 /// label as its text, and a NULL as a NULL.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn labels_read_back_through_the_postgres_connector() {
-    common::assert_docker_available();
     let db = common::pg_database();
     db.connect().batch_execute(SETUP).unwrap();
     let connector = PgDieselConnector::new(db.connect());
@@ -66,9 +62,7 @@ fn labels_read_back_through_the_postgres_connector() {
 /// The connector generic over any diesel connection reads a label as its
 /// text over a PostgreSQL connection.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn labels_read_back_through_the_generic_connector() {
-    common::assert_docker_available();
     let db = common::pg_database();
     db.connect().batch_execute(SETUP).unwrap();
     let connector: DieselConnector<PgConnection, Pg18> = DieselConnector::new(db.connect());
@@ -91,9 +85,7 @@ fn labels_read_back_through_the_generic_connector() {
 /// A composite has no `Value` to become, so a read of one fails rather than
 /// passing its binary form off as a label.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn a_composite_cell_stays_refused() {
-    common::assert_docker_available();
     let db = common::pg_database();
     db.connect().batch_execute(SETUP).unwrap();
     let connector = PgDieselConnector::new(db.connect());
@@ -110,14 +102,12 @@ fn a_composite_cell_stays_refused() {
 /// cursor.
 #[cfg(feature = "executor-diesel-async-postgres")]
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn labels_read_back_through_the_async_connector() {
     use diesel_async::pooled_connection::bb8::Pool;
     use diesel_async::pooled_connection::AsyncDieselConnectionManager;
     use diesel_async::AsyncPgConnection;
     use subql::reexec::{AsyncConnector, PgAsyncDieselConnector};
 
-    common::assert_docker_available();
     let db = common::pg_database();
     db.connect().batch_execute(SETUP).unwrap();
     let url = db.url();

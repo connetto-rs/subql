@@ -1,7 +1,5 @@
 //! Shared registration and dispatch helpers.
 
-use sql_traits::structs::ParserDB;
-
 use subql::backend::PgVersion;
 use subql::backend::Postgres;
 use subql::backend::Value;
@@ -14,12 +12,11 @@ pub fn notifies<V>(ddl: &str, table: &str, predicate: &str, cells: Vec<Value<Pos
 where
     V: PgVersion + 'static,
 {
-    let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).expect("DDL parses");
+    let db = crate::common::catalog(ddl);
     // Every copy resolved the table through `Postgres` whatever the backend.
     let table_id =
-        catalog_helpers::table_id::<Postgres, _>(&db, table).expect("the table is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+        catalog_helpers::table_id::<Postgres>(&db, table).expect("the table is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> = SubscriptionEngine::new(db);
     let registered = engine
         .register(SubscriptionRequest::new(1u64, predicate))
         .expect("the predicate registers");
@@ -40,9 +37,8 @@ pub fn register<V>(ddl: &str, predicate: &str) -> Registered<V>
 where
     V: PgVersion + 'static,
 {
-    let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).expect("DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+    let db = crate::common::catalog(ddl);
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> = SubscriptionEngine::new(db);
     engine
         .register(SubscriptionRequest::new(1u64, predicate))
         .expect("registration succeeds, in process or as a read")
@@ -54,9 +50,8 @@ pub fn served<V>(ddl: &str, predicate: &str) -> bool
 where
     V: PgVersion + 'static,
 {
-    let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).expect("DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+    let db = crate::common::catalog(ddl);
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> = SubscriptionEngine::new(db);
     engine
         .register(SubscriptionRequest::new(1u64, predicate))
         .is_ok_and(|registered| registered.not_served_because.is_none())

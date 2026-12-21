@@ -7,7 +7,6 @@ use crate::backend::{CdcEvent, CellPresence, EventRow, Postgres};
 use crate::compiler::Possible;
 use crate::runtime::{ids::ConsumerOrdinal, partition::TablePartition};
 use crate::types::{ConsumerMatch, EvaluationFailure, UnansweredCell};
-use sql_traits::prelude::DatabaseLike;
 
 struct Verdict {
     matched: bool,
@@ -15,16 +14,15 @@ struct Verdict {
     unanswered: Option<crate::ColumnId>,
 }
 
-fn evaluate<I, E, DB>(
+fn evaluate<I, E>(
     pred: &Predicate<E::Version>,
     store: &PredicateStore<I, E::Version>,
     ordinal: ConsumerOrdinal,
-    context: &mut EvalContext<'_, E, DB>,
+    context: &mut EvalContext<'_, E>,
 ) -> Result<Verdict, DispatchError>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let mut truths = [Possible::ANY; crate::compiler::MAX_TERMS_PER_FILTER];
     let mut term_absent = None;
@@ -74,14 +72,13 @@ where
     }
 }
 
-fn candidate<E, DB>(
+fn candidate<E>(
     pred: &Predicate<E::Version>,
-    context: &EvalContext<'_, E, DB>,
+    context: &EvalContext<'_, E>,
     arity: &mut Option<usize>,
 ) -> Result<bool, DispatchError>
 where
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     use crate::runtime::indexes::IndexableAtom;
     let mut probe =
@@ -177,18 +174,17 @@ fn report_unanswered<I, E>(
     );
 }
 
-fn update<I, E, DB>(
+fn update<I, E>(
     pred: &Predicate<E::Version>,
     store: &PredicateStore<I, E::Version>,
     ordinal: ConsumerOrdinal,
     consumer: I::ConsumerId,
-    context: &mut EvalContext<'_, E, DB>,
+    context: &mut EvalContext<'_, E>,
     out: &mut ConsumerMatch<I, E::Checkpoint>,
 ) -> Result<Option<Slot>, DispatchError>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     context.row = RowKind::New;
     let new = evaluate(pred, store, ordinal, context)?;
@@ -227,18 +223,17 @@ where
     })
 }
 
-pub fn match_consumer<I, E, DB>(
+pub fn match_consumer<I, E>(
     event: &E,
     partition: &TablePartition<I, E::Version>,
     ordinal: ConsumerOrdinal,
     consumer: I::ConsumerId,
     vm: &mut Vm<Postgres<E::Version>>,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> Result<ConsumerMatch<I, E::Checkpoint>, DispatchError>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let snapshot = partition.load_snapshot();
     let store = &snapshot.predicates;

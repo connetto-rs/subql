@@ -161,7 +161,7 @@ fn pg_jsonb(value: &serde_json::Value) -> Value<Postgres> {
 
 #[cfg(feature = "executor-diesel-postgres")]
 #[test]
-#[ignore = "requires Docker"]
+
 fn postgres_keys_match_group_by_equality() {
     use schema::pg_groups::dsl as groups;
 

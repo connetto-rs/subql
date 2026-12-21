@@ -1131,102 +1131,121 @@ mod tests {
         );
     }
 
-    /// A seed snapshot taken after one subject's grant of a row is withdrawn re-seeds the state the withdrawal left, and an ordinal claiming no subject still records an empty seed.
+    #[cfg(feature = "membership-term")]
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one contract checked across its cases"
+    )]
     fn snapshot_seeds_roundtrips_the_state_a_withdrawal_leaves() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-        let pred = store.add_predicate(make_predicate(0, 0xAA11));
-        let ordinal = ConsumerOrdinal::new(0);
-        let s1 = TermKey::String("s1".into());
-        let s2 = TermKey::String("s2".into());
-        let r1 = vec![TermKey::Int(1)];
-        let r2 = vec![TermKey::Int(2)];
-        let r3 = vec![TermKey::Int(3)];
+        use crate::backend::{Postgres, Value};
+        use crate::testing::{deployment, TestEvent};
+        use crate::{SubscriptionEngine, SubscriptionRequest};
 
-        store.seed_term(
-            pred,
-            0,
-            ordinal,
-            &[s1.clone(), s2.clone()],
-            vec![
-                (s1.clone(), r1.clone()),
-                (s2.clone(), r1.clone()),
-                (s1.clone(), r2.clone()),
-                (s2.clone(), r3.clone()),
-            ],
-        );
-
-        let one = RoaringBitmap::from_iter([ordinal.get()]);
-        store
-            .term_members_mut(pred, 0)
-            .expect("seeded above")
-            .narrow(&r1, &s1, &one);
-
-        let members = store.term_members(pred, 0).expect("seeded above");
-        let seeds = members.snapshot_seeds();
-        assert_eq!(seeds.len(), 1);
-        let (seeded, seed) = seeds.into_iter().next().expect("one seed");
-        assert_eq!(seeded, ordinal);
-        assert_eq!(seed.subjects.len(), 2);
-        assert!(seed.subjects.contains(&s1));
-        assert!(seed.subjects.contains(&s2));
-        assert_eq!(seed.rows.len(), 3);
-        let grants = |subject: &TermKey, row: &TermRow| {
-            seed.rows
-                .iter()
-                .any(|(held_subject, held_row)| *held_subject == *subject && *held_row == *row)
-        };
-        assert!(grants(&s2, &r1), "r1 survives through the grant s2 kept");
-        assert!(grants(&s1, &r2));
-        assert!(grants(&s2, &r3));
-        assert!(
-            !seed
-                .rows
-                .iter()
-                .any(|(subject, row)| subject == &s1 && row == &r1),
-            "the withdrawn grant of r1 must not reappear in the seed"
-        );
-
-        let mut restored = PredicateStore::<DefaultIds, Pg18>::new();
-        let restored_pred = restored.add_predicate(make_predicate(0, 0xAA11));
-        restored.seed_term(restored_pred, 0, ordinal, &seed.subjects, seed.rows);
-        let after = restored
-            .term_members(restored_pred, 0)
-            .expect("seeded above");
-        assert_eq!(after.claimed, members.claimed);
-        assert_eq!(after.several, members.several);
-        for subject in [&s1, &s2] {
-            assert_eq!(after.claimed_by(subject), members.claimed_by(subject));
+        const DDL: &str = "CREATE TABLE memberships (subject TEXT, project INTEGER);
+             CREATE TABLE documents (id INTEGER PRIMARY KEY, project INTEGER);";
+        const QUERY: &str = "SELECT * FROM documents WHERE project IN
+            (SELECT project FROM memberships WHERE subject = ANY(string_to_array(current_setting('app.subjects', true), ',')))";
+        let storage = tempfile::tempdir().expect("the store opens");
+        let database = crate::testdb::deployment_database(DDL);
+        let documents = crate::catalog_helpers::table_id::<Postgres>(&database, "documents")
+            .expect("the document table exists");
+        let memberships = crate::catalog_helpers::table_id::<Postgres>(&database, "memberships")
+            .expect("the membership table exists");
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::with_storage(database, storage.path().to_path_buf())
+                .expect("the engine opens")
+                .into_parts()
+                .0
+                .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
+        engine
+            .register(
+                SubscriptionRequest::new(1, QUERY)
+                    .subjects(vec![
+                        Value::String("first".into()),
+                        Value::String("second".into()),
+                    ])
+                    .term_values(
+                        vec!["project"],
+                        [("first", 1), ("second", 1), ("first", 2), ("second", 3)]
+                            .into_iter()
+                            .map(|(subject, project)| {
+                                (Value::String(subject.into()), vec![Value::Int(project)])
+                            })
+                            .collect(),
+                    ),
+            )
+            .expect("the grants register");
+        engine
+            .register(
+                SubscriptionRequest::new(2, QUERY)
+                    .subjects(vec![])
+                    .term_values(vec!["project"], vec![]),
+            )
+            .expect("the empty claim registers");
+        engine
+            .consumers(&TestEvent::delete(
+                memberships,
+                vec![Value::String("first".into()), Value::Int(1)],
+            ))
+            .expect("the first grant is withdrawn");
+        engine
+            .snapshot_table(documents)
+            .expect("the grants persist");
+        drop(engine);
+        let database = crate::testdb::deployment_database(DDL);
+        let mut restored: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::with_storage(database, storage.path().to_path_buf())
+                .expect("the engine reopens")
+                .into_parts()
+                .0
+                .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
+        for project in [1, 2, 3] {
+            assert_eq!(
+                restored
+                    .consumers(&TestEvent::insert(
+                        documents,
+                        vec![Value::Int(10), Value::Int(project)]
+                    ))
+                    .expect("the retained grant dispatches")
+                    .inserted(),
+                &[1]
+            );
         }
-        let granted = |members: &TermMembers, row: &TermRow| {
-            members
-                .granted_by
-                .get(&ordinal)
-                .and_then(|rows| rows.get(row))
-                .cloned()
-                .unwrap_or_default()
-        };
-        for row in [&r1, &r2, &r3] {
-            assert_eq!(granted(after, row), granted(members, row));
-            assert_eq!(after.admits(row), members.admits(row));
-        }
-
-        let mut bare = PredicateStore::<DefaultIds, Pg18>::new();
-        let bare_pred = bare.add_predicate(make_predicate(1, 0xAA22));
-        let bare_ordinal = ConsumerOrdinal::new(0);
-        bare.seed_term(bare_pred, 0, bare_ordinal, &[], Vec::new());
-        let bare_seeds = bare
-            .term_members(bare_pred, 0)
-            .expect("seeded above")
-            .snapshot_seeds();
+        let narrowing = restored
+            .consumers(&TestEvent::delete(
+                memberships,
+                vec![Value::String("second".into()), Value::Int(1)],
+            ))
+            .expect("the remaining grant is withdrawn");
+        assert_eq!(narrowing.narrowings().len(), 1);
+        assert!(!narrowing.narrowings()[0].entered);
         assert_eq!(
-            bare_seeds.len(),
-            1,
-            "an ordinal that claims no subject still records a seed"
+            restored
+                .consumers(&TestEvent::insert(
+                    documents,
+                    vec![Value::Int(10), Value::Int(1)]
+                ))
+                .expect("the removed grant dispatches")
+                .inserted(),
+            [0_u64; 0]
         );
-        assert_eq!(bare_seeds[0].0, bare_ordinal);
-        assert_eq!(bare_seeds[0].1.subjects, []);
-        assert_eq!(bare_seeds[0].1.rows, []);
+        restored
+            .consumers(&TestEvent::insert(
+                memberships,
+                vec![Value::String("third".into()), Value::Int(4)],
+            ))
+            .expect("an unclaimed subject dispatches");
+        assert_eq!(
+            restored
+                .consumers(&TestEvent::insert(
+                    documents,
+                    vec![Value::Int(10), Value::Int(4)]
+                ))
+                .expect("the empty claim stays empty")
+                .inserted(),
+            [0_u64; 0]
+        );
     }
 
     #[test]

@@ -22,35 +22,37 @@ use sqlite_diff_rs::Value as WireValue;
 /// When two tables answer the same name, the first table the catalog
 /// yields wins, matching the linear scan this index replaced.
 #[derive(Debug)]
-pub struct ColumnIndex<'db, DB: DatabaseLike> {
+pub struct ColumnIndex<'db> {
     /// Whether names compare without ASCII case, as SQLite compares them.
     caseless: bool,
     hasher: hashbrown::DefaultHashBuilder,
-    tables: hashbrown::HashTable<IndexedTable<'db, DB>>,
+    tables: hashbrown::HashTable<IndexedTable<'db>>,
 }
 
 /// One table's stored name and its columns in ordinal order.
 #[derive(Debug)]
-struct IndexedTable<'db, DB: DatabaseLike> {
+struct IndexedTable<'db> {
     name: Cow<'db, str>,
-    columns: Vec<IndexedColumn<'db, DB>>,
+    columns: Vec<IndexedColumn<'db>>,
 }
 
 /// A column and the name the engine stores for it.
 #[derive(Debug)]
-struct IndexedColumn<'db, DB: DatabaseLike> {
-    column: &'db DB::Column,
+struct IndexedColumn<'db> {
+    column: &'db pg_diesel::model_metadata::PgColumn,
     name: Cow<'db, str>,
 }
 
-impl<'db, DB: DatabaseLike> ColumnIndex<'db, DB> {
+impl<'db> ColumnIndex<'db> {
     /// Walk the catalog once and index it under the names the PostgreSQL
     /// stores.
     ///
     /// # Errors
     /// [`CatalogError::Lookup`](crate::CatalogError::Lookup) when the
     /// catalog fails to yield a table's columns.
-    pub fn new<V: PgVersion + 'static>(catalog: &'db DB) -> Result<Self, crate::CatalogError> {
+    pub fn new<V: PgVersion + 'static>(
+        catalog: &'db crate::PgDieselDatabase,
+    ) -> Result<Self, crate::CatalogError> {
         let mut index = Self {
             caseless: matches!(
                 <Postgres<V> as Backend>::WIRE_TABLE_NAME_CASE,
@@ -74,7 +76,7 @@ impl<'db, DB: DatabaseLike> ColumnIndex<'db, DB> {
                     name: crate::catalog_helpers::stored_column_name::<V, _>(column),
                 })
                 .collect();
-            let name = crate::catalog_helpers::stored_name_of::<V, _>(table).name;
+            let name = crate::catalog_helpers::stored_name_of::<V>(table).name;
             if index.table(&name).is_none() {
                 let hash = name_hash(&index.hasher, &name);
                 index
@@ -89,7 +91,11 @@ impl<'db, DB: DatabaseLike> ColumnIndex<'db, DB> {
 
     /// The column at `index` of `table_name`, or `None` when the catalog
     /// knows no such table or the index is out of range.
-    pub fn column_at(&self, table_name: &str, index: usize) -> Option<&'db DB::Column> {
+    pub fn column_at(
+        &self,
+        table_name: &str,
+        index: usize,
+    ) -> Option<&'db pg_diesel::model_metadata::PgColumn> {
         Some(self.table(table_name)?.columns.get(index)?.column)
     }
 
@@ -100,7 +106,7 @@ impl<'db, DB: DatabaseLike> ColumnIndex<'db, DB> {
         Some(&self.table(table_name)?.columns.get(index)?.name)
     }
 
-    fn table(&self, table_name: &str) -> Option<&IndexedTable<'db, DB>> {
+    fn table(&self, table_name: &str) -> Option<&IndexedTable<'db>> {
         self.tables
             .find(name_hash(&self.hasher, table_name), |entry| {
                 if self.caseless {

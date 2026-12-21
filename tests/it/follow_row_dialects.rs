@@ -2,8 +2,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 
 use subql::testing::TestEvent;
@@ -25,28 +23,31 @@ const CONSUMER: u64 = 1;
 /// a shared one without the site losing its only coverage.
 #[test]
 fn follow_row_survives_a_quoted_key_column() {
-    const QUOTED_DDL: &str = "CREATE TABLE users (\"a\"\"b\" INT PRIMARY KEY, name TEXT);";
+    for key in ["id", "MixedKey", "\"a\"\"b\""] {
+        let db = crate::common::catalog(&format!(
+            "CREATE TABLE users ({key} INT PRIMARY KEY, name TEXT);"
+        ));
+        let users = catalog_helpers::table_id::<Postgres>(&db, "users").unwrap();
+        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(db);
 
-    let db = ParserDB::parse(&PostgreSqlDialect {}, QUOTED_DDL).unwrap();
-    let users = catalog_helpers::table_id::<Postgres, _>(&db, "users").unwrap();
-    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, _>::new(db);
+        engine
+            .follow_row(CONSUMER, "users", vec![Value::Int(7)])
+            .expect("follow row keyed on a delimiter-carrying column");
 
-    engine
-        .follow_row(CONSUMER, "users", vec![Value::Int(7)])
-        .expect("follow row keyed on a delimiter-carrying column");
+        let followed =
+            TestEvent::<Pg18>::insert(users, vec![Value::Int(7), Value::String("ann".into())])
+                .with_pk_columns([0u16]);
+        assert_eq!(
+            engine.consumers(&followed).unwrap().inserted(),
+            vec![CONSUMER]
+        );
 
-    let followed =
-        TestEvent::<Pg18>::insert(users, vec![Value::Int(7), Value::String("ann".into())])
-            .with_pk_columns([0u16]);
-    assert_eq!(
-        engine.consumers(&followed).unwrap().inserted(),
-        vec![CONSUMER]
-    );
-
-    let other = TestEvent::<Pg18>::insert(users, vec![Value::Int(8), Value::String("bob".into())])
-        .with_pk_columns([0u16]);
-    assert!(
-        engine.consumers(&other).unwrap().inserted().is_empty(),
-        "row 8 was not followed, only row 7"
-    );
+        let other =
+            TestEvent::<Pg18>::insert(users, vec![Value::Int(8), Value::String("bob".into())])
+                .with_pk_columns([0u16]);
+        assert!(
+            engine.consumers(&other).unwrap().inserted().is_empty(),
+            "row 8 was not followed, only row 7"
+        );
+    }
 }

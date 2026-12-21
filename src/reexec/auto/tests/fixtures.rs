@@ -195,13 +195,13 @@ impl crate::RegistrationRequest<DefaultIds, Pg18> for DisagreeingRegistrationReq
 pub(super) fn engine_with_values(
     values: Vec<Value<Postgres>>,
 ) -> (
-    AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, SyncMode<MockConnector>>,
+    AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, SyncMode<MockConnector>>,
     TableId,
 ) {
     let database = catalog();
-    let orders_id = crate::catalog_helpers::table_id::<Postgres, _>(&database, "orders")
+    let orders_id = crate::catalog_helpers::table_id::<Postgres>(&database, "orders")
         .expect("orders table exists");
-    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(database);
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(database);
     (
         AutoResolvingEngine::new(inner, SyncMode(MockConnector::new(values))),
         orders_id,

@@ -1,4 +1,4 @@
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 
 use crate::backend::{ArrayCell, CdcEvent, Postgres, RowKind, Value};
 use crate::{ColumnId, EventKind, TableId, ValueError};
@@ -50,14 +50,14 @@ const fn image_exists(kind: EventKind, row: RowKind) -> bool {
 /// populated one without decoding. A caller that asks about previous
 /// versions still has to require `FULL`
 /// (see [`REPLICA_IDENTITY_AUDIT_SQL`](crate::REPLICA_IDENTITY_AUDIT_SQL)).
-pub struct EventRow<'a, E, DB> {
+pub struct EventRow<'a, E> {
     event: &'a E,
-    db: &'a DB,
+    db: &'a PgDieselDatabase,
     row: RowKind,
     table: TableId,
 }
 
-impl<'a, E: CdcEvent, DB: DatabaseLike> EventRow<'a, E, DB> {
+impl<'a, E: CdcEvent> EventRow<'a, E> {
     /// View of the row image `row` selects, or [`None`] when the event
     /// does not carry it or its table is not in `db`.
     ///
@@ -70,7 +70,7 @@ impl<'a, E: CdcEvent, DB: DatabaseLike> EventRow<'a, E, DB> {
     /// event. Sources reduce a raw stream to row events
     /// before anything reaches the engine, and the same applies here.
     #[must_use]
-    pub fn new(event: &'a E, db: &'a DB, row: RowKind) -> Option<Self> {
+    pub fn new(event: &'a E, db: &'a PgDieselDatabase, row: RowKind) -> Option<Self> {
         if !image_exists(event.kind(), row) {
             return None;
         }
@@ -90,7 +90,7 @@ impl<'a, E: CdcEvent, DB: DatabaseLike> EventRow<'a, E, DB> {
     ///
     /// [`None`] for a delete or a truncate, which have no post-image.
     #[must_use]
-    pub fn current(event: &'a E, db: &'a DB) -> Option<Self> {
+    pub fn current(event: &'a E, db: &'a PgDieselDatabase) -> Option<Self> {
         Self::new(event, db, RowKind::New)
     }
 
@@ -100,7 +100,7 @@ impl<'a, E: CdcEvent, DB: DatabaseLike> EventRow<'a, E, DB> {
     /// Complete per column only under `REPLICA IDENTITY FULL`. See
     /// [`RowView`] and the note on [`EventRow`].
     #[must_use]
-    pub fn previous(event: &'a E, db: &'a DB) -> Option<Self> {
+    pub fn previous(event: &'a E, db: &'a PgDieselDatabase) -> Option<Self> {
         Self::new(event, db, RowKind::Old)
     }
 
@@ -111,7 +111,7 @@ impl<'a, E: CdcEvent, DB: DatabaseLike> EventRow<'a, E, DB> {
     }
 }
 
-impl<E: CdcEvent, DB: DatabaseLike> RowView for EventRow<'_, E, DB> {
+impl<E: CdcEvent> RowView for EventRow<'_, E> {
     type Version = E::Version;
 
     fn table_id(&self) -> TableId {

@@ -7,6 +7,7 @@
 //! server does not serve and may declare a table's columns in another order.
 
 use hashbrown::HashMap;
+use pg_diesel::PgDieselDatabase;
 use sql_traits::prelude::{ColumnLike, DatabaseLike, TableLike};
 
 use crate::backend::Pg18;
@@ -63,7 +64,7 @@ pub struct ServedIds {
 
 impl ServedIds {
     /// Every table of `database` under its own ids.
-    pub(crate) fn identity<DB: DatabaseLike>(database: &DB) -> Result<Self, CatalogError> {
+    pub(crate) fn identity(database: &PgDieselDatabase) -> Result<Self, CatalogError> {
         let pairs = database.tables().filter_map(|table| {
             let id = TableId::try_from(database.table_id(table)?).ok()?;
             Some((id, id))
@@ -77,19 +78,19 @@ impl ServedIds {
     /// A served table `judged` lacks, or names ambiguously, stays unmatched.
     ///
     /// [`Engine::follow_access_rules`]: crate::SubscriptionEngine::follow_access_rules
-    pub(crate) fn matched<S: DatabaseLike, DB: DatabaseLike>(
-        served: &S,
-        judged: &DB,
+    pub(crate) fn matched(
+        served: &PgDieselDatabase,
+        judged: &PgDieselDatabase,
     ) -> Result<Self, CatalogError> {
-        let pairs = crate::access_rules::matched_tables::<Pg18, S, DB>(served, judged);
+        let pairs = crate::access_rules::matched_tables::<Pg18>(served, judged);
         Self::paired(served, judged, pairs)
     }
 
     /// Each served table of `pairs` beside the judged table paired with it,
     /// their columns matched by stored name.
-    fn paired<S: DatabaseLike, DB: DatabaseLike>(
-        served: &S,
-        judged: &DB,
+    fn paired(
+        served: &PgDieselDatabase,
+        judged: &PgDieselDatabase,
         pairs: impl IntoIterator<Item = (TableId, TableId)>,
     ) -> Result<Self, CatalogError> {
         let mut ids = Self {

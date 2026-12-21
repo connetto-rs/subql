@@ -15,7 +15,7 @@ use crate::backend::{CdcEvent, Value};
 use crate::{IdTypes, SubscriptionId};
 use async_lock::{Semaphore, SemaphoreGuardArc};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use sql_traits::prelude::DatabaseLike;
+
 use std::sync::Arc;
 
 mod jobs;
@@ -50,11 +50,10 @@ impl<V: PgVersion + 'static, X: AsyncConnector<Version = V>> ResolverMode<V> for
     type AuthContext = X::AuthContext;
 }
 
-impl<E, I, DB, X> AutoResolvingEngine<E, I, DB, AsyncMode<X>>
+impl<E, I, X> AutoResolvingEngine<E, I, AsyncMode<X>>
 where
     E: CdcEvent + Sync,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
     X: AsyncConnector<Version = E::Version>,
 {
     /// Cap the number of trigger re-executions that may be in flight
@@ -1033,20 +1032,18 @@ where
     }
 }
 
-impl<E, I, DB, X> crate::AsyncSubscriptionDispatch<I, E>
-    for AutoResolvingEngine<E, I, DB, AsyncMode<X>>
+impl<E, I, X> crate::AsyncSubscriptionDispatch<I, E> for AutoResolvingEngine<E, I, AsyncMode<X>>
 where
     E: CdcEvent + Send + Sync,
     E::Checkpoint: Send + Sync,
     I: IdTypes,
     I::ConsumerId: Send,
     I::SessionId: Send,
-    DB: DatabaseLike + Send + Sync + 'static,
     X: AsyncConnector<Version = E::Version>,
     X::AuthContext: Send + Sync,
 {
     type Notifications<'engine>
-        = super::Dispatch<'engine, E, I, DB, AsyncMode<X>>
+        = super::Dispatch<'engine, E, I, AsyncMode<X>>
     where
         Self: 'engine,
         E: 'engine;

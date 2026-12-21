@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use std::collections::BTreeMap;
+use std::future::Future;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -11,18 +10,11 @@ use subql::{
 };
 
 type Event = TestEvent<Pg18, PgLsn>;
-type Engine = DurableEngine<Event, DefaultIds, ParserDB>;
+type Engine = DurableEngine<Event, DefaultIds>;
 
-fn compiler() -> (
-    SubscriptionEngine<Event, DefaultIds, ParserDB>,
-    subql::TableId,
-) {
-    let db = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE items (id INT PRIMARY KEY, cost INT);",
-    )
-    .expect("catalog");
-    let table = catalog_helpers::table_id::<Postgres, _>(&db, "items").expect("items");
+fn compiler() -> (SubscriptionEngine<Event, DefaultIds>, subql::TableId) {
+    let db = crate::common::catalog("CREATE TABLE items (id INT PRIMARY KEY, cost INT);");
+    let table = catalog_helpers::table_id::<Postgres>(&db, "items").expect("items");
     (SubscriptionEngine::new(db), table)
 }
 
@@ -198,11 +190,7 @@ fn restore_refuses_only_the_instances_that_no_longer_authorize_or_fit() {
     assert_eq!(survivor.revision(), revision);
 
     // A catalog the stored operators no longer fit refuses each of them alone.
-    let drifted = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE items (id INT PRIMARY KEY, cost TEXT);",
-    )
-    .expect("drifted catalog");
+    let drifted = crate::common::catalog("CREATE TABLE items (id INT PRIMARY KEY, cost TEXT);");
     let restored = Engine::restore(
         SubscriptionEngine::new(drifted),
         context(),
@@ -283,7 +271,45 @@ fn history_gaps_wrong_sources_and_mixed_commit_events_cannot_advance_progress() 
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn isolated_capacity_failure_preserves_unread_until_failure_persistence_succeeds() {
+    let mut exact_quota = 1_000_000;
+    let mut exact = None;
+    for _ in 0..8 {
+        let (mut probe, table) = engine();
+        register(&mut probe, table, exact_quota);
+        let occupied = probe
+            .state_bytes(42)
+            .expect("durable state")
+            .expect("durable state");
+        if occupied == exact_quota {
+            exact = Some((probe, table));
+            break;
+        }
+        exact_quota = occupied;
+    }
+    let (mut exact, table) = exact.expect("the quota encoding stabilizes");
+    assert_eq!(
+        exact.state_bytes(42).expect("durable state"),
+        Some(exact_quota)
+    );
+    let event = Event::update(
+        table,
+        vec![Value::Int(1), Value::Int(5)],
+        vec![Value::Int(1), Value::Int(5)],
+    )
+    .with_checkpoint(PgLsn(128));
+    exact
+        .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(128), &[event])
+        .expect("durable state")
+        .expect("durable state")
+        .persist(|_| Ok::<_, ()>(()))
+        .expect("durable state");
+    assert!(matches!(exact.failure(42).map(|failure| &failure.cause),
+        Some(DurableFailureCause::Capacity { quota }) if *quota == exact_quota));
     let (mut measured, table) = engine();
     register(&mut measured, table, 1_000_000);
     let quota = measured
@@ -355,6 +381,18 @@ fn isolated_capacity_failure_preserves_unread_until_failure_persistence_succeeds
     assert_eq!(engine.failure(42).expect("isolated failure").at, PgLsn(3));
     assert_eq!(engine.last_valid(43), Some(&PgLsn(3)));
     assert_eq!(engine.unread(43), Some(&PgLsn(3)));
+    let restored = Engine::restore(
+        compiler().0,
+        context(),
+        engine.revision(),
+        PgLsn(3),
+        &engine.checkpoint().expect("checkpoint"),
+        |_, _| Ok(()),
+    )
+    .expect("restore isolated failure")
+    .engine;
+    assert_eq!(restored.failure(42), engine.failure(42));
+    assert_eq!(restored.unread(42), Some(&PgLsn(2)));
 }
 
 /// Instance 42 divides by `cost` and instance 43 counts, both advanced to `PgLsn(2)`.
@@ -522,6 +560,37 @@ fn restore_refuses_every_inconsistent_record() {
         )
     };
     assert!(restore(&bytes).is_ok());
+    assert!(Engine::restore(
+        compiler().0,
+        context(),
+        engine.revision() + 1,
+        PgLsn(3),
+        &bytes,
+        |_, _| Ok(()),
+    )
+    .is_err());
+    let mut wrong_source = context();
+    wrong_source.source.push(0);
+    assert!(Engine::restore(
+        compiler().0,
+        wrong_source,
+        engine.revision(),
+        PgLsn(3),
+        &bytes,
+        |_, _| Ok(()),
+    )
+    .is_err());
+    let mut wrong_authority = context();
+    wrong_authority.authority.push(0);
+    assert!(Engine::restore(
+        compiler().0,
+        wrong_authority,
+        engine.revision(),
+        PgLsn(3),
+        &bytes,
+        |_, _| Ok(()),
+    )
+    .is_err());
     let forge = |change: fn(&mut StoredCheckpoint)| {
         let mut forged = stored.clone();
         change(&mut forged);
@@ -534,7 +603,10 @@ fn restore_refuses_every_inconsistent_record() {
             DurableFailureCause::Capacity { quota };
     });
     assert!(restore(&consistent_capacity).is_ok());
-    let forgeries: [Forgery; 11] = [
+    let forgeries: [Forgery; 12] = [
+        ("a healthy record over quota", |forged| {
+            healthy(forged).quota = 1;
+        }),
         ("another envelope version", |forged| forged.version = 1),
         ("another backend", |forged| forged.backend.push('X')),
         ("another checkpoint type", |forged| {
@@ -609,6 +681,26 @@ async fn persistence_errors_return_admission_and_transaction_for_retry() {
 
     let events =
         [Event::insert(table, vec![Value::Int(2), Value::Int(4)]).with_checkpoint(PgLsn(2))];
+    drop(
+        engine
+            .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &events)
+            .expect("prepare")
+            .expect("new commit"),
+    );
+    assert_eq!(engine.checkpoint_position(), &PgLsn(1));
+    {
+        let prepared = engine
+            .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &events)
+            .expect("prepare")
+            .expect("new commit");
+        let mut cancelled =
+            std::pin::pin!(prepared
+                .persist_async(async |_| { std::future::pending::<Result<(), ()>>().await }));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(Future::poll(cancelled.as_mut(), &mut context).is_pending());
+    }
+    assert_eq!(engine.checkpoint_position(), &PgLsn(1));
+    assert_eq!(engine.unread(42), None);
     let prepared = engine
         .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &events)
         .expect("prepare")
@@ -623,6 +715,10 @@ async fn persistence_errors_return_admission_and_transaction_for_retry() {
         .persist_async(async |_| Ok::<_, ()>(()))
         .await
         .expect("the retained transaction retries");
+    assert!(engine
+        .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &events)
+        .expect("duplicate commit")
+        .is_none());
     assert_eq!(engine.checkpoint_position(), &PgLsn(2));
     assert_eq!(engine.unread(42), Some(&PgLsn(2)));
     assert_eq!(
@@ -660,17 +756,15 @@ fn refusals_agree(
 fn dependencies_name_the_membership_table_an_owners_read_rule_reads() {
     use subql::testing::deployment;
 
-    let db = deployment::db(
+    let db = crate::common::deployment_catalog(
         "CREATE TABLE team_members (team_id INT, member_id TEXT, PRIMARY KEY (team_id, member_id));
         CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT);
         ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;
         CREATE POLICY team_notes_p ON team_notes FOR ALL USING (
             team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)));",
     );
-    let notes = catalog_helpers::table_id::<Postgres, _>(&db, "team_notes").expect("team_notes");
-    let members =
-        catalog_helpers::table_id::<Postgres, _>(&db, "team_members").expect("team_members");
-
+    let notes = catalog_helpers::table_id::<Postgres>(&db, "team_notes").expect("team_notes");
+    let members = catalog_helpers::table_id::<Postgres>(&db, "team_members").expect("team_members");
     let compiler = SubscriptionEngine::new(db).with_deployment(deployment::callers());
     let mut engine = Engine::new(compiler, context(), PgLsn(1)).expect("durable engine");
     let spec = SubscriptionRequest::new(7, "SELECT COUNT(*) FROM team_notes")

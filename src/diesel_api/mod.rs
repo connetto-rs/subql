@@ -25,7 +25,6 @@ use diesel::Table;
 /// the table's primary key, in its order (never restated by the caller).
 type PkReturningInsert<T, U, Op> =
     InsertStatement<T, U, Op, ReturningClause<<T as Table>::PrimaryKey>>;
-use sql_traits::prelude::DatabaseLike;
 
 use crate::backend::{CdcEvent, Value};
 use crate::diesel_decode::pg_canonical;
@@ -138,20 +137,21 @@ impl QueryDialect for Pg {
 }
 
 /// Resolve the catalog table targeted by the typed insert.
-fn insert_target_table<T, C, V, DB>(database: &DB) -> Result<crate::TableId, RegisterError>
+fn insert_target_table<T, C, V>(
+    database: &crate::PgDieselDatabase,
+) -> Result<crate::TableId, RegisterError>
 where
     T: Table + QueryFragment<C> + Default,
     C: QueryDialect + Default,
     <C as Backend>::QueryBuilder: Default,
     V: PgVersion + 'static,
-    DB: DatabaseLike,
 {
     let rendered = render_sql::<C, T>(&T::default(), "table")?;
     let name = sqlparser::parser::Parser::new(C::query_dialect())
         .try_with_sql(&rendered)
         .and_then(|mut parser| parser.parse_object_name(false))
         .map_err(|error| crate::compiler::sql_shape::parse_error(&error))?;
-    crate::table_resolution::SqlTableName::new(&name)?.resolve::<V, DB>(database)
+    crate::table_resolution::SqlTableName::new(&name)?.resolve::<V>(database)
 }
 
 /// Error from [`SubscriptionEngine::register_follow_insert`].
@@ -168,13 +168,17 @@ pub enum FollowInsertError {
 }
 
 /// Diesel-typed registration methods on the engine.
-impl<E, I, DB> SubscriptionEngine<E, I, DB>
+impl<E, I> SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
 {
-    /// Register a subscription from a typed diesel query.
+    /// Register a subscription from a typed Diesel query.
+    ///
+    /// Diesel checks columns, value types and comparisons at compile time, then supplies placeholder SQL and serialized binds through its backend serializer.
+    /// The engine decodes the binds into typed values and retains the SQL for database re-reads, using the same compilation, indexing and deduplication path as [`Self::register`].
+    ///
+    /// Use Diesel's `.count()`, `diesel::dsl::count`, `sum` and `avg` for aggregates, or [`Self::register`] with SQL for `VAR_POP`, `VAR_SAMP`, `STDDEV_POP` and `STDDEV_SAMP`.
     pub fn register_select_typed<D, Q>(
         &mut self,
         consumer_id: I::ConsumerId,
@@ -234,7 +238,7 @@ where
         T: Table + QueryFragment<C::Backend> + Default,
         PkReturningInsert<T, U, Op>: Query + QueryFragment<C::Backend> + QueryId,
     {
-        let table = insert_target_table::<T, C::Backend, E::Version, DB>(self.database())
+        let table = insert_target_table::<T, C::Backend, E::Version>(self.database())
             .map_err(FollowInsertError::Register)?;
 
         let insert = insert.returning(T::default().primary_key());
@@ -461,23 +465,23 @@ mod render_tests {
     #[test]
     fn register_typed_blob_matches_postgres() {
         use crate::SubscriptionEngine;
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::PostgreSqlDialect;
 
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let catalog = crate::testdb::database(
             "CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT, payload BYTEA);",
-        )
-        .expect("catalog");
-        let table_id = crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "blobs")
-            .expect("blobs table");
-        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
+        );
+        let table_id =
+            crate::catalog_helpers::table_id::<Postgres>(&catalog, "blobs").expect("blobs table");
+        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds>::new(catalog);
 
         let bytes = vec![0xde, 0xad, 0xbe, 0xef];
         let query = blobs::table.filter(blobs::payload.eq(bytes.clone()));
-        engine
+        let registered = engine
             .register_select_typed::<Pg, _>(1, &query)
             .expect("register typed blob");
+        let repeated = engine
+            .register_select_typed::<Pg, _>(1, &query)
+            .expect("repeat registration");
+        assert_eq!(registered.subscription_id, repeated.subscription_id);
 
         let hit = TestEvent::<Pg18>::insert(
             table_id,
@@ -502,25 +506,24 @@ mod render_tests {
     #[test]
     fn register_typed_update_follow_blob_postgres() {
         use crate::SubscriptionEngine;
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::PostgreSqlDialect;
 
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let catalog = crate::testdb::database(
             "CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT, payload BYTEA);",
-        )
-        .expect("catalog");
-        let table_id = crate::catalog_helpers::table_id::<Postgres, _>(&catalog, "blobs")
-            .expect("blobs table");
-        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
+        );
+        let table_id =
+            crate::catalog_helpers::table_id::<Postgres>(&catalog, "blobs").expect("blobs table");
+        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds>::new(catalog);
 
         let bytes = vec![0xcau8, 0xfe];
         let update = diesel::update(blobs::table.filter(blobs::payload.eq(bytes.clone())))
             .set(blobs::name.eq("x"));
-        engine
+        let registered = engine
             .register_follow_update_typed::<Pg, _>(1, &update)
             .expect("register update follow");
-
+        let repeated = engine
+            .register_follow_update_typed::<Pg, _>(1, &update)
+            .expect("repeat update follow");
+        assert_eq!(registered.subscription_id, repeated.subscription_id);
         let hit = TestEvent::<Pg18>::insert(
             table_id,
             vec![

@@ -18,7 +18,6 @@ use crate::{
 };
 use hashbrown::{HashMap, HashSet};
 use roaring::RoaringBitmap;
-use sql_traits::prelude::DatabaseLike;
 
 pub(crate) mod column_probes;
 mod consumer;
@@ -51,11 +50,11 @@ struct DispatchReports {
 
 /// The four values every evaluation pass carries: which event, which row
 /// version of it, the VM to run, and the catalog to read cells through.
-struct EvalContext<'a, E: CdcEvent, DB: DatabaseLike> {
+struct EvalContext<'a, E: CdcEvent> {
     event: &'a E,
     row: RowKind,
     vm: &'a mut Vm<Postgres<E::Version>>,
-    db: &'a DB,
+    db: &'a crate::PgDieselDatabase,
 }
 
 /// Which of a predicate's subscribers one row version reached.
@@ -243,19 +242,18 @@ enum TermFacts<'a> {
 /// the intersection of the term sets and their complements that assignment
 /// describes. Exact for `AND`, `OR` and any nesting, and it does not grow with
 /// subscriber count.
-fn matched_for_row<'a, I, E, DB>(
+fn matched_for_row<'a, I, E>(
     pred: &Predicate<E::Version>,
     bitmap: &'a RoaringBitmap,
     store: &'a PredicateStore<I, E::Version>,
     event: &E,
     row: RowKind,
     vm: &mut Vm<Postgres<E::Version>>,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> Result<RowVerdict<'a>, DispatchError>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let image = EventRow::new(event, db, row);
     if pred.bytecode.term_columns.is_empty() {
@@ -455,17 +453,16 @@ fn describe_term(
 ///
 /// A term's columns are read here rather than by the VM, so an absent one is
 /// invisible to [`Vm::absent_column`] and is carried out alongside the facts.
-fn term_facts_for_row<'a, I, E, DB>(
+fn term_facts_for_row<'a, I, E>(
     pred: &Predicate<E::Version>,
     store: &'a PredicateStore<I, E::Version>,
     event: &E,
     row: RowKind,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> Result<(Vec<TermFacts<'a>>, Option<crate::ColumnId>), DispatchError>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let mut facts: Vec<TermFacts<'a>> = Vec::with_capacity(pred.bytecode.term_columns.len());
     let mut term_absent: Option<crate::ColumnId> = None;
@@ -477,17 +474,16 @@ where
     Ok((facts, term_absent))
 }
 
-fn term_fact_for_row<'a, I, E, DB>(
+fn term_fact_for_row<'a, I, E>(
     (predicate, slot, columns): (PredicateId, usize, &[crate::ColumnId]),
     store: &'a PredicateStore<I, E::Version>,
     event: &E,
     row: RowKind,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> Result<(TermFacts<'a>, Option<crate::ColumnId>), DispatchError>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let admits = |keys| {
         store
@@ -710,10 +706,10 @@ enum ProjectedChange {
 /// names a subset. An image without a new row compares nothing, and so
 /// reads only whether the old one lacks a column, which only a subset
 /// without the key cannot answer.
-fn projected_change<E: CdcEvent, DB: DatabaseLike>(
+fn projected_change<E: CdcEvent>(
     projection: &QueryProjection,
     event: &E,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> Result<Option<ProjectedChange>, DispatchError> {
     let QueryProjection::Columns {
         columns,
@@ -788,18 +784,17 @@ fn resolve_ordinals<I: IdTypes>(
 /// `arity` is the target table's column count, used to bound index
 /// candidate selection on INSERT and DELETE. An UPDATE selects without
 /// probing, see [`TablePartition::select_update_candidates`].
-pub fn dispatch_consumers<I, E, DB>(
+pub fn dispatch_consumers<I, E>(
     event: &E,
     partition: &TablePartition<I, E::Version>,
     consumer_dict: &ConsumerDictionary<I>,
     vm: &mut Vm<Postgres<E::Version>>,
     arity: usize,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> ConsumerNotifications<I, E::Checkpoint, E::Version>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let (notifs, _) =
         dispatch_consumers_with_stamps(event, partition, consumer_dict, vm, arity, db);
@@ -812,13 +807,13 @@ where
 /// Used by activity-aware eviction policies to stamp matched
 /// subscriptions in O(1) per matched pair via the `binding_lookup` index
 /// on `PredicateStore`.
-pub fn dispatch_consumers_with_stamps<I, E, DB>(
+pub fn dispatch_consumers_with_stamps<I, E>(
     event: &E,
     partition: &TablePartition<I, E::Version>,
     consumer_dict: &ConsumerDictionary<I>,
     vm: &mut Vm<Postgres<E::Version>>,
     arity: usize,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> (
     ConsumerNotifications<I, E::Checkpoint, E::Version>,
     Vec<SubscriptionId>,
@@ -826,7 +821,6 @@ pub fn dispatch_consumers_with_stamps<I, E, DB>(
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let checkpoint = event.checkpoint();
     let mut stamps: Vec<SubscriptionId> = Vec::new();
@@ -1009,19 +1003,18 @@ where
     clippy::too_many_lines,
     reason = "one pass over the candidate predicates evaluates both rows and records each predicate's stops in place"
 )]
-fn dispatch_update_with_stamps<I, E, DB>(
+fn dispatch_update_with_stamps<I, E>(
     event: &E,
     partition: &TablePartition<I, E::Version>,
     consumer_dict: &ConsumerDictionary<I>,
     vm: &mut Vm<Postgres<E::Version>>,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
     stamps: &mut Vec<SubscriptionId>,
     reports: &mut DispatchReports,
 ) -> ConsumerNotifications<I, E::Checkpoint, E::Version>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let snapshot = partition.load_snapshot();
     let candidates = snapshot.indexes.select_update_candidates();
@@ -1172,19 +1165,18 @@ where
 /// Single-eval dispatch: evaluate one row_kind, return the matching
 /// ordinals bitmap and accumulate matched subscription ids into `stamps`.
 /// Used for INSERT (New) and DELETE (Old).
-fn dispatch_single_eval_bitmap_with_stamps<I, E, DB>(
+fn dispatch_single_eval_bitmap_with_stamps<I, E>(
     event: &E,
     row: RowKind,
     partition: &TablePartition<I, E::Version>,
     vm: &mut Vm<Postgres<E::Version>>,
     arity: usize,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
     accumulators: (&mut Vec<SubscriptionId>, &mut DispatchReports),
 ) -> RoaringBitmap
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let (stamps, reports) = accumulators;
     let snapshot = partition.load_snapshot();
@@ -1230,16 +1222,15 @@ where
     matching_ordinals.finish()
 }
 
-fn for_each_matching_predicate<I, E, F, DB>(
+fn for_each_matching_predicate<I, E, F>(
     candidates: &RoaringBitmap,
     store: &PredicateStore<I, E::Version>,
-    context: &mut EvalContext<'_, E, DB>,
+    context: &mut EvalContext<'_, E>,
     reports: &mut DispatchReports,
     mut on_match: F,
 ) where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
     F: FnMut(&Predicate<E::Version>, &RoaringBitmap) -> Result<(), DispatchError>,
 {
     for pred_id_u32 in candidates {
@@ -1447,16 +1438,15 @@ fn accumulate_aggregate_deltas<I, V>(
     }
 }
 
-fn subscriptions_missing_old<I, E, DB>(
+fn subscriptions_missing_old<I, E>(
     event: &E,
     candidates: &RoaringBitmap,
     store: &PredicateStore<I, E::Version>,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> HashSet<SubscriptionId>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let mut missing = HashSet::new();
     if event.kind() != EventKind::Update {
@@ -1496,16 +1486,15 @@ enum AggregateGroup<V: PgVersion + 'static> {
     Unencodable,
 }
 
-fn aggregate_group<E, DB>(
+fn aggregate_group<E>(
     event: &E,
     row: RowKind,
     columns: &[crate::ColumnId],
     encoder: Option<&crate::backend::GroupKeyEncoder<Postgres<E::Version>>>,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> Result<AggregateGroup<E::Version>, DispatchError>
 where
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     if columns.is_empty() {
         return Ok(AggregateGroup::Ungrouped);
@@ -1522,12 +1511,12 @@ where
 
 /// The inputs one weighted row of an event brings to the aggregate fold
 /// over a table's matching predicates.
-struct AggregateFoldState<'a, I: IdTypes, E: CdcEvent, DB: DatabaseLike> {
+struct AggregateFoldState<'a, I: IdTypes, E: CdcEvent> {
     event: &'a E,
     row: RowKind,
     weight: i64,
     arity: usize,
-    db: &'a DB,
+    db: &'a crate::PgDieselDatabase,
     predicates: &'a PredicateStore<I, E::Version>,
     missing_old: &'a HashSet<SubscriptionId>,
     group_key_failed: &'a mut HashSet<SubscriptionId>,
@@ -1536,15 +1525,14 @@ struct AggregateFoldState<'a, I: IdTypes, E: CdcEvent, DB: DatabaseLike> {
 
 /// Fold the delta one aggregate predicate produces for one weighted row,
 /// and record its consumers when the group key cannot be encoded.
-fn fold_predicate_delta<I, E, DB>(
-    state: &mut AggregateFoldState<I, E, DB>,
+fn fold_predicate_delta<I, E>(
+    state: &mut AggregateFoldState<I, E>,
     pred: &Predicate<E::Version>,
     consumers: &RoaringBitmap,
 ) -> Result<(), DispatchError>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let Some((spec, groups)) = delta_spec_and_groups(&pred.projection) else {
         return Ok(());
@@ -1594,17 +1582,16 @@ where
 }
 
 #[allow(clippy::cast_precision_loss)]
-pub(crate) fn compute_agg_deltas<I, E, DB>(
+pub(crate) fn compute_agg_deltas<I, E>(
     event: &E,
     partition: &TablePartition<I, E::Version>,
     vm: &mut Vm<Postgres<E::Version>>,
     arity: usize,
-    db: &DB,
+    db: &crate::PgDieselDatabase,
 ) -> AggregateComputation<I, E::Version>
 where
     I: IdTypes,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     let mut net: AggregateNet<E::Version> = HashMap::new();
     let snapshot = partition.load_snapshot();
@@ -1688,42 +1675,41 @@ where
 
 // Test body deferred to Phase 10 per docs/refactor-cdc-event-handoff.md.
 
-#[cfg(test)]
+#[cfg(all(test, feature = "membership-term"))]
 mod transition_tests {
-    use super::{split_transition, Matched, Slot};
-    use roaring::RoaringBitmap;
+    use crate::backend::{Pg18, Postgres, Value};
+    use crate::testing::{deployment, TestEvent};
+    use crate::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
-    fn bits(ordinals: &[u32]) -> RoaringBitmap {
-        ordinals.iter().copied().collect()
-    }
-
-    /// Every non-empty set the split emits, as `(slot, ordinals)`.
-    fn split(new: &Matched<'_>, old: &Matched<'_>) -> Vec<(Slot, Vec<u32>)> {
-        let mut out = Vec::new();
-        split_transition(new, old, |slot, set| {
-            out.push((slot, set.iter().collect()));
-        });
-        out
-    }
-
-    /// The case a term introduces: the same row is an insert for one subscriber,
-    /// a delete for another and an update for a third, out of one evaluation.
     #[test]
     fn a_narrowed_split_separates_subscribers_of_one_predicate() {
-        let new = Matched::Narrowed(bits(&[1, 2]));
-        let old = Matched::Narrowed(bits(&[2, 3]));
-
-        let mut got = split(&new, &old);
-        got.sort_by_key(|(slot, _)| format!("{slot:?}"));
-
-        assert_eq!(
-            got,
-            vec![
-                (Slot::Deleted, vec![3]),
-                (Slot::Inserted, vec![1]),
-                (Slot::Updated, vec![2]),
-            ],
-            "one predicate, three different verdicts, split by subscriber"
+        let database = crate::testdb::deployment_database(
+            "CREATE TABLE memberships (subject TEXT, project INTEGER);
+             CREATE TABLE documents (id INTEGER PRIMARY KEY, project INTEGER);",
         );
+        let table = crate::catalog_helpers::table_id::<Postgres>(&database, "documents")
+            .expect("the table exists");
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::new(database).with_deployment(deployment::with_settings([]));
+        for (consumer, projects) in [(1, vec![2]), (2, vec![1, 2]), (3, vec![1])] {
+            let subject = Value::String(consumer.to_string());
+            engine.register(SubscriptionRequest::new(consumer,
+                "SELECT * FROM documents WHERE project IN
+                 (SELECT project FROM memberships WHERE subject = current_setting('app.user_id', true))")
+                .subscriber(subject.clone())
+                .term_values(vec!["project"], projects.into_iter()
+                    .map(|project| (subject.clone(), vec![Value::Int(project)])).collect()))
+                .expect("the membership registers");
+        }
+        let notifications = engine
+            .consumers(&TestEvent::update(
+                table,
+                vec![Value::Int(10), Value::Int(1)],
+                vec![Value::Int(10), Value::Int(2)],
+            ))
+            .expect("the update dispatches");
+        assert_eq!(notifications.inserted(), &[1]);
+        assert_eq!(notifications.updated(), &[2]);
+        assert_eq!(notifications.deleted(), &[3]);
     }
 }

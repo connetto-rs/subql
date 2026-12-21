@@ -1,6 +1,6 @@
 use crate::backend::{PgVersion, Postgres};
 use crate::{catalog_helpers, RegisterError, TableId};
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 use sql_traits::structs::TargetName;
 use sqlparser::ast::{Ident, ObjectName};
 
@@ -60,16 +60,16 @@ impl<'a> SqlTableName<'a> {
     /// [`RegisterError::AmbiguousTable`] when the qualifier and the search path
     /// reach different tables, and [`RegisterError::UnknownTable`], naming the
     /// reference as written, when neither reaches one.
-    pub fn resolve<V: PgVersion + 'static, DB: DatabaseLike>(
+    pub fn resolve<V: PgVersion + 'static>(
         &self,
-        database: &DB,
+        database: &PgDieselDatabase,
     ) -> Result<TableId, RegisterError> {
         let name = crate::compiler::sql_shape::written_name_part(self.name);
         let qualified = self.schema.map(|schema| {
             name.clone()
                 .with_schema(&schema.value, schema.quote_style.is_some())
         });
-        resolve_table_reference::<V, DB>(qualified.as_ref(), &name, database).map_err(|error| {
+        resolve_table_reference::<V>(qualified.as_ref(), &name, database).map_err(|error| {
             match error {
                 TableResolutionError::Ambiguous {
                     qualified,
@@ -93,31 +93,30 @@ impl<'a> SqlTableName<'a> {
 
 /// Resolve a written reference through its qualifier, and through the search
 /// path by its name alone, refusing one the two resolve differently.
-pub fn resolve_table_reference<V: PgVersion + 'static, DB: DatabaseLike>(
+pub fn resolve_table_reference<V: PgVersion + 'static>(
     qualified: Option<&TargetName<'_>>,
     unqualified: &TargetName<'_>,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<TableId, TableResolutionError> {
     let qualified_id = qualified.and_then(|target| {
-        catalog_helpers::table_id_for_name::<Postgres<V>, DB>(database, target.clone())
+        catalog_helpers::table_id_for_name::<Postgres<V>>(database, target.clone())
     });
     let unqualified_id =
-        catalog_helpers::table_id_for_name::<Postgres<V>, DB>(database, unqualified.clone());
+        catalog_helpers::table_id_for_name::<Postgres<V>>(database, unqualified.clone());
     resolve_table_ids(qualified_id, unqualified_id, || {
         (qualified.map(ToString::to_string), unqualified.to_string())
     })
 }
 
 /// Resolve table-name parts carried as wire identifier values.
-pub fn resolve_table_parts<V: PgVersion + 'static, DB: DatabaseLike>(
+pub fn resolve_table_parts<V: PgVersion + 'static>(
     schema: Option<&str>,
     table: &str,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<TableId, TableResolutionError> {
-    let qualified_id = schema.and_then(|schema| {
-        catalog_helpers::table_id_in_schema::<V, DB>(database, Some(schema), table)
-    });
-    let unqualified_id = catalog_helpers::table_id_in_schema::<V, DB>(database, None, table);
+    let qualified_id = schema
+        .and_then(|schema| catalog_helpers::table_id_in_schema::<V>(database, Some(schema), table));
+    let unqualified_id = catalog_helpers::table_id_in_schema::<V>(database, None, table);
     resolve_table_ids(qualified_id, unqualified_id, || {
         (
             schema.map(|schema| format!("{schema}.{table}")),

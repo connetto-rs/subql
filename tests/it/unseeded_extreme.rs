@@ -1,8 +1,6 @@
 //! An answer nobody has supplied yet is unknown, not empty.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -12,13 +10,12 @@ use subql::{
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT);";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 /// A bare engine holding one uninstalled `MIN(price)` subscription.
 fn engine() -> (Engine, TableId, SubscriptionId) {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-    let table =
-        catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
+    let catalog = crate::common::catalog(DDL);
+    let table = catalog_helpers::table_id::<Postgres>(&catalog, "orders").expect("orders resolves");
     let mut engine = SubscriptionEngine::new(catalog);
     let registered = engine
         .register(SubscriptionRequest::new(
@@ -66,28 +63,30 @@ fn an_insert_before_the_answer_arrives_asks_for_a_read() {
 /// set is empty, and then an insert really is the new smallest.
 #[test]
 fn an_empty_answer_is_known_and_an_insert_wins_it() {
-    let (mut engine, table, subscription) = engine();
-    assert!(subql::Install::install(
-        &mut engine,
-        subscription,
-        subql::ScalarInstall {
-            value: Value::Null,
-            checkpoint: None::<subql::NoCheckpoint>,
-            fence: None,
-        }
-    )
-    .is_ok());
+    for value in [Value::Null, Value::Float(10.0)] {
+        let (mut engine, table, subscription) = engine();
+        assert!(subql::Install::install(
+            &mut engine,
+            subscription,
+            subql::ScalarInstall {
+                value,
+                checkpoint: None::<subql::NoCheckpoint>,
+                fence: None,
+            }
+        )
+        .is_ok());
 
-    let notifications = engine.dispatch(&insert(table, 1, 5.0)).expect("dispatch");
+        let notifications = engine.dispatch(&insert(table, 1, 5.0)).expect("dispatch");
 
-    assert!(notifications.triggers().is_empty(), "empty is known");
-    assert_eq!(
-        notifications
-            .scalar_updates()
-            .iter()
-            .map(|u| (u.subscription_id, u.value.clone()))
-            .collect::<Vec<_>>(),
-        vec![(subscription, Value::Float(5.0))],
-        "into an empty set any value is the extreme"
-    );
+        assert!(notifications.triggers().is_empty(), "empty is known");
+        assert_eq!(
+            notifications
+                .scalar_updates()
+                .iter()
+                .map(|u| (u.subscription_id, u.value.clone()))
+                .collect::<Vec<_>>(),
+            vec![(subscription, Value::Float(5.0))],
+            "the inserted value is the extreme"
+        );
+    }
 }

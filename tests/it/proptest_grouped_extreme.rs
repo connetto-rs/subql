@@ -4,8 +4,6 @@
 use std::collections::{BTreeMap, HashMap};
 
 use proptest::prelude::*;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Backend, Pg18};
 use subql::backend::{ColumnCollation, ColumnComparison, NoCustom, Postgres, ScalarFamily, Value};
 
@@ -78,16 +76,12 @@ proptest! {
     fn grouped_min_with_a_threshold_matches_a_filtered_reference_map(
         operations in prop::collection::vec((0u8..3, 0u8..12, any::<bool>(), -50i16..50), 1..100)
     ) {
-        let database = ParserDB::parse(&PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT);",
-        )
-        .expect("parse DDL");
-        let table = subql::catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders");
+        let database = crate::common::catalog("CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT);");
+        let table = subql::catalog_helpers::table_id::<Postgres>(&database, "orders").expect("orders");
         let mut engine = SubscriptionEngine::<
             TestEvent<Pg18>,
 
             DefaultIds,
-            ParserDB,
         >::new(database);
         let subscription = engine
             .register(SubscriptionRequest::new(

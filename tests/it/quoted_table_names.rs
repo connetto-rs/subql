@@ -2,13 +2,11 @@
 //! spelling, even beside one whose unquoted name folds to the same letters.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 /// `reports` and `"Reports"` are two PostgreSQL tables.
 const TWINS: &str = r#"CREATE TABLE reports (id INT PRIMARY KEY, title TEXT);
@@ -32,11 +30,11 @@ fn tables_heard(
     tables: &[&'static str],
     subscribe: impl FnOnce(&mut Engine),
 ) -> Vec<&'static str> {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("DDL parses");
+    let catalog = crate::common::catalog_in(ddl, &["public", "app", "my"]);
     let ids: Vec<_> = tables
         .iter()
         .map(|table| {
-            catalog_helpers::table_id::<Postgres, _>(&catalog, table)
+            catalog_helpers::table_id::<Postgres>(&catalog, table)
                 .unwrap_or_else(|| panic!("{table} is in the catalog"))
         })
         .collect();
@@ -56,11 +54,21 @@ fn tables_heard(
 
 /// The tables a follow of row 1 of `table`, written as SQL, hears.
 fn followed(ddl: &str, tables: &[&'static str], table: &str) -> Vec<&'static str> {
-    tables_heard(ddl, tables, |engine| {
+    let followed = tables_heard(ddl, tables, |engine| {
         engine
             .follow_row(1u64, table, vec![Value::Int(1)])
             .unwrap_or_else(|error| panic!("{table} is followed: {error}"));
-    })
+    });
+    let subscribed = tables_heard(ddl, tables, |engine| {
+        engine
+            .register(SubscriptionRequest::new(
+                1u64,
+                format!("SELECT * FROM {table} WHERE id = 1"),
+            ))
+            .expect("the named table registers");
+    });
+    assert_eq!(subscribed, followed);
+    followed
 }
 
 /// `follow_row` reads its table as SQL text and follows the row of the
@@ -93,7 +101,7 @@ fn a_followed_row_belongs_to_the_table_its_name_resolves_to() {
 /// refusal names the reference with its quotes.
 #[test]
 fn a_quoted_spelling_no_table_holds_is_refused_as_written() {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, TWINS).expect("DDL parses");
+    let catalog = crate::common::catalog(TWINS);
     let mut engine = Engine::new(catalog);
     assert!(matches!(
         engine.register(SubscriptionRequest::new(1u64, r#"SELECT * FROM "REPORTS""#)),
@@ -110,14 +118,14 @@ fn a_quoted_spelling_no_table_holds_is_refused_as_written() {
 #[test]
 fn a_follow_of_a_quoted_table_refuses_a_key_it_cannot_match() {
     let ddl = format!(r#"{TWINS} CREATE TABLE "Notes" (body TEXT);"#);
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("DDL parses");
-    let notes = catalog_helpers::table_id::<Postgres, _>(&catalog, r#""Notes""#)
+    let catalog = crate::common::catalog(&ddl);
+    let notes = catalog_helpers::table_id::<Postgres>(&catalog, r#""Notes""#)
         .expect("Notes is in the catalog");
     let mut engine = Engine::new(catalog);
     assert!(matches!(
         engine.follow_row(1u64, r#""Reports""#, vec![]),
         Err(RegisterError::UnsupportedSql(message)) if message
-            == r#"follow_row: table "Reports" has 1 primary-key column(s) but 0 value(s) were supplied"#
+            == r#"follow_row: table "public"."Reports" has 1 primary-key column(s) but 0 value(s) were supplied"#
     ));
     assert!(matches!(
         engine.follow_row(1u64, r#""Notes""#, vec![Value::Int(1)]),

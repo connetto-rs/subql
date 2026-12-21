@@ -1,17 +1,4 @@
-//! Docker-backed check that [`subql::REPLICA_IDENTITY_AUDIT_SQL`] names
-//! exactly the tables whose change stream omits the previous row.
-//!
-//! The constant is what a consumer runs once at startup to refuse a
-//! misconfigured database, so its value is only as good as what real
-//! Postgres answers. Asserting on the string itself would test nothing.
-//!
-//! Requires Docker. `#[ignore]`d so default `cargo test` starts no
-//! containers. Run with:
-//!
-//! ```sh
-//! cargo test --test it replica_identity_audit:: \
-//!     --features executor-diesel-postgres -- --ignored --nocapture
-//! ```
+//! Replica-identity auditing on a leased PostgreSQL database.
 #![allow(clippy::unwrap_used)]
 
 use crate::common;
@@ -44,7 +31,6 @@ fn ddl(conn: &mut PgConnection, statement: &str) {
 }
 
 #[test]
-#[ignore = "requires Docker"]
 fn the_audit_names_every_table_that_omits_the_previous_row() {
     let db = common::pg_database();
     let mut conn = db.connect();

@@ -1,9 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
+use subql::PgDieselDatabase;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
 
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, label TEXT COLLATE \"C\")";
@@ -23,10 +22,10 @@ fn outcome<V>(ddl: &str, predicate: &str, text: &str) -> Outcome
 where
     V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+    let database = crate::common::catalog(ddl);
 
-    let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+    let table = catalog_helpers::table_id::<Postgres>(&database, "t").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> =
         SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(
@@ -64,58 +63,110 @@ fn pg(predicate: &str, text: &str) -> Outcome {
 /// routed to the engine.
 #[test]
 fn a_clause_the_engine_rejects_or_reads_by_setting_is_routed() {
-    for predicate in ["label LIKE 'ab' ESCAPE 'xy'", "label LIKE 'ab' ESCAPE NULL"] {
-        assert_eq!(
-            pg(predicate, "ab"),
-            Outcome::Routed,
-            "PostgreSQL {predicate}"
-        );
+    {
+        for predicate in ["label LIKE 'ab' ESCAPE 'xy'", "label LIKE 'ab' ESCAPE NULL"] {
+            assert_eq!(
+                pg(predicate, "ab"),
+                Outcome::Routed,
+                "PostgreSQL {predicate}"
+            );
+        }
+        assert_eq!(pg("label LIKE 'aé%b' ESCAPE 'é'", "a%b"), Outcome::Selected);
     }
-    assert_eq!(pg("label LIKE 'aé%b' ESCAPE 'é'", "a%b"), Outcome::Selected);
+
+    {
+        assert_eq!(pg("label LIKE 'a!' ESCAPE '!'", "ab"), Outcome::Refused);
+    }
 }
 
 /// The escape is part of what a filter asks, so two escapes over one pattern
 /// are two predicates and never share an answer.
 #[test]
 fn two_escapes_over_one_pattern_are_two_predicates() {
-    let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database);
+    {
+        let database = crate::common::catalog(PG_DDL);
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::new(database);
 
-    let mut hashes = Vec::new();
-    for (consumer, predicate) in [
-        (1u64, "label LIKE 'a!%' ESCAPE '!'"),
-        (2u64, r"label LIKE 'a!%' ESCAPE '\'"),
-        (3u64, "label LIKE 'a!%'"),
-    ] {
-        let registered = engine
-            .register(SubscriptionRequest::new(
-                consumer,
-                format!("SELECT * FROM t WHERE {predicate}"),
+        let mut hashes = Vec::new();
+        for (consumer, predicate) in [
+            (1u64, "label LIKE 'a!%' ESCAPE '!'"),
+            (2u64, r"label LIKE 'a!%' ESCAPE '\'"),
+            (3u64, "label LIKE 'a!%'"),
+        ] {
+            let registered = engine
+                .register(SubscriptionRequest::new(
+                    consumer,
+                    format!("SELECT * FROM t WHERE {predicate}"),
+                ))
+                .unwrap();
+            let subql::Tier::InProcess(served) = registered.tier else {
+                panic!("{predicate} is served in process");
+            };
+            assert!(served.created_new_predicate, "{predicate}");
+            hashes.push(served.predicate_hash);
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), 3);
+        let table = catalog_helpers::table_id::<Postgres>(&engine_database(), "t").unwrap();
+
+        let notified = engine
+            .consumers(&TestEvent::insert(
+                table,
+                vec![Value::Int(1), Value::String("a%".into())],
             ))
-            .unwrap();
-        let subql::Tier::InProcess(served) = registered.tier else {
-            panic!("{predicate} is served in process");
-        };
-        assert!(served.created_new_predicate, "{predicate}");
-        hashes.push(served.predicate_hash);
+            .unwrap()
+            .inserted()
+            .to_vec();
+        assert_eq!(notified, vec![1], "only `!` escapes the `%`");
     }
-    hashes.sort_unstable();
-    hashes.dedup();
-    assert_eq!(hashes.len(), 3);
-    let table = catalog_helpers::table_id::<Postgres, _>(&engine_database(), "t").unwrap();
 
-    let notified = engine
-        .consumers(&TestEvent::insert(
-            table,
-            vec![Value::Int(1), Value::String("a%".into())],
-        ))
-        .unwrap()
-        .inserted()
-        .to_vec();
-    assert_eq!(notified, vec![1], "only `!` escapes the `%`");
+    {
+        use Outcome::{NotSelected, Selected};
+        for (predicate, text, expected) in [
+            ("label LIKE 'a!%b' ESCAPE '!'", "a%b", Selected),
+            ("label LIKE 'a!%b' ESCAPE '!'", "axb", NotSelected),
+            ("label LIKE 'a!_b' ESCAPE '!'", "axb", NotSelected),
+            ("label LIKE 'a!b' ESCAPE '!'", "ab", Selected),
+            ("label LIKE 'a%%' ESCAPE '%'", "a%", Selected),
+            ("label LIKE 'a%%' ESCAPE '%'", "ab", NotSelected),
+            ("label LIKE 'a!' ESCAPE '!'", "a", NotSelected),
+            ("label NOT LIKE 'a!%b' ESCAPE '!'", "axb", Selected),
+        ] {
+            assert_eq!(
+                pg(predicate, text),
+                expected,
+                "PostgreSQL {predicate} over {text}"
+            );
+        }
+    }
+
+    {
+        assert_eq!(
+            pg(r"label LIKE 'a\%' ESCAPE '!'", r"a\xyz"),
+            Outcome::Selected
+        );
+        assert_eq!(
+            pg(r"label LIKE 'a\%' ESCAPE '!'", "a%"),
+            Outcome::NotSelected
+        );
+        assert_eq!(pg("label LIKE 'a%b' ESCAPE ''", "axb"), Outcome::Selected);
+        assert_eq!(pg(r"label LIKE 'a\%' ESCAPE ''", r"a\x"), Outcome::Selected);
+    }
+
+    {
+        assert_eq!(
+            pg("label ILIKE 'A!%B' ESCAPE '!'", "a%b"),
+            Outcome::Selected
+        );
+        assert_eq!(
+            pg("label ILIKE 'A!%B' ESCAPE '!'", "axb"),
+            Outcome::NotSelected
+        );
+    }
 }
 
-fn engine_database() -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap()
+fn engine_database() -> PgDieselDatabase {
+    crate::common::catalog(PG_DDL)
 }

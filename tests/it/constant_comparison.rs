@@ -25,6 +25,24 @@ where
 fn literal_arithmetic_beside_a_column_of_another_kind_follows_each_engine() {
     const KINDS: &str = "CREATE TABLE t (id INT PRIMARY KEY, r DOUBLE PRECISION, f BOOLEAN)";
     let sql = |predicate: &str| format!("SELECT * FROM t WHERE {predicate}");
+    for (predicate, expected) in [
+        ("1 = 7", false),
+        ("(1 + 2) > 0", true),
+        ("1 / 2 = 0", true),
+        ("1 / 2 > 0", false),
+        ("1 = 1.0", true),
+        ("1 + 0.5 = 1.5", true),
+    ] {
+        assert_eq!(
+            answers::<Pg18>(
+                KINDS,
+                predicate,
+                vec![Value::Int(1), Value::Float(0.25), Value::Bool(true)]
+            ),
+            Some(expected),
+            "{predicate}"
+        );
+    }
     assert_eq!(
         answers::<Pg18>(
             KINDS,

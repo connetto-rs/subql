@@ -1,12 +1,10 @@
 use crate::backend::{Backend, PgVersion, Postgres};
 use crate::{catalog_helpers, RegisterError};
 use core::ops::ControlFlow;
-use sql_traits::{
-    prelude::DatabaseLike,
-    utils::{
-        identifier_resolution::identifiers_match,
-        walk::{walk, walk_expressions, walk_expressions_mut},
-    },
+use pg_diesel::PgDieselDatabase;
+use sql_traits::utils::{
+    identifier_resolution::identifiers_match,
+    walk::{walk, walk_expressions, walk_expressions_mut},
 };
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
@@ -430,12 +428,12 @@ fn lone_argument<'f>(
 }
 
 /// The catalog column `name` writes, or the refusal naming it.
-fn written_or_unknown<V: PgVersion + 'static, DB: DatabaseLike>(
+fn written_or_unknown<V: PgVersion + 'static>(
     name: &Ident,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<crate::ColumnId, RegisterError> {
-    written_column::<Postgres<V>, DB>(database, table_id, name).ok_or_else(|| {
+    written_column::<Postgres<V>>(database, table_id, name).ok_or_else(|| {
         RegisterError::UnknownColumn {
             table_id,
             column: name.value.clone(),
@@ -447,14 +445,14 @@ fn written_or_unknown<V: PgVersion + 'static, DB: DatabaseLike>(
 /// etc.) to a `ColumnId`, refusing everything [`lone_argument`] refuses and
 /// `*`. Does not constrain the column type. Callers needing a numeric column
 /// add that check on top (see [`resolve_numeric_agg_column`]).
-pub(crate) fn resolve_single_column_arg<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(crate) fn resolve_single_column_arg<V: PgVersion + 'static>(
     display: &str,
     f: &sqlparser::ast::Function,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<crate::ColumnId, RegisterError> {
     match lone_argument(display, f, false)? {
-        LoneArgument::Column(name) => written_or_unknown::<V, DB>(name, table_id, database),
+        LoneArgument::Column(name) => written_or_unknown::<V>(name, table_id, database),
         LoneArgument::Star => Err(RegisterError::UnsupportedSql(format!(
             "{display}(*) is not supported, use {display}(column_name)"
         ))),
@@ -467,14 +465,14 @@ pub(crate) fn resolve_single_column_arg<V: PgVersion + 'static, DB: DatabaseLike
 /// [`resolve_single_column_arg`]: rejects `Bool`/`String` columns when the
 /// catalog exposes type information. `SUM` and `AVG` also take an interval
 /// column on the engine that has the type, where both answer an interval.
-fn resolve_numeric_agg_column<V: PgVersion + 'static, DB: DatabaseLike>(
+fn resolve_numeric_agg_column<V: PgVersion + 'static>(
     func: &str,
     f: &sqlparser::ast::Function,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<crate::ColumnId, RegisterError> {
     let display = func.to_uppercase();
-    let column = resolve_single_column_arg::<V, DB>(&display, f, table_id, database)?;
+    let column = resolve_single_column_arg::<V>(&display, f, table_id, database)?;
 
     if let Some(kind) = catalog_helpers::column_scalar_family(database, table_id, column) {
         match kind {
@@ -482,9 +480,8 @@ fn resolve_numeric_agg_column<V: PgVersion + 'static, DB: DatabaseLike>(
             crate::backend::ScalarFamily::Int
             | crate::backend::ScalarFamily::Float
             | crate::backend::ScalarFamily::Decimal => {}
-            crate::backend::ScalarFamily::Interval
-                if <Postgres<V> as Backend>::HAS_INTERVAL
-                    && matches!(display.as_str(), "SUM" | "AVG") => {}
+            crate::backend::ScalarFamily::Interval if matches!(display.as_str(), "SUM" | "AVG") => {
+            }
             // Everything else is rejected. Give the caller the concrete
             // kind in the error so the message matches the aggregate's
             // requirement.
@@ -508,10 +505,10 @@ fn resolve_numeric_agg_column<V: PgVersion + 'static, DB: DatabaseLike>(
 /// projection is equivalent to `SELECT *` for subql (which delivers full row
 /// images). Returns false for partial lists, duplicates, aliases, expressions,
 /// wildcards, or when the catalog cannot report the table's arity.
-fn is_complete_column_list<V: PgVersion + 'static, DB: DatabaseLike>(
+fn is_complete_column_list<V: PgVersion + 'static>(
     items: &[SelectItem],
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> bool {
     let Ok(arity) = catalog_helpers::table_arity(database, table_id) else {
         return false;
@@ -527,7 +524,7 @@ fn is_complete_column_list<V: PgVersion + 'static, DB: DatabaseLike>(
         let Some(name) = ident_name(expr) else {
             return false;
         };
-        let Some(col) = written_column::<Postgres<V>, DB>(database, table_id, name) else {
+        let Some(col) = written_column::<Postgres<V>>(database, table_id, name) else {
             return false;
         };
         if seen.contains(&col) {
@@ -559,10 +556,10 @@ fn is_complete_column_list<V: PgVersion + 'static, DB: DatabaseLike>(
 /// used on a non-numeric column type.
 /// Returns `Err(UnknownColumn)` when the aggregate column does not exist in the catalog.
 #[allow(clippy::too_many_lines)]
-pub(super) fn extract_projection<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(super) fn extract_projection<V: PgVersion + 'static>(
     stmt: &Statement,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<QueryProjection, RegisterError> {
     let Some(select) = select_of(stmt) else {
         return Ok(QueryProjection::Rows);
@@ -572,8 +569,8 @@ pub(super) fn extract_projection<V: PgVersion + 'static, DB: DatabaseLike>(
     // before anything else so no ungrouped path can accept one by accident: a
     // wildcard projection alongside a `GROUP BY` used to look like a plain row
     // subscription, which is the silent drop this whole surface exists to stop.
-    if let Some(groups) = group_columns::<V, DB>(select, table_id, database)? {
-        return grouped_projection::<V, DB>(select, &groups, table_id, database);
+    if let Some(groups) = group_columns::<V>(select, table_id, database)? {
+        return grouped_projection::<V>(select, &groups, table_id, database);
     }
 
     // A `HAVING` filters grouped results. The grouped path above parses it
@@ -590,7 +587,7 @@ pub(super) fn extract_projection<V: PgVersion + 'static, DB: DatabaseLike>(
     // SELECT *, or `q.*` with `q` naming the one table read: a single wildcard item
     if let [item] = items.as_slice() {
         if matches!(item, SelectItem::Wildcard(_))
-            || wildcard_of_read_table::<V, DB>(item, select, table_id, database)
+            || wildcard_of_read_table::<V>(item, select, table_id, database)
         {
             return Ok(QueryProjection::Rows);
         }
@@ -600,11 +597,11 @@ pub(super) fn extract_projection<V: PgVersion + 'static, DB: DatabaseLike>(
     // `SELECT *`: subql delivers full row images regardless of the projection,
     // and diesel renders row queries as an explicit all-columns list. Partial
     // lists, aliases, or expressions fall through to the aggregate checks below.
-    if is_complete_column_list::<V, DB>(items, table_id, database) {
+    if is_complete_column_list::<V>(items, table_id, database) {
         return Ok(QueryProjection::Rows);
     }
 
-    if let Some(columns) = projected_columns::<V, DB>(select, table_id, database) {
+    if let Some(columns) = projected_columns::<V>(select, table_id, database) {
         let key = catalog_helpers::primary_key_columns(database, table_id)?;
         let carries_key = !key.is_empty() && key.iter().all(|column| columns.contains(column));
         return Ok(QueryProjection::Columns {
@@ -632,7 +629,7 @@ pub(super) fn extract_projection<V: PgVersion + 'static, DB: DatabaseLike>(
             }
             SelectItem::Wildcard(_) => unreachable!("handled above"),
         };
-        aggregate_from_expr::<V, DB>(expr, table_id, database).map(QueryProjection::Aggregate)
+        aggregate_from_expr::<V>(expr, table_id, database).map(QueryProjection::Aggregate)
     } else {
         Err(RegisterError::UnsupportedSql(
             UNSUPPORTED_PROJECTION.to_string(),
@@ -643,10 +640,10 @@ pub(super) fn extract_projection<V: PgVersion + 'static, DB: DatabaseLike>(
 /// The columns of the table read that `select` projects, in the order written,
 /// or `None` unless every item is one: bare, qualified by that table, or
 /// renamed by an alias.
-fn projected_columns<V: PgVersion + 'static, DB: DatabaseLike>(
+fn projected_columns<V: PgVersion + 'static>(
     select: &Select,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Option<Vec<crate::ColumnId>> {
     select
         .projection
@@ -661,15 +658,14 @@ fn projected_columns<V: PgVersion + 'static, DB: DatabaseLike>(
                 Expr::CompoundIdentifier(parts) => {
                     let (column, qualifier) = parts.split_last()?;
                     let qualifier = ObjectName::from(qualifier.to_vec());
-                    if !qualifier_names_read_table::<V, DB>(&qualifier, select, table_id, database)
-                    {
+                    if !qualifier_names_read_table::<V>(&qualifier, select, table_id, database) {
                         return None;
                     }
                     column
                 }
                 _ => return None,
             };
-            written_column::<Postgres<V>, DB>(database, table_id, column)
+            written_column::<Postgres<V>>(database, table_id, column)
         })
         .collect()
 }
@@ -680,28 +676,28 @@ fn projected_columns<V: PgVersion + 'static, DB: DatabaseLike>(
 /// An alias hides the table's name, so once one is written only the alias
 /// qualifies. Unaliased, the table's written name does, which SQL exposes
 /// whatever schema it lives in, and so does any name resolving to the table.
-pub(crate) fn wildcard_of_read_table<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(crate) fn wildcard_of_read_table<V: PgVersion + 'static>(
     item: &SelectItem,
     select: &Select,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> bool {
     let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(qualifier), _) =
         item
     else {
         return false;
     };
-    qualifier_names_read_table::<V, DB>(qualifier, select, table_id, database)
+    qualifier_names_read_table::<V>(qualifier, select, table_id, database)
 }
 
 /// Whether `qualifier` names the one table `select` reads, resolved to
 /// `table_id`: its alias when one is written, else its written name or any
 /// name resolving to it.
-fn qualifier_names_read_table<V: PgVersion + 'static, DB: DatabaseLike>(
+fn qualifier_names_read_table<V: PgVersion + 'static>(
     qualifier: &ObjectName,
     select: &Select,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> bool {
     let Some(TableFactor::Table { name, alias, .. }) =
         select.from.first().map(|from| &from.relation)
@@ -730,7 +726,7 @@ fn qualifier_names_read_table<V: PgVersion + 'static, DB: DatabaseLike>(
         .and_then(sqlparser::ast::ObjectNamePart::as_ident)
         .is_some_and(spelled_as)
         || written_table_name(qualifier).and_then(|written| {
-            catalog_helpers::table_id_for_name::<Postgres<V>, DB>(database, written)
+            catalog_helpers::table_id_for_name::<Postgres<V>>(database, written)
         }) == Some(table_id)
 }
 
@@ -738,10 +734,10 @@ fn qualifier_names_read_table<V: PgVersion + 'static, DB: DatabaseLike>(
 ///
 /// Shared by the plain and grouped paths so the two cannot drift on which
 /// aggregates are served or on how their arguments are read.
-fn aggregate_from_expr<V: PgVersion + 'static, DB: DatabaseLike>(
+fn aggregate_from_expr<V: PgVersion + 'static>(
     expr: &Expr,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<AggSpec, RegisterError> {
     let Expr::Function(f) = expr else {
         return Err(RegisterError::UnsupportedSql(
@@ -760,14 +756,14 @@ fn aggregate_from_expr<V: PgVersion + 'static, DB: DatabaseLike>(
         Some("count") => Ok(match lone_argument("COUNT", f, true)? {
             LoneArgument::Star => AggSpec::CountStar,
             LoneArgument::Column(name) => AggSpec::CountColumn {
-                column: written_or_unknown::<V, DB>(name, table_id, database)?,
+                column: written_or_unknown::<V>(name, table_id, database)?,
             },
         }),
         Some(
             func @ ("sum" | "avg" | "var_pop" | "var_samp" | "variance" | "stddev_pop"
             | "stddev_samp" | "stddev"),
         ) => {
-            let column = resolve_numeric_agg_column::<V, DB>(func, f, table_id, database)?;
+            let column = resolve_numeric_agg_column::<V>(func, f, table_id, database)?;
             Ok(match func {
                 "sum" => AggSpec::Sum { column },
                 "avg" => AggSpec::Avg { column },
@@ -794,10 +790,10 @@ fn aggregate_from_expr<V: PgVersion + 'static, DB: DatabaseLike>(
 /// anything other than bare columns of this table: the fold works by letting a
 /// changed row name its own group, and it can only do that when the group is
 /// read from the row rather than computed from it.
-pub(crate) fn group_columns<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(crate) fn group_columns<V: PgVersion + 'static>(
     select: &Select,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<Option<Vec<crate::ColumnId>>, RegisterError> {
     let exprs = match &select.group_by {
         // Refused by the clause gate before this runs.
@@ -816,7 +812,7 @@ pub(crate) fn group_columns<V: PgVersion + 'static, DB: DatabaseLike>(
                     .to_string(),
             ));
         };
-        let column = written_or_unknown::<V, DB>(name, table_id, database)?;
+        let column = written_or_unknown::<V>(name, table_id, database)?;
         if columns.contains(&column) {
             return Err(RegisterError::UnsupportedSql(
                 "GROUP BY names the same column twice".to_string(),
@@ -836,16 +832,16 @@ pub(crate) fn group_columns<V: PgVersion + 'static, DB: DatabaseLike>(
 ///
 /// [`extract_grouped_extreme`] walks the same projection shape with `Ok(None)`
 /// where this errors. A change to what either accepts belongs in both.
-fn grouped_projection<V: PgVersion + 'static, DB: DatabaseLike>(
+fn grouped_projection<V: PgVersion + 'static>(
     select: &Select,
     groups: &[crate::ColumnId],
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<QueryProjection, RegisterError> {
     let columns: Vec<_> = groups
         .iter()
         .map(|column| {
-            catalog_helpers::column_comparison::<Postgres<V>, _>(database, table_id, *column)
+            catalog_helpers::column_comparison::<Postgres<V>>(database, table_id, *column)
         })
         .collect::<Option<_>>()
         .ok_or_else(|| {
@@ -882,7 +878,7 @@ fn grouped_projection<V: PgVersion + 'static, DB: DatabaseLike>(
                         UNSUPPORTED_PROJECTION.to_string(),
                     ));
                 };
-                let column = written_or_unknown::<V, DB>(name, table_id, database)?;
+                let column = written_or_unknown::<V>(name, table_id, database)?;
                 if !groups.contains(&column) {
                     return Err(RegisterError::UnsupportedSql(format!(
                         "{name} is projected but not grouped by, so its value differs between \
@@ -899,7 +895,7 @@ fn grouped_projection<V: PgVersion + 'static, DB: DatabaseLike>(
                             .to_string(),
                     ));
                 }
-                agg = Some(aggregate_from_expr::<V, DB>(expr, table_id, database)?);
+                agg = Some(aggregate_from_expr::<V>(expr, table_id, database)?);
             }
             _ => {
                 return Err(RegisterError::UnsupportedSql(
@@ -918,7 +914,7 @@ fn grouped_projection<V: PgVersion + 'static, DB: DatabaseLike>(
     // attributed to anything the caller asked for.
     for column in groups {
         if !projected_groups.contains(column) {
-            let name = catalog_helpers::column_name::<V, DB>(database, table_id, *column)
+            let name = catalog_helpers::column_name::<V>(database, table_id, *column)
                 .unwrap_or_else(|| format!("column {column}"));
             return Err(RegisterError::UnsupportedSql(format!(
                 "{name} is grouped by but not projected, so a delivered value could not be \
@@ -930,7 +926,7 @@ fn grouped_projection<V: PgVersion + 'static, DB: DatabaseLike>(
     let having = select
         .having
         .as_ref()
-        .map(|expr| having_from_expr::<V, DB>(expr, &agg, table_id, database))
+        .map(|expr| having_from_expr::<V>(expr, &agg, table_id, database))
         .transpose()?;
     Ok(QueryProjection::GroupedAggregate {
         groups: groups.to_vec(),
@@ -951,11 +947,11 @@ fn having_literal_text(expr: &Expr) -> Option<String> {
 /// Parse the one `HAVING` comparison a grouped fold can check in process:
 /// `COUNT(*)` or a family function over the projected column, against a
 /// numeric constant, either operand order.
-fn having_from_expr<V: PgVersion + 'static, DB: DatabaseLike>(
+fn having_from_expr<V: PgVersion + 'static>(
     having: &Expr,
     projected: &AggSpec,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<AggHaving, RegisterError> {
     let Expr::BinaryOp { left, op, right } = having else {
         return Err(RegisterError::UnsupportedSql(
@@ -982,7 +978,7 @@ fn having_from_expr<V: PgVersion + 'static, DB: DatabaseLike>(
             "HAVING threshold {threshold} is not a numeric constant"
         )));
     }
-    let compared = aggregate_from_expr::<V, DB>(subject_expr, table_id, database)?;
+    let compared = aggregate_from_expr::<V>(subject_expr, table_id, database)?;
     let subject = match &compared {
         AggSpec::CountStar => HavingSubject::RowCount,
         spec => {
@@ -1084,12 +1080,12 @@ fn extreme_literal(expr: &Expr) -> Option<sqlparser::ast::Value> {
 /// Parse the one `HAVING` comparison a grouped extreme can check in
 /// process: the projected extreme or `COUNT(*)` against a constant, either
 /// operand order. `None` sends the statement to the capture tier.
-fn extreme_having<V: PgVersion + 'static, DB: DatabaseLike>(
+fn extreme_having<V: PgVersion + 'static>(
     having: &Expr,
     kind: ScalarAggKind,
     extreme_column: crate::ColumnId,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Option<ExtremeHaving> {
     let Expr::BinaryOp { left, op, right } = having else {
         return None;
@@ -1133,7 +1129,7 @@ fn extreme_having<V: PgVersion + 'static, DB: DatabaseLike>(
                 ScalarAggKind::Max => "MAX",
             };
             let column =
-                resolve_single_column_arg::<V, DB>(display, function, table_id, database).ok()?;
+                resolve_single_column_arg::<V>(display, function, table_id, database).ok()?;
             if column != extreme_column {
                 return None;
             }
@@ -1155,21 +1151,21 @@ fn extreme_having<V: PgVersion + 'static, DB: DatabaseLike>(
 /// both. Unifying them was tried and rejected: keeping the fold's error
 /// precedence through a shared walker needs a three-outcome callback and a
 /// refusal-to-message map longer than the loops themselves.
-pub(crate) fn extract_grouped_extreme<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(crate) fn extract_grouped_extreme<V: PgVersion + 'static>(
     stmt: &Statement,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<Option<GroupedExtremeProjection>, RegisterError> {
     let Some(select) = select_of(stmt) else {
         return Ok(None);
     };
-    let Some(groups) = group_columns::<V, DB>(select, table_id, database)? else {
+    let Some(groups) = group_columns::<V>(select, table_id, database)? else {
         return Ok(None);
     };
     let Some(columns) = groups
         .iter()
         .map(|column| {
-            catalog_helpers::column_comparison::<Postgres<V>, _>(database, table_id, *column)
+            catalog_helpers::column_comparison::<Postgres<V>>(database, table_id, *column)
         })
         .collect::<Option<Vec<_>>>()
     else {
@@ -1193,7 +1189,7 @@ pub(crate) fn extract_grouped_extreme<V: PgVersion + 'static, DB: DatabaseLike>(
                 let Some(name) = ident_name(expr) else {
                     return Ok(None);
                 };
-                let column = written_or_unknown::<V, DB>(name, table_id, database)?;
+                let column = written_or_unknown::<V>(name, table_id, database)?;
                 if !groups.contains(&column) {
                     return Ok(None);
                 }
@@ -1218,8 +1214,7 @@ pub(crate) fn extract_grouped_extreme<V: PgVersion + 'static, DB: DatabaseLike>(
                     ScalarAggKind::Min => "MIN",
                     ScalarAggKind::Max => "MAX",
                 };
-                let column =
-                    resolve_single_column_arg::<V, DB>(display, function, table_id, database)?;
+                let column = resolve_single_column_arg::<V>(display, function, table_id, database)?;
                 extreme = Some((kind, column));
             }
             _ => return Ok(None),
@@ -1236,7 +1231,7 @@ pub(crate) fn extract_grouped_extreme<V: PgVersion + 'static, DB: DatabaseLike>(
     };
     let having = match &select.having {
         None => None,
-        Some(expr) => match extreme_having::<V, DB>(expr, kind, column, table_id, database) {
+        Some(expr) => match extreme_having::<V>(expr, kind, column, table_id, database) {
             Some(having) => Some(having),
             // Outside the fast path: the capture tier answers instead.
             None => return Ok(None),
@@ -1264,10 +1259,10 @@ pub(crate) fn extract_grouped_extreme<V: PgVersion + 'static, DB: DatabaseLike>(
 ///
 /// Unlike [`extract_projection`], the column type is not constrained: `MIN`
 /// and `MAX` are well-defined on any orderable type.
-pub(crate) fn extract_scalar_aggregate<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(crate) fn extract_scalar_aggregate<V: PgVersion + 'static>(
     stmt: &Statement,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<Option<(ScalarAggKind, crate::ColumnId)>, RegisterError> {
     let Some(select) = select_of(stmt) else {
         return Ok(None);
@@ -1316,7 +1311,7 @@ pub(crate) fn extract_scalar_aggregate<V: PgVersion + 'static, DB: DatabaseLike>
         ScalarAggKind::Min => "MIN",
         ScalarAggKind::Max => "MAX",
     };
-    let column = resolve_single_column_arg::<V, DB>(display, f, table_id, database)?;
+    let column = resolve_single_column_arg::<V>(display, f, table_id, database)?;
     Ok(Some((kind, column)))
 }
 
@@ -1364,13 +1359,13 @@ pub(crate) fn parse_single_statement(
 /// order [`crate::AggAccumulator::seed_from_row`] consumes them, paired with
 /// the per-column decode kinds. Returns `None` when `sql` is not the SELECT
 /// shape [`extract_projection`] already validated.
-pub(crate) fn render_aggregate_bootstrap<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(crate) fn render_aggregate_bootstrap<V: PgVersion + 'static>(
     sql: &str,
     binds: &[crate::backend::Value<Postgres<V>>],
     projection: &QueryProjection,
     dialect: &dyn sqlparser::dialect::Dialect,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Option<crate::AggregateBootstrap<V>> {
     let (spec, groups, having) = match projection {
         QueryProjection::Rows | QueryProjection::Columns { .. } => return None,
@@ -1384,17 +1379,13 @@ pub(crate) fn render_aggregate_bootstrap<V: PgVersion + 'static, DB: DatabaseLik
     // A sibling condition reads components the projected function alone does
     // not maintain, so its seed carries the complete set.
     let widened = having.is_some_and(|having| having.widens(spec));
-    let total_rule = catalog_helpers::grouped_total_rule::<V, DB>(spec, having, database, table_id);
+    let total_rule = catalog_helpers::grouped_total_rule::<V>(spec, having, database, table_id);
     let single_total = matches!(total_rule, crate::backend::SumRule::Single);
     let single_input = single_total
         || (matches!(total_rule, crate::backend::SumRule::Double)
             && spec.column().is_some_and(|column| {
                 matches!(
-                    catalog_helpers::total_rule::<V, DB>(
-                        &AggSpec::Sum { column },
-                        database,
-                        table_id,
-                    ),
+                    catalog_helpers::total_rule::<V>(&AggSpec::Sum { column }, database, table_id,),
                     crate::backend::SumRule::Single
                 )
             }));
@@ -1419,7 +1410,7 @@ pub(crate) fn render_aggregate_bootstrap<V: PgVersion + 'static, DB: DatabaseLik
     let mut items = Vec::with_capacity(groups.len() + if widened && single_total { 5 } else { 4 });
     let mut group_kinds = Vec::with_capacity(groups.len());
     for (slot, column) in groups.iter().enumerate() {
-        let name = catalog_helpers::column_name::<V, DB>(database, table_id, *column)?;
+        let name = catalog_helpers::column_name::<V>(database, table_id, *column)?;
         items.push(component(
             Expr::Identifier(super::quoted_ident(dialect, &name)),
             slot,
@@ -1428,7 +1419,7 @@ pub(crate) fn render_aggregate_bootstrap<V: PgVersion + 'static, DB: DatabaseLik
             database, table_id, *column,
         )?);
     }
-    let components = seed_components::<V>(spec, widened, total_rule, &arg, &sum);
+    let components = seed_components(spec, widened, total_rule, &arg, &sum);
     let component_count = components.len();
     items.extend(
         components
@@ -1473,7 +1464,7 @@ pub(crate) fn render_aggregate_bootstrap<V: PgVersion + 'static, DB: DatabaseLik
 /// The `*` argument is `COUNT(*)`'s own, and it names no column to seed a
 /// total from, so a wildcard seeds the wildcard's count alone. Every other
 /// argument is a column the components read.
-fn seed_components<V: PgVersion + 'static>(
+fn seed_components(
     spec: &AggSpec,
     widened: bool,
     total_rule: crate::backend::SumRule,
@@ -1485,7 +1476,7 @@ fn seed_components<V: PgVersion + 'static>(
     };
     let count = || agg_call("COUNT", FunctionArgExpr::Expr(column.clone()));
     if widened {
-        let mut components = vec![sum(column), sum_of_squared_deviations::<V>(column), count()];
+        let mut components = vec![sum(column), sum_of_squared_deviations(column), count()];
         // A single-precision total decodes from its double sum, so the seed
         // carries it behind the usual three components.
         if matches!(total_rule, crate::backend::SumRule::Single) {
@@ -1507,7 +1498,7 @@ fn seed_components<V: PgVersion + 'static>(
         vec![sum(column), count()]
     } else {
         // The variance family reads its spread beside the total and the count.
-        vec![sum(column), sum_of_squared_deviations::<V>(column), count()]
+        vec![sum(column), sum_of_squared_deviations(column), count()]
     }
 }
 
@@ -1596,9 +1587,7 @@ fn filtered_agg(name: &str, column: &Expr, filter: Expr) -> Expr {
 /// where PostgreSQL answers `numeric`.
 const fn bootstrap_total_kind(rule: crate::backend::SumRule) -> crate::backend::ScalarFamily {
     match rule {
-        crate::backend::SumRule::Integer | crate::backend::SumRule::IntegerPromotingToDouble => {
-            crate::backend::ScalarFamily::Int
-        }
+        crate::backend::SumRule::Integer => crate::backend::ScalarFamily::Int,
         crate::backend::SumRule::Decimal { .. } => crate::backend::ScalarFamily::Decimal,
         // A `real` total still decodes as a float cell: the width is the
         // accumulator's, and `SUM(real)` comes back as a floating value
@@ -1713,47 +1702,12 @@ fn component(expr: Expr, slot: usize) -> SelectItem {
     }
 }
 
-/// The seed component for the variance family's spread, the engine's own
-/// sum of squared deviations spelled `VAR_POP(x) * COUNT(x)`.
-///
-/// Read back from the server rather than derived from a sum of squares,
-/// because `sum_sq - sum^2/n` is the cancellation this fold exists to
-/// avoid, and a seed carrying it would reintroduce the wrong answer the
-/// moment a subscription starts from a database read. Measured over
-/// `100000000.0`, `100000001.0` and `100000002.0`, PostgreSQL answers `2`
-/// for `var_pop(x) * count(x)` exactly, while `sum(x*x)` is
-/// `3.0000000600000004e+16` and loses the answer.
-///
-/// `VAR_POP` is NULL over no rows, so the product is NULL there, which
-/// seeds the empty state exactly as the other components do.
-fn sum_of_squared_deviations<V: PgVersion + 'static>(column: &Expr) -> Expr {
-    match <Postgres<V> as Backend>::VARIANCE_SEED {
-        crate::backend::VarianceSeed::EnginesOwn => Expr::BinaryOp {
-            left: Box::new(agg_call("VAR_POP", FunctionArgExpr::Expr(column.clone()))),
-            op: BinaryOperator::Multiply,
-            right: Box::new(agg_call("COUNT", FunctionArgExpr::Expr(column.clone()))),
-        },
-        // No variance function to ask, so the seed asks for a sum of
-        // squares and the deviations are derived from it. The `* 1.0 *`
-        // keeps the product out of the source integer type.
-        crate::backend::VarianceSeed::SumOfSquares => {
-            let one = Expr::Value(
-                sqlparser::ast::Value::Number("1.0".to_string(), false).with_empty_span(),
-            );
-            let scaled = Expr::BinaryOp {
-                left: Box::new(column.clone()),
-                op: BinaryOperator::Multiply,
-                right: Box::new(one),
-            };
-            agg_call(
-                "SUM",
-                FunctionArgExpr::Expr(Expr::BinaryOp {
-                    left: Box::new(scaled),
-                    op: BinaryOperator::Multiply,
-                    right: Box::new(column.clone()),
-                }),
-            )
-        }
+/// The variance seed's sum of squared deviations.
+fn sum_of_squared_deviations(column: &Expr) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(agg_call("VAR_POP", FunctionArgExpr::Expr(column.clone()))),
+        op: BinaryOperator::Multiply,
+        right: Box::new(agg_call("COUNT", FunctionArgExpr::Expr(column.clone()))),
     }
 }
 
@@ -2014,12 +1968,12 @@ fn extract_table_and_where_with(
 ///
 /// `None` when `query` is not the recognized form, which `resolve` reports as
 /// a shape that lost its seed read.
-pub(crate) fn exists_seed_select<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(crate) fn exists_seed_select<V: PgVersion + 'static>(
     query: &Query,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Option<String> {
-    let parts = membership_exists_parts::<Postgres<V>, DB>(query, table_id, database).ok()?;
+    let parts = membership_exists_parts::<Postgres<V>>(query, table_id, database).ok()?;
     let mut projection = parts.subject.to_string();
     for pair in &parts.pairs {
         projection.push_str(", ");
@@ -2158,100 +2112,81 @@ fn renumber_placeholders(expr: &mut Expr, set_bind_count: usize) {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod sanity_tests {
-    use super::tokenize_within_bounds;
-    use crate::RegisterError;
-    use sqlparser::dialect::PostgreSqlDialect;
+mod tests {
+    use crate::backend::{Pg18, Postgres, Value};
+    use crate::testing::TestEvent;
+    use crate::{DefaultIds, RegisterError, SubscriptionEngine};
 
-    fn refusal(sql: &str) -> RegisterError {
-        tokenize_within_bounds(sql, &PostgreSqlDialect {}).unwrap_err()
-    }
+    const DDL: &str = r#"CREATE TABLE docs (id INT PRIMARY KEY, "Owner" INT, owner INT, "Amount" TEXT, amount INT);"#;
 
     #[test]
     fn rejects_nul_byte() {
-        let err = refusal("SELECT * FROM t WHERE a\x00= 1");
-        assert!(matches!(&err, RegisterError::UnsupportedSql(m) if m.contains("Control")));
-    }
-}
-
-/// How the filter path reads a written column name.
-///
-/// Every one of these surfaces takes a column name off a parsed statement,
-/// where the text and the quoting arrive separately, and a table declaring
-/// `"Owner"` beside `owner` is what tells them apart: PostgreSQL folds the
-/// unquoted spelling and keeps the quoted one, so the two are two columns.
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod written_column_tests {
-    use crate::backend::Postgres;
-    use crate::catalog_helpers;
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
-    const DDL: &str = r#"CREATE TABLE docs (
-            id INT PRIMARY KEY,
-            "Owner" INT,
-            owner INT,
-            "Amount" TEXT,
-            amount INT
-        );"#;
-    /// The ordinals of the quoted column and of the folded one beside it.
-    fn columns(db: &ParserDB) -> (crate::TableId, crate::ColumnId, crate::ColumnId) {
-        let docs = catalog_helpers::table_id::<Postgres, _>(db, "docs").unwrap();
-        let quoted = catalog_helpers::column_id::<Postgres, _>(db, docs, r#""Owner""#).unwrap();
-        let folded = catalog_helpers::column_id::<Postgres, _>(db, docs, "owner").unwrap();
-        assert_ne!(quoted, folded);
-        (docs, quoted, folded)
-    }
-
-    fn expr_of(sql: &str) -> sqlparser::ast::Expr {
-        let statements = sqlparser::parser::Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
-        let [sqlparser::ast::Statement::Query(query)] = statements.as_slice() else {
-            panic!("one query");
-        };
-        let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() else {
-            panic!("a select");
-        };
-        let sqlparser::ast::Expr::BinaryOp { left, .. } =
-            select.selection.as_ref().expect("a WHERE")
-        else {
-            panic!("one comparison");
-        };
-        left.as_ref().clone()
-    }
-
-    /// The `WHERE` path, which the parser and the prefilter share.
-    #[test]
-    fn a_where_clause_reads_the_column_it_wrote() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-        let (docs, quoted, folded) = columns(&db);
-
-        for (sql, expected) in [
-            (r#"SELECT * FROM docs WHERE "Owner" = 1"#, quoted),
-            ("SELECT * FROM docs WHERE owner = 1", folded),
-            (r#"SELECT * FROM docs WHERE docs."Owner" = 1"#, quoted),
-            ("SELECT * FROM docs WHERE docs.owner = 1", folded),
-        ] {
-            let expr = expr_of(sql);
-            assert_eq!(
-                crate::compiler::literals::resolve_column_ref::<Postgres, _>(&expr, docs, &db),
-                Some(expected),
-                "{sql}"
+        let mut engine =
+            SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(crate::testdb::database(DDL));
+        for control in ['\0', '\x0b'] {
+            let error = engine
+                .register_select(1, format!("SELECT * FROM docs WHERE owner{control}= 1"))
+                .unwrap_err();
+            assert!(
+                matches!(error, RegisterError::UnsupportedSql(message) if message.contains("Control"))
             );
         }
     }
-    /// A chain of additions is flat text, so nothing before the new gate
-    /// refused it, and the tree it parses to is as deep as the chain is long.
+
+    #[test]
+    fn a_where_clause_reads_the_column_it_wrote() {
+        let database = crate::testdb::database(DDL);
+        let table = crate::catalog_helpers::table_id::<Postgres>(&database, "docs").unwrap();
+        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(database);
+        for (consumer, sql) in [
+            (1, r#"SELECT * FROM docs WHERE "Owner" = 1"#),
+            (2, "SELECT * FROM docs WHERE owner = 1"),
+            (3, r#"SELECT * FROM docs WHERE docs."Owner" = 1"#),
+            (4, "SELECT * FROM docs WHERE docs.owner = 1"),
+        ] {
+            engine.register_select(consumer, sql).unwrap();
+        }
+        for (quoted, folded, expected) in [(1, 2, vec![1, 3]), (2, 1, vec![2, 4])] {
+            let event = TestEvent::insert(
+                table,
+                vec![
+                    Value::Int(1),
+                    Value::Int(quoted),
+                    Value::Int(folded),
+                    Value::Null,
+                    Value::Int(0),
+                ],
+            );
+            assert_eq!(engine.consumers(&event).unwrap().inserted(), expected);
+        }
+    }
+
     #[test]
     fn a_chain_past_the_ceiling_is_refused_at_the_gate() {
+        let mut engine =
+            SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(crate::testdb::database(DDL));
         let chain = vec!["amount"; super::MAX_EXPR_DEPTH + 8].join(" + ");
-        let refusal = super::parse_single_statement(
-            &format!("SELECT * FROM t WHERE {chain} > 1"),
-            &PostgreSqlDialect {},
-        )
-        .expect_err("past the ceiling");
-        assert!(
-            ToString::to_string(&refusal).contains("deep"),
-            "the refusal names the nesting, got {refusal:?}"
-        );
+        let nested_type = format!("INT{}", "[]".repeat(super::MAX_EXPR_DEPTH + 8));
+        let refusal = engine
+            .register_select(1, format!("SELECT * FROM docs WHERE {chain} > 1"))
+            .unwrap_err();
+        assert!(refusal.to_string().contains("deep"), "{refusal:?}");
+        let refusal = engine
+            .register_select(
+                1,
+                format!("SELECT CAST(ARRAY[amount] AS {nested_type}) FROM docs"),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            refusal,
+            RegisterError::UnsupportedSql(_) | RegisterError::ParseError { .. }
+        ));
+        let control = engine
+            .register_select(1, "SELECT * FROM docs WHERE amount + amount > 1")
+            .unwrap();
+        assert!(control.served().is_some());
+        engine
+            .register_select(2, "SELECT CAST(ARRAY[amount] AS INT[]) FROM docs")
+            .unwrap();
     }
 }

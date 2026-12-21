@@ -1,13 +1,12 @@
 //! [`crate::Install`] implementations: how each read tier's database result
 //! enters the engine.
-use super::{CdcEvent, DatabaseLike, IdTypes, SubscriptionEngine, SubscriptionId};
+use super::{CdcEvent, IdTypes, SubscriptionEngine, SubscriptionId};
 use crate::backend::{PgVersion, Postgres};
 
-impl<E, I, DB> SubscriptionEngine<E, I, DB>
+impl<E, I> SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
 {
     /// A term seed reread's rows as subject and value keys, at the kinds the
     /// member subject and the compared columns hold, skipping a row with a null.
@@ -22,7 +21,7 @@ where
         rows: Vec<Vec<crate::backend::Value<Postgres<E::Version>>>>,
     ) -> Result<Vec<crate::term::TermGrant>, String> {
         let kind_of = |table, column| {
-            crate::catalog_helpers::column_scalar_kind::<Postgres<E::Version>, _>(
+            crate::catalog_helpers::column_scalar_kind::<Postgres<E::Version>>(
                 &self.database,
                 table,
                 column,
@@ -151,11 +150,10 @@ fn grouped_scalar_output<I: IdTypes, V: PgVersion + 'static, C: crate::Checkpoin
     }
 }
 
-impl<E, I, DB> crate::Install<crate::FenceInstall<E::Checkpoint>> for SubscriptionEngine<E, I, DB>
+impl<E, I> crate::Install<crate::FenceInstall<E::Checkpoint>> for SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
 {
     type Output = ();
     type Error = crate::InstallError;
@@ -186,12 +184,11 @@ where
     }
 }
 
-impl<E, I, DB> crate::Install<crate::TermSeedInstall<E::Version, E::Checkpoint>>
-    for SubscriptionEngine<E, I, DB>
+impl<E, I> crate::Install<crate::TermSeedInstall<E::Version, E::Checkpoint>>
+    for SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
 {
     type Output = crate::reexec::TermSeedInstalled<I, E::Version, E::Checkpoint>;
     type Error = crate::InstallError;
@@ -299,12 +296,11 @@ where
     }
 }
 
-impl<E, I, DB> crate::Install<crate::ScalarInstall<E::Version, E::Checkpoint>>
-    for SubscriptionEngine<E, I, DB>
+impl<E, I> crate::Install<crate::ScalarInstall<E::Version, E::Checkpoint>>
+    for SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
 {
     type Output = crate::reexec::ScalarInstalled<I, E::Version, E::Checkpoint>;
     type Error = crate::InstallError;
@@ -352,12 +348,11 @@ where
         )
     }
 }
-impl<E, I, DB> crate::Install<crate::GroupedScalarSeedInstall<E::Version, E::Checkpoint>>
-    for SubscriptionEngine<E, I, DB>
+impl<E, I> crate::Install<crate::GroupedScalarSeedInstall<E::Version, E::Checkpoint>>
+    for SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
 {
     type Output = crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>;
     type Error = crate::AggregateInstallError;
@@ -424,12 +419,11 @@ where
     }
 }
 
-impl<E, I, DB> crate::Install<crate::GroupedScalarInstall<E::Version, E::Checkpoint>>
-    for SubscriptionEngine<E, I, DB>
+impl<E, I> crate::Install<crate::GroupedScalarInstall<E::Version, E::Checkpoint>>
+    for SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
 {
     type Output = crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>;
     type Error = crate::AggregateInstallError;
@@ -479,13 +473,11 @@ where
     }
 }
 
-impl<E, I, DB, C> crate::Install<crate::WholeRowsInstall<E::Version, C>>
-    for SubscriptionEngine<E, I, DB>
+impl<E, I, C> crate::Install<crate::WholeRowsInstall<E::Version, C>> for SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
     C: crate::Checkpoint,
-    DB: DatabaseLike + 'static,
 {
     type Output = Vec<crate::reexec::RowsUpdate<I, E::Version, C>>;
     type Error = crate::InstallError;
@@ -521,13 +513,11 @@ where
     }
 }
 
-impl<E, I, DB, C> crate::Install<crate::KeyedRowsInstall<E::Version, C>>
-    for SubscriptionEngine<E, I, DB>
+impl<E, I, C> crate::Install<crate::KeyedRowsInstall<E::Version, C>> for SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
     C: crate::Checkpoint,
-    DB: DatabaseLike + 'static,
 {
     type Output = Vec<crate::reexec::RowDelta<I, E::Version, C>>;
     type Error = crate::InstallError;
@@ -572,12 +562,11 @@ where
     }
 }
 
-impl<E, I, DB> crate::Install<crate::AggregateSeedInstall<E::Version, E::Checkpoint>>
-    for SubscriptionEngine<E, I, DB>
+impl<E, I> crate::Install<crate::AggregateSeedInstall<E::Version, E::Checkpoint>>
+    for SubscriptionEngine<E, I>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
 {
     type Output = crate::AggregateMaintenanceOutput<I, E::Version, E::Checkpoint>;
     type Error = crate::AggregateInstallError;

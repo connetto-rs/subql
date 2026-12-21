@@ -3,9 +3,9 @@
 //! other cell decodes, which is what lets a test stop exactly one
 //! subscription and watch its siblings keep folding.
 
-use sql_traits::prelude::DatabaseLike;
 use subql::backend::Postgres;
 use subql::backend::{CdcEvent, RowKind, ScalarFamily, Value};
+use subql::PgDieselDatabase;
 use subql::{ColumnId, EventKind, TableId, ValueError};
 
 /// An event wrapper with one undecodable cell. With `altered` clear the
@@ -49,7 +49,7 @@ impl<E: CdcEvent> CdcEvent for AlteredCell<E> {
         self.inner.kind()
     }
 
-    fn table_id<DB: DatabaseLike>(&self, db: &DB) -> TableId {
+    fn table_id(&self, db: &PgDieselDatabase) -> TableId {
         self.inner.table_id(db)
     }
 
@@ -57,17 +57,17 @@ impl<E: CdcEvent> CdcEvent for AlteredCell<E> {
         self.inner.checkpoint()
     }
 
-    fn pk_columns<DB: DatabaseLike>(&self, db: &DB) -> Vec<ColumnId> {
+    fn pk_columns(&self, db: &PgDieselDatabase) -> Vec<ColumnId> {
         self.inner.pk_columns(db)
     }
 
-    fn changed_columns<DB: DatabaseLike>(&self, db: &DB) -> Vec<ColumnId> {
+    fn changed_columns(&self, db: &PgDieselDatabase) -> Vec<ColumnId> {
         self.inner.changed_columns(db)
     }
 
-    fn value_at<DB: DatabaseLike>(
+    fn value_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<Value<Postgres<E::Version>>, ValueError> {
@@ -80,9 +80,9 @@ impl<E: CdcEvent> CdcEvent for AlteredCell<E> {
         self.inner.value_at(db, row, col)
     }
 
-    fn list_at<DB: DatabaseLike>(
+    fn list_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<subql::backend::ArrayCell<E::Version>, ValueError> {

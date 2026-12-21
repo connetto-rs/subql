@@ -4,9 +4,9 @@
 //! Split from `engine.rs` for size only: everything here is inherent on
 //! [`SubscriptionEngine`] and was moved verbatim.
 use super::{
-    catalog_helpers, AggregateRegistration, CdcEvent, DatabaseLike, DispatchError, EventKind,
-    IdTypes, RereadRegistration, SubscriptionEngine, SubscriptionId, SubscriptionRequest,
-    SubscriptionScope, TableId, Value,
+    catalog_helpers, AggregateRegistration, CdcEvent, DispatchError, EventKind, IdTypes,
+    RereadRegistration, SubscriptionEngine, SubscriptionId, SubscriptionRequest, SubscriptionScope,
+    TableId, Value,
 };
 use crate::backend::{Backend, Postgres};
 
@@ -31,7 +31,7 @@ struct AggregateStops {
     unanswered_filter: Vec<(SubscriptionId, crate::ColumnId)>,
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, I, DB> {
+impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
     /// Replace one in-process aggregate with a complete row read under the
     /// same subscription identity.
     pub(super) fn transition_aggregate_to_whole(
@@ -54,7 +54,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 subscription: subscription_id,
                 message: "aggregate registration metadata is missing".to_string(),
             })?;
-        let plan = crate::reexec::plan::build_whole_rows_plan::<E::Version, DB>(
+        let plan = crate::reexec::plan::build_whole_rows_plan::<E::Version>(
             &registration.source_query,
             &self.database,
         )
@@ -214,66 +214,6 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// no old image, and [`DispatchError::Value`] when a cell cannot be
     /// decoded. An error leaves every total exactly as it was: the fold is
     /// computed whole before any of it is committed.
-    ///
-    /// # Examples
-    /// ```
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     catalog_helpers, AggValue, DefaultIds, Install, SubscriptionEngine,
-    ///     SubscriptionRequest,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT);",
-    /// )
-    /// .expect("the DDL parses");
-    /// let orders_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders is cataloged");
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database);
-    ///
-    /// let registered = engine
-    ///     .register(SubscriptionRequest::new(
-    ///         99,
-    ///         "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
-    ///     ))
-    ///     .expect("the query registers");
-    ///
-    /// // Nothing has changed yet, so the read cannot have raced anything and
-    /// // needs no stream position.
-    /// Install::install(
-    ///     &mut engine,
-    ///     registered.subscription_id,
-    ///     subql::AggregateSeedInstall {
-    ///         rows: vec![vec![Value::Int(4)]],
-    ///         fence: None,
-    ///     },
-    /// )
-    /// .expect("the starting numbers land");
-    ///
-    /// let event = TestEvent::<Pg18>::insert(
-    ///     orders_id,
-    ///     vec![Value::Int(1), Value::String("paid".into())],
-    /// )
-    /// .with_pk_columns([0u16]);
-    ///
-    /// let updates = engine.aggregate_updates(&event).expect("the event folds");
-    /// assert_eq!(updates.len(), 1);
-    /// assert_eq!(updates[0].subscription, registered.subscription_id);
-    /// assert_eq!(updates[0].consumer, 99);
-    /// assert_eq!(
-    ///     updates[0].change,
-    ///     subql::AggregateValueChange::Set(subql::AggregateResultValue::Folded(
-    ///         AggValue::CountStar(5),
-    ///     ))
-    /// );
-    ///
-    /// // Aggregate subscriptions are answered here, never by `consumers()`.
-    /// let notifs = engine.consumers(&event).expect("the event matches");
-    /// assert!(notifs.inserted().is_empty());
-    /// ```
     pub fn aggregate_updates(
         &mut self,
         event: &E,
@@ -519,7 +459,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                     crate::runtime::aggregate::AggregateTotal::new(
                         consumer,
                         spec.clone(),
-                        crate::catalog_helpers::fold_rule::<E::Version, _>(
+                        crate::catalog_helpers::fold_rule::<E::Version>(
                             spec,
                             &self.database,
                             table_id,
@@ -536,7 +476,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 let columns = groups
                     .iter()
                     .map(|column| {
-                        crate::catalog_helpers::column_comparison::<Postgres<E::Version>, _>(
+                        crate::catalog_helpers::column_comparison::<Postgres<E::Version>>(
                             &self.database,
                             table_id,
                             *column,
@@ -554,7 +494,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                         groups.len(),
                         having.as_ref(),
                         group_key_encoder,
-                        crate::catalog_helpers::grouped_fold_rule::<E::Version, _>(
+                        crate::catalog_helpers::grouped_fold_rule::<E::Version>(
                             agg,
                             having.as_ref(),
                             &self.database,

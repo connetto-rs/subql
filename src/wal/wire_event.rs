@@ -11,7 +11,7 @@
 use crate::backend::{ArrayCell, PgVersion, Postgres, RowKind, Value};
 use crate::types::{ColumnId, EventKind, TableId};
 use crate::Checkpoint;
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 
 /// One CDC wire format, read against an already-resolved table.
 pub trait WireEvent {
@@ -24,15 +24,15 @@ pub trait WireEvent {
     fn wire_kind(&self) -> EventKind;
 
     /// The table the event names, resolved against `db`.
-    fn wire_table_id<DB: DatabaseLike>(&self, db: &DB) -> TableId;
+    fn wire_table_id(&self, db: &PgDieselDatabase) -> TableId;
 
     /// The position the event carries, if any.
     fn wire_checkpoint(&self) -> Option<Self::Checkpoint>;
 
     /// One cell of the `row` image.
-    fn wire_value_at<DB: DatabaseLike>(
+    fn wire_value_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
@@ -40,19 +40,19 @@ pub trait WireEvent {
 
     /// One array cell of the `row` image, as
     /// [`CdcEvent::list_at`](crate::backend::CdcEvent::list_at) answers it.
-    fn wire_list_at<DB: DatabaseLike>(
+    fn wire_list_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
     ) -> Result<ArrayCell<Self::Version>, crate::ValueError>;
 
     /// The columns an UPDATE moved, empty for every other kind.
-    fn wire_changed_columns<DB: DatabaseLike>(&self, db: &DB, table_id: TableId) -> Vec<ColumnId>;
+    fn wire_changed_columns(&self, db: &PgDieselDatabase, table_id: TableId) -> Vec<ColumnId>;
 
     /// The primary key, which every format reads from the catalog.
-    fn wire_pk_columns<DB: DatabaseLike>(&self, db: &DB, table_id: TableId) -> Vec<ColumnId> {
+    fn wire_pk_columns(&self, db: &PgDieselDatabase, table_id: TableId) -> Vec<ColumnId> {
         crate::catalog_helpers::primary_key_columns(db, table_id).unwrap_or_default()
     }
 
@@ -67,9 +67,9 @@ pub trait WireEvent {
 
     /// One cell of a column the caller already knows is part of the key, so
     /// the key membership is not looked up again.
-    fn wire_value_at_known_pk<DB: DatabaseLike>(
+    fn wire_value_at_known_pk(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         table_id: TableId,
         col: ColumnId,
     ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
@@ -94,10 +94,7 @@ macro_rules! wire_cdc_event {
                 $crate::wal::wire_event::WireEvent::wire_kind(self)
             }
 
-            fn table_id<DB: sql_traits::prelude::DatabaseLike>(
-                &self,
-                db: &DB,
-            ) -> $crate::types::TableId {
+            fn table_id(&self, db: &pg_diesel::PgDieselDatabase) -> $crate::types::TableId {
                 $crate::wal::wire_event::WireEvent::wire_table_id(self, db)
             }
 
@@ -105,41 +102,38 @@ macro_rules! wire_cdc_event {
                 $crate::wal::wire_event::WireEvent::wire_checkpoint(self)
             }
 
-            fn pk_columns<DB: sql_traits::prelude::DatabaseLike>(
-                &self,
-                db: &DB,
-            ) -> Vec<$crate::types::ColumnId> {
+            fn pk_columns(&self, db: &pg_diesel::PgDieselDatabase) -> Vec<$crate::types::ColumnId> {
                 let table_id = $crate::wal::wire_event::WireEvent::wire_table_id(self, db);
                 $crate::wal::wire_event::WireEvent::wire_pk_columns(self, db, table_id)
             }
 
-            fn pk_columns_resolved<DB: sql_traits::prelude::DatabaseLike>(
+            fn pk_columns_resolved(
                 &self,
-                db: &DB,
+                db: &pg_diesel::PgDieselDatabase,
                 table_id: $crate::types::TableId,
             ) -> Vec<$crate::types::ColumnId> {
                 $crate::wal::wire_event::WireEvent::wire_pk_columns(self, db, table_id)
             }
 
-            fn changed_columns<DB: sql_traits::prelude::DatabaseLike>(
+            fn changed_columns(
                 &self,
-                db: &DB,
+                db: &pg_diesel::PgDieselDatabase,
             ) -> Vec<$crate::types::ColumnId> {
                 let table_id = $crate::wal::wire_event::WireEvent::wire_table_id(self, db);
                 $crate::wal::wire_event::WireEvent::wire_changed_columns(self, db, table_id)
             }
 
-            fn changed_columns_resolved<DB: sql_traits::prelude::DatabaseLike>(
+            fn changed_columns_resolved(
                 &self,
-                db: &DB,
+                db: &pg_diesel::PgDieselDatabase,
                 table_id: $crate::types::TableId,
             ) -> Vec<$crate::types::ColumnId> {
                 $crate::wal::wire_event::WireEvent::wire_changed_columns(self, db, table_id)
             }
 
-            fn value_at<DB: sql_traits::prelude::DatabaseLike>(
+            fn value_at(
                 &self,
-                db: &DB,
+                db: &pg_diesel::PgDieselDatabase,
                 row: $crate::backend::RowKind,
                 col: $crate::types::ColumnId,
             ) -> Result<$crate::backend::Value<Postgres<Self::Version>>, $crate::ValueError> {
@@ -147,9 +141,9 @@ macro_rules! wire_cdc_event {
                 $crate::wal::wire_event::WireEvent::wire_value_at(self, db, table_id, row, col)
             }
 
-            fn value_at_resolved<DB: sql_traits::prelude::DatabaseLike>(
+            fn value_at_resolved(
                 &self,
-                db: &DB,
+                db: &pg_diesel::PgDieselDatabase,
                 table_id: $crate::types::TableId,
                 row: $crate::backend::RowKind,
                 col: $crate::types::ColumnId,
@@ -157,27 +151,27 @@ macro_rules! wire_cdc_event {
                 $crate::wal::wire_event::WireEvent::wire_value_at(self, db, table_id, row, col)
             }
 
-            fn value_at_known_pk<DB: sql_traits::prelude::DatabaseLike>(
+            fn value_at_known_pk(
                 &self,
-                db: &DB,
+                db: &pg_diesel::PgDieselDatabase,
                 col: $crate::types::ColumnId,
             ) -> Result<$crate::backend::Value<Postgres<Self::Version>>, $crate::ValueError> {
                 let table_id = $crate::wal::wire_event::WireEvent::wire_table_id(self, db);
                 $crate::wal::wire_event::WireEvent::wire_value_at_known_pk(self, db, table_id, col)
             }
 
-            fn value_at_known_pk_resolved<DB: sql_traits::prelude::DatabaseLike>(
+            fn value_at_known_pk_resolved(
                 &self,
-                db: &DB,
+                db: &pg_diesel::PgDieselDatabase,
                 table_id: $crate::types::TableId,
                 col: $crate::types::ColumnId,
             ) -> Result<$crate::backend::Value<Postgres<Self::Version>>, $crate::ValueError> {
                 $crate::wal::wire_event::WireEvent::wire_value_at_known_pk(self, db, table_id, col)
             }
 
-            fn list_at<DB: sql_traits::prelude::DatabaseLike>(
+            fn list_at(
                 &self,
-                db: &DB,
+                db: &pg_diesel::PgDieselDatabase,
                 row: $crate::backend::RowKind,
                 col: $crate::types::ColumnId,
             ) -> Result<$crate::backend::ArrayCell<Self::Version>, $crate::ValueError> {

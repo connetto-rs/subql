@@ -184,18 +184,18 @@ impl WireCatalog {
     /// # Errors
     /// [`CatalogError`](crate::CatalogError) when any table's metadata cannot
     /// be resolved: a catalog that cannot describe itself must not emit.
-    pub fn from_database<V: PgVersion + 'static, DB: DatabaseLike>(
-        database: &DB,
+    pub fn from_database<V: PgVersion + 'static>(
+        database: &crate::PgDieselDatabase,
     ) -> Result<Self, crate::CatalogError> {
         let mut tables: HashMap<String, Vec<(Option<String>, WireTable)>> = HashMap::new();
         for index in 0..database.number_of_tables() {
             let Ok(table_id) = TableId::try_from(index) else {
                 break;
             };
-            let schema = catalog_helpers::stored_table_name::<V, DB>(database, table_id)?
+            let schema = catalog_helpers::stored_table_name::<V>(database, table_id)?
                 .schema
                 .map(std::borrow::Cow::into_owned);
-            let wire_table = build_wire_table::<V, DB>(database, table_id)?;
+            let wire_table = build_wire_table::<V>(database, table_id)?;
             tables
                 .entry(wire_table.name().to_string())
                 .or_default()
@@ -239,7 +239,10 @@ impl WireSchema for WireCatalog {
 
 /// The [`WireType`] `column` travels as, the form a pg2sqlite replica
 /// stores it in, or `None` when no replica can hold it.
-fn column_wire_type<DB: DatabaseLike>(database: &DB, column: &DB::Column) -> Option<WireType> {
+fn column_wire_type(
+    database: &crate::PgDieselDatabase,
+    column: &pg_diesel::model_metadata::PgColumn,
+) -> Option<WireType> {
     let data_type = column.data_type(database);
     if let Some(element) = data_type.array_element(database) {
         return array_element(database, element).map(|element| WireType::Array { element });
@@ -389,8 +392,8 @@ impl StorageLayout {
 
 /// The [`StorageType`] of column `column_id` of table `table_id`, the type
 /// its rows travel as, or `None` when the catalog has no such column.
-pub(crate) fn column_storage_type<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub(crate) fn column_storage_type<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     table_id: TableId,
     column_id: crate::ColumnId,
 ) -> Option<StorageType> {
@@ -418,7 +421,10 @@ pub(crate) fn column_storage_type<V: PgVersion + 'static, DB: DatabaseLike>(
 
 /// The [`ArrayElement`] an array of `element` travels as, or `None` when the
 /// element is BLOB-stored or minor units, which a JSON array cannot hold.
-fn array_element<DB: DatabaseLike>(database: &DB, element: &DB::DataType) -> Option<ArrayElement> {
+fn array_element(
+    database: &crate::PgDieselDatabase,
+    element: &pg_diesel::model_metadata::PgDataType,
+) -> Option<ArrayElement> {
     if element.vector(database).is_some() {
         return None;
     }
@@ -448,11 +454,11 @@ fn array_element<DB: DatabaseLike>(database: &DB, element: &DB::DataType) -> Opt
 }
 
 /// Build one [`WireTable`] for `table_id`, named as the PostgreSQL stores it.
-fn build_wire_table<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+fn build_wire_table<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     table_id: TableId,
 ) -> Result<WireTable, crate::CatalogError> {
-    let inner = catalog_helpers::simple_table::<V, DB>(database, table_id)?;
+    let inner = catalog_helpers::simple_table::<V>(database, table_id)?;
     let wire_types = catalog_helpers::table_columns(database, table_id)?
         .map(|column| column_wire_type(database, column).unwrap_or(WireType::Opaque))
         .collect();
@@ -467,10 +473,10 @@ fn build_wire_table<V: PgVersion + 'static, DB: DatabaseLike>(
 /// its tables, the one spelling of the catalog failure that every vehicle
 /// below shares.
 #[cfg(feature = "pgoutput-emit")]
-fn wire_catalog<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+fn wire_catalog<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
 ) -> Result<WireCatalog, ConversionError> {
-    WireCatalog::from_database::<V, DB>(database)
+    WireCatalog::from_database::<V>(database)
         .map_err(|e| ConversionError::TableNotFound(e.to_string()))
 }
 
@@ -641,11 +647,11 @@ pub fn pgoutput_adapter() -> PgBinaryStream<String, Vec<u8>> {
 /// Propagates the pg source `ConversionError` when an event names a table
 /// or column absent from `database`, or a decoder rejects a payload.
 #[cfg(feature = "pgoutput-emit")]
-pub fn pgoutput_patchset_builder<DB: DatabaseLike>(
-    database: &DB,
+pub fn pgoutput_patchset_builder(
+    database: &crate::PgDieselDatabase,
     events: &[ChangeEvent],
 ) -> Result<PatchSet<WireTable, String, Vec<u8>>, PgConversionError> {
-    let catalog = wire_catalog::<Pg18, DB>(database)?;
+    let catalog = wire_catalog::<Pg18>(database)?;
     fold_pg_events(
         &catalog,
         &pgoutput_adapter(),
@@ -659,8 +665,8 @@ pub fn pgoutput_patchset_builder<DB: DatabaseLike>(
 ///
 /// Propagates the pg source `ConversionError`.
 #[cfg(feature = "pgoutput-emit")]
-pub fn pgoutput_patchset<DB: DatabaseLike>(
-    database: &DB,
+pub fn pgoutput_patchset(
+    database: &crate::PgDieselDatabase,
     events: &[ChangeEvent],
 ) -> Result<Vec<u8>, PgConversionError> {
     Ok(pgoutput_patchset_builder(database, events)?.build())
@@ -679,11 +685,11 @@ pub fn pgoutput_patchset<DB: DatabaseLike>(
 /// Propagates the pg source `ConversionError` when an event names a table
 /// or column absent from `database`, or a decoder rejects a payload.
 #[cfg(feature = "pgoutput-emit")]
-pub fn pgoutput_changeset_builder<DB: DatabaseLike>(
-    database: &DB,
+pub fn pgoutput_changeset_builder(
+    database: &crate::PgDieselDatabase,
     events: &[ChangeEvent],
 ) -> Result<ChangeSet<WireTable, String, Vec<u8>>, PgConversionError> {
-    let catalog = wire_catalog::<Pg18, DB>(database)?;
+    let catalog = wire_catalog::<Pg18>(database)?;
     fold_pg_events(
         &catalog,
         &pgoutput_adapter(),
@@ -697,8 +703,8 @@ pub fn pgoutput_changeset_builder<DB: DatabaseLike>(
 ///
 /// Propagates the pg source `ConversionError`.
 #[cfg(feature = "pgoutput-emit")]
-pub fn pgoutput_changeset<DB: DatabaseLike>(
-    database: &DB,
+pub fn pgoutput_changeset(
+    database: &crate::PgDieselDatabase,
     events: &[ChangeEvent],
 ) -> Result<Vec<u8>, PgConversionError> {
     Ok(pgoutput_changeset_builder(database, events)?.build())
@@ -707,7 +713,7 @@ pub fn pgoutput_changeset<DB: DatabaseLike>(
 /// The `PgBinary` decoder registry for snapshot reads.
 ///
 /// The snapshot counterpart to [`pgoutput_adapter`]. The `PgBinary`
-/// `defaults()` already map [`WireKind::Uuid`] to [`UuidBlob16Decoder`](sqlite_diff_rs::UuidBlob16Decoder), so
+/// `defaults()` already map [`WireKind::Uuid`] to [`UuidBlob16Decoder`], so
 /// only `interval` is overridden, to [`IntervalPostgresDecoder`]. Every
 /// column then lowers byte-identically to the pgoutput CDC path.
 #[must_use]
@@ -741,15 +747,15 @@ pub fn pgbinary_adapter() -> TypeMap<PgBinary, String, Vec<u8>> {
 /// row's width does not match `column_names`, and
 /// [`ConversionError::Decode`] when a column's bytes do not decode for its
 /// type.
-pub fn pgbinary_patchset_builder<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub fn pgbinary_patchset_builder<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     table: &str,
     column_names: &[&str],
     rows: &[Vec<Option<&[u8]>>],
 ) -> Result<PatchSet<SimpleTable, String, Vec<u8>>, ConversionError> {
-    let table_id = catalog_helpers::table_id::<Postgres<V>, DB>(database, table)
+    let table_id = catalog_helpers::table_id::<Postgres<V>>(database, table)
         .ok_or_else(|| ConversionError::TableNotFound(table.to_string()))?;
-    let simple = catalog_helpers::simple_table::<V, DB>(database, table_id)
+    let simple = catalog_helpers::simple_table::<V>(database, table_id)
         .map_err(|e| ConversionError::TableNotFound(e.to_string()))?;
 
     // The same catalog columns the CDC path folds through, so the two encoders agree.
@@ -804,13 +810,13 @@ pub fn pgbinary_patchset_builder<V: PgVersion + 'static, DB: DatabaseLike>(
 /// # Errors
 ///
 /// Propagates [`ConversionError`], as [`pgbinary_patchset_builder`] does.
-pub fn pgbinary_patchset<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub fn pgbinary_patchset<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     table: &str,
     column_names: &[&str],
     rows: &[Vec<Option<&[u8]>>],
 ) -> Result<Vec<u8>, ConversionError> {
-    Ok(pgbinary_patchset_builder::<V, DB>(database, table, column_names, rows)?.build())
+    Ok(pgbinary_patchset_builder::<V>(database, table, column_names, rows)?.build())
 }
 
 #[cfg(test)]
@@ -820,11 +826,10 @@ mod tests {
     use crate::backend::Pg18;
     #[cfg(feature = "pgoutput-emit")]
     use crate::backend::Postgres;
-    use sql_traits::structs::ParserDB;
+    use pg_diesel::PgDieselDatabase;
     #[cfg(feature = "pgoutput-emit")]
-    use sqlite_diff_rs::{ChangesetFormat, Update};
+    use sqlite_diff_rs::{ChangesetFormat, PatchDelete, Update};
     use sqlite_diff_rs::{DiffSet, ParsedDiffSet, PatchsetFormat, PatchsetOp, TableSchema};
-    use sqlparser::dialect::PostgreSqlDialect;
 
     /// The parsed patchset, typed for the patchset wire format.
     type PatchDiff = DiffSet<PatchsetFormat, TableSchema<String>, String, Vec<u8>>;
@@ -840,12 +845,8 @@ mod tests {
         diff
     }
 
-    fn orders_uuid_db() -> ParserDB {
-        ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id UUID PRIMARY KEY, quantity BIGINT);",
-        )
-        .unwrap()
+    fn orders_uuid_db() -> PgDieselDatabase {
+        crate::testdb::database("CREATE TABLE Orders (ID UUID PRIMARY KEY, Quantity BIGINT);")
     }
 
     fn only_insert_values(bytes: &[u8]) -> Vec<WireValue<String, Vec<u8>>> {
@@ -862,16 +863,16 @@ mod tests {
     /// enumerated cell as that label.
     #[test]
     fn pgbinary_patchset_stores_an_enumerated_cell_as_its_label() {
-        let db = ParserDB::parse(&PostgreSqlDialect {},
+        let db = crate::testdb::database_in(
             "CREATE SCHEMA authz;
              CREATE TYPE authz.team_role AS ENUM ('member', 'admin');
              CREATE TABLE team_members (id BIGINT PRIMARY KEY, team_role authz.team_role NOT NULL);",
-        )
-        .unwrap();
+            &["public", "authz"],
+        );
         let id = 7i64.to_be_bytes();
         let rows = vec![vec![Some(id.as_slice()), Some(b"admin".as_slice())]];
         let bytes =
-            pgbinary_patchset::<Pg18, _>(&db, "team_members", &["id", "team_role"], &rows).unwrap();
+            pgbinary_patchset::<Pg18>(&db, "team_members", &["id", "team_role"], &rows).unwrap();
         assert_eq!(
             only_insert_values(&bytes),
             vec![WireValue::Integer(7), WireValue::Text("admin".into())]
@@ -894,7 +895,7 @@ mod tests {
         let qty = 7i64.to_be_bytes();
         let rows = vec![vec![Some(uuid_bytes.as_slice()), Some(qty.as_slice())]];
         let binary_bytes =
-            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "quantity"], &rows).unwrap();
+            pgbinary_patchset::<Pg18>(&db, "orders", &["id", "quantity"], &rows).unwrap();
 
         // CDC path: the same uuid as pgoutput text.
         let ev = ChangeEvent {
@@ -918,8 +919,8 @@ mod tests {
             only_insert_values(&cdc_bytes),
         );
         assert_eq!(
-            only_insert_values(&binary_bytes)[0],
-            WireValue::Blob(uuid_bytes.to_vec())
+            only_insert_values(&binary_bytes),
+            vec![WireValue::Blob(uuid_bytes.to_vec()), WireValue::Integer(7)]
         );
     }
 
@@ -931,11 +932,9 @@ mod tests {
     fn pgbinary_and_pgoutput_agree_on_timestamptz_text() {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, RowData};
 
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let db = crate::testdb::database(
             "CREATE TABLE orders (id UUID PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);",
-        )
-        .unwrap();
+        );
         let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let uuid_str = "00010203-0405-0607-0809-0a0b0c0d0e0f";
 
@@ -955,7 +954,7 @@ mod tests {
             .to_be_bytes();
         let rows = vec![vec![Some(uuid_bytes.as_slice()), Some(micros.as_slice())]];
         let binary_bytes =
-            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "created_at"], &rows).unwrap();
+            pgbinary_patchset::<Pg18>(&db, "orders", &["id", "created_at"], &rows).unwrap();
 
         let ev = ChangeEvent {
             event_type: EventType::Insert {
@@ -994,11 +993,9 @@ mod tests {
         // NULL.
         type Amount = Option<(&'static [u8], &'static str)>;
 
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let db = crate::testdb::database(
             "CREATE TABLE amounts (id INT PRIMARY KEY, amount NUMERIC(10,2));",
-        )
-        .unwrap();
+        );
         let amounts: [(i32, Amount); 5] = [
             (
                 1,
@@ -1022,8 +1019,7 @@ mod tests {
             .zip(&ids)
             .map(|((_, amount), id)| vec![Some(id.as_slice()), amount.map(|(raw, _)| raw)])
             .collect();
-        let snapshot =
-            pgbinary_patchset::<Pg18, _>(&db, "amounts", &["id", "amount"], &rows).unwrap();
+        let snapshot = pgbinary_patchset::<Pg18>(&db, "amounts", &["id", "amount"], &rows).unwrap();
 
         let events: Vec<ChangeEvent> = amounts
             .iter()
@@ -1048,9 +1044,9 @@ mod tests {
         let pgoutput = pgoutput_patchset(&db, &events).unwrap();
 
         assert_eq!(snapshot, pgoutput, "the snapshot and pgoutput agree");
-        let table = catalog_helpers::simple_table::<Pg18, _>(
+        let table = catalog_helpers::simple_table::<Pg18>(
             &db,
-            catalog_helpers::table_id::<Postgres, _>(&db, "amounts").unwrap(),
+            catalog_helpers::table_id::<Postgres>(&db, "amounts").unwrap(),
         )
         .unwrap();
         let expected = [
@@ -1082,12 +1078,10 @@ mod tests {
     fn arrays_vectors_and_intervals_agree_on_every_path() {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, RowData};
 
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let db = crate::testdb::database(
             "CREATE EXTENSION vector; \
              CREATE TABLE things (id INT PRIMARY KEY, tags INT[], emb vector(3), span INTERVAL);",
-        )
-        .unwrap();
+        );
 
         let id = 1_i32.to_be_bytes();
         // `array_send` of `{1,2}`: ndim, has-null flag, element OID 23,
@@ -1117,7 +1111,7 @@ mod tests {
             Some(span.as_slice()),
         ]];
         let snapshot =
-            pgbinary_patchset::<Pg18, _>(&db, "things", &["id", "tags", "emb", "span"], &rows)
+            pgbinary_patchset::<Pg18>(&db, "things", &["id", "tags", "emb", "span"], &rows)
                 .unwrap();
 
         let event = ChangeEvent {
@@ -1161,7 +1155,7 @@ mod tests {
         // The result projects only `id`; `quantity` is absent, so the
         // catalog stores it as NULL.
         let rows = vec![vec![Some(uuid_bytes.as_slice())]];
-        let bytes = pgbinary_patchset::<Pg18, _>(&db, "orders", &["id"], &rows).unwrap();
+        let bytes = pgbinary_patchset::<Pg18>(&db, "orders", &["id"], &rows).unwrap();
         assert_eq!(
             only_insert_values(&bytes),
             vec![WireValue::Blob(uuid_bytes.to_vec()), WireValue::Null]
@@ -1174,8 +1168,7 @@ mod tests {
         let uuid_bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         // Two column names but a one-cell row.
         let rows = vec![vec![Some(uuid_bytes.as_slice())]];
-        let err =
-            pgbinary_patchset::<Pg18, _>(&db, "orders", &["id", "quantity"], &rows).unwrap_err();
+        let err = pgbinary_patchset::<Pg18>(&db, "orders", &["id", "quantity"], &rows).unwrap_err();
         assert!(matches!(err, ConversionError::MissingColumns));
     }
 
@@ -1185,13 +1178,12 @@ mod tests {
     fn pgoutput_resolves_duplicate_table_names_by_schema() {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, RowData};
 
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let db = crate::testdb::database_in(
             "CREATE SCHEMA a; CREATE SCHEMA b; \
              CREATE TABLE a.items (id INT PRIMARY KEY, left_text TEXT); \
              CREATE TABLE b.items (id INT PRIMARY KEY, right_num INT);",
-        )
-        .unwrap();
+            &["a", "b"],
+        );
         let ev = ChangeEvent {
             event_type: EventType::Insert {
                 schema: "a".into(),
@@ -1236,11 +1228,7 @@ mod tests {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, ReplicaIdentity, RowData};
 
         // The catalog was built before the server added `status`.
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-        )
-        .unwrap();
+        let db = crate::testdb::database("CREATE TABLE orders (id INT PRIMARY KEY, amount INT);");
         let insert = ChangeEvent {
             event_type: EventType::Insert {
                 schema: "public".into(),
@@ -1281,10 +1269,28 @@ mod tests {
             xid: None,
         };
 
-        let bytes = pgoutput_patchset(&db, &[insert, update]).unwrap();
-        let table = catalog_helpers::simple_table::<Pg18, _>(
+        let delete = ChangeEvent {
+            event_type: EventType::Delete {
+                schema: "public".into(),
+                table: "orders".into(),
+                relation_oid: 1,
+                old_data: RowData::from_pairs(vec![
+                    ("id", ColumnValue::text("3")),
+                    ("amount", ColumnValue::text("300")),
+                    ("status", ColumnValue::text("paid")),
+                ]),
+                replica_identity: ReplicaIdentity::Full,
+                key_columns: vec!["id".into()],
+            },
+            lsn: Lsn::new(3),
+            metadata: None,
+            xid: None,
+        };
+
+        let bytes = pgoutput_patchset(&db, &[insert, update, delete]).unwrap();
+        let table = catalog_helpers::simple_table::<Pg18>(
             &db,
-            catalog_helpers::table_id::<Postgres, _>(&db, "orders").unwrap(),
+            catalog_helpers::table_id::<Postgres>(&db, "orders").unwrap(),
         )
         .unwrap();
         let expected = PatchSet::<SimpleTable, String, Vec<u8>>::new()
@@ -1296,12 +1302,16 @@ mod tests {
                     .unwrap(),
             )
             .update(
-                Update::<_, PatchsetFormat, String, Vec<u8>>::from(table)
+                Update::<_, PatchsetFormat, String, Vec<u8>>::from(table.clone())
                     .set(0, 2i64)
                     .unwrap()
                     .set(1, 200i64)
                     .unwrap(),
             )
+            .delete(PatchDelete::<SimpleTable, String, Vec<u8>>::new(
+                table,
+                vec![WireValue::Integer(3)],
+            ))
             .build();
         assert_eq!(
             bytes, expected,
@@ -1318,11 +1328,7 @@ mod tests {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, ReplicaIdentity, RowData};
 
         // The catalog has `orders`, so an event naming `other` is absent.
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-        )
-        .unwrap();
+        let db = crate::testdb::database("CREATE TABLE orders (id INT PRIMARY KEY, amount INT);");
         let data = || {
             RowData::from_pairs(vec![
                 ("id", ColumnValue::text("1")),
@@ -1374,6 +1380,13 @@ mod tests {
                 "an event naming a table the catalog lacks is the fold's to report, got {err:?}"
             );
         }
+        let identifier = 1_i32.to_be_bytes();
+        let amount = 100_i32.to_be_bytes();
+        let rows = vec![vec![Some(identifier.as_slice()), Some(amount.as_slice())]];
+        assert!(matches!(
+            pgbinary_patchset::<Pg18>(&db, "other", &["id", "amount"], &rows),
+            Err(ConversionError::TableNotFound(_))
+        ));
     }
 
     /// The changeset vehicle projects the same way, so a column the catalog
@@ -1384,11 +1397,7 @@ mod tests {
         use sqlite_diff_rs::pg_walstream::{ColumnValue, EventType, Lsn, ReplicaIdentity, RowData};
 
         // The catalog was built before the server added `status`.
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-        )
-        .unwrap();
+        let db = crate::testdb::database("CREATE TABLE orders (id INT PRIMARY KEY, amount INT);");
         let insert = ChangeEvent {
             event_type: EventType::Insert {
                 schema: "public".into(),
@@ -1430,9 +1439,9 @@ mod tests {
         };
 
         let bytes = pgoutput_changeset(&db, &[insert, update]).unwrap();
-        let table = catalog_helpers::simple_table::<Pg18, _>(
+        let table = catalog_helpers::simple_table::<Pg18>(
             &db,
-            catalog_helpers::table_id::<Postgres, _>(&db, "orders").unwrap(),
+            catalog_helpers::table_id::<Postgres>(&db, "orders").unwrap(),
         )
         .unwrap();
         let expected = ChangeSet::<SimpleTable, String, Vec<u8>>::new()

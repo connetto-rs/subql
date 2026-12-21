@@ -1,117 +1,132 @@
-//! The shared Postgres and one database per test on it.
+//! One database per test on a PostgreSQL 18 cluster leased for that test.
 
+use std::cell::Cell;
+use std::sync::LazyLock;
+#[cfg(feature = "pg-streaming")]
 use std::time::{Duration, Instant};
 
+use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
-use testcontainers::core::{IntoContainerPort, Mount, WaitFor};
-use testcontainers::{ContainerRequest, GenericImage, ImageExt};
+use pg_diesel::database::PgDieselDatabaseBuilder;
+use pg_diesel::test_support::{Lease, Pool};
+use pg_diesel::PgDieselDatabase;
 
-use super::{ensure_image, fresh_db_name, shared_server, PASSWORD, PG_IMAGE, PG_TAG};
+static POOL: LazyLock<Pool> = LazyLock::new(|| {
+    Pool::from_env(env!("CARGO_TARGET_TMPDIR")).expect("the test pool configures")
+});
 
-/// The shared server's command, which a recovering clone must repeat because
-/// recovery refuses settings lower than the primary's.
-pub const PG_COMMAND: [&str; 11] = [
-    "postgres",
-    "-c",
-    "wal_level=logical",
-    "-c",
-    "max_wal_senders=128",
-    "-c",
-    "max_replication_slots=128",
-    "-c",
-    "max_connections=400",
-    "-c",
-    "output_plugin_libraries=pgoutput,test_decoding",
-];
-
-fn pg_request() -> ContainerRequest<GenericImage> {
-    ensure_image();
-    GenericImage::new(PG_IMAGE, PG_TAG)
-        .with_wait_for(WaitFor::message_on_stderr("ready to accept connections"))
-        .with_exposed_port(5432.tcp())
-        // The data directory lives in container memory: initdb and every
-        // fsync hit RAM, which is what a throwaway test server wants.
-        .with_mount(Mount::tmpfs_mount("/var/lib/postgresql/data"))
-        .with_env_var("POSTGRES_USER", "subql_test")
-        .with_env_var("POSTGRES_PASSWORD", PASSWORD)
-        .with_env_var("POSTGRES_DB", "postgres")
-        .with_cmd(PG_COMMAND)
+thread_local! {
+    static HELD: Cell<usize> = const { Cell::new(0) };
 }
 
-fn pg_url_for(port: u16, database: &str) -> String {
-    format!("postgres://subql_test:{PASSWORD}@127.0.0.1:{port}/{database}")
-}
-
-fn pg_admin(port: u16) -> ConnectionResult<PgConnection> {
-    PgConnection::establish(&pg_url_for(port, "postgres"))
-}
-
-/// One database on this run's shared Postgres, dropped with its slots when
-/// the handle drops. Declare it before anything that connects to it.
+/// One database on a cluster this test holds alone, reset with its roles,
+/// slots and publications when the handle drops.
 pub struct PgDatabase {
-    port: u16,
-    pub(super) name: String,
-    #[cfg_attr(
-        not(feature = "pg-streaming"),
-        expect(
-            dead_code,
-            reason = "only the point-in-time restore test clones the server"
-        )
-    )]
-    container: String,
+    lease: Lease,
+    name: String,
 }
 
-/// Acquire the shared Postgres and create a fresh database on it.
-pub fn pg_database() -> PgDatabase {
-    database_on("pg", pg_request)
-}
-
-/// The stock image of PostgreSQL `major`, which the drift reader's live
-/// catalog is judged against.
-#[cfg(feature = "postgres-18")]
-fn stock_pg_request(major: u32) -> ContainerRequest<GenericImage> {
-    GenericImage::new("postgres", major.to_string().as_str())
-        .with_wait_for(WaitFor::message_on_stderr("ready to accept connections"))
-        .with_exposed_port(5432.tcp())
-        .with_mount(Mount::tmpfs_mount("/var/lib/postgresql"))
-        .with_env_var("POSTGRES_USER", "subql_test")
-        .with_env_var("POSTGRES_PASSWORD", PASSWORD)
-        .with_env_var("POSTGRES_DB", "postgres")
-}
-
-/// Acquire the shared stock PostgreSQL `major` server and create a fresh
-/// database on it.
-#[cfg(feature = "postgres-18")]
-pub fn stock_pg_database(major: u32) -> PgDatabase {
-    database_on(&format!("pg{major}"), || stock_pg_request(major))
-}
-
-/// Acquire this run's shared `engine` server and create a fresh database on it.
-fn database_on(engine: &str, request: impl Fn() -> ContainerRequest<GenericImage>) -> PgDatabase {
-    let (port, container) = shared_server(
-        engine,
-        request,
-        5432,
-        |port| pg_admin(port).is_ok(),
-        Duration::from_mins(3),
-    );
-    let name = fresh_db_name();
-    let mut admin = pg_admin(port).expect("PG admin connection");
-    // DDL, which the query DSL does not express.
-    diesel::sql_query(format!("CREATE DATABASE {name}"))
-        .execute(&mut admin)
-        .expect("create test database");
-    PgDatabase {
-        port,
-        name,
-        container,
+impl Drop for PgDatabase {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|held| held.set(held.get().saturating_sub(1)));
     }
 }
 
+/// Lease a cluster and create a fresh database on it.
+///
+/// # Panics
+///
+/// When this thread already holds a cluster, since tests each waiting for
+/// a second cluster while holding one can take the whole pool.
+pub fn pg_database() -> PgDatabase {
+    HELD.with(|held| {
+        assert_eq!(held.get(), 0, "a test holds one leased cluster at a time");
+        held.set(1);
+    });
+    let lease = POOL.lease().expect("a cluster comes free");
+    let name = lease
+        .create_database()
+        .expect("the database is created")
+        .name()
+        .to_owned();
+    PgDatabase { lease, name }
+}
+
+/// The `public` schema of a fresh database `ddl` was applied to.
+pub fn catalog(ddl: &str) -> PgDieselDatabase {
+    catalog_in(ddl, &["public"])
+}
+
+/// Why `predicate` over `t` of `ddl` is not served in process, `None` when it is.
+pub fn not_served<V>(ddl: &str, predicate: &str) -> Option<subql::NotServed<V>>
+where
+    V: subql::backend::PgVersion + 'static,
+{
+    let mut engine: subql::SubscriptionEngine<subql::testing::TestEvent<V>, subql::DefaultIds> =
+        subql::SubscriptionEngine::new(catalog(ddl));
+    engine
+        .register(subql::SubscriptionRequest::new(
+            7u64,
+            format!("SELECT * FROM t WHERE {predicate}"),
+        ))
+        .unwrap_or_else(|error| panic!("{predicate} registers on some tier, got {error:?}"))
+        .not_served_because
+}
+
+/// `schemas` of a fresh database `ddl` was applied to.
+pub fn catalog_in(ddl: &str, schemas: &[&str]) -> PgDieselDatabase {
+    let database = pg_database();
+    database.apply(ddl);
+    database.read_in(schemas)
+}
+
+/// The `public` schema of a fresh database `ddl` was applied to after the
+/// row-security fixtures' roles.
+#[cfg(any(feature = "membership-term", feature = "executor-diesel-postgres"))]
+pub fn deployment_catalog(ddl: &str) -> PgDieselDatabase {
+    catalog(&format!("{}\n{ddl}", subql::testing::deployment::ROLES))
+}
+
+/// The `public` schema of the database `connection` reaches, read in one
+/// `REPEATABLE READ READ ONLY` transaction.
+#[cfg(any(
+    feature = "executor-diesel-postgres",
+    feature = "executor-diesel-async-postgres",
+    all(feature = "apply-patchset-postgres", feature = "apply-patchset-sqlite"),
+))]
+pub fn read_catalog(connection: &mut PgConnection) -> PgDieselDatabase {
+    let name: String = diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(
+        "current_database()",
+    ))
+    .get_result(connection)
+    .expect("the database names itself");
+    read_catalog_of(connection, &name, &["public"])
+}
+
+fn read_catalog_of(
+    connection: &mut PgConnection,
+    name: &str,
+    schemas: &[&str],
+) -> PgDieselDatabase {
+    connection
+        .build_transaction()
+        .repeatable_read()
+        .read_only()
+        .run(|connection| {
+            PgDieselDatabase::try_from(
+                PgDieselDatabaseBuilder::default()
+                    .connection(connection)
+                    .catalog(name)
+                    .schemas(schemas.iter().copied()),
+            )
+        })
+        .unwrap_or_else(|error| panic!("reading {name}: {error}"))
+}
+
 impl PgDatabase {
-    /// libpq URL of this database.
+    /// libpq URL of this database, as the bootstrap superuser.
     pub fn url(&self) -> String {
-        pg_url_for(self.port, &self.name)
+        self.lease.url(&self.name)
     }
 
     /// Establish a diesel [`PgConnection`] to this database.
@@ -119,76 +134,61 @@ impl PgDatabase {
         PgConnection::establish(&self.url()).expect("PG connection")
     }
 
-    /// Name of this database inside the shared cluster.
-    #[cfg(any(
-        feature = "pg-streaming",
-        all(feature = "visibility-postgres", feature = "postgres-18")
-    ))]
+    /// Name of this database inside the leased cluster.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Docker id of the shared server holding this database.
-    #[cfg(feature = "pg-streaming")]
-    pub fn container(&self) -> &str {
-        &self.container
+    /// Run `sql` on a connection of its own.
+    pub fn apply(&self, sql: &str) {
+        self.connect()
+            .batch_execute(sql)
+            .unwrap_or_else(|error| panic!("applying {sql}: {error}"));
     }
 
-    /// libpq URL at an arbitrary port of the fixture server.
-    #[cfg(feature = "pg-streaming")]
-    pub fn url_at(port: u16, database: &str) -> String {
-        pg_url_for(port, database)
+    /// The `public` schema of this database.
+    pub fn read(&self) -> PgDieselDatabase {
+        self.read_in(&["public"])
     }
 
-    /// A replication slot name for this database. Slot names are cluster
-    /// wide, so `base` is prefixed with the database name.
+    /// `schemas` of this database, read in one `REPEATABLE READ READ ONLY`
+    /// transaction.
+    pub fn read_in(&self, schemas: &[&str]) -> PgDieselDatabase {
+        read_catalog_of(&mut self.connect(), &self.name, schemas)
+    }
+
+    /// A replication slot name for this database.
     #[cfg(any(feature = "pg-streaming", feature = "pgoutput-emit"))]
     pub fn slot(&self, base: &str) -> String {
         format!("{}_{base}", self.name)
     }
 
+    /// This database on a promoted point-in-time clone of its cluster, which
+    /// shares the cluster's system identifier on timeline 2 and holds none of
+    /// its replication slots.
+    #[cfg(feature = "pg-streaming")]
+    pub fn promoted_clone(&self) -> Self {
+        HELD.with(|held| held.set(held.get() + 1));
+        Self {
+            lease: self.lease.promoted_clone().expect("the cluster is cloned"),
+            name: self.name.clone(),
+        }
+    }
+
     /// Set a configuration parameter for new sessions on this database.
     #[cfg(feature = "pg-streaming")]
     pub fn set(&self, parameter: &str, value: &str) {
-        let mut admin = pg_admin(self.port).expect("PG admin connection");
-        // DDL, which the query DSL does not express.
-        diesel::sql_query(format!(
-            "ALTER DATABASE {} SET {parameter} = '{value}'",
-            self.name
-        ))
-        .execute(&mut admin)
-        .expect("alter database");
+        self.lease
+            .admin()
+            .expect("PG admin connection")
+            .batch_execute(&format!(
+                "ALTER DATABASE {} SET {parameter} = '{value}'",
+                self.name
+            ))
+            .expect("alter database");
     }
 }
 
-diesel::table! {
-    pg_catalog.pg_replication_slots (slot_name) {
-        slot_name -> Text,
-        database -> Nullable<Text>,
-    }
-}
-
-impl Drop for PgDatabase {
-    fn drop(&mut self) {
-        let Ok(mut admin) = pg_admin(self.port) else {
-            return;
-        };
-        // A database cannot be dropped while a logical slot is bound to it.
-        let slots: Vec<String> = pg_replication_slots::table
-            .filter(pg_replication_slots::database.eq(&self.name))
-            .select(pg_replication_slots::slot_name)
-            .load(&mut admin)
-            .unwrap_or_default();
-        for slot in slots {
-            let _ = try_drop_slot(&mut admin, &slot);
-        }
-        // DDL, which the query DSL does not express.
-        let _ = diesel::sql_query(format!("DROP DATABASE {} WITH (FORCE)", self.name))
-            .execute(&mut admin);
-    }
-}
-
-/// Whether PostgreSQL runs `sql` as `role`, refusing only for a privilege.
 #[cfg(feature = "membership-term")]
 pub fn postgres_allows(pg: &mut PgConnection, role: &str, sql: &str) -> bool {
     use diesel::connection::SimpleConnection;
@@ -212,6 +212,7 @@ pub fn postgres_allows(pg: &mut PgConnection, role: &str, sql: &str) -> bool {
 /// A streaming source releases its slot when its replication connection
 /// closes, and the server notices that shortly after the client task ends, so
 /// an immediate drop races the release and fails with `is active for PID`.
+#[cfg(feature = "pg-streaming")]
 fn try_drop_slot(conn: &mut PgConnection, name: &str) -> QueryResult<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {

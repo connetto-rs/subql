@@ -4,8 +4,6 @@
 #![allow(clippy::unwrap_used, clippy::unreadable_literal)]
 #![allow(clippy::print_stdout, clippy::unnecessary_cast)]
 
-use sql_traits::structs::ParserDB;
-
 use crate::backend::Pg18;
 use crate::testing::dispatch_fixtures::{
     bench_catalog, make_test_event, realistic_tree_sql, realistic_workload_seed,
@@ -18,8 +16,7 @@ pub fn run_memory_profile(show_progress: bool) {
     println!("======================");
     println!();
 
-    let mut engine =
-        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(bench_catalog());
+    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(bench_catalog());
 
     println!("Registering 100,000 predicates with realistic tree shapes...");
     if !show_progress {

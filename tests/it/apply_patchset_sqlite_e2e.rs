@@ -2,22 +2,31 @@
 
 #![allow(clippy::unwrap_used)]
 
-use diesel::{sql_query, Connection, QueryableByName, RunQueryDsl, SqliteConnection};
-use sql_traits::structs::ParserDB;
+use diesel::{
+    sql_query, Connection, ExpressionMethods as _, QueryDsl as _, QueryableByName, RunQueryDsl,
+    SqliteConnection,
+};
 use sqlite_diff_rs::{
     DiffOps, Insert, PatchDelete, PatchSet, PatchsetFormat, SimpleTable, Update, Value,
 };
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::Pg18;
 use subql::drift::NoRefusals;
 use subql::patchset::SqliteAdapter;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, SubscriptionEngine};
 
+diesel::table! {
+    things (id) {
+        id -> BigInt,
+        name -> Nullable<Text>,
+        ratio -> Nullable<Double>,
+    }
+}
+
 const DDL: &str =
-    "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT, active INTEGER, blob_col BLOB);";
+    "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT, active INTEGER, blob_col BLOB, ratio REAL);";
 const CATALOG_DDL: &str =
-    "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT, active INTEGER, blob_col BYTEA);";
+    "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT, active INTEGER, blob_col BYTEA, ratio DOUBLE PRECISION);";
 
 #[derive(QueryableByName, Debug, PartialEq)]
 struct ThingRow {
@@ -37,14 +46,19 @@ fn apply_patchset_sqlite_roundtrip_insert_update_delete() {
     let mut conn = SqliteConnection::establish(":memory:").expect("open in-memory sqlite");
     sql_query(DDL).execute(&mut conn).expect("create table");
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).expect("parse subql DDL");
-    let engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog);
+    let catalog = crate::common::catalog(CATALOG_DDL);
+    let engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> = SubscriptionEngine::new(catalog);
     let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
 
     let things = SimpleTable::new(
         "things",
-        &[("id", ""), ("name", ""), ("active", ""), ("blob_col", "")],
+        &[
+            ("id", ""),
+            ("name", ""),
+            ("active", ""),
+            ("blob_col", ""),
+            ("ratio", ""),
+        ],
         &[0],
     );
 
@@ -156,5 +170,65 @@ fn apply_patchset_sqlite_roundtrip_insert_update_delete() {
             active: 1,
             blob_col: vec![0x03, 0x04],
         }]
+    );
+    let table = SimpleTable::new(
+        "things",
+        &[
+            ("id", ""),
+            ("name", ""),
+            ("active", ""),
+            ("blob_col", ""),
+            ("ratio", ""),
+        ],
+        &[0],
+    );
+    let changes = PatchSet::<SimpleTable, String, Vec<u8>>::new().insert(
+        Insert::from(table.clone())
+            .set(0, 3_i64)
+            .unwrap()
+            .set(1, Value::Null)
+            .unwrap()
+            .set(4, Value::Real(1.25))
+            .unwrap(),
+    );
+    assert_eq!(
+        engine
+            .apply_patchset(&changes, &NoRefusals, &mut conn, &adapter)
+            .unwrap(),
+        1
+    );
+    let load = |connection: &mut SqliteConnection| {
+        things::table
+            .filter(things::id.eq(3))
+            .select((things::name, things::ratio))
+            .get_result::<(Option<String>, Option<f64>)>(connection)
+            .unwrap()
+    };
+    assert_eq!(load(&mut conn), (None, Some(1.25)));
+    let changes = PatchSet::<SimpleTable, String, Vec<u8>>::new().update(
+        Update::<_, PatchsetFormat, String, Vec<u8>>::from(table.clone())
+            .set(0, 3_i64)
+            .unwrap()
+            .set(4, Value::Null)
+            .unwrap(),
+    );
+    assert_eq!(
+        engine
+            .apply_patchset(&changes, &NoRefusals, &mut conn, &adapter)
+            .unwrap(),
+        1
+    );
+    assert_eq!(load(&mut conn), (None, None));
+    let changes = PatchSet::<SimpleTable, String, Vec<u8>>::new()
+        .delete(PatchDelete::new(table, vec![Value::Integer(3)]));
+    assert_eq!(
+        engine
+            .apply_patchset(&changes, &NoRefusals, &mut conn, &adapter)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        things::table.count().get_result::<i64>(&mut conn).unwrap(),
+        1
     );
 }

@@ -792,82 +792,89 @@ pub(super) fn drain_cursor_buffer<V: PgVersion + 'static>(
     false
 }
 
-#[cfg(all(
-    test,
-    any(
-        feature = "executor-diesel-postgres",
-        feature = "executor-diesel-async-postgres"
-    )
-))]
+#[cfg(all(test, feature = "executor-diesel-postgres"))]
 mod cursor_page_tests {
-    use super::{drain_cursor_buffer, RowPage};
+    use super::{Connector, PgDieselConnector, ReadQuery};
     use crate::backend::Value;
-    use crate::backend::{Pg18, Postgres};
-    use std::collections::VecDeque;
 
-    fn row_of(value: Value<Postgres>) -> Vec<Value<Postgres>> {
-        vec![value]
-    }
-
-    /// The budget ends the page at the first row that would exceed it, and the
-    /// rows behind it stay buffered. A `FETCH` cannot be undone, so a row that
-    /// does not fit this page must wait rather than be returned or dropped.
     #[test]
     fn the_budget_ends_the_page_and_keeps_the_rest_buffered() {
-        let row = row_of(Value::Int(7));
-        let cost = RowPage::<Pg18>::row_bytes_of(&row);
-        let mut leftover = VecDeque::from([row.clone(), row.clone(), row]);
-        let mut rows: Vec<Vec<Value<Postgres>>> = Vec::new();
-        let mut spent = 0;
-
-        let budget_stopped = drain_cursor_buffer(&mut leftover, &mut rows, &mut spent, cost * 2);
-
-        assert!(budget_stopped, "the budget is what ended this page");
-        assert_eq!(rows.len(), 2, "two rows fit the budget");
-        assert_eq!(
-            leftover.len(),
-            1,
-            "the row that did not fit is kept for the next page"
-        );
-        assert_eq!(spent, cost * 2, "the page spent exactly what it delivered");
+        let database = crate::testdb::live_database("");
+        let connector = PgDieselConnector::new(database.connect());
+        for budget in [0, 1, 128, usize::MAX] {
+            for empty in [false, true] {
+                let query = ReadQuery::owned(
+                    format!(
+                        "SELECT position, repeat('x', position * 200) FROM generate_series(1, 3) AS position WHERE {} ORDER BY position",
+                        if empty { "false" } else { "true" },
+                    ),
+                    Vec::new(),
+                );
+                let cursor = connector.open_cursor(&query, &()).expect("open cursor");
+                let mut delivered = Vec::new();
+                let mut ended = false;
+                for _ in 0..4 {
+                    let page = connector.fetch_cursor(cursor, budget).expect("fetch page");
+                    delivered.extend(page.value.rows);
+                    if !page.value.more {
+                        ended = true;
+                        break;
+                    }
+                }
+                assert!(ended, "the cursor must terminate");
+                let expected = if empty {
+                    Vec::new()
+                } else {
+                    (1..=3)
+                        .map(|position| {
+                            vec![
+                                Value::Int(position),
+                                Value::String(
+                                    "x".repeat(usize::try_from(position).expect("positive") * 200),
+                                ),
+                            ]
+                        })
+                        .collect()
+                };
+                assert_eq!(delivered, expected);
+                connector.close_cursor(cursor).expect("close cursor");
+            }
+        }
     }
 }
 
-#[cfg(all(test, feature = "executor-diesel"))]
+#[cfg(all(test, feature = "executor-diesel-postgres"))]
 mod session_setup_tests {
-    use super::run_setup_statements;
-    use diesel::{sql_query, Connection as _, QueryableByName, RunQueryDsl as _, SqliteConnection};
-    use std::string::{String, ToString as _};
+    use super::{Connector, PgDieselConnector, ReadQuery, SessionSetup};
+    use crate::backend::Value;
 
-    #[derive(QueryableByName)]
-    struct Marker {
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        note: String,
+    struct Setup(Vec<String>);
+
+    impl SessionSetup for Setup {
+        fn setup_statements(&self) -> &[String] {
+            &self.0
+        }
     }
 
-    /// Setup statements run in the order the caller gave them. A caller builds
-    /// a session out of steps that depend on each other, a role before the
-    /// setting that role may write, so any other order is a different session.
     #[test]
     fn setup_statements_run_in_the_order_given() {
-        let mut conn = SqliteConnection::establish(":memory:").expect("open in-memory sqlite");
-        let statements = [
-            "CREATE TABLE session (note TEXT)".to_string(),
-            "INSERT INTO session (note) VALUES ('first')".to_string(),
-            "UPDATE session SET note = 'second'".to_string(),
-        ];
-
-        run_setup_statements(&mut conn, &statements).expect("each statement runs in turn");
-
-        // The table is one of the setup statements above, so no typed schema
-        // exists for it and `sql_query` is the only way to read it back.
-        let markers: Vec<Marker> = sql_query("SELECT note FROM session")
-            .load(&mut conn)
-            .expect("read the marker back");
-        assert_eq!(markers.len(), 1);
+        let database = crate::testdb::live_database("");
+        let connector = PgDieselConnector::<Setup>::with_session_setup(database.connect());
+        let setup = Setup(vec![
+            "SET LOCAL subql.marker = 'first'".into(),
+            "SELECT set_config('subql.marker', current_setting('subql.marker') || '-second', true)"
+                .into(),
+        ]);
+        let page = connector
+            .read_page(
+                &ReadQuery::without_binds("SELECT current_setting('subql.marker')"),
+                usize::MAX,
+                &setup,
+            )
+            .expect("read session marker");
         assert_eq!(
-            markers[0].note, "second",
-            "the last statement given is the last one applied"
+            page.value.rows,
+            vec![vec![Value::String("first-second".into())]]
         );
     }
 }

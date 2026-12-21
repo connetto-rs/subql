@@ -1,0 +1,1 @@
+CREATE TABLE items (id INT PRIMARY KEY, owner TEXT NOT NULL, label TEXT);

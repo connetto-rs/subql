@@ -59,7 +59,7 @@
 //! [`REPLICA_IDENTITY_AUDIT_SQL`](crate::REPLICA_IDENTITY_AUDIT_SQL) covers
 //! partitions as well as tables.
 
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 
 use crate::backend::{ArrayCell, CdcEvent, Value};
 use crate::visibility::{EventRow, RowView, Verdict, VisibilityPolicy};
@@ -254,17 +254,16 @@ impl<A: Answer> Transitions<A> {
 /// [`TransitionError::Policy`] when the policy could not answer. In every
 /// case the buffer keeps whatever it had reached, with the rest still
 /// withdrawing.
-pub async fn transitions<P, E, DB, A>(
+pub async fn transitions<P, E, A>(
     policy: &P,
     event: &E,
-    db: &DB,
+    db: &PgDieselDatabase,
     watchers: &[P::Watcher],
     buffers: &mut Transitions<A>,
 ) -> Result<(), TransitionError<P::Error>>
 where
     P: VisibilityPolicy,
     E: CdcEvent<Version = P::Version> + Sync,
-    DB: DatabaseLike,
     A: Answer,
 {
     buffers.reset(watchers.len());
@@ -338,11 +337,10 @@ where
 ///
 /// Stops at the first non-key cell the row does carry, so a correctly
 /// configured table pays one read.
-pub(crate) fn is_key_only<R, E, DB>(row: &R, event: &E, db: &DB) -> bool
+pub(crate) fn is_key_only<R, E>(row: &R, event: &E, db: &PgDieselDatabase) -> bool
 where
     R: RowView,
     E: CdcEvent,
-    DB: DatabaseLike,
 {
     // Unreachable through `transitions`, which resolves the table before
     // building either view. Answering "complete" here would send the
@@ -374,13 +372,13 @@ mod tests {
     use core::future::Future;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use sqlparser::dialect::PostgreSqlDialect;
+    use crate::PgDieselDatabase;
 
     use super::{transitions, Answer, Entry, Transition, TransitionError, Transitions};
     use crate::backend::{Pg18, Postgres, Value};
     use crate::testing::{block_on, TestEvent, YieldOnce};
     use crate::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
-    use crate::{catalog_helpers, ParserDB, TableId};
+    use crate::{catalog_helpers, TableId};
 
     #[derive(Debug, PartialEq, Eq)]
     struct Unreachable;
@@ -457,13 +455,9 @@ mod tests {
         }
     }
 
-    fn catalog() -> (ParserDB, TableId) {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);",
-        )
-        .unwrap();
-        let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
+    fn catalog() -> (PgDieselDatabase, TableId) {
+        let db = crate::testdb::database("CREATE TABLE docs (id INT PRIMARY KEY, owner INT);");
+        let docs = catalog_helpers::table_id::<Postgres>(&db, "docs").unwrap();
         (db, docs)
     }
 
@@ -475,7 +469,7 @@ mod tests {
     fn run(
         policy: &OwnerPolicy,
         event: &TestEvent<Pg18>,
-        db: &ParserDB,
+        db: &PgDieselDatabase,
         watchers: &[i64],
     ) -> Result<Vec<Transition>, TransitionError<Unreachable>> {
         answers(policy, event, db, watchers)
@@ -486,7 +480,7 @@ mod tests {
     fn answers<A: Answer>(
         policy: &OwnerPolicy,
         event: &TestEvent<Pg18>,
-        db: &ParserDB,
+        db: &PgDieselDatabase,
         watchers: &[i64],
     ) -> Result<Vec<A>, TransitionError<Unreachable>> {
         let mut buffers = Transitions::<A>::default();
@@ -506,11 +500,12 @@ mod tests {
         let event = TestEvent::update(docs, row(1, 7), row(1, 9)).with_pk_columns([0u16]);
         let policy = OwnerPolicy::default();
         assert_eq!(
-            run(&policy, &event, &db, &[7, 9, 7]).unwrap(),
+            run(&policy, &event, &db, &[7, 9, 7, 42]).unwrap(),
             [
                 Transition::Withdraw,
                 Transition::Deliver,
-                Transition::Withdraw
+                Transition::Withdraw,
+                Transition::Nothing
             ]
         );
     }
@@ -530,6 +525,11 @@ mod tests {
             Err(TransitionError::NotARowEvent)
         );
         assert_eq!(policy.calls(), 0);
+        let unknown = TestEvent::insert(TableId::MAX, row(1, 7));
+        assert_eq!(
+            run(&policy, &unknown, &db, &[7]),
+            Err(TransitionError::UnknownTable)
+        );
     }
 
     /// A policy that cannot answer surfaces as an error, and the buffer
@@ -553,6 +553,23 @@ mod tests {
             [Transition::Withdraw, Transition::Withdraw],
             "an unanswered question must never deliver"
         );
+        let event = TestEvent::<Pg18>::update(docs, row(1, 7), row(1, 9)).with_pk_columns([0u16]);
+        let policy = OwnerPolicy {
+            fails_from: Some(1),
+            ..OwnerPolicy::default()
+        };
+        let outcome = block_on(transitions(&policy, &event, &db, &watchers, &mut buffers));
+        assert_eq!(outcome, Err(TransitionError::Policy(Unreachable)));
+        assert_eq!(buffers.get(), [Transition::Withdraw, Transition::Deliver]);
+
+        let policy = OwnerPolicy {
+            fails_from: Some(1),
+            ..OwnerPolicy::default()
+        };
+        let mut entries = Transitions::<Entry>::default();
+        let outcome = block_on(transitions(&policy, &event, &db, &watchers, &mut entries));
+        assert_eq!(outcome, Err(TransitionError::Policy(Unreachable)));
+        assert_eq!(entries.get(), [Entry::Withdraw, Entry::Withdraw]);
     }
 
     /// A different audience between events must not carry answers across,
@@ -593,14 +610,60 @@ mod tests {
     /// without telling it, so the question is refused instead.
     #[test]
     fn a_key_only_old_image_is_refused_rather_than_read_as_invisible() {
-        let (db, docs) = catalog();
-        let key_only = vec![Value::Int(1), Value::Missing];
-        let event = TestEvent::update(docs, key_only, row(1, 9)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[7]),
-            Err(TransitionError::IncompletePreviousImage)
-        );
+        for (definition, previous, current, keys, incomplete) in [
+            (
+                "id INT PRIMARY KEY, owner INT",
+                vec![Value::Int(1), Value::Missing],
+                row(1, 9),
+                vec![0u16],
+                true,
+            ),
+            (
+                "id INT PRIMARY KEY, owner INT",
+                row(1, 7),
+                row(1, 9),
+                vec![0u16],
+                false,
+            ),
+            (
+                "id INT PRIMARY KEY, owner INT, body TEXT",
+                vec![Value::Int(1), Value::Int(7), Value::Missing],
+                vec![Value::Int(1), Value::Int(9), Value::Missing],
+                vec![0u16],
+                false,
+            ),
+            (
+                "id INT, owner INT, PRIMARY KEY (id, owner)",
+                row(1, 7),
+                row(1, 9),
+                vec![0u16, 1],
+                false,
+            ),
+        ] {
+            let database = crate::testdb::database(&format!("CREATE TABLE docs ({definition});"));
+            let docs = catalog_helpers::table_id::<Postgres>(&database, "docs").unwrap();
+            let update =
+                TestEvent::update(docs, previous.clone(), current).with_pk_columns(keys.clone());
+            let delete = TestEvent::delete(docs, previous).with_pk_columns(keys);
+            let policy = OwnerPolicy::default();
+            for event in [&update, &delete] {
+                let transitions = run(&policy, event, &database, &[7]);
+                let entries = answers::<Entry>(&policy, event, &database, &[7]);
+                if incomplete {
+                    assert_eq!(transitions, Err(TransitionError::IncompletePreviousImage));
+                    assert_eq!(entries, Err(TransitionError::IncompletePreviousImage));
+                } else {
+                    assert_eq!(transitions.unwrap(), [Transition::Withdraw]);
+                    assert_eq!(entries.unwrap(), [Entry::Withdraw]);
+                }
+            }
+            if incomplete {
+                assert_eq!(
+                    answers::<Entry>(&policy, &update, &database, &[9]),
+                    Err(TransitionError::IncompletePreviousImage)
+                );
+            }
+        }
     }
 
     /// A row nobody has lost still costs nothing: the old image is never
@@ -633,6 +696,10 @@ mod tests {
             [Entry::Enter, Entry::Nothing]
         );
         assert_eq!(policy.calls(), 1);
+        assert_eq!(
+            run(&policy, &event, &db, &[7, 42]).unwrap(),
+            [Transition::Deliver, Transition::Nothing]
+        );
     }
 
     /// One audience holding all four answers, each from the same two
@@ -646,10 +713,19 @@ mod tests {
             answers::<Entry>(&policy, &event, &db, &[7, 9, 42]).unwrap(),
             [Entry::Withdraw, Entry::Enter, Entry::Nothing]
         );
+        let retained = TestEvent::update(docs, row(1, 7), row(1, 7)).with_pk_columns([0u16]);
+        assert_eq!(
+            answers::<Entry>(&policy, &retained, &db, &[7, 42]).unwrap(),
+            [Entry::Keep, Entry::Nothing]
+        );
         let delete = TestEvent::delete(docs, row(1, 7)).with_pk_columns([0u16]);
         assert_eq!(
             answers::<Entry>(&policy, &delete, &db, &[7, 42]).unwrap(),
             [Entry::Withdraw, Entry::Nothing]
+        );
+        assert_eq!(
+            run(&policy, &delete, &db, &[7, 42]).unwrap(),
+            [Transition::Withdraw, Transition::Nothing]
         );
     }
 }

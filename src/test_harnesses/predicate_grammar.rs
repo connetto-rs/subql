@@ -13,10 +13,8 @@
 
 use crate::backend::{PgVersion, Postgres};
 
+use crate::PgDieselDatabase;
 use arbitrary::{Arbitrary as _, Unstructured};
-use sql_traits::structs::ParserDB;
-use sql_traits::traits::ParserDialect;
-use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::backend::Value;
 use crate::testing::TestEvent;
@@ -33,9 +31,7 @@ pub enum Engine {
 #[must_use]
 pub const fn ddl(engine: Engine) -> &'static str {
     match engine {
-        Engine::Postgres => {
-            "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b BIGINT, r DOUBLE PRECISION, s TEXT, f BOOLEAN)"
-        }
+        Engine::Postgres => include_str!("../testing/catalogs/predicate.sql"),
     }
 }
 
@@ -704,13 +700,12 @@ const fn bool_literal(flag: bool, _engine: Engine) -> &'static str {
 ///
 /// # Panics
 ///
-/// If the fixed DDL stops parsing.
+/// If the committed catalog cannot be decoded or assembled.
 #[must_use]
-pub fn catalog(engine: Engine) -> ParserDB {
-    let dialect: &'static dyn ParserDialect<ParserDB> = match engine {
-        Engine::Postgres => &PostgreSqlDialect {},
-    };
-    ParserDB::parse(dialect, ddl(engine)).expect("the case table parses")
+pub fn catalog(engine: Engine) -> PgDieselDatabase {
+    match engine {
+        Engine::Postgres => crate::testing::catalogs::predicate(),
+    }
 }
 
 #[cfg(feature = "executor-diesel")]
@@ -777,9 +772,9 @@ impl Row {
 /// Only a served answer can diverge.
 ///
 /// `database` is [`catalog`] for `engine`, taken by value so a caller judging
-/// many cases parses it once and clones it.
+/// many cases loads it once and clones it.
 #[must_use]
-pub fn subql_selects<V>(case: &Case, engine: Engine, database: ParserDB) -> Option<bool>
+pub fn subql_selects<V>(case: &Case, engine: Engine, database: PgDieselDatabase) -> Option<bool>
 where
     V: PgVersion + 'static,
 {
@@ -800,7 +795,7 @@ where
 /// When dispatch fails on a served filter, with `reproduction` in the
 /// message.
 pub(super) fn served_verdict<V>(
-    database: ParserDB,
+    database: PgDieselDatabase,
     table: &str,
     filter: &str,
     cells: Vec<Value<Postgres<V>>>,
@@ -809,10 +804,9 @@ pub(super) fn served_verdict<V>(
 where
     V: PgVersion + 'static,
 {
-    let table_id = catalog_helpers::table_id::<Postgres<V>, _>(&database, table)
+    let table_id = catalog_helpers::table_id::<Postgres<V>>(&database, table)
         .expect("the case catalog names the case table");
-    let mut subql: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database);
+    let mut subql: SubscriptionEngine<TestEvent<V>, DefaultIds> = SubscriptionEngine::new(database);
 
     let registered = match subql.register(SubscriptionRequest::new(
         1u64,

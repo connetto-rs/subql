@@ -12,6 +12,7 @@
 //! consumer has acknowledged, and no further.
 
 use core::time::Duration;
+use pg_diesel::PgDieselDatabase;
 use std::collections::VecDeque;
 
 use pg_walstream::error::ReplicationError;
@@ -19,7 +20,6 @@ use pg_walstream::{
     AlignedSnapshot, LogicalReplicationStream, Lsn, ReplicationStreamConfig, RetryConfig,
     SharedLsnFeedback,
 };
-use sql_traits::prelude::DatabaseLike;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -215,9 +215,9 @@ impl PgStreamingCdcSource {
     /// # Errors
     ///
     /// Returns an error if connection setup, identity discovery, slot lookup or replication startup fails, and [`PgStreamingError::BinaryUnavailable`] when a binary source's publication sends a column nesting a type without a send function.
-    pub fn connect<DB: DatabaseLike + 'static>(
+    pub fn connect(
         config: PgStreamingConfig,
-        catalog: DB,
+        catalog: PgDieselDatabase,
     ) -> impl core::future::Future<Output = Result<Self, PgStreamingError>> {
         drop(catalog);
         async move {
@@ -567,122 +567,85 @@ impl Delivery {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "The staged frames are well formed.")]
 mod tests {
-    use pg_walstream::{ChangeEvent, ColumnValue, RelationColumn, ReplicaIdentity, RowData};
-
-    use super::{Delivery, Lsn, PgOutputOrder, PgSourceItem, SourceItem};
-    use crate::{PgCommitPosition, PgLsn, PgXid};
-
-    fn begin(xid: u32, commit: u64) -> ChangeEvent {
-        ChangeEvent::begin(
-            xid,
-            Lsn::new(commit),
-            chrono::DateTime::UNIX_EPOCH,
-            Lsn::new(0),
-        )
-    }
-
-    fn commit(commit: u64, end: u64) -> ChangeEvent {
-        ChangeEvent::commit(
-            chrono::DateTime::UNIX_EPOCH,
-            Lsn::new(end),
-            Lsn::new(commit),
-            Lsn::new(end),
-        )
-    }
-
-    fn insert(record: u64) -> ChangeEvent {
-        ChangeEvent::insert(
-            "public",
-            "orders",
-            1,
-            RowData::from_pairs(vec![("id", ColumnValue::text("1"))]),
-            Lsn::new(record),
-        )
-    }
-
-    fn relation(lsn: u64) -> ChangeEvent {
-        ChangeEvent::relation(
-            1,
-            "public",
-            "orders",
-            ReplicaIdentity::Default,
-            vec![RelationColumn {
-                name: "id".into(),
-                type_id: 20,
-                type_modifier: -1,
-                is_key: true,
-            }],
-            Lsn::new(lsn),
-        )
-    }
-
-    /// A transaction committed at 0x100 with one row, then one committed at
-    /// 0x200 whose table's relation leads its two rows.
-    fn two_transactions() -> [ChangeEvent; 8] {
-        [
-            begin(7, 0x100),
-            insert(0x80),
-            commit(0x100, 0x110),
-            begin(8, 0x200),
-            relation(0x180),
-            insert(0x190),
-            insert(0x1a0),
-            commit(0x200, 0x210),
-        ]
-    }
-
-    fn staged(
-        start: Option<PgCommitPosition>,
-        changes: impl IntoIterator<Item = ChangeEvent>,
-    ) -> Delivery {
-        let mut delivery = Delivery::new(start, PgOutputOrder::new());
-        for change in changes {
-            delivery.stage(change).unwrap();
-        }
-        delivery
-    }
-
-    /// The commit position of each item a bounded read takes before
-    /// `boundary` stops it, `None` for a relation.
-    fn read_before(delivery: &mut Delivery, boundary: PgLsn) -> Vec<Option<PgCommitPosition>> {
-        let mut positions = Vec::new();
-        while !delivery.reached(boundary) {
-            let Some((item, _)) = delivery.next_item() else {
-                break;
-            };
-            positions.push(position(&item));
-        }
-        positions
-    }
-
-    fn position(item: &PgSourceItem) -> Option<PgCommitPosition> {
-        match item {
-            SourceItem::Event(event) => Some(event.position()),
-            SourceItem::Commit(commit) => Some(commit.position()),
-            SourceItem::Relation(_) => None,
-        }
-    }
+    use crate::wal::PgSourceItem;
+    use crate::{BoundedCdcSource, CdcSource, PgStreamingCdcSource, PgStreamingConfig};
 
     #[test]
     fn a_bounded_read_stops_at_the_first_staged_item_committed_at_the_boundary() {
-        let mut delivery = staged(None, two_transactions());
-        assert_eq!(
-            read_before(&mut delivery, PgLsn(0x200)),
-            [
-                Some(PgCommitPosition::new(PgLsn(0x100), PgXid(7), 1)),
-                Some(PgCommitPosition::at_commit(PgLsn(0x100), PgXid(7))),
-                None,
-            ],
-            "the relation carries no commit position and passes"
+        let database = crate::testdb::live_database(
+            "CREATE TABLE orders (id INT PRIMARY KEY);
+             CREATE PUBLICATION bounded_test FOR TABLE orders;",
         );
-        assert!(delivery.reached(PgLsn(0x200)));
-        assert!(!delivery.reached(PgLsn(0x201)));
-        assert_eq!(
-            delivery.next_item().map(|(item, _)| position(&item)),
-            Some(Some(PgCommitPosition::new(PgLsn(0x200), PgXid(8), 1))),
-            "the stopped item stays queued for the next read"
-        );
+        database.apply("SELECT pg_create_logical_replication_slot('bounded_test', 'pgoutput')");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let mut source = PgStreamingCdcSource::connect(
+                    PgStreamingConfig::new(database.url(), "bounded_test", "bounded_test"),
+                    database.read(),
+                )
+                .await
+                .expect("source");
+                database.apply("INSERT INTO orders VALUES (1), (2)");
+                database.apply("INSERT INTO orders VALUES (3), (4)");
+                let mut rows = Vec::new();
+                let mut commits = Vec::new();
+                while commits.len() < 2 {
+                    match source
+                        .next_item()
+                        .await
+                        .expect("source item")
+                        .expect("open source")
+                    {
+                        PgSourceItem::Event(event) => rows.push(event.position()),
+                        PgSourceItem::Commit(commit) => commits.push(commit.position()),
+                        PgSourceItem::Relation(_) => {}
+                    }
+                }
+                assert_eq!(rows.len(), 4);
+                drop(source);
+                let mut resumed = PgStreamingCdcSource::connect(
+                    PgStreamingConfig::new(database.url(), "bounded_test", "bounded_test")
+                        .start(Some(rows[0])),
+                    database.read(),
+                )
+                .await
+                .expect("resumed source");
+                let boundary = commits[1].commit_lsn();
+                let mut before = Vec::new();
+                while let Some(item) = resumed
+                    .next_item_before(boundary)
+                    .await
+                    .expect("bounded item")
+                {
+                    match item {
+                        PgSourceItem::Event(event) => before.push(event.position()),
+                        PgSourceItem::Commit(commit) => before.push(commit.position()),
+                        PgSourceItem::Relation(_) => {}
+                    }
+                }
+                assert_eq!(before, [rows[1], commits[0]]);
+                let mut after = Vec::new();
+                while after.len() < 3 {
+                    match resumed
+                        .next_item()
+                        .await
+                        .expect("next item")
+                        .expect("open source")
+                    {
+                        PgSourceItem::Event(event) => after.push(event.position()),
+                        PgSourceItem::Commit(commit) => after.push(commit.position()),
+                        PgSourceItem::Relation(_) => {}
+                    }
+                }
+                assert_eq!(after, [rows[2], rows[3], commits[1]]);
+            })
+            .await
+            .expect("bounded source deadline");
+        });
     }
 }

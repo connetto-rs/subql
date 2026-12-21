@@ -47,7 +47,6 @@ pub const DEFAULT_PAGE_BYTES: usize = 256 * 1024;
 /// trips are nearly free, and real network latency moves the optimum higher,
 /// which is why this is configurable.
 pub const DEFAULT_MAX_KEYS_PER_READ: usize = 4096;
-use sql_traits::prelude::DatabaseLike;
 
 mod install;
 mod shared_reads;
@@ -117,14 +116,13 @@ impl<V: PgVersion + 'static, X: Connector<Version = V>> ResolverMode<V> for Sync
 /// `SyncMode<X>` provides synchronous methods for `X: Connector`.
 /// [`AsyncMode`](super::AsyncMode) provides asynchronous methods for
 /// `X: AsyncConnector`.
-pub struct AutoResolvingEngine<E, I, DB, M>
+pub struct AutoResolvingEngine<E, I, M>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike,
     M: ResolverMode<E::Version>,
 {
-    pub(super) inner: crate::SubscriptionEngine<E, I, DB>,
+    pub(super) inner: crate::SubscriptionEngine<E, I>,
     pub(super) mode: M,
     pub(super) contexts: HashMap<SubscriptionId, ResolveContext<I, E::Version, M::AuthContext>>,
     /// Byte budget for one page of a re-read captured query.
@@ -157,15 +155,14 @@ where
     /// nothing at all.
     pub(super) undelivered: Option<super::Dispatched<I, E::Version, E::Checkpoint>>,
 }
-impl<E, I, DB, M> AutoResolvingEngine<E, I, DB, M>
+impl<E, I, M> AutoResolvingEngine<E, I, M>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
     M: ResolverMode<E::Version>,
 {
     /// Wrap a registry shell and one explicit connector mode.
-    pub fn new(inner: crate::SubscriptionEngine<E, I, DB>, mode: M) -> Self {
+    pub fn new(inner: crate::SubscriptionEngine<E, I>, mode: M) -> Self {
         Self {
             inner,
             mode,
@@ -194,7 +191,7 @@ where
     /// answers that could not come back. They are gone by the time this
     /// returns.
     pub fn adopt<F, G>(
-        restored: crate::Restored<E, I, DB>,
+        restored: crate::Restored<E, I>,
         mode: M,
         mut auth: F,
         mut auth_in_process: G,
@@ -593,7 +590,7 @@ where
     pub fn apply(
         &mut self,
         event: &E,
-    ) -> Result<super::Dispatch<'_, E, I, DB, M>, crate::DispatchError> {
+    ) -> Result<super::Dispatch<'_, E, I, M>, crate::DispatchError> {
         let notifications = self.apply_leaving_reads_queued(event)?;
         Ok(super::Dispatch::new(self, notifications))
     }
@@ -845,7 +842,7 @@ where
 
     /// Judge reads by the access rules `rules` declares from now on, through
     /// [`SubscriptionEngine::follow_access_rules`](crate::SubscriptionEngine::follow_access_rules).
-    pub fn follow_access_rules<R: DatabaseLike + 'static>(&mut self, rules: Arc<R>) {
+    pub fn follow_access_rules(&mut self, rules: Arc<crate::PgDieselDatabase>) {
         self.inner.follow_access_rules(rules);
     }
 

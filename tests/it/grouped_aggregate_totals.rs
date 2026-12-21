@@ -2,8 +2,6 @@
 //! when its source-row count reaches zero, and install every seed row at once.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -16,7 +14,14 @@ use crate::common::postgres_engine;
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT, status TEXT);";
 
 type Event = TestEvent<Pg18, PgLsn>;
-type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<Event, DefaultIds>;
+
+fn move_group(table: TableId, id: i64, from: &str, to: &str, lsn: u64) -> Event {
+    TestEvent::update(table, row(id, from), row(id, to))
+        .with_pk_columns([0u16])
+        .with_changed_columns([1u16])
+        .with_checkpoint(PgLsn(lsn))
+}
 
 fn register(engine: &mut Engine) -> u64 {
     engine
@@ -72,113 +77,287 @@ fn one(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn a_group_that_empties_is_removed_and_comes_back_under_the_same_key() {
-    let (mut engine, orders) = postgres_engine(DDL);
-    let subscription = register(&mut engine);
-    let opening = seed(
-        &mut engine,
-        subscription,
-        vec![vec![
-            Value::String("north".into()),
-            Value::Int(1),
-            Value::Int(1),
-        ]],
-        None,
-    );
-    let north_group = one(&opening)
-        .group
-        .as_ref()
-        .expect("grouped update carries identity");
-    assert_eq!(north_group.values, vec![Value::String("north".into())]);
-    let north = north_group.key.clone();
-    assert_eq!(
-        one(&opening).change,
-        AggregateValueChange::Set(subql::AggregateResultValue::Folded(AggValue::CountStar(1)))
-    );
-
-    let removed = engine
-        .aggregate_updates(&delete(orders, 1, "north", 10))
-        .expect("delete folds");
-    assert_eq!(
-        one(&removed).group.as_ref().map(|group| &group.key),
-        Some(&north)
-    );
-    assert_eq!(one(&removed).change, AggregateValueChange::Remove);
-    assert_eq!(
-        one(&removed)
+    {
+        let (mut engine, orders) = postgres_engine(DDL);
+        let subscription = register(&mut engine);
+        let opening = seed(
+            &mut engine,
+            subscription,
+            vec![vec![
+                Value::String("north".into()),
+                Value::Int(1),
+                Value::Int(1),
+            ]],
+            None,
+        );
+        let north_group = one(&opening)
             .group
             .as_ref()
-            .map(|group| group.values.as_slice()),
-        Some([Value::String("north".into())].as_slice())
-    );
+            .expect("grouped update carries identity");
+        assert_eq!(north_group.values, vec![Value::String("north".into())]);
+        let north = north_group.key.clone();
+        assert_eq!(
+            one(&opening).change,
+            AggregateValueChange::Set(subql::AggregateResultValue::Folded(AggValue::CountStar(1)))
+        );
 
-    let returned = engine
-        .aggregate_updates(&insert(orders, 2, "north", 20))
-        .expect("insert folds");
-    assert_eq!(
-        one(&returned).group.as_ref().map(|group| &group.key),
-        Some(&north)
-    );
-    assert_eq!(
-        one(&returned)
-            .group
-            .as_ref()
-            .map(|group| group.values.as_slice()),
-        Some([Value::String("north".into())].as_slice())
-    );
-    assert_eq!(
-        one(&returned).change,
-        AggregateValueChange::Set(subql::AggregateResultValue::Folded(AggValue::CountStar(1)))
-    );
+        let removed = engine
+            .aggregate_updates(&delete(orders, 1, "north", 10))
+            .expect("delete folds");
+        assert_eq!(
+            one(&removed).group.as_ref().map(|group| &group.key),
+            Some(&north)
+        );
+        assert_eq!(one(&removed).change, AggregateValueChange::Remove);
+        assert_eq!(
+            one(&removed)
+                .group
+                .as_ref()
+                .map(|group| group.values.as_slice()),
+            Some([Value::String("north".into())].as_slice())
+        );
+
+        let returned = engine
+            .aggregate_updates(&insert(orders, 2, "north", 20))
+            .expect("insert folds");
+        assert_eq!(
+            one(&returned).group.as_ref().map(|group| &group.key),
+            Some(&north)
+        );
+        assert_eq!(
+            one(&returned)
+                .group
+                .as_ref()
+                .map(|group| group.values.as_slice()),
+            Some([Value::String("north".into())].as_slice())
+        );
+        assert_eq!(
+            one(&returned).change,
+            AggregateValueChange::Set(subql::AggregateResultValue::Folded(AggValue::CountStar(1)))
+        );
+    }
+
+    {
+        let (mut engine, orders) = postgres_engine(DDL);
+        let subscription = register(&mut engine);
+        let opening = seed(
+            &mut engine,
+            subscription,
+            vec![
+                vec![Value::String("north".into()), Value::Int(1), Value::Int(1)],
+                vec![Value::String("south".into()), Value::Int(2), Value::Int(2)],
+            ],
+            None,
+        );
+        let north = opening
+            .iter()
+            .find(|update| {
+                update.change
+                    == AggregateValueChange::Set(subql::AggregateResultValue::Folded(
+                        AggValue::CountStar(1),
+                    ))
+            })
+            .and_then(|update| update.group.clone())
+            .expect("north key");
+        let south = opening
+            .iter()
+            .find(|update| {
+                update.change
+                    == AggregateValueChange::Set(subql::AggregateResultValue::Folded(
+                        AggValue::CountStar(2),
+                    ))
+            })
+            .and_then(|update| update.group.clone())
+            .expect("south key");
+
+        let moved = engine
+            .aggregate_updates(&move_group(orders, 1, "north", "south", 30))
+            .expect("update folds both row images");
+        assert_eq!(moved.len(), 2, "one group loses the row and one gains it");
+        assert!(moved.iter().any(|update| {
+            update.group.as_ref() == Some(&north) && update.change == AggregateValueChange::Remove
+        }));
+        assert!(moved.iter().any(|update| {
+            update.group.as_ref() == Some(&south)
+                && update.change
+                    == AggregateValueChange::Set(subql::AggregateResultValue::Folded(
+                        AggValue::CountStar(3),
+                    ))
+        }));
+    }
+
+    {
+        let (mut engine, orders) = postgres_engine(DDL);
+        let subscription = engine
+            .register(SubscriptionRequest::new(
+                8u64,
+                "SELECT region, COUNT(amount) FROM orders GROUP BY region",
+            ))
+            .expect("grouped count-column registers")
+            .subscription_id;
+        let opening = seed(
+            &mut engine,
+            subscription,
+            vec![vec![
+                Value::String("north".into()),
+                Value::Int(0),
+                Value::Int(1),
+            ]],
+            None,
+        );
+        assert_eq!(
+            one(&opening).change,
+            AggregateValueChange::Set(subql::AggregateResultValue::Folded(AggValue::CountColumn(
+                0
+            ))),
+            "the group exists even though no aggregate cell contributes"
+        );
+
+        let removed = TestEvent::delete(
+            orders,
+            vec![
+                Value::Int(1),
+                Value::String("north".into()),
+                Value::Null,
+                Value::String("paid".into()),
+            ],
+        )
+        .with_pk_columns([0u16])
+        .with_checkpoint(PgLsn(10));
+        let updates = engine.aggregate_updates(&removed).expect("delete folds");
+        assert_eq!(one(&updates).change, AggregateValueChange::Remove);
+    }
+
+    {
+        let (mut engine, orders) = postgres_engine(DDL);
+        let subscription = engine
+            .register(SubscriptionRequest::new(
+                9u64,
+                "SELECT region, status, COUNT(*) FROM orders GROUP BY region, status",
+            ))
+            .expect("grouped count registers")
+            .subscription_id;
+        assert!(seed(&mut engine, subscription, Vec::new(), None).is_empty());
+
+        let updates = engine
+            .aggregate_updates(&insert(orders, 1, "north", 10))
+            .expect("insert folds");
+        assert_eq!(
+            one(&updates)
+                .group
+                .as_ref()
+                .expect("grouped update carries identity")
+                .values,
+            vec![Value::String("north".into()), Value::String("paid".into())]
+        );
+    }
 }
 
 #[test]
 fn empty_and_refill_during_the_seed_read_uses_position_and_row_count_together() {
-    let (mut engine, orders) = postgres_engine(DDL);
-    let subscription = register(&mut engine);
+    {
+        let (mut engine, orders) = postgres_engine(DDL);
+        let subscription = register(&mut engine);
+        assert!(engine
+            .aggregate_updates(&insert(orders, 3, "south", 20))
+            .expect("south insert queues")
+            .is_empty());
+        assert!(engine
+            .aggregate_updates(&delete(orders, 1, "north", 21))
+            .expect("north delete queues")
+            .is_empty());
+        assert!(engine
+            .aggregate_updates(&insert(orders, 2, "north", 30))
+            .expect("north insert queues")
+            .is_empty());
 
-    // The read is taken at 25. It already contains the south insert at 20 and
-    // sees north empty after its delete at 21. North is refilled at 30, after
-    // the read. Replaying the already-read south insert would make its count
-    // two, so this checks the position comparison and row-count path together.
-    assert!(engine
-        .aggregate_updates(&insert(orders, 3, "south", 20))
-        .expect("south insert queues")
-        .is_empty());
-    assert!(engine
-        .aggregate_updates(&delete(orders, 1, "north", 21))
-        .expect("north delete queues")
-        .is_empty());
-    assert!(engine
-        .aggregate_updates(&insert(orders, 2, "north", 30))
-        .expect("north insert queues")
-        .is_empty());
+        let opening = seed(
+            &mut engine,
+            subscription,
+            vec![vec![
+                Value::String("south".into()),
+                Value::Int(1),
+                Value::Int(1),
+            ]],
+            Some(PgLsn(25)),
+        );
+        assert_eq!(opening.len(), 2, "south from the read, north after it");
+        assert!(
+            opening.iter().all(|update| {
+                update.change
+                    == AggregateValueChange::Set(subql::AggregateResultValue::Folded(
+                        AggValue::CountStar(1),
+                    ))
+            }),
+            "an already-read insert must not be counted twice: {opening:?}"
+        );
 
-    let opening = seed(
-        &mut engine,
-        subscription,
-        vec![vec![
-            Value::String("south".into()),
-            Value::Int(1),
-            Value::Int(1),
-        ]],
-        Some(PgLsn(25)),
-    );
-    assert_eq!(opening.len(), 2, "south from the read, north after it");
-    assert!(
-        opening.iter().all(|update| {
-            update.change
-                == AggregateValueChange::Set(subql::AggregateResultValue::Folded(
-                    AggValue::CountStar(1),
-                ))
-        }),
-        "an already-read insert must not be counted twice: {opening:?}"
-    );
+        let removed = engine
+            .aggregate_updates(&delete(orders, 2, "north", 40))
+            .expect("delete folds");
+        assert_eq!(one(&removed).change, AggregateValueChange::Remove);
+    }
 
-    let removed = engine
-        .aggregate_updates(&delete(orders, 2, "north", 40))
-        .expect("delete folds");
-    assert_eq!(one(&removed).change, AggregateValueChange::Remove);
+    {
+        let (mut engine, orders) = postgres_engine(DDL);
+        let subscription = engine
+            .register(SubscriptionRequest::new(
+                10u64,
+                "SELECT region, status, COUNT(*) FROM orders GROUP BY region, status",
+            ))
+            .expect("grouped count registers")
+            .subscription_id;
+
+        assert!(engine
+            .aggregate_updates(&insert(orders, 1, "north", 10))
+            .expect("insert queues")
+            .is_empty());
+        let opening = seed(
+            &mut engine,
+            subscription,
+            vec![vec![
+                Value::String("south".into()),
+                Value::String("shipped".into()),
+                Value::Int(1),
+                Value::Int(1),
+            ]],
+            Some(PgLsn(5)),
+        );
+
+        assert_eq!(opening.len(), 2);
+        let replayed = opening
+            .iter()
+            .find(|update| {
+                update.group.as_ref().is_some_and(|group| {
+                    group.values
+                        == vec![Value::String("north".into()), Value::String("paid".into())]
+                })
+            })
+            .expect("replayed group opens");
+        let identity = replayed
+            .group
+            .as_ref()
+            .expect("grouped update carries identity");
+        assert_eq!(&identity.key[..5], b"SQGK\x01");
+        assert_eq!(
+            replayed.change,
+            AggregateValueChange::Set(subql::AggregateResultValue::Folded(AggValue::CountStar(1)))
+        );
+        assert!(opening.iter().any(|update| {
+            update.group.as_ref().is_some_and(|group| {
+                group.values
+                    == vec![
+                        Value::String("south".into()),
+                        Value::String("shipped".into()),
+                    ]
+            })
+        }));
+    }
 }
 
 #[test]

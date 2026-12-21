@@ -198,4 +198,14 @@ fn a_stream_served_filter_is_not_snapshotted() {
         0,
         "and no read is issued for it"
     );
+    let aggregate = e
+        .register(
+            SubscriptionRequest::new(2u64, "SELECT COUNT(*) FROM orders"),
+            (),
+        )
+        .unwrap()
+        .subscription_id;
+    assert!(e.snapshot(aggregate).unwrap().is_none());
+    assert!(e.snapshot(u64::MAX).unwrap().is_none());
+    assert_eq!(e.connector().call_count(), 0);
 }

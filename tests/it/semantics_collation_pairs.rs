@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-
 use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::RegisterError;
@@ -10,9 +8,8 @@ use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 /// Register `predicate` against `ddl` and answer what registration said.
 macro_rules! registers {
     ($version:ty, $ddl:expr, $predicate:expr) => {{
-        let db =
-            ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, $ddl).expect("DDL parses");
-        let mut engine: SubscriptionEngine<TestEvent<$version>, DefaultIds, ParserDB> =
+        let db = crate::common::catalog($ddl);
+        let mut engine: SubscriptionEngine<TestEvent<$version>, DefaultIds> =
             SubscriptionEngine::new(db);
 
         engine.register(SubscriptionRequest::new(1u64, $predicate))

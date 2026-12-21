@@ -15,8 +15,6 @@
 //! canonical form, which is exactly what `jsonb` equality means.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -24,16 +22,15 @@ use subql::{
     SubscriptionRequest, TableId,
 };
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 const DDL: &str = "CREATE TABLE docs (id INT PRIMARY KEY, doc JSONB)";
 
 fn engine() -> (Engine, TableId, ColumnId) {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table =
-        catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
-    let column = catalog_helpers::column_id::<Postgres, _>(&db, table, "doc")
-        .expect("doc is in the catalog");
+    let db = crate::common::catalog(DDL);
+    let table = catalog_helpers::table_id::<Postgres>(&db, "docs").expect("docs is in the catalog");
+    let column =
+        catalog_helpers::column_id::<Postgres>(&db, table, "doc").expect("doc is in the catalog");
     (SubscriptionEngine::new(db), table, column)
 }
 
@@ -69,11 +66,7 @@ fn jsonb_ordering_is_classified_not_served() {
 /// would hand the database a query the database itself rejects.
 #[test]
 fn json_comparison_is_refused_not_read() {
-    let db = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE payloads (id INT PRIMARY KEY, payload JSON)",
-    )
-    .expect("DDL parses");
+    let db = crate::common::catalog("CREATE TABLE payloads (id INT PRIMARY KEY, payload JSON)");
     for predicate in [
         "SELECT * FROM payloads WHERE payload > '{}'",
         "SELECT * FROM payloads WHERE payload = '{}'",

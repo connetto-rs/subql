@@ -45,18 +45,44 @@ fn equality_is_by_span_for_every_literal_spelling() {
     assert!(reaches("span = '1 mon'", "30 days"));
     assert!(reaches("span <> '1 mon'", "31 days"));
     assert!(!reaches("span <> '1 mon'", "720:00:00"));
+    for (predicate, span, expected) in [
+        ("span < '1 mon'", "29 days", true),
+        ("span > '1 mon'", "31 days", true),
+        ("span > '1 mon'", "30 days", false),
+        ("span IN ('1 mon', '1 hour')", "30 days", true),
+        ("span IN ('1 mon', '1 hour')", "2 hours", false),
+        ("span BETWEEN '1 mon' AND '31 days'", "720 hours", true),
+    ] {
+        assert_eq!(reaches(predicate, span), expected, "{predicate}");
+    }
+    let (mut engine, table) = engine();
+    engine
+        .register(
+            subql::SubscriptionRequest::new(1u64, "SELECT * FROM shifts WHERE span = $1")
+                .binds(vec![Value::Interval(Interval::parse("1 mon").unwrap())]),
+        )
+        .unwrap();
+    assert_eq!(
+        engine
+            .consumers(&subql::testing::TestEvent::insert(table, shift("30 days")))
+            .unwrap()
+            .inserted(),
+        &[1],
+    );
+    assert_eq!(
+        engine
+            .consumers(&subql::testing::TestEvent::insert(table, shift("31 days")))
+            .unwrap()
+            .inserted(),
+        [0_u64; 0]
+    );
 }
 
-type PgEngine = subql::SubscriptionEngine<
-    subql::testing::TestEvent<Pg18>,
-    subql::DefaultIds,
-    sql_traits::structs::ParserDB,
->;
+type PgEngine = subql::SubscriptionEngine<subql::testing::TestEvent<Pg18>, subql::DefaultIds>;
 
 fn engine() -> (PgEngine, subql::TableId) {
-    let db = sql_traits::structs::ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL)
-        .unwrap();
-    let table = subql::catalog_helpers::table_id::<Postgres, _>(&db, "shifts").unwrap();
+    let db = crate::common::catalog(DDL);
+    let table = subql::catalog_helpers::table_id::<Postgres>(&db, "shifts").unwrap();
     (subql::SubscriptionEngine::new(db), table)
 }
 

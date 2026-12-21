@@ -6,7 +6,6 @@
 //! clause matches the dispatched row.
 
 use proptest::prelude::*;
-use sql_traits::structs::ParserDB;
 
 use std::collections::{HashMap, HashSet};
 use subql::backend::{Pg18, Value};
@@ -15,22 +14,19 @@ use subql::testing::TestEvent;
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 mod test_schema {
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
+    use subql::PgDieselDatabase;
     use subql::{backend::Postgres, catalog_helpers, TableId};
 
     /// Build the proptest fixture: a single 3-column `items` table.
-    pub(super) fn proptest_catalog() -> ParserDB {
-        ParserDB::parse(
-            &PostgreSqlDialect {},
+    pub(super) fn proptest_catalog() -> PgDieselDatabase {
+        crate::common::catalog(
             "CREATE TABLE _items_pad (id INT);\n\
          CREATE TABLE items (id INT PRIMARY KEY, amount INT, status TEXT);",
         )
-        .expect("proptest items fixture parses")
     }
 
-    pub(super) fn items_id(database: &ParserDB) -> TableId {
-        catalog_helpers::table_id::<Postgres, _>(database, "items").expect("items table exists")
+    pub(super) fn items_id(database: &PgDieselDatabase) -> TableId {
+        catalog_helpers::table_id::<Postgres>(database, "items").expect("items table exists")
     }
 }
 
@@ -211,8 +207,13 @@ proptest! {
     ) {
         let catalog = proptest_catalog();
         let tid = items_id(&catalog);
+        let unsubscribed = subql::catalog_helpers::table_id::<subql::backend::Postgres>(
+            &catalog,
+            "_items_pad",
+        )
+        .unwrap();
 
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
             SubscriptionEngine::new(catalog);
 
         let mut consumer_predicates: HashMap<u64, TestPredicate> = HashMap::new();
@@ -228,6 +229,39 @@ proptest! {
         // Update events where only `amount` (col 1) changed.
         let old_amount = Value::Int(0);
         for (id_cell, amount_cell, status_cell) in &rows {
+            let row = vec![id_cell.clone(), amount_cell.clone(), status_cell.clone()];
+            let expected: HashSet<_> = consumer_predicates
+                .iter()
+                .filter_map(|(&consumer, predicate)| {
+                    (predicate.eval(id_cell, amount_cell, status_cell) == Some(true))
+                        .then_some(consumer)
+                })
+                .collect();
+            let inserted = engine.consumers(
+                &TestEvent::insert(tid, row.clone()).with_pk_columns([0u16]),
+            ).unwrap();
+            prop_assert_eq!(
+                &inserted.inserted().iter().copied().collect::<HashSet<_>>(),
+                &expected,
+            );
+            prop_assert!(inserted.deleted().is_empty());
+            prop_assert!(inserted.updated().is_empty());
+            let deleted = engine.consumers(
+                &TestEvent::delete(tid, row).with_pk_columns([0u16]),
+            ).unwrap();
+            prop_assert_eq!(
+                deleted.deleted().iter().copied().collect::<HashSet<_>>(),
+                expected,
+            );
+            prop_assert!(deleted.inserted().is_empty());
+            prop_assert!(deleted.updated().is_empty());
+            let unrelated = engine.consumers(
+                &TestEvent::insert(unsubscribed, vec![id_cell.clone()]),
+            ).unwrap();
+            prop_assert!(unrelated.inserted().is_empty());
+            prop_assert!(unrelated.deleted().is_empty());
+            prop_assert!(unrelated.updated().is_empty());
+
             let event = update_event(
                 tid,
                 id_cell,

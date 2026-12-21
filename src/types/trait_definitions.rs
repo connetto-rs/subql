@@ -129,11 +129,22 @@ pub trait DurableShardStore: Send {
 }
 
 /// Current aggregate value reported through [`AggregateValueUpdate`], with `None` representing SQL `NULL`.
+///
+/// | SQL | Variant | Behavior |
+/// |-----|---------|----------|
+/// | `COUNT(*)` | `CountStar(i64)` | Counts matching rows, including `NULL` |
+/// | `COUNT(col)` | `CountColumn(i64)` | Skips `NULL` cells |
+/// | `SUM(col)` | `Sum(Option<NumericValue>)` | PostgreSQL result type and arithmetic, including `Infinity` and `NaN`, or `None` with no contributors |
+/// | `AVG(col)` | `Avg(Option<NumericValue>)` | PostgreSQL division of total by count, or `None` with no contributors |
+/// | `VAR_POP(col)` | `VarPop(Option<f64>)` | `None` with no contributors, zero with one |
+/// | `VAR_SAMP(col)` | `VarSamp(Option<f64>)` | `None` until two rows contribute |
+/// | `STDDEV_POP(col)` | `StddevPop(Option<f64>)` | Square root of `VAR_POP` |
+/// | `STDDEV_SAMP(col)` | `StddevSamp(Option<f64>)` | Square root of `VAR_SAMP` |
 #[derive(Clone, Debug, PartialEq)]
 pub enum AggValue {
-    /// `COUNT(*)`: rows matched, NULL included. Never NULL itself.
+    /// Matching row count, including `NULL` cells.
     CountStar(i64),
-    /// `COUNT(col)`: rows whose value is not NULL. Never NULL itself.
+    /// Count of non-`NULL` cells.
     CountColumn(i64),
     /// `SUM(col)`, in the type its engine sums into.
     Sum(Option<NumericValue>),
@@ -907,31 +918,16 @@ impl<I: IdTypes, C: Checkpoint, V: PgVersion + 'static> IntoIterator
     }
 }
 
-/// Aggregate dispatch: reports the values of aggregate subscriptions that moved.
+/// Reports changed aggregate values separately from row subscriptions handled by [`SubscriptionDispatch`].
 ///
-/// Separate from [`SubscriptionDispatch`] because:
-/// - UPDATE events require evaluating **both** the old row and the new row.
-/// - Returns values, not consumer bitmaps.
-/// - Aggregate predicates are **never** included in `consumers()` results.
+/// Aggregate subscribers never appear in [`SubscriptionEngine::consumers`](crate::SubscriptionEngine::consumers) results, and row subscribers never appear here.
 ///
 /// # Caller contract
 ///
-/// The engine holds the running value. What the caller still owes it:
-/// 1. **Starting numbers.** Run
-///    [`Served::aggregate_bootstrap`](crate::Served::aggregate_bootstrap)
-///    and hand the decoded row to
-///    [`Install::install`](crate::Install::install) with [`AggregateSeedInstall`](crate::AggregateSeedInstall)
-///    together with the stream position the read was taken at. Take that
-///    position **before** the read's snapshot opens. Until the numbers land the
-///    subscription reports nothing.
-/// 2. **Old UPDATE images.** Aggregate UPDATE deltas need both the old and the
-///    new row. A source that omits `before`/`old` images gets
-///    [`DispatchError::AggregateUpdateRequiresOldRow`](crate::DispatchError::AggregateUpdateRequiresOldRow).
-/// 3. **A word after a permission change.** An RLS or ACL change produces no
-///    WAL event, so the engine cannot see it. Call
-///    [`reset_aggregate_value`](crate::SubscriptionEngine::reset_aggregate_value) and seed
-///    again. `TRUNCATE` needs nothing: the table is empty afterwards, so the
-///    engine empties the value itself and reports it.
+/// - Seed the running value through [`Served::aggregate_bootstrap`](crate::Served::aggregate_bootstrap) before expecting reports.
+/// - Supply both row images for `UPDATE`, or receive [`DispatchError::AggregateUpdateRequiresOldRow`](crate::DispatchError::AggregateUpdateRequiresOldRow).
+/// - After an RLS or ACL change, call [`reset_aggregate_value`](crate::SubscriptionEngine::reset_aggregate_value) and seed again because permission changes produce no WAL event.
+/// - `TRUNCATE` empties the aggregate and reports it without caller intervention.
 pub trait AggregateDispatch<I: IdTypes, E: CdcEvent>: Send {
     /// Report every aggregate subscription whose value moved on this event.
     ///

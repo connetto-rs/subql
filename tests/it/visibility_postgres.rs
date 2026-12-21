@@ -12,9 +12,8 @@ use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::AsyncPgConnection;
 use pg_walstream::{ChangeEvent, ColumnValue, Lsn, RowData};
-use sql_traits::structs::{Deployment, ParserDB, SessionSetting, SettingValue};
+use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
 use sqlparser::ast::DataType;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::reexec::DieselAsyncError;
 use subql::rlsish::Request;
@@ -116,14 +115,14 @@ fn visible(
 /// The ids of each user's granted rows under `policy`.
 async fn granted<P>(
     policy: &P,
-    database: &ParserDB,
+    database: &subql::PgDieselDatabase,
     table: TableId,
     rows: &Rows,
     watchers: &[Request],
 ) -> BTreeMap<&'static str, BTreeSet<i32>>
 where
     P: VisibilityPolicy<Watcher = Request, Version = Pg18>,
-    P::Error: core::fmt::Debug,
+    P::Error: std::fmt::Debug,
 {
     let mut seen: BTreeMap<&'static str, BTreeSet<i32>> =
         USERS.iter().map(|&user| (user, BTreeSet::new())).collect();
@@ -146,19 +145,15 @@ where
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn both_policies_answer_as_postgres_reads() {
-    common::assert_docker_available();
-    let server = common::stock_pg_database(18);
+    let server = common::pg_database();
     let role = format!("reader_{}", server.name());
     let ddl = schema(&role);
     let mut pg = server.connect();
     pg.batch_execute(&format!("{ddl} {ROWS}"))
         .expect("the schema and rows load");
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
-    let table =
-        |name: &str| catalog_helpers::table_id::<Postgres, _>(&*database, name).expect(name);
+    let database = Arc::new(server.read());
+    let table = |name: &str| catalog_helpers::table_id::<Postgres>(&database, name).expect(name);
 
     let doc_rows: Rows = docs::table
         .load::<(i32, String, i32, String)>(&mut pg)
@@ -209,10 +204,10 @@ fn both_policies_answer_as_postgres_reads() {
 
     common::multi_thread_rt().block_on(async {
         let pool = pool(&server.url()).await;
-        let looped: PostgresPolicy<ParserDB, Request> =
+        let looped: PostgresPolicy<Request> =
             PostgresPolicy::new(Arc::clone(&database), deployment(&role), pool)
                 .expect("the policies walk");
-        let local: LocalPolicy<ParserDB, Request> =
+        let local: LocalPolicy<Request> =
             LocalPolicy::new(Arc::clone(&database), deployment(&role)).expect("the policies walk");
 
         assert_eq!(
@@ -261,10 +256,8 @@ fn squad_schema(role: &str) -> String {
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
-    common::assert_docker_available();
-    let server = common::stock_pg_database(18);
+    let server = common::pg_database();
     let role = format!("squad_{}", server.name());
     let ddl = squad_schema(&role);
     let mut pg = server.connect();
@@ -273,9 +266,8 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
          INSERT INTO cards VALUES (1, 1), (2, 2);"
     ))
     .expect("the schema and rows load");
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
-    let cards = catalog_helpers::table_id::<Postgres, _>(&*database, "cards").expect("cards");
+    let database = Arc::new(server.read());
+    let cards = catalog_helpers::table_id::<Postgres>(&database, "cards").expect("cards");
     let squad = SessionSetting::value("app.squad", SettingValue::Scalar(DataType::Text))
         .expect("a scalar setting");
     let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
@@ -298,7 +290,7 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
 
     common::multi_thread_rt().block_on(async {
         let pool = pool(&server.url()).await;
-        let looped: PostgresPolicy<ParserDB, Request> =
+        let looped: PostgresPolicy<Request> =
             PostgresPolicy::new(Arc::clone(&database), deployment, pool)
                 .expect("the policies walk");
         assert_eq!(
@@ -315,7 +307,7 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
             .map(|position| watchers[position].clone())
             .collect();
         let card = TestEvent::<Pg18>::insert(cards, rows[0].1.clone()).with_pk_columns([0u16]);
-        let row = EventRow::current(&card, &*database).expect("an insert carries a post-image");
+        let row = EventRow::current(&card, &database).expect("an insert carries a post-image");
         let mut verdicts = Vec::new();
         Verdict::reset(&mut verdicts, twice.len());
         looped
@@ -402,17 +394,14 @@ struct Cells {
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn every_column_type_reaches_the_loop_back_as_postgres_stores_it() {
-    common::assert_docker_available();
-    let server = common::stock_pg_database(18);
+    let server = common::pg_database();
     let role = format!("kinds_{}", server.name());
     let ddl = kinds_schema(&role);
     let mut pg = server.connect();
     pg.batch_execute(&format!("{ddl} {KIND_ROWS}"))
         .expect("the schema and rows load");
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
+    let database = Arc::new(server.read());
     let texts = KINDS
         .iter()
         // `concat` spells a value with its type's output function, as the
@@ -430,7 +419,7 @@ fn every_column_type_reaches_the_loop_back_as_postgres_stores_it() {
         .iter()
         .map(|row| {
             let mut data = RowData::with_capacity(row.cells.len());
-            for (name, cell) in core::iter::once("id")
+            for (name, cell) in std::iter::once("id")
                 .chain(KINDS.iter().map(|(name, _)| *name))
                 .zip(&row.cells)
             {
@@ -455,18 +444,18 @@ fn every_column_type_reaches_the_loop_back_as_postgres_stores_it() {
     assert_eq!(read, BTreeSet::from([1, 2, 3, 4, 5]));
 
     common::multi_thread_rt().block_on(async {
-        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+        let looped: PostgresPolicy<Request> = PostgresPolicy::new(
             Arc::clone(&database),
             deployment(&role),
             pool(&server.url()).await,
         )
         .expect("the policies walk");
         for (event, id) in events.iter().zip(1..) {
-            let row = EventRow::current(event, &*database).expect("an insert carries a post-image");
+            let row = EventRow::current(event, &database).expect("an insert carries a post-image");
             let mut verdicts = Vec::new();
             Verdict::reset(&mut verdicts, 1);
             looped
-                .may_see(&row, core::slice::from_ref(&reader), &mut verdicts)
+                .may_see(&row, std::slice::from_ref(&reader), &mut verdicts)
                 .await
                 .expect("the row is judged");
             assert_eq!(
@@ -496,7 +485,7 @@ fn tasks_schema(role: &str) -> String {
          ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
          CREATE POLICY tasks_read ON tasks FOR SELECT USING (true);
          CREATE POLICY tasks_insert ON tasks FOR INSERT
-           WITH CHECK (owner = current_setting('app.user_id', true));
+           WITH CHECK (owner = current_setting('app.user_id', true) AND 10 / team_id > 0);
          CREATE POLICY tasks_update ON tasks FOR UPDATE
            USING (team_id IN (SELECT team_id FROM crew
                               WHERE user_id = current_setting('app.user_id', true)))
@@ -528,10 +517,8 @@ fn applied(pg: &mut PgConnection, role: &str, user: &str, statement: &str) -> bo
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn both_policies_judge_writes_as_postgres_applies_them() {
-    common::assert_docker_available();
-    let server = common::stock_pg_database(18);
+    let server = common::pg_database();
     let role = format!("writer_{}", server.name());
     let ddl = tasks_schema(&role);
     let mut pg = server.connect();
@@ -540,28 +527,27 @@ fn both_policies_judge_writes_as_postgres_applies_them() {
          INSERT INTO tasks VALUES (1, 'alice', 1), (2, 'bob', 2), (3, 'carol', 1);"
     ))
     .expect("the schema and rows load");
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
-    let tasks = catalog_helpers::table_id::<Postgres, _>(&*database, "tasks").expect("tasks");
+    let database = Arc::new(server.read());
+    let tasks = catalog_helpers::table_id::<Postgres>(&database, "tasks").expect("tasks");
 
     common::multi_thread_rt().block_on(async {
-        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+        let looped: PostgresPolicy<Request> = PostgresPolicy::new(
             Arc::clone(&database),
             deployment(&role),
             pool(&server.url()).await,
         )
         .expect("the policies walk");
-        let local: LocalPolicy<ParserDB, Request> =
+        let local: LocalPolicy<Request> =
             LocalPolicy::new(Arc::clone(&database), deployment(&role)).expect("the policies walk");
         let mut local_grants = 0;
         for user in USERS {
             let watcher = reading(&role, user);
             let cases = write_cases(tasks, user);
             for (statement, first, second) in &cases {
-                let first = EventRow::current(first, &*database).expect("a post-image");
+                let first = EventRow::current(first, &database).expect("a post-image");
                 let second = second
                     .as_ref()
-                    .map(|second| EventRow::current(second, &*database).expect("a post-image"));
+                    .map(|second| EventRow::current(second, &database).expect("a post-image"));
                 let write = match (statement.split_whitespace().next(), &second) {
                     (Some("INSERT"), _) => RowWrite::Insert {
                         new: &first,
@@ -619,7 +605,13 @@ fn write_cases(
         .with_pk_columns([0u16])
     };
     let mut cases = Vec::new();
-    for (owner, team) in [("alice", 1), ("bob", 1), ("carol", 9)] {
+    for (owner, team) in [
+        ("alice", 1),
+        ("bob", 1),
+        ("carol", 9),
+        (user, 0),
+        (user, -1),
+    ] {
         cases.push((
             format!("INSERT INTO tasks VALUES (10, '{owner}', {team})"),
             event(10, owner, team),
@@ -677,13 +669,12 @@ fn a_handle_reads_the_columns_its_watcher_names() {
          CREATE TABLE notes(id INT PRIMARY KEY, body TEXT NOT NULL);
          GRANT SELECT (id) ON notes TO {role};"
     );
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
-    let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
+    let database = Arc::new(crate::common::catalog(&ddl));
+    let notes = catalog_helpers::table_id::<Postgres>(&database, "notes").expect("notes");
     let event =
         TestEvent::<Pg18>::insert(notes, vec![Value::Int(1), Value::String("hello".into())])
             .with_pk_columns([0u16]);
-    let row = EventRow::current(&event, &*database).expect("a post-image");
+    let row = EventRow::current(&event, &database).expect("a post-image");
     let narrow = |columns: Vec<ColumnId>| Narrow {
         request: reading(role, "alice"),
         columns,
@@ -695,7 +686,7 @@ fn a_handle_reads_the_columns_its_watcher_names() {
         .iter()
         .map(|watcher| Arc::new(narrow(watcher.columns.clone())))
         .collect();
-    let policy: LocalPolicy<ParserDB, Arc<Narrow>> =
+    let policy: LocalPolicy<Arc<Narrow>> =
         LocalPolicy::new(Arc::clone(&database), deployment(role)).expect("the policies walk");
     let mut verdicts = Vec::new();
     Verdict::reset(&mut verdicts, shared.len());
@@ -703,7 +694,7 @@ fn a_handle_reads_the_columns_its_watcher_names() {
     assert_eq!(verdicts, expected, "through Arc");
 
     let borrowed: Vec<&Narrow> = watchers.iter().collect();
-    let policy: LocalPolicy<ParserDB, &Narrow> =
+    let policy: LocalPolicy<&Narrow> =
         LocalPolicy::new(Arc::clone(&database), deployment(role)).expect("the policies walk");
     Verdict::reset(&mut verdicts, borrowed.len());
     subql::testing::block_on(policy.may_see(&row, &borrowed, &mut verdicts)).expect("judged");
@@ -721,9 +712,11 @@ fn unreachable_pool() -> Pool<AsyncPgConnection> {
 }
 
 /// A loop-back over [`unreachable_pool`].
-fn unreachable_policy(ddl: &str, role: &str) -> (Arc<ParserDB>, PostgresPolicy<ParserDB, Request>) {
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("the schema parses"));
+fn unreachable_policy(
+    ddl: &str,
+    role: &str,
+) -> (Arc<subql::PgDieselDatabase>, PostgresPolicy<Request>) {
+    let database = Arc::new(crate::common::catalog(ddl));
     let policy = PostgresPolicy::new(Arc::clone(&database), deployment(role), unreachable_pool())
         .expect("the policies walk");
     (database, policy)
@@ -732,12 +725,12 @@ fn unreachable_policy(ddl: &str, role: &str) -> (Arc<ParserDB>, PostgresPolicy<P
 /// `carol`'s read of a `docs` row as `values` hold it, which the team policy
 /// decides unless the row is hers.
 async fn carol_reads(
-    policy: &PostgresPolicy<ParserDB, Request>,
-    database: &ParserDB,
+    policy: &PostgresPolicy<Request>,
+    database: &subql::PgDieselDatabase,
     role: &str,
     values: Vec<Value<Postgres>>,
 ) -> (Result<(), PostgresPolicyError>, Vec<Verdict>) {
-    let docs = catalog_helpers::table_id::<Postgres, _>(database, "docs").expect("docs");
+    let docs = catalog_helpers::table_id::<Postgres>(database, "docs").expect("docs");
     let event = TestEvent::<Pg18>::insert(docs, values).with_pk_columns([0u16]);
     let row = EventRow::current(&event, database).expect("an insert carries a post-image");
     let mut verdicts = Vec::new();
@@ -790,10 +783,8 @@ fn shout_event(
 /// columns an insert leaves to their defaults, which the gate fills as
 /// PostgreSQL does on write.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn a_write_is_checked_on_the_columns_postgres_fills_in() {
-    common::assert_docker_available();
-    let server = common::stock_pg_database(18);
+    let server = common::pg_database();
     let role = format!("shouter_{}", server.name());
     let ddl = shouts_schema(&role);
     let mut pg = server.connect();
@@ -801,9 +792,8 @@ fn a_write_is_checked_on_the_columns_postgres_fills_in() {
         "{ddl} INSERT INTO notes VALUES (1, 'x', DEFAULT, 'body');"
     ))
     .expect("the schema and row load");
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
-    let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
+    let database = Arc::new(server.read());
+    let notes = catalog_helpers::table_id::<Postgres>(&database, "notes").expect("notes");
     let titles = ["x", "y"];
     let statements = titles.iter().flat_map(|title| {
         [
@@ -817,7 +807,7 @@ fn a_write_is_checked_on_the_columns_postgres_fills_in() {
     assert_eq!(postgres, [true, true, false, false]);
 
     common::multi_thread_rt().block_on(async {
-        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+        let looped: PostgresPolicy<Request> = PostgresPolicy::new(
             Arc::clone(&database),
             deployment(&role),
             pool(&server.url()).await,
@@ -826,11 +816,11 @@ fn a_write_is_checked_on_the_columns_postgres_fills_in() {
         let watcher = reading(&role, "alice");
         let body = || Value::String("body".into());
         let existing = shout_event(notes, 1, "x", Value::String("X".into()), body());
-        let old = EventRow::current(&existing, &*database).expect("a post-image");
+        let old = EventRow::current(&existing, &database).expect("a post-image");
         let mut verdicts = Vec::new();
         for title in titles {
             let updated = shout_event(notes, 1, title, Value::Missing, body());
-            let new = EventRow::current(&updated, &*database).expect("a post-image");
+            let new = EventRow::current(&updated, &database).expect("a post-image");
             let write = RowWrite::Update {
                 old: &old,
                 new: &new,
@@ -840,7 +830,7 @@ fn a_write_is_checked_on_the_columns_postgres_fills_in() {
             verdicts
                 .push(looped.may_write(write, &watcher).await.expect("judged") == Verdict::Allow);
             let inserted = shout_event(notes, 2, title, Value::Missing, Value::Missing);
-            let new = EventRow::current(&inserted, &*database).expect("a post-image");
+            let new = EventRow::current(&inserted, &database).expect("a post-image");
             let write = RowWrite::Insert {
                 new: &new,
                 assigned: &[0, 1],
@@ -871,14 +861,13 @@ fn an_insert_leaving_a_checked_column_to_its_sequence_is_refused() {
     );
     common::multi_thread_rt().block_on(async {
         let (database, policy) = unreachable_policy(&ddl, role);
-        let tickets =
-            catalog_helpers::table_id::<Postgres, _>(&*database, "tickets").expect("tickets");
+        let tickets = catalog_helpers::table_id::<Postgres>(&database, "tickets").expect("tickets");
         let event = TestEvent::<Pg18>::insert(
             tickets,
             vec![Value::Missing, Value::Missing, Value::String("help".into())],
         )
         .with_pk_columns([0u16]);
-        let row = EventRow::current(&event, &*database).expect("a post-image");
+        let row = EventRow::current(&event, &database).expect("a post-image");
         let write = RowWrite::Insert {
             new: &row,
             assigned: &[2],
@@ -915,10 +904,8 @@ fn crews_schema(role: &str) -> String {
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn a_setting_postgres_reads_on_its_own_is_set_per_watcher() {
-    common::assert_docker_available();
-    let server = common::stock_pg_database(18);
+    let server = common::pg_database();
     let role = format!("crew_{}", server.name());
     let ddl = crews_schema(&role);
     let mut pg = server.connect();
@@ -927,9 +914,8 @@ fn a_setting_postgres_reads_on_its_own_is_set_per_watcher() {
          INSERT INTO boards VALUES (1, 1), (2, 2), (3, 9);"
     ))
     .expect("the schema and rows load");
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
-    let boards = catalog_helpers::table_id::<Postgres, _>(&*database, "boards").expect("boards");
+    let database = Arc::new(server.read());
+    let boards = catalog_helpers::table_id::<Postgres>(&database, "boards").expect("boards");
     let rows: Rows = [(1, 1), (2, 2), (3, 9)]
         .into_iter()
         .map(|(id, team)| (id, vec![Value::Int(id.into()), Value::Int(team.into())]))
@@ -956,7 +942,7 @@ fn a_setting_postgres_reads_on_its_own_is_set_per_watcher() {
     let watchers: Vec<Request> = USERS.iter().map(|user| reading(&role, user)).collect();
 
     common::multi_thread_rt().block_on(async {
-        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
+        let looped: PostgresPolicy<Request> = PostgresPolicy::new(
             Arc::clone(&database),
             deployment(&role),
             pool(&server.url()).await,
@@ -972,10 +958,8 @@ fn a_setting_postgres_reads_on_its_own_is_set_per_watcher() {
 /// A connection PostgreSQL closed between two rows is a database error for
 /// the second, which leaves its undecided watchers denied.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn a_connection_closed_under_the_loop_back_leaves_the_undecided_watchers_denied() {
-    common::assert_docker_available();
-    let server = common::stock_pg_database(18);
+    let server = common::pg_database();
     let role = format!("closed_{}", server.name());
     let ddl = schema(&role);
     let mut pg = server.connect();
@@ -983,8 +967,7 @@ fn a_connection_closed_under_the_loop_back_leaves_the_undecided_watchers_denied(
         "{ddl} {ROWS} INSERT INTO team_members VALUES (2, 'carol');"
     ))
     .expect("the schema and rows load");
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
+    let database = Arc::new(server.read());
     let team_two_draft = || {
         vec![
             Value::Int(3),
@@ -1003,19 +986,28 @@ fn a_connection_closed_under_the_loop_back_leaves_the_undecided_watchers_denied(
             ))
             .await
             .expect("the pool builds");
-        let looped: PostgresPolicy<ParserDB, Request> =
+        let backend_pid: i32 = {
+            let mut connection = pool.get().await.expect("the test connection");
+            diesel_async::RunQueryDsl::get_result(
+                diesel::select(diesel::dsl::sql::<diesel::sql_types::Integer>(
+                    "pg_backend_pid()",
+                )),
+                &mut *connection,
+            )
+            .await
+            .expect("the test connection identifier")
+        };
+        let looped: PostgresPolicy<Request> =
             PostgresPolicy::new(Arc::clone(&database), deployment(&role), pool)
                 .expect("the policies walk");
         let (judged, verdicts) = carol_reads(&looped, &database, &role, team_two_draft()).await;
         judged.expect("the open connection answers");
         assert_eq!(verdicts, [Verdict::Allow], "carol is on team 2");
 
-        diesel::sql_query(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-             WHERE datname = current_database() AND pid <> pg_backend_pid()",
-        )
-        .execute(&mut pg)
-        .expect("the pool's connection is closed");
+        diesel::sql_query("SELECT pg_terminate_backend($1)")
+            .bind::<diesel::sql_types::Integer, _>(backend_pid)
+            .execute(&mut pg)
+            .expect("the pool's connection is closed");
         let (judged, verdicts) = carol_reads(&looped, &database, &role, team_two_draft()).await;
         assert!(
             matches!(
@@ -1033,17 +1025,14 @@ fn a_connection_closed_under_the_loop_back_leaves_the_undecided_watchers_denied(
 /// declares the served tables' columns in another order, and gives `items`
 /// a column the server does not serve, which its policy reads beside a
 /// read of the unserved `accounts`.
-fn followed_catalogs() -> (ParserDB, Arc<ParserDB>) {
-    let served = ParserDB::parse(
-        &PostgreSqlDialect {},
+fn followed_catalogs() -> (subql::PgDieselDatabase, Arc<subql::PgDieselDatabase>) {
+    let served = crate::common::catalog(
         "CREATE ROLE app;
          CREATE TABLE items(id INT PRIMARY KEY, team INT, owner TEXT);
          CREATE TABLE members(team INT, person TEXT);
          CREATE TABLE drafts(id INT PRIMARY KEY);",
-    )
-    .expect("the served catalog parses");
-    let live = ParserDB::parse(
-        &PostgreSqlDialect {},
+    );
+    let live = crate::common::catalog(
         "CREATE ROLE app;
          CREATE TABLE accounts(id INT PRIMARY KEY, team INT);
          CREATE TABLE members(person TEXT, team INT);
@@ -1055,14 +1044,13 @@ fn followed_catalogs() -> (ParserDB, Arc<ParserDB>) {
                   OR team IN (SELECT team FROM members
                               WHERE person = current_setting('app.user_id', true))
                   OR (archived AND team IN (SELECT team FROM accounts)));",
-    )
-    .expect("the live database parses");
+    );
     (served, Arc::new(live))
 }
 
 /// A served table's id.
-fn served_id(served: &ParserDB, name: &str) -> TableId {
-    catalog_helpers::table_id::<Postgres, _>(served, name).expect(name)
+fn served_id(served: &subql::PgDieselDatabase, name: &str) -> TableId {
+    catalog_helpers::table_id::<Postgres>(served, name).expect(name)
 }
 
 /// `alice` and `bob` reading as `app`.
@@ -1074,7 +1062,7 @@ fn followed_watchers() -> [Request; 2] {
 /// policies depend on under the served ids, leaving out the unserved
 /// `accounts` and `archived`, and reads a changed `members` row by its
 /// served cells wherever the live table declares their columns.
-fn answers_under_the_served_ids<P>(policy: &P, served: &ParserDB)
+fn answers_under_the_served_ids<P>(policy: &P, served: &subql::PgDieselDatabase)
 where
     P: PolicyReach<Watcher = Request, Version = Pg18>,
     P::Error: std::fmt::Debug,
@@ -1101,13 +1089,13 @@ where
 }
 
 /// A row of `drafts`, which the live database lacks.
-fn draft_event(served: &ParserDB) -> TestEvent<Pg18> {
+fn draft_event(served: &subql::PgDieselDatabase) -> TestEvent<Pg18> {
     TestEvent::<Pg18>::insert(served_id(served, "drafts"), vec![Value::Int(1)])
         .with_pk_columns([0u16])
 }
 
 /// An `items` row alice owns, its cells in the served catalog's order.
-fn alices_item(served: &ParserDB) -> TestEvent<Pg18> {
+fn alices_item(served: &subql::PgDieselDatabase) -> TestEvent<Pg18> {
     TestEvent::<Pg18>::insert(
         served_id(served, "items"),
         vec![Value::Int(1), Value::Int(7), Value::String("alice".into())],
@@ -1124,8 +1112,19 @@ fn alices_item(served: &ParserDB) -> TestEvent<Pg18> {
 fn a_followed_loop_back_answers_under_the_served_ids() {
     let (served, live) = followed_catalogs();
     let watchers = followed_watchers();
+    let local: LocalPolicy<Request> =
+        LocalPolicy::following(&served, Arc::clone(&live), deployment("app"))
+            .expect("the local policies walk");
+    answers_under_the_served_ids(&local, &served);
+    let event = alices_item(&served);
+    let row = EventRow::current(&event, &served).expect("a post-image");
+    let mut local_verdicts = Vec::new();
+    Verdict::reset(&mut local_verdicts, watchers.len());
+    subql::testing::block_on(local.may_see(&row, &watchers, &mut local_verdicts))
+        .expect("the local row is judged");
+    assert_eq!(local_verdicts, [Verdict::Allow, Verdict::Deny]);
     common::multi_thread_rt().block_on(async {
-        let policy: PostgresPolicy<ParserDB, Request> =
+        let policy: PostgresPolicy<Request> =
             PostgresPolicy::following(&served, live, deployment("app"), unreachable_pool())
                 .expect("the policies walk");
         answers_under_the_served_ids(&policy, &served);

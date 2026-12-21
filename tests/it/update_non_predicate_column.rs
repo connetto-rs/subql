@@ -12,8 +12,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -35,7 +33,7 @@ const STATUS: u16 = 3;
 
 const CONSUMER: u64 = 1;
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn engine_with(sql: &str) -> (Engine, TableId) {
     let (engine, orders, _) = engine_and_subscription(sql);
@@ -43,8 +41,8 @@ fn engine_with(sql: &str) -> (Engine, TableId) {
 }
 
 fn engine_and_subscription(sql: &str) -> (Engine, TableId, SubscriptionId) {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let orders = catalog_helpers::table_id::<Postgres, _>(&db, "orders").unwrap();
+    let db = crate::common::catalog(DDL);
+    let orders = catalog_helpers::table_id::<Postgres>(&db, "orders").unwrap();
     let mut engine = Engine::new(db);
     let registered = engine
         .register(SubscriptionRequest::<DefaultIds, Pg18>::new(CONSUMER, sql))
@@ -95,23 +93,33 @@ fn update_of_a_projected_non_predicate_column_notifies_the_subscription() {
 
 #[test]
 fn update_crossing_the_predicate_boundary_reports_view_exit_and_entry() {
-    let (mut engine, orders) = engine_with("SELECT * FROM orders WHERE quantity > 0");
+    for report_changed in [true, false] {
+        let (mut engine, orders) = engine_with("SELECT * FROM orders WHERE quantity > 0");
 
-    let leaving = update(orders, row(9.5, 5, "v1"), row(9.5, 0, "v1"), [QUANTITY]);
-    let notifs = engine.consumers(&leaving).unwrap();
-    assert_eq!(notifs.deleted(), vec![CONSUMER]);
-    assert!(
-        notifs.updated().is_empty(),
-        "a row that left the view produces no in-view diff"
-    );
+        let leaving = if report_changed {
+            update(orders, row(9.5, 5, "v1"), row(9.5, 0, "v1"), [QUANTITY])
+        } else {
+            TestEvent::update(orders, row(9.5, 5, "v1"), row(9.5, 0, "v1")).with_pk_columns([0u16])
+        };
+        let notifs = engine.consumers(&leaving).unwrap();
+        assert_eq!(notifs.deleted(), vec![CONSUMER]);
+        assert!(
+            notifs.updated().is_empty(),
+            "a row that left the view produces no in-view diff"
+        );
 
-    let entering = update(orders, row(9.5, 0, "v1"), row(9.5, 5, "v1"), [QUANTITY]);
-    let notifs = engine.consumers(&entering).unwrap();
-    assert_eq!(notifs.inserted(), vec![CONSUMER]);
-    assert!(
-        notifs.updated().is_empty(),
-        "a newly entered row has no prior in-view content"
-    );
+        let entering = if report_changed {
+            update(orders, row(9.5, 0, "v1"), row(9.5, 5, "v1"), [QUANTITY])
+        } else {
+            TestEvent::update(orders, row(9.5, 0, "v1"), row(9.5, 5, "v1")).with_pk_columns([0u16])
+        };
+        let notifs = engine.consumers(&entering).unwrap();
+        assert_eq!(notifs.inserted(), vec![CONSUMER]);
+        assert!(
+            notifs.updated().is_empty(),
+            "a newly entered row has no prior in-view content"
+        );
+    }
 }
 
 #[test]

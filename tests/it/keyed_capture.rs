@@ -1,8 +1,6 @@
 //! Keyed subscriptions retain their bound query when a change has no readable key.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -18,10 +16,9 @@ fn row(id: i64, status: &str) -> Vec<Value<Postgres>> {
 
 #[test]
 fn a_change_with_no_readable_key_transitions_to_whole_rows() {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("catalog");
-    let table =
-        subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders");
-    let mut registry = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog);
+    let catalog = crate::common::catalog(DDL);
+    let table = subql::catalog_helpers::table_id::<Postgres>(&catalog, "orders").expect("orders");
+    let mut registry = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(catalog);
     let bound_sql = "SELECT * FROM orders WHERE lower(status) = $1";
     let registered = registry
         .register(

@@ -7,16 +7,11 @@
 #![allow(clippy::unwrap_used)]
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use sql_traits::structs::ParserDB;
 
 use std::hint::black_box;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::{deployment, TestEvent};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
-
-const DDL: &str = "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
-     CREATE TABLE project_members(project_id INTEGER REFERENCES projects(id), user_id TEXT, PRIMARY KEY(project_id, user_id));
-     CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER, title TEXT, score DOUBLE PRECISION);";
 
 const TERM: &str = "SELECT * FROM docs WHERE project_id IN \
      (SELECT project_id FROM project_members \
@@ -25,11 +20,11 @@ const TERM: &str = "SELECT * FROM docs WHERE project_id IN \
 const GRANTS: i64 = 5;
 const SIZES: [u64; 3] = [500, 1_000, 2_000];
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn engine() -> (Engine, TableId) {
-    let database = deployment::db(DDL);
-    let members = catalog_helpers::table_id::<Postgres, _>(&database, "project_members")
+    let database = subql::testing::catalogs::term_events();
+    let members = catalog_helpers::table_id::<Postgres>(&database, "project_members")
         .expect("project_members is in the catalog");
     let engine = SubscriptionEngine::new(database)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
@@ -124,7 +119,7 @@ fn row_event_benchmark(criterion: &mut Criterion) {
     for size in SIZES {
         for (shape, subjects_each) in [("one_subject", 1), ("three_subjects", 3)] {
             let (mut engine, _) = engine();
-            let docs = catalog_helpers::table_id::<Postgres, _>(engine.database(), "docs")
+            let docs = catalog_helpers::table_id::<Postgres>(engine.database(), "docs")
                 .expect("docs is in the catalog");
             for consumer in 0..size {
                 register_term(&mut engine, consumer, subjects_each);

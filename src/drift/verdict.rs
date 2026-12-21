@@ -433,6 +433,25 @@ mod tests {
 
     #[test]
     fn a_nullability_change_is_incompatible_in_either_direction() {
+        for nullable in [false, true] {
+            let nullability = if nullable { "" } else { "NOT NULL" };
+            let (catalog, live) = postgres(
+                &format!("CREATE TABLE t1 (note TEXT {nullability} DEFAULT '')"),
+                &format!("CREATE TABLE t1 (note TEXT {nullability})"),
+            );
+            assert_eq!(
+                judge(&catalog, live.as_ref()),
+                if nullable {
+                    Verdict::Unchanged
+                } else {
+                    Verdict::Incompatible {
+                        reasons: vec![Incompatibility::ColumnDefaultDropped {
+                            column: "note".into(),
+                        }],
+                    }
+                }
+            );
+        }
         let (catalog, live) = (
             shape_of(
                 &PostgreSqlDialect {},
@@ -471,20 +490,63 @@ mod tests {
 
     #[test]
     fn a_changed_check_among_unchanged_ones_is_reported() {
-        let catalog = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, \
-                       CHECK (v > 0), CHECK (note IS NOT NULL))";
-        let live = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, \
-                    CHECK (note IS NOT NULL), CHECK (v > -5))";
-        let (catalog, live) = postgres(catalog, live);
-        assert_eq!(
-            judge(&catalog, live.as_ref()),
-            Verdict::Incompatible {
-                reasons: vec![Incompatibility::CheckChanged {
-                    catalog: "(v > 0)".into(),
-                    live: "(v > CAST('-5' AS INTEGER))".into()
-                }]
-            }
-        );
+        let with_checks = |checks: &str| {
+            shape_of(
+                &PostgreSqlDialect {},
+                &format!("CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT{checks})"),
+            )
+        };
+        let positive = with_checks(", CHECK (v > 0)").checks()[0].clone();
+        let negative = with_checks(", CHECK (v > -5)").checks()[0].clone();
+        let added = Incompatibility::CheckAdded {
+            expression: positive.clone(),
+        };
+        let dropped = Incompatibility::CheckDropped {
+            expression: positive.clone(),
+        };
+        let changed = Incompatibility::CheckChanged {
+            catalog: positive,
+            live: negative,
+        };
+        for (catalog_checks, live_checks, reasons) in [
+            ("", ", CHECK (v > 0)", vec![added.clone()]),
+            (", CHECK (v > 0)", "", vec![dropped.clone()]),
+            (", CHECK (v > 0)", ", CHECK (v > -5)", vec![changed.clone()]),
+            (
+                ", CHECK (v > 0), CHECK (note IS NOT NULL)",
+                ", CHECK (note IS NOT NULL), CHECK (v > -5)",
+                vec![changed.clone()],
+            ),
+            (
+                ", CHECK (v > 0), CHECK (note IS NOT NULL)",
+                ", CHECK (note IS NOT NULL), CHECK (v > 0)",
+                vec![],
+            ),
+            (
+                ", CHECK (v > 0), CHECK (v > 0)",
+                ", CHECK (v > 0)",
+                vec![dropped],
+            ),
+            (
+                ", CHECK (v > 0)",
+                ", CHECK (v > 0), CHECK (v > 0)",
+                vec![added],
+            ),
+            (
+                ", CHECK (v > 0), CHECK (v > 0), CHECK (v > -5)",
+                ", CHECK (v > 0), CHECK (v > -5), CHECK (v > -5)",
+                vec![changed],
+            ),
+        ] {
+            let catalog = with_checks(catalog_checks);
+            let live = with_checks(live_checks);
+            let expected = if reasons.is_empty() {
+                Verdict::Unchanged
+            } else {
+                Verdict::Incompatible { reasons }
+            };
+            assert_eq!(judge(&catalog, Some(&live)), expected);
+        }
     }
 
     #[test]
@@ -538,6 +600,18 @@ mod tests {
             judge(&catalog, Some(&streaming_a(COMPUTED))),
             Verdict::Unchanged
         );
+        let catalog = shape_of(
+            &PostgreSqlDialect {},
+            "CREATE TABLE r (a INTEGER PRIMARY KEY, archived BOOLEAN)",
+        );
+        assert_eq!(
+            judge(&catalog, Some(&streaming_a(COMPUTED))),
+            Verdict::Incompatible {
+                reasons: vec![Incompatibility::ColumnUnpublished {
+                    column: "archived".into(),
+                }],
+            }
+        );
     }
 
     #[test]
@@ -582,8 +656,8 @@ mod tests {
                 reasons: vec![
                     Incompatibility::ColumnRetyped {
                         column: "v".into(),
-                        catalog: "INT".into(),
-                        live: "TEXT".into(),
+                        catalog: catalog.columns()[1].type_normalized().into(),
+                        live: live.as_ref().unwrap().columns()[1].type_normalized().into(),
                     },
                     Incompatibility::ColumnDropped {
                         column: "note".into()
@@ -602,11 +676,14 @@ mod tests {
 
     #[test]
     fn refusal_reasons_follow_the_verdict() {
-        let (catalog, live) = postgres(
+        for live in [
             BASE,
             "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, extra TEXT)",
-        );
-        assert_eq!(refusal_reasons(&catalog, live.as_ref()), None);
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER, note TEXT, extra TEXT NOT NULL DEFAULT '')",
+        ] {
+            let (catalog, live) = postgres(BASE, live);
+            assert_eq!(refusal_reasons(&catalog, live.as_ref()), None);
+        }
         let (catalog, live) = postgres(BASE, "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)");
         assert_eq!(
             refusal_reasons(&catalog, live.as_ref()),

@@ -1,8 +1,6 @@
-use crate::DefaultIds;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::GenericDialect;
-
 use super::shard::{ConsumerDictData, ShardPayload};
+use crate::DefaultIds;
+use pg_diesel::PgDieselDatabase;
 
 /// DDL fixture used by persistence tests. A leading `_persistence_pad` table
 /// keeps `orders` at table id `1`, so existing tests that pass `1` directly
@@ -10,22 +8,10 @@ use super::shard::{ConsumerDictData, ShardPayload};
 const FIXTURE_DDL: &str = "CREATE TABLE _persistence_pad (id INT);\n\
                             CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
-/// Build the standard persistence-test catalog as a [`ParserDB`].
+/// Build the standard persistence-test catalog as a [`PgDieselDatabase`].
 #[must_use]
-pub fn make_catalog() -> ParserDB {
-    ParserDB::parse(&GenericDialect {}, FIXTURE_DDL).expect("fixture DDL parses")
-}
-
-/// Build a divergent catalog that produces a different fingerprint for the
-/// same logical table id. Used by mismatch tests.
-#[must_use]
-pub fn make_divergent_catalog() -> ParserDB {
-    ParserDB::parse(
-        &GenericDialect {},
-        "CREATE TABLE _persistence_pad (id INT);\n\
-         CREATE TABLE orders (id INT PRIMARY KEY, total INT, status TEXT);",
-    )
-    .expect("divergent fixture DDL parses")
+pub fn make_catalog() -> PgDieselDatabase {
+    crate::testdb::database(FIXTURE_DDL)
 }
 
 /// Empty shard payload (no predicates, no bindings, no consumers).
