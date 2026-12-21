@@ -379,7 +379,7 @@ impl<W, V> PostgresPolicy<W, V> {
                         rollback_to_savepoint(&mut connection).await?;
                         match written.map_err(write_error) {
                             Ok(rows) => {
-                                record(verdicts, position, &WriteResidual::answer(Ok(rows)))
+                                record(verdicts, position, &WriteResidual::answer(Ok(rows)));
                             }
                             Err(Some(error)) => return Err(error),
                             // PostgreSQL's RLS policies refused the write.
