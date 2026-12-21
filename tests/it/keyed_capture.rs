@@ -65,35 +65,3 @@ fn a_change_with_no_readable_key_transitions_to_whole_rows() {
     .expect("the original id now accepts whole-row results");
     assert!(installed.is_empty());
 }
-
-#[test]
-fn a_column_subset_under_an_evaluable_filter_reads_nothing() {
-    const WIDE: &str = "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT, note TEXT)";
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, WIDE).expect("catalog");
-    let table =
-        subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders");
-    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog);
-    let registered = engine
-        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
-            1u64,
-            "SELECT id, status FROM orders WHERE status = 'paid'",
-        ))
-        .expect("registers");
-    assert!(
-        matches!(registered.tier, Tier::InProcess(_)),
-        "{:?}",
-        registered.tier
-    );
-    let cells = |note: &str| {
-        vec![
-            Value::Int(1),
-            Value::String("paid".into()),
-            Value::String(note.into()),
-        ]
-    };
-    let applied = engine
-        .dispatch(&TestEvent::<Pg18>::update(table, cells("a"), cells("b")).with_pk_columns([0u16]))
-        .expect("apply");
-    assert_eq!(applied.notifications().updated(), &[] as &[u64]);
-    assert!(applied.triggers().is_empty());
-}

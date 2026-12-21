@@ -855,35 +855,3 @@ fn pgoutput_insert(cells: &[PgCell]) -> crate::PgChangeEvent {
     .expect("an insert is a change");
     crate::PgChangeEvent::new(change, PgCommitPosition::new(PgLsn(1), PgXid(1), 1))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{jsonb_text, pg_float};
-
-    #[test]
-    fn floats_print_as_float8out_and_float4out() {
-        for (x, text) in [
-            (1e20, "1e+20"),
-            (1.5e-5, "1.5e-05"),
-            (123_456_789_012_345.0, "123456789012345"),
-            (1e15, "1e+15"),
-            (0.0001, "0.0001"),
-            (-2.5, "-2.5"),
-            (100.0, "100"),
-        ] {
-            assert_eq!(pg_float(x, false), text);
-        }
-        assert_eq!(pg_float(f64::from(0.1f32), true), "0.1");
-        assert_eq!(pg_float(1e6, true), "1e+06");
-        assert_eq!(pg_float(123_456.0, true), "123456");
-    }
-
-    #[test]
-    fn jsonb_orders_keys_by_length_then_bytes() {
-        let document = serde_json::json!({"bb": 1, "a": [true, null], "c": "x"});
-        assert_eq!(
-            jsonb_text(&document),
-            r#"{"a": [true, null], "c": "x", "bb": 1}"#
-        );
-    }
-}

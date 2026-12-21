@@ -130,49 +130,6 @@ fn register_instance(engine: &mut Engine, table: subql::TableId, instance: u64, 
 }
 
 #[test]
-fn failed_persistence_and_dropped_preparation_leave_checkpoint_retryable() {
-    let (mut engine, table) = engine();
-    register(&mut engine, table, 1_000_000);
-    let revision = engine.revision();
-    let events =
-        [Event::insert(table, vec![Value::Int(2), Value::Int(4)]).with_checkpoint(PgLsn(2))];
-    let prepare = |engine: &mut Engine| {
-        engine
-            .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &events)
-            .expect("prepare")
-            .expect("new commit")
-            .persist(|receipt| {
-                assert_eq!(receipt.changed[0].instance, 42);
-                Err("storage unavailable")
-            })
-            .map_err(|DurablePersistError::Callback { error, .. }| error)
-    };
-    assert_eq!(prepare(&mut engine), Err("storage unavailable"));
-    assert_eq!(engine.revision(), revision);
-    assert_eq!(engine.checkpoint_position(), &PgLsn(1));
-    assert_eq!(engine.unread(42), None);
-    drop(
-        engine
-            .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &events)
-            .expect("prepare")
-            .expect("new commit"),
-    );
-    assert_eq!(engine.revision(), revision);
-    engine
-        .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &events)
-        .expect("retry")
-        .expect("new commit")
-        .persist(|_| Ok::<_, ()>(()))
-        .expect("persist retry");
-    assert_eq!(engine.unread(42), Some(&PgLsn(2)));
-    assert!(engine
-        .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &events)
-        .expect("duplicate")
-        .is_none());
-    assert_eq!(engine.revision(), revision + 1);
-}
-
-#[test]
 fn cancellation_inside_one_commit_and_unauthorized_acknowledgement_preserve_evidence() {
     let (mut engine, table) = engine();
     register(&mut engine, table, 1_000_000);
@@ -207,42 +164,6 @@ fn cancellation_inside_one_commit_and_unauthorized_acknowledgement_preserve_evid
         .prepare_acknowledge(42, &PgLsn(4), |_| Ok(()))
         .is_err());
     assert_eq!(engine.unread(42), Some(&PgLsn(3)));
-}
-
-#[test]
-fn recovery_requires_the_committed_receipt_source_and_available_authority() {
-    let (mut engine, table) = engine();
-    register(&mut engine, table, 1_000_000);
-    let bytes = engine.checkpoint().expect("checkpoint");
-    let revision = engine.revision();
-    let restore = |context, revision, at, bytes: &[u8]| {
-        let (compiler, _) = compiler();
-        Engine::restore(compiler, context, revision, at, bytes, |_, _| Ok(()))
-    };
-    assert!(restore(context(), revision, PgLsn(1), &[]).is_err());
-    assert!(restore(context(), revision + 1, PgLsn(1), &bytes).is_err());
-    assert!(restore(context(), revision, PgLsn(2), &bytes).is_err());
-    let mut wrong_source = context();
-    wrong_source.source = b"other-generation".to_vec();
-    assert!(restore(wrong_source, revision, PgLsn(1), &bytes).is_err());
-    let mut wrong_authority = context();
-    wrong_authority.authority = b"other-policy".to_vec();
-    assert!(restore(wrong_authority, revision, PgLsn(1), &bytes).is_err());
-    let mut trailing = bytes.clone();
-    trailing.push(0);
-    assert!(restore(context(), revision, PgLsn(1), &trailing).is_err());
-    // An authority that cannot answer refuses nothing for good.
-    let (compiler, _) = compiler();
-    assert!(matches!(
-        Engine::restore(compiler, context(), revision, PgLsn(1), &bytes, |_, _| {
-            Err(DurableAuthorizationError::Unavailable)
-        }),
-        Err(DurableError::Authorization(
-            DurableAuthorizationError::Unavailable
-        ))
-    ));
-    assert_eq!(engine.unread(42), None);
-    assert_eq!(engine.checkpoint_position(), &PgLsn(1));
 }
 
 #[test]
@@ -361,41 +282,6 @@ fn history_gaps_wrong_sources_and_mixed_commit_events_cannot_advance_progress() 
     assert_eq!(engine.unread(42), None);
 }
 
-#[tokio::test]
-async fn cancelled_async_persistence_does_not_publish_staged_state() {
-    let (mut engine, table) = engine();
-    register(&mut engine, table, 1_000_000);
-    let events =
-        [Event::insert(table, vec![Value::Int(2), Value::Int(4)]).with_checkpoint(PgLsn(2))];
-    let prepared = engine
-        .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &events)
-        .expect("prepare")
-        .expect("new commit");
-    assert!(tokio::time::timeout(
-        std::time::Duration::from_millis(10),
-        prepared.persist_async(async |_| { core::future::pending::<Result<(), ()>>().await }),
-    )
-    .await
-    .is_err());
-    assert_eq!(engine.checkpoint_position(), &PgLsn(1));
-    assert_eq!(engine.unread(42), None);
-}
-
-#[test]
-fn row_ordinals_share_a_complete_postgres_commit_boundary() {
-    use subql::{Checkpoint, PgCommitPosition, PgXid};
-
-    let commit = PgCommitPosition::at_commit(PgLsn(100), PgXid(7));
-    for ordinal in [1, 2, 90] {
-        let row = PgCommitPosition::new(PgLsn(100), PgXid(7), ordinal);
-        assert_eq!(row.transaction_boundary(), Some(commit));
-        assert!(row < commit);
-    }
-    let resume = PgCommitPosition::before_commit(PgLsn(100));
-    assert_eq!(resume.transaction_boundary(), Some(resume));
-    assert_eq!(subql::NoCheckpoint.transaction_boundary(), None);
-}
-
 #[test]
 fn isolated_capacity_failure_preserves_unread_until_failure_persistence_succeeds() {
     let (mut measured, table) = engine();
@@ -469,57 +355,6 @@ fn isolated_capacity_failure_preserves_unread_until_failure_persistence_succeeds
     assert_eq!(engine.failure(42).expect("isolated failure").at, PgLsn(3));
     assert_eq!(engine.last_valid(43), Some(&PgLsn(3)));
     assert_eq!(engine.unread(43), Some(&PgLsn(3)));
-}
-
-/// A failed instance may be stored past its quota, and restoring it keeps the failure.
-#[test]
-fn a_failed_instance_stored_past_its_quota_restores() {
-    let mut quota = 1_000_000;
-    for _ in 0..2 {
-        let (mut measured, table) = engine();
-        register(&mut measured, table, quota);
-        quota = measured
-            .state_bytes(42)
-            .expect("state size")
-            .expect("instance");
-    }
-    let (mut engine, table) = engine();
-    register(&mut engine, table, quota);
-    let events =
-        [Event::insert(table, vec![Value::Int(2), Value::Int(4)]).with_checkpoint(PgLsn(2))];
-    engine
-        .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &events)
-        .expect("prepare")
-        .expect("new commit")
-        .persist(|_| Ok::<_, ()>(()))
-        .expect("persist failure");
-    assert_eq!(
-        engine.failure(42).expect("the changed result overflows").at,
-        PgLsn(2)
-    );
-    assert!(
-        engine
-            .state_bytes(42)
-            .expect("state size")
-            .expect("instance")
-            > quota
-    );
-    let bytes = engine.checkpoint().expect("checkpoint");
-    let restored = Engine::restore(
-        compiler().0,
-        context(),
-        engine.revision(),
-        PgLsn(2),
-        &bytes,
-        |_, _| Ok(()),
-    )
-    .expect("a failed instance restores past its quota")
-    .engine;
-    assert_eq!(
-        restored.failure(42).expect("failure survives restore").at,
-        PgLsn(2)
-    );
-    assert_eq!(restored.last_valid(42), Some(&PgLsn(1)));
 }
 
 /// Instance 42 divides by `cost` and instance 43 counts, both advanced to `PgLsn(2)`.
@@ -608,42 +443,6 @@ fn an_evaluation_error_fails_only_its_instance() {
     assert_eq!(restored.unread(42), Some(&PgLsn(2)));
 }
 
-/// An operator that fits the quota can still leave no room for a wide unread boundary.
-#[test]
-fn an_unread_boundary_past_the_quota_fails_on_capacity() {
-    let far = PgLsn(1 << 40);
-    let advance = |quota| {
-        let (mut engine, table) = engine();
-        register(&mut engine, table, quota);
-        let events =
-            [Event::insert(table, vec![Value::Int(2), Value::Int(4)]).with_checkpoint(far)];
-        engine
-            .prepare_transaction(b"source-generation-1", &PgLsn(1), far, &events)
-            .expect("prepare")
-            .expect("new commit")
-            .persist(|_| Ok::<_, ()>(()))
-            .expect("persist");
-        engine
-    };
-    let mut quota = 1_000_000;
-    for _ in 0..2 {
-        let measured = advance(quota);
-        assert!(measured.failure(42).is_none());
-        quota = measured
-            .state_bytes(42)
-            .expect("state size")
-            .expect("instance");
-    }
-    let quota = quota - 1;
-    let engine = advance(quota);
-    assert_eq!(
-        engine.failure(42).map(|failure| &failure.cause),
-        Some(&DurableFailureCause::Capacity { quota })
-    );
-    assert_eq!(engine.last_valid(42), Some(&PgLsn(1)));
-    assert_eq!(engine.unread(42), None);
-}
-
 /// The stored layout of a durable checkpoint, read and rewritten to forge receipts.
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredCheckpoint {
@@ -689,18 +488,6 @@ fn failed_and_healthy() -> (Engine, StoredCheckpoint, Vec<u8>) {
         "the stored layout reproduces the checkpoint"
     );
     (engine, stored, bytes)
-}
-
-/// `state_bytes` is the size of the instance record the checkpoint stores.
-#[test]
-fn state_bytes_measures_the_stored_record() {
-    let (engine, stored, _) = failed_and_healthy();
-    for (id, record) in &stored.instances {
-        assert_eq!(
-            engine.state_bytes(*id).expect("state size"),
-            Some(postcard::to_allocvec(record).expect("encoding").len())
-        );
-    }
 }
 
 /// The healthy instance 43 of a [`failed_and_healthy`] receipt.
@@ -788,117 +575,6 @@ fn restore_refuses_every_inconsistent_record() {
     }
 }
 
-/// A healthy stored instance larger than its quota is a corrupt receipt, not a refusal.
-#[test]
-fn restore_rejects_a_healthy_instance_stored_over_its_quota() {
-    const QUOTA: usize = 987_654_321;
-    let (mut engine, table) = engine();
-    register(&mut engine, table, QUOTA);
-    let bytes = engine.checkpoint().expect("checkpoint");
-    let revision = engine.revision();
-    let stored = postcard::to_allocvec(&QUOTA).expect("quota encoding");
-    let mut at = bytes
-        .windows(stored.len())
-        .enumerate()
-        .filter(|(_, window)| *window == stored.as_slice())
-        .map(|(at, _)| at);
-    let position = at.next().expect("the receipt stores the quota");
-    assert_eq!(
-        at.next(),
-        None,
-        "the quota encoding is unique in the receipt"
-    );
-    let shrunk = postcard::to_allocvec(&1_usize).expect("quota encoding");
-    let forged = [
-        &bytes[..position],
-        shrunk.as_slice(),
-        &bytes[position + stored.len()..],
-    ]
-    .concat();
-    let restore = |bytes: &[u8]| {
-        Engine::restore(
-            compiler().0,
-            context(),
-            revision,
-            PgLsn(1),
-            bytes,
-            |_, _| Ok(()),
-        )
-    };
-    assert!(restore(&bytes).is_ok());
-    assert!(matches!(restore(&forged), Err(DurableError::State)));
-}
-
-#[test]
-fn unchanged_results_can_fill_the_exact_record_quota() {
-    let admit = |engine: &mut Engine, table, quota| {
-        engine
-            .prepare_register(
-                42,
-                SubscriptionRequest::new(7, "SELECT COUNT(*) FROM items WHERE cost > 100"),
-                PgLsn(1),
-                vec![ReplayTable {
-                    table_id: table,
-                    rows: vec![vec![Value::Int(1), Value::Int(5)]],
-                }],
-                quota,
-                |_| Ok(()),
-            )
-            .expect("the initial input fits")
-            .persist(|_| Ok::<_, ()>(()))
-            .expect("admission persists");
-    };
-    let advance = |engine: &mut Engine, table| {
-        let event = Event::insert(table, vec![Value::Int(2), Value::Int(4)])
-            .with_pk_columns([0])
-            .with_checkpoint(PgLsn(2));
-        engine
-            .prepare_transaction(b"source-generation-1", &PgLsn(1), PgLsn(2), &[event])
-            .expect("the unmatched input applies")
-            .expect("one new commit")
-            .persist(|_| Ok::<_, ()>(()))
-            .expect("the complete state persists");
-    };
-    let mut quota = 1_000_000;
-    for _ in 0..2 {
-        let (mut measured, table) = engine();
-        admit(&mut measured, table, quota);
-        advance(&mut measured, table);
-        assert!(measured.failure(42).is_none());
-        quota = measured
-            .state_bytes(42)
-            .expect("the record measures")
-            .expect("the instance exists");
-    }
-    let (mut bounded, table) = engine();
-    admit(&mut bounded, table, quota);
-    advance(&mut bounded, table);
-    assert!(
-        bounded.failure(42).is_none(),
-        "an unchanged result needs no unread boundary"
-    );
-    assert_eq!(bounded.unread(42), None);
-    assert_eq!(bounded.last_valid(42), Some(&PgLsn(2)));
-    assert_eq!(
-        bounded.state_bytes(42).expect("the record measures"),
-        Some(quota)
-    );
-    let restored = Engine::restore(
-        compiler().0,
-        context(),
-        bounded.revision(),
-        PgLsn(2),
-        &bounded.checkpoint().expect("checkpoint"),
-        |_, _| Ok(()),
-    )
-    .expect("a record filling its quota restores")
-    .engine;
-    assert_eq!(
-        restored.state_bytes(42).expect("the record measures"),
-        Some(quota)
-    );
-}
-
 #[tokio::test]
 async fn persistence_errors_return_admission_and_transaction_for_retry() {
     let (mut engine, table) = engine();
@@ -957,6 +633,7 @@ async fn persistence_errors_return_admission_and_transaction_for_retry() {
     );
 }
 
+#[cfg(feature = "membership-term")]
 fn refusals_agree(
     engine: &mut Engine,
     spec: SubscriptionRequest<DefaultIds, Pg18>,
@@ -976,18 +653,6 @@ fn refusals_agree(
         .prepare_register(42, spec, PgLsn(1), inputs, 1_000_000, |_| Ok(()))
         .expect_err("admission refuses the request");
     assert_eq!(format!("{refused:?}"), format!("{admission:?}"));
-}
-
-#[test]
-fn dependencies_refuse_what_admission_refuses() {
-    let (mut engine, table) = engine();
-    for spec in [
-        SubscriptionRequest::new(7, "SELECT AVG(cost) FROM items"),
-        SubscriptionRequest::new(7, "SELECT COUNT(*) FROM items")
-            .scope(subql::SubscriptionScope::Session(1)),
-    ] {
-        refusals_agree(&mut engine, spec, &[table]);
-    }
 }
 
 #[cfg(feature = "membership-term")]

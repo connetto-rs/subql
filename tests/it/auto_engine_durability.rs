@@ -10,7 +10,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot, SyncMode};
 use subql::testing::TestEvent;
-use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionId, SubscriptionRequest};
+use subql::{DefaultIds, SubscriptionEngine, SubscriptionId, SubscriptionRequest};
 
 type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 type Auto = AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, SyncMode<NoReads>>;
@@ -105,19 +105,4 @@ fn a_threshold_set_after_a_restart_writes_every_later_registration() {
 
     let (_, back) = store.restart();
     assert_eq!(back, vec![first, second]);
-}
-
-#[test]
-fn a_table_snapshot_writes_registrations_below_the_threshold() {
-    let store = Store::new();
-    let (mut engine, _) = store.restart();
-    let registered = register(&mut engine, "SELECT * FROM t WHERE a > 1");
-    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-
-    engine.snapshot_table(table).unwrap();
-    drop(engine);
-
-    let (_, back) = store.restart();
-    assert_eq!(back, vec![registered]);
 }

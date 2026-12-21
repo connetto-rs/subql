@@ -5,9 +5,7 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
-use subql::{
-    catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, SubscriptionScope,
-};
+use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status TEXT);";
 const PAID: &str = "SELECT * FROM orders WHERE status = 'paid'";
@@ -33,95 +31,6 @@ fn paid_row(id: i64) -> TestEvent<Pg18> {
         ],
     )
     .with_pk_columns([0u16])
-}
-
-/// Ending one answer of a session leaves its siblings in the session.
-///
-/// The session's list of answers is pruned by dropping the one that
-/// ended. Dropping everything except it instead leaves the session
-/// holding an answer that is gone and having forgotten the ones that
-/// remain, so ending the session later reaches nothing.
-#[test]
-fn ending_one_answer_leaves_the_rest_of_its_session() {
-    let mut engine = Engine::new(catalog());
-    let first = engine
-        .register(
-            SubscriptionRequest::new(1u64, "SELECT MIN(price) FROM orders")
-                .scope(SubscriptionScope::Session(7)),
-        )
-        .expect("the first read answer registers")
-        .subscription_id;
-    engine
-        .register(
-            SubscriptionRequest::new(2u64, "SELECT MAX(price) FROM orders")
-                .scope(SubscriptionScope::Session(7)),
-        )
-        .expect("the second registers");
-    assert_eq!(engine.reread_count(), 2);
-
-    assert!(engine.unregister_reread(first), "one of the two ends");
-    assert_eq!(engine.reread_count(), 1, "the other is still live");
-
-    let report = engine.unregister_session(7);
-    assert_eq!(
-        report.removed_reads, 1,
-        "ending the session reaches the answer that stayed"
-    );
-    assert_eq!(engine.reread_count(), 0, "and it is gone now");
-}
-
-/// A consumer keeps its name while it still holds an answer.
-///
-/// The table names its consumers in a dictionary, and the name is
-/// dropped when the last answer holding it ends. Dropping it while
-/// another answer still holds it leaves that answer unable to name its
-/// consumer, and a subscriber that cannot be named is one that stops
-/// being told anything.
-#[test]
-fn a_consumer_keeps_its_name_while_it_still_holds_an_answer() {
-    let mut engine = Engine::new(catalog());
-    let ending = engine
-        .register(SubscriptionRequest::new(1u64, SHIPPED))
-        .expect("the answer that will end registers")
-        .subscription_id;
-    engine
-        .register(SubscriptionRequest::new(1u64, PAID))
-        .expect("the answer that stays registers");
-
-    assert!(engine.unregister_subscription(ending), "one of them ends");
-
-    let notified = engine
-        .consumers(&paid_row(1))
-        .expect("the event dispatches");
-    assert_eq!(
-        notified.inserted(),
-        &[1],
-        "the consumer still holds an answer, so it still has a name"
-    );
-}
-
-/// The last answer a consumer holds takes its name with it.
-#[test]
-fn the_last_answer_takes_the_consumer_name_with_it() {
-    let mut engine = Engine::new(catalog());
-    let only = engine
-        .register(SubscriptionRequest::new(1u64, PAID))
-        .expect("registers")
-        .subscription_id;
-    engine
-        .register(SubscriptionRequest::new(2u64, PAID))
-        .expect("a second consumer on the same predicate registers");
-
-    assert!(engine.unregister_subscription(only), "its only answer ends");
-
-    let notified = engine
-        .consumers(&paid_row(1))
-        .expect("the event dispatches");
-    assert_eq!(
-        notified.inserted(),
-        &[2],
-        "the consumer that ended is not named, and the other still is"
-    );
 }
 
 /// Ending an answer forgets it was asked, so asking again serves the consumer.

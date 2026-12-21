@@ -49,9 +49,6 @@ impl MockAsyncConnector {
     pub(super) fn call_count(&self) -> usize {
         *self.call_count.lock()
     }
-    pub(super) fn push_page(&self, page: crate::reexec::RowPage<Pg18>) {
-        self.pages.lock().push(page);
-    }
 }
 
 #[derive(Debug, thiserror::Error)]

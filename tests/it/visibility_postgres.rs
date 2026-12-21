@@ -330,125 +330,6 @@ fn a_watcher_failing_the_shared_statement_leaves_the_others_answered() {
     });
 }
 
-/// `tickets_open` and `tickets_filed` cast `code`, which raises on a row
-/// whose code is no number unless the owner arm is evaluated first and
-/// passes.
-fn tickets_schema(role: &str) -> String {
-    format!(
-        "CREATE ROLE {role};
-         CREATE TABLE tickets(id INT PRIMARY KEY, owner TEXT NOT NULL, code TEXT NOT NULL);
-         GRANT SELECT, INSERT ON tickets TO {role};
-         ALTER TABLE tickets ENABLE ROW LEVEL SECURITY;
-         CREATE POLICY tickets_open ON tickets FOR SELECT
-           USING (owner = current_setting('app.user_id', true) OR code::int > 0);
-         CREATE POLICY tickets_filed ON tickets FOR INSERT
-           WITH CHECK (owner = current_setting('app.user_id', true) OR code::int > 0);"
-    )
-}
-
-/// An insert plans no statement, so the loop-back asks only its check.
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn an_insert_whose_check_raises_is_denied_as_postgres_refuses_it() {
-    common::assert_docker_available();
-    let server = common::stock_pg_database(18);
-    let role = format!("filing_{}", server.name());
-    let ddl = tickets_schema(&role);
-    let mut pg = server.connect();
-    pg.batch_execute(&ddl).expect("the schema loads");
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
-    let tickets = catalog_helpers::table_id::<Postgres, _>(&*database, "tickets").expect("tickets");
-    let inserts = [(4, "alice", "x"), (5, "bob", "x"), (6, "bob", "5")];
-    let postgres: Vec<bool> = inserts
-        .iter()
-        .map(|(id, owner, code)| {
-            let statement = format!("INSERT INTO tickets VALUES ({id}, '{owner}', '{code}')");
-            applied(&mut pg, &role, "alice", &statement)
-        })
-        .collect();
-    assert_eq!(postgres, [true, false, true]);
-
-    common::multi_thread_rt().block_on(async {
-        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
-            Arc::clone(&database),
-            deployment(&role),
-            pool(&server.url()).await,
-        )
-        .expect("the policies walk");
-        let watcher = reading(&role, "alice");
-        let mut verdicts = Vec::new();
-        for (id, owner, code) in inserts {
-            let event = TestEvent::<Pg18>::insert(
-                tickets,
-                vec![
-                    Value::Int(id.into()),
-                    Value::String(owner.into()),
-                    Value::String(code.into()),
-                ],
-            )
-            .with_pk_columns([0u16]);
-            let row = EventRow::current(&event, &*database).expect("a post-image");
-            let write = RowWrite::Insert {
-                new: &row,
-                assigned: &[0, 1, 2],
-            };
-            verdicts
-                .push(looped.may_write(write, &watcher).await.expect("judged") == Verdict::Allow);
-        }
-        assert_eq!(
-            verdicts, postgres,
-            "alice files as PostgreSQL checks her inserts"
-        );
-    });
-}
-
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn a_row_the_plan_may_return_or_raise_on_is_denied() {
-    common::assert_docker_available();
-    let server = common::stock_pg_database(18);
-    let role = format!("tickets_{}", server.name());
-    let ddl = tickets_schema(&role);
-    server
-        .connect()
-        .batch_execute(&ddl)
-        .expect("the schema loads");
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
-    let tickets = catalog_helpers::table_id::<Postgres, _>(&*database, "tickets").expect("tickets");
-    let rows: Rows = [(1, "alice", "x"), (2, "bob", "7"), (3, "carol", "0")]
-        .into_iter()
-        .map(|(id, owner, code)| {
-            let values = vec![
-                Value::Int(id.into()),
-                Value::String(owner.into()),
-                Value::String(code.into()),
-            ];
-            (id, values)
-        })
-        .collect();
-    let watchers: Vec<Request> = USERS.iter().map(|user| reading(&role, user)).collect();
-
-    common::multi_thread_rt().block_on(async {
-        let looped: PostgresPolicy<ParserDB, Request> = PostgresPolicy::new(
-            Arc::clone(&database),
-            deployment(&role),
-            pool(&server.url()).await,
-        )
-        .expect("the policies walk");
-        assert_eq!(
-            granted(&looped, &database, tickets, &rows, &watchers).await,
-            BTreeMap::from([
-                ("alice", BTreeSet::from([2])),
-                ("bob", BTreeSet::from([2])),
-                ("carol", BTreeSet::from([2, 3])),
-            ]),
-            "alice's own ticket 1 is returned or raises as the plan orders the arms"
-        );
-    });
-}
-
 /// A pool of connections to `url`.
 async fn pool(url: &str) -> Pool<AsyncPgConnection> {
     Pool::builder()
@@ -829,43 +710,6 @@ fn a_handle_reads_the_columns_its_watcher_names() {
     assert_eq!(verdicts, expected, "through a reference");
 }
 
-/// A watcher naming a column its table lacks is an error, which leaves it
-/// denied.
-#[test]
-fn a_watcher_naming_a_column_the_table_lacks_is_refused() {
-    let role = "narrow";
-    let ddl = format!(
-        "CREATE ROLE {role};
-         CREATE TABLE notes(id INT PRIMARY KEY, body TEXT NOT NULL);
-         GRANT SELECT ON notes TO {role};"
-    );
-    let database =
-        Arc::new(ParserDB::parse(&PostgreSqlDialect {}, &ddl).expect("the schema parses"));
-    let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
-    let event =
-        TestEvent::<Pg18>::insert(notes, vec![Value::Int(1), Value::String("hello".into())])
-            .with_pk_columns([0u16]);
-    let row = EventRow::current(&event, &*database).expect("a post-image");
-    let watchers = [Narrow {
-        request: reading(role, "alice"),
-        columns: vec![0, 9],
-    }];
-    let policy: LocalPolicy<ParserDB, Narrow> =
-        LocalPolicy::new(Arc::clone(&database), deployment(role)).expect("the policies walk");
-    let mut verdicts = Vec::new();
-    Verdict::reset(&mut verdicts, watchers.len());
-    let refused = subql::testing::block_on(policy.may_see(&row, &watchers, &mut verdicts));
-    assert!(
-        matches!(
-            refused,
-            Err(JudgeError::Catalog(CatalogError::UnknownColumn { table_id, ordinal: 9 }))
-                if table_id == notes
-        ),
-        "got {refused:?}"
-    );
-    assert_eq!(verdicts, [Verdict::Deny]);
-}
-
 /// A pool reaching no server, giving up on a connection after 200
 /// milliseconds.
 fn unreachable_pool() -> Pool<AsyncPgConnection> {
@@ -902,67 +746,6 @@ async fn carol_reads(
         .may_see(&row, &[reading(role, "carol")], &mut verdicts)
         .await;
     (judged, verdicts)
-}
-
-/// A server out of reach is a database error, which leaves every watcher
-/// the rows alone leave undecided denied.
-#[test]
-fn a_server_out_of_reach_leaves_the_undecided_watchers_denied() {
-    let role = "reader";
-    common::multi_thread_rt().block_on(async {
-        let (database, policy) = unreachable_policy(&schema(role), role);
-        let (judged, verdicts) = carol_reads(
-            &policy,
-            &database,
-            role,
-            vec![
-                Value::Int(3),
-                Value::String("dave".into()),
-                Value::Int(2),
-                Value::String("draft".into()),
-            ],
-        )
-        .await;
-        assert!(
-            matches!(
-                judged,
-                Err(PostgresPolicyError::Database(DieselAsyncError::Pool(_)))
-            ),
-            "got {judged:?}"
-        );
-        assert_eq!(verdicts, [Verdict::Deny]);
-    });
-}
-
-/// A row carrying no value for a column the loop-back binds, such as an
-/// unchanged TOASTed one, cannot be asked about, which is an error before
-/// any connection is taken.
-#[test]
-fn a_row_missing_a_column_the_loop_back_binds_is_refused() {
-    let role = "reader";
-    common::multi_thread_rt().block_on(async {
-        let (database, policy) = unreachable_policy(&schema(role), role);
-        let (judged, verdicts) = carol_reads(
-            &policy,
-            &database,
-            role,
-            vec![
-                Value::Int(3),
-                Value::String("dave".into()),
-                Value::Int(2),
-                Value::Missing,
-            ],
-        )
-        .await;
-        assert!(
-            matches!(
-                judged,
-                Err(PostgresPolicyError::Judge(JudgeError::Judge(_)))
-            ),
-            "got {judged:?}"
-        );
-        assert_eq!(verdicts, [Verdict::Deny]);
-    });
 }
 
 /// `notes_shout` reads `shout`, which PostgreSQL generates from `title`, and
@@ -1066,45 +849,6 @@ fn a_write_is_checked_on_the_columns_postgres_fills_in() {
                 .push(looped.may_write(write, &watcher).await.expect("judged") == Verdict::Allow);
         }
         assert_eq!(verdicts, postgres, "alice writes as PostgreSQL checks her");
-    });
-}
-
-/// The existing row is read as stored, so it carries every column, the
-/// generated ones included, and the resulting row carries every column the
-/// gate does not generate.
-#[test]
-fn a_write_row_missing_a_column_the_gate_binds_is_refused() {
-    let role = "shouter";
-    common::multi_thread_rt().block_on(async {
-        let (database, policy) = unreachable_policy(&shouts_schema(role), role);
-        let notes = catalog_helpers::table_id::<Postgres, _>(&*database, "notes").expect("notes");
-        let body = || Value::String("body".into());
-        let cases = [
-            (Value::Missing, body(), "shout"),
-            (Value::String("X".into()), Value::Missing, "body"),
-        ];
-        for (existing_shout, resulting_body, missing) in cases {
-            let existing = shout_event(notes, 1, "x", existing_shout, body());
-            let old = EventRow::current(&existing, &*database).expect("a post-image");
-            let resulting = shout_event(notes, 1, "x", Value::Missing, resulting_body);
-            let new = EventRow::current(&resulting, &*database).expect("a post-image");
-            let write = RowWrite::Update {
-                old: &old,
-                new: &new,
-                assigned: &[1],
-                read: &[0],
-            };
-            let judged = policy.may_write(write, &reading(role, "alice")).await;
-            assert!(
-                matches!(
-                    &judged,
-                    Err(PostgresPolicyError::Judge(JudgeError::Judge(
-                        subql::rlsish::Error::MissingColumn(column)
-                    ))) if column == missing
-                ),
-                "{missing}: got {judged:?}"
-            );
-        }
     });
 }
 
@@ -1369,42 +1113,6 @@ fn alices_item(served: &ParserDB) -> TestEvent<Pg18> {
         vec![Value::Int(1), Value::Int(7), Value::String("alice".into())],
     )
     .with_pk_columns([0u16])
-}
-
-/// A local policy following a live database judges each served row by its
-/// cells under the live columns and answers under the served ids.
-#[test]
-fn a_followed_local_policy_answers_under_the_served_ids() {
-    let (served, live) = followed_catalogs();
-    let policy: LocalPolicy<ParserDB, Request> =
-        LocalPolicy::following(&served, live, deployment("app")).expect("the policies walk");
-    answers_under_the_served_ids(&policy, &served);
-
-    let watchers = followed_watchers();
-    let event = alices_item(&served);
-    let row = EventRow::current(&event, &served).expect("a post-image");
-    let mut verdicts = Vec::new();
-    Verdict::reset(&mut verdicts, watchers.len());
-    subql::testing::block_on(policy.may_see(&row, &watchers, &mut verdicts)).expect("judged");
-    assert_eq!(
-        verdicts,
-        [Verdict::Allow, Verdict::Deny],
-        "alice owns the row, and bob's team read needs a database"
-    );
-
-    let draft = draft_event(&served);
-    let row = EventRow::current(&draft, &served).expect("a post-image");
-    Verdict::reset(&mut verdicts, watchers.len());
-    let refused = subql::testing::block_on(policy.may_see(&row, &watchers, &mut verdicts));
-    assert!(
-        matches!(
-            refused,
-            Err(JudgeError::Catalog(CatalogError::UnknownTable(table)))
-                if table == served_id(&served, "drafts")
-        ),
-        "the live database lacks drafts, got {refused:?}"
-    );
-    assert_eq!(verdicts, [Verdict::Deny, Verdict::Deny]);
 }
 
 /// A loop-back following a live database answers under the served ids as

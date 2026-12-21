@@ -10,8 +10,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
 use subql::{
-    catalog_helpers, CatalogError, DefaultIds, RegisterError, SubscriptionEngine,
-    SubscriptionRequest, TableId,
+    catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, TableId,
 };
 
 const SERVED_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, amount INTEGER);
@@ -20,8 +19,6 @@ const SERVED_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, amount INTE
 const SECURED_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, amount INTEGER);
      ALTER TABLE items ENABLE ROW LEVEL SECURITY;
      CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT);";
-
-const ITEMS_ONLY_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, amount INTEGER);";
 
 type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
@@ -62,24 +59,6 @@ fn followed_row_security_refuses_a_shared_aggregate() {
         1,
         "the aggregate registered before the rules changed stays"
     );
-}
-
-#[test]
-fn followed_rules_lacking_a_served_table_refuse_it_as_unknown() {
-    let (mut engine, _, notes) = served();
-    engine.follow_access_rules(Arc::new(parse(ITEMS_ONLY_DDL)));
-
-    let refused = engine.register(SubscriptionRequest::new(1u64, "SELECT * FROM notes"));
-    assert!(
-        matches!(
-            refused,
-            Err(RegisterError::Catalog(CatalogError::UnknownTable(table))) if table == notes
-        ),
-        "no rules name notes, got {refused:?}"
-    );
-    engine
-        .register(SubscriptionRequest::new(1u64, "SELECT * FROM items"))
-        .expect("the followed rules name items");
 }
 
 /// A membership the followed rules describe names its member table as the

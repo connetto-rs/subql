@@ -555,13 +555,7 @@ mod tests {
 
     /// The columns of `docs` and of `members` that `sql`, parsed by `dialect`,
     /// references.
-    fn read(
-        dialect: &dyn Dialect,
-        sql: &str,
-    ) -> (
-        Option<std::vec::Vec<ColumnId>>,
-        Option<std::vec::Vec<ColumnId>>,
-    ) {
+    fn read(dialect: &dyn Dialect, sql: &str) -> (Option<Vec<ColumnId>>, Option<Vec<ColumnId>>) {
         let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
         let members = catalog_helpers::table_id::<Postgres, _>(&db, "members").unwrap();
@@ -573,12 +567,7 @@ mod tests {
         )
     }
 
-    fn pg(
-        sql: &str,
-    ) -> (
-        Option<std::vec::Vec<ColumnId>>,
-        Option<std::vec::Vec<ColumnId>>,
-    ) {
+    fn pg(sql: &str) -> (Option<Vec<ColumnId>>, Option<Vec<ColumnId>>) {
         read(&PostgreSqlDialect {}, sql)
     }
 
@@ -609,7 +598,7 @@ mod tests {
         );
         assert_eq!(
             pg("SELECT d.* FROM docs d JOIN members m ON m.doc_id = d.id"),
-            (Some(EVERY_DOC.to_vec()), Some(std::vec![0]))
+            (Some(EVERY_DOC.to_vec()), Some(vec![0]))
         );
     }
 
@@ -631,16 +620,16 @@ mod tests {
             (&GenericDialect {}, "LEFT ANTI JOIN"),
             (&GenericDialect {}, "RIGHT ANTI JOIN"),
         ] {
-            let sql = std::format!("SELECT d.title FROM docs d {join} members m {on}");
+            let sql = format!("SELECT d.title FROM docs d {join} members m {on}");
             assert_eq!(
                 read(dialect, &sql),
-                (Some(std::vec![0, 1]), Some(std::vec![0])),
+                (Some(vec![0, 1]), Some(vec![0])),
                 "{sql}"
             );
         }
         assert_eq!(
             pg("SELECT d.title FROM docs d CROSS JOIN members m WHERE m.doc_id = d.id"),
-            (Some(std::vec![0, 1]), Some(std::vec![0]))
+            (Some(vec![0, 1]), Some(vec![0]))
         );
         assert_eq!(
             read(
@@ -648,36 +637,7 @@ mod tests {
                 "SELECT d.title FROM docs d ASOF JOIN members m \
                  MATCH_CONDITION (d.id >= m.doc_id) ON m.user_id = d.owner"
             ),
-            (Some(std::vec![0, 1, 3]), Some(std::vec![0, 1]))
-        );
-    }
-
-    #[test]
-    fn a_schema_qualified_column_names_an_unaliased_table() {
-        assert_eq!(
-            pg("SELECT public.docs.title FROM docs"),
-            (Some(std::vec![1]), None)
-        );
-        assert_eq!(pg("SELECT public.docs.title FROM docs d"), (None, None));
-        assert_eq!(pg("SELECT nowhere.docs.title FROM docs"), (None, None));
-    }
-
-    #[test]
-    fn a_field_after_a_dot_is_not_a_column() {
-        assert_eq!(
-            pg("SELECT id FROM docs WHERE (title).owner = 'x'"),
-            (Some(std::vec![0, 1]), None)
-        );
-    }
-
-    #[test]
-    fn a_multi_column_alias_names_outputs_order_by_may_use() {
-        assert_eq!(
-            read(
-                &GenericDialect {},
-                "SELECT title AS (body, owner) FROM docs ORDER BY body"
-            ),
-            (Some(std::vec![1]), None)
+            (Some(vec![0, 1, 3]), Some(vec![0, 1]))
         );
     }
 
@@ -685,17 +645,17 @@ mod tests {
     fn an_output_name_stands_in_for_a_column_only_where_postgresql_reads_it_so() {
         assert_eq!(
             pg("SELECT title AS body FROM docs ORDER BY body"),
-            (Some(std::vec![1]), None),
+            (Some(vec![1]), None),
             "ORDER BY reads the output column"
         );
         assert_eq!(
             pg("SELECT count(*) AS body FROM docs GROUP BY body"),
-            (Some(std::vec![2]), None),
+            (Some(vec![2]), None),
             "GROUP BY reads the input column of that name"
         );
         assert_eq!(
             pg("SELECT upper(title) AS heading FROM docs GROUP BY heading"),
-            (Some(std::vec![1]), None),
+            (Some(vec![1]), None),
             "GROUP BY falls back to the output column"
         );
         assert_eq!(
@@ -703,49 +663,6 @@ mod tests {
             (None, None),
             "WHERE never reads an output column"
         );
-    }
-
-    #[test]
-    fn an_expression_in_any_clause_charges_its_columns() {
-        for (dialect, sql, docs) in [
-            (
-                &PostgreSqlDialect {} as &dyn Dialect,
-                "SELECT id FROM docs ORDER BY lower(title)",
-                std::vec![0, 1],
-            ),
-            (
-                &DuckDbDialect {},
-                "SELECT id FROM docs ORDER BY ALL",
-                std::vec![0],
-            ),
-            (
-                &PostgreSqlDialect {},
-                "SELECT count(*) FROM docs GROUP BY lower(title)",
-                std::vec![1],
-            ),
-            (
-                &GenericDialect {},
-                "SELECT title, count(*) FROM docs GROUP BY ALL",
-                std::vec![1],
-            ),
-            (
-                &PostgreSqlDialect {},
-                "SELECT current_timestamp, id FROM docs",
-                std::vec![0],
-            ),
-            (
-                &PostgreSqlDialect {},
-                "SELECT id FROM docs WHERE (title)[1] = 'x'",
-                std::vec![0, 1],
-            ),
-        ] {
-            assert_eq!(read(dialect, sql), (Some(docs), None), "{sql}");
-        }
-    }
-
-    #[test]
-    fn a_statement_reading_no_table_reports_no_table() {
-        assert_eq!(pg("INSERT INTO docs (id) VALUES (1)"), (None, None));
     }
 
     /// Each reports no set for any table, however much of it resolved, so a

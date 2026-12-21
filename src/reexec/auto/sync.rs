@@ -541,9 +541,8 @@ where
         // A failure therefore loses nothing: the whole set stays recorded,
         // and the retry asks again, which is the cost of an all-or-nothing
         // result.
-        let mut scoped = crate::reexec::plan::ScopedRead::new(plan).map_err(|e| {
-            ReExecError::Dispatch(crate::DispatchError::VmError(std::format!("{e}")))
-        })?;
+        let mut scoped = crate::reexec::plan::ScopedRead::new(plan)
+            .map_err(|e| ReExecError::Dispatch(crate::DispatchError::VmError(format!("{e}"))))?;
         for batch in KeyBatches::new(&keys, self.max_keys_per_read) {
             self.read_one_batch(
                 subscription_id,
@@ -590,9 +589,9 @@ where
             .expect("a captured query stores its context at register time");
         let render = |scoped: &mut crate::reexec::plan::ScopedRead,
                       keys: &[Vec<Value<Postgres<E::Version>>>]| {
-            scoped.render::<E::Version>(keys).map_err(|e| {
-                ReExecError::Dispatch(crate::DispatchError::VmError(std::format!("{e}")))
-            })
+            scoped
+                .render::<E::Version>(keys)
+                .map_err(|e| ReExecError::Dispatch(crate::DispatchError::VmError(format!("{e}"))))
         };
         let Some(mut page_sql) = render(scoped, batch)? else {
             return Ok(());

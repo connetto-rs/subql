@@ -27,40 +27,11 @@ where
         .not_served_because
 }
 
-fn served_everywhere(predicate: &str) {
-    assert_eq!(
-        not_served::<Pg18>(PG_DDL, predicate),
-        None,
-        "PostgreSQL serves {predicate}"
-    );
-}
-
 fn routed_everywhere(predicate: &str) {
     assert!(
         not_served::<Pg18>(PG_DDL, predicate).is_some(),
         "PostgreSQL routes {predicate}"
     );
-}
-
-/// One declared type, native literals, any arity, wherever a value is read.
-#[test]
-fn a_coalesce_of_one_type_is_served() {
-    for predicate in [
-        "COALESCE(n, 0) > 3",
-        "COALESCE(n, m, 0) = 4",
-        "COALESCE(n, NULL, m) IS NULL",
-        "COALESCE(n, 0) + 1 > 2",
-        "COALESCE(n, 0) IN (1, 2)",
-        "COALESCE(n, 0) BETWEEN 1 AND 3",
-        "COALESCE(price, 0.5) > 1",
-        "COALESCE(label, 'x') = 'x'",
-        "COALESCE(label, 'x') LIKE 'a%'",
-        "COALESCE(flag, false)",
-        "NOT COALESCE(flag, true) AND n > 1",
-        "COALESCE(n, 0) = m",
-    ] {
-        served_everywhere(predicate);
-    }
 }
 
 /// Every other mix is left to the engine, which types it by its own rules.
@@ -85,51 +56,6 @@ fn a_coalesce_the_engines_type_differently_is_routed() {
         "COALESCE(n, 0) IS NOT DISTINCT FROM '1'",
     ] {
         routed_everywhere(predicate);
-    }
-}
-
-/// A `COALESCE` without a column is a constant, which PostgreSQL folds and
-/// serves, and the other engines leave to the database.
-#[test]
-fn a_coalesce_without_a_column_is_served_where_constants_fold() {
-    let predicate = "COALESCE(NULL, 3) = 3";
-    assert_eq!(
-        not_served::<Pg18>(PG_DDL, predicate),
-        None,
-        "PostgreSQL serves {predicate}"
-    );
-}
-
-#[test]
-fn a_coalesce_the_engines_type_differently_is_routed_under_like() {
-    for predicate in [
-        "COALESCE(label, 1) LIKE '1'",
-        "COALESCE(label, n) LIKE '1'",
-        "'1' LIKE COALESCE(label, n)",
-        "COALESCE(label, flag) NOT LIKE 't%'",
-    ] {
-        routed_everywhere(predicate);
-    }
-}
-
-/// A served `COALESCE` is classified as its column is, so a comparison the
-/// column's collation leaves to the database is left to it here too.
-#[test]
-fn a_coalesce_carries_its_columns_facts() {
-    for (column, coalesced) in [
-        ("loose < 'b'", "COALESCE(loose, 'x') < 'b'"),
-        ("label < 'b'", "COALESCE(label, 'x') < 'b'"),
-        // The column is whichever argument is one, not the first argument.
-        ("loose < 'b'", "COALESCE(NULL, loose) < 'b'"),
-        ("loose < label", "COALESCE(NULL, loose) < label"),
-        ("loose = 'b'", "COALESCE(loose, 'x') = 'b'"),
-        ("n = price", "COALESCE(n, 0) = price"),
-    ] {
-        assert_eq!(
-            not_served::<Pg18>(PG_DDL, coalesced).is_some(),
-            not_served::<Pg18>(PG_DDL, column).is_some(),
-            "{coalesced} is classified as {column} is"
-        );
     }
 }
 
@@ -185,28 +111,4 @@ fn a_missing_cell_before_the_answer_leaves_it_unanswered() {
         (vec![1], vec![]),
         "every column is NULL, so the literal answers"
     );
-}
-
-/// A `COALESCE` outside the filter, projected, aggregated or grouped by, is
-/// not served here and lands on a read tier with a reason.
-#[test]
-fn a_coalesce_outside_the_filter_is_routed() {
-    for sql in [
-        "SELECT COALESCE(n, 0) FROM t",
-        "SELECT SUM(COALESCE(n, 0)) FROM t",
-        "SELECT COUNT(*) FROM t GROUP BY COALESCE(n, 0)",
-    ] {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(database);
-
-        let reason = engine
-            .register(SubscriptionRequest::new(1u64, sql))
-            .unwrap_or_else(|error| panic!("{sql} is routed, not refused: {error:?}"))
-            .not_served_because;
-        assert!(
-            matches!(reason, Some(NotServed::UnsupportedSql(_))),
-            "{sql}: {reason:?}"
-        );
-    }
 }

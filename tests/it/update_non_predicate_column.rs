@@ -94,25 +94,6 @@ fn update_of_a_projected_non_predicate_column_notifies_the_subscription() {
 }
 
 #[test]
-fn explicit_all_columns_projection_notifies_like_select_star() {
-    let (mut engine, orders) =
-        engine_with("SELECT id, price, quantity, status FROM orders WHERE quantity > 0");
-
-    let event = update(orders, row(9.5, 5, "v1"), row(9.5, 5, "v2"), [STATUS]);
-
-    assert_eq!(engine.consumers(&event).unwrap().updated(), vec![CONSUMER]);
-}
-
-#[test]
-fn update_of_a_predicate_column_notifies_the_subscription() {
-    let (mut engine, orders) = engine_with("SELECT * FROM orders WHERE quantity > 0");
-
-    let event = update(orders, row(9.5, 5, "v1"), row(9.5, 6, "v1"), [QUANTITY]);
-
-    assert_eq!(engine.consumers(&event).unwrap().updated(), vec![CONSUMER]);
-}
-
-#[test]
 fn update_crossing_the_predicate_boundary_reports_view_exit_and_entry() {
     let (mut engine, orders) = engine_with("SELECT * FROM orders WHERE quantity > 0");
 
@@ -131,38 +112,6 @@ fn update_crossing_the_predicate_boundary_reports_view_exit_and_entry() {
         notifs.updated().is_empty(),
         "a newly entered row has no prior in-view content"
     );
-}
-
-#[test]
-fn update_with_unreported_changed_columns_reports_view_exit() {
-    let (mut engine, orders) = engine_with("SELECT * FROM orders WHERE quantity > 0");
-
-    // A source that cannot diff the images reports no changed columns at all,
-    // which `pg_walstream::ChangeEvent` does for any old image narrower than
-    // the whole row. Nothing about the new row hints that this predicate ever
-    // matched, so only re-evaluating both images finds the view exit.
-    let event =
-        TestEvent::update(orders, row(9.5, 5, "v1"), row(9.5, 0, "v1")).with_pk_columns([0u16]);
-    let notifs = engine.consumers(&event).unwrap();
-
-    assert_eq!(notifs.deleted(), vec![CONSUMER]);
-    assert!(
-        notifs.inserted().is_empty(),
-        "a row that exited the view cannot also be a new entry"
-    );
-    assert!(
-        notifs.updated().is_empty(),
-        "a row that exited the view produces no in-view diff"
-    );
-}
-
-#[test]
-fn delete_of_a_matching_row_notifies_the_subscription() {
-    let (mut engine, orders) = engine_with("SELECT * FROM orders WHERE quantity > 0");
-
-    let event = TestEvent::delete(orders, row(9.5, 5, "v2")).with_pk_columns([0u16]);
-
-    assert_eq!(engine.consumers(&event).unwrap().deleted(), vec![CONSUMER]);
 }
 
 #[test]

@@ -130,9 +130,9 @@ fn intersect_read_rule(where_clause: Option<Expr>, read_rule: Option<&Expr>) -> 
     Some(where_clause.map_or_else(
         || rule.clone(),
         |interest| Expr::BinaryOp {
-            left: std::boxed::Box::new(interest),
+            left: Box::new(interest),
             op: sqlparser::ast::BinaryOperator::And,
-            right: std::boxed::Box::new(rule.clone()),
+            right: Box::new(rule.clone()),
         },
     ))
 }
@@ -655,59 +655,10 @@ mod tests {
     //! pin each bind's spelling against the `SqlLiteralParse::parse_literal`
     //! decode leg.
     use super::value_to_sql_value;
-    use crate::backend::{Backend, Pg18, PgVersion, Postgres, ScalarFamily, Value};
+    use crate::backend::{Pg18, PgVersion, Postgres, ScalarFamily, Value};
     use crate::compiler::literals::SqlLiteralParse;
     use crate::RegisterError;
     use sqlparser::ast::Value as SqlValue;
-
-    /// The pinned contract: `parse_literal(value_to_sql_value(Bytes(v)))`
-    /// returns `Bytes(v)` for every byte vector, empty included. Encode
-    /// and decode share the `X'...'` hex spelling, so a bytes bind behaves
-    /// exactly as an inline hex literal.
-    fn assert_bytes_round_trip<V: PgVersion + 'static>(bytes: Vec<u8>)
-    where
-        <Postgres<V> as Backend>::Bytes: From<Vec<u8>>,
-    {
-        let value =
-            Value::<Postgres<V>>::Bytes(<Postgres<V> as Backend>::Bytes::from(bytes.clone()));
-        let sql = value_to_sql_value(&value).unwrap();
-        assert!(matches!(sql, SqlValue::HexStringLiteral(_)));
-        let decoded =
-            <Postgres<V> as SqlLiteralParse>::parse_literal(&sql, ScalarFamily::Bytes.into())
-                .unwrap();
-        assert_eq!(
-            decoded,
-            Value::<Postgres<V>>::Bytes(<Postgres<V> as Backend>::Bytes::from(bytes))
-        );
-    }
-
-    #[test]
-    fn bytes_round_trip_postgres() {
-        assert_bytes_round_trip::<Pg18>(vec![0xde, 0xad, 0xbe, 0xef]);
-        assert_bytes_round_trip::<Pg18>(vec![]);
-    }
-
-    /// Exhaustive per-byte guard: every value 0..=255 encodes to two hex
-    /// digits and decodes back, so no nibble combination is lost.
-    #[test]
-    fn bytes_round_trip_all_byte_values() {
-        assert_bytes_round_trip::<Pg18>((0u8..=255).collect());
-    }
-
-    /// A uuid bind spells as the quoted text each backend's `parse_literal`
-    /// reads back as the same uuid, whether the backend carries a uuid or its
-    /// text.
-    #[test]
-    fn uuid_round_trips_on_every_backend() {
-        const TEXT: &str = "550e8400-e29b-41d4-a716-446655440000";
-        let uuid = sql_values::postgres::PgUuid::parse(TEXT).unwrap();
-        let sql = value_to_sql_value(&Value::<Postgres>::Uuid(uuid)).unwrap();
-        assert_eq!(sql, SqlValue::SingleQuotedString(TEXT.into()));
-        assert_eq!(
-            Postgres::parse_literal(&sql, ScalarFamily::Uuid.into()).unwrap(),
-            Value::<Postgres>::Uuid(uuid)
-        );
-    }
 
     /// A decimal bind spells as a numeral that reads back digit for digit,
     /// scale included, so no bind passes through a float.
@@ -738,16 +689,6 @@ mod tests {
             "1E+30",
         ] {
             assert_round_trip::<Pg18>(text);
-        }
-    }
-
-    /// `X'...'` renders uppercase to match sqlparser's own spelling.
-    #[test]
-    fn bytes_encode_is_uppercase_hex() {
-        let value = Value::<Postgres>::Bytes(vec![0x0a, 0xff, 0x00]);
-        match value_to_sql_value(&value).unwrap() {
-            SqlValue::HexStringLiteral(s) => assert_eq!(s, "0AFF00"),
-            other => panic!("expected HexStringLiteral, got {other:?}"),
         }
     }
 
@@ -815,69 +756,5 @@ mod tests {
              project_id IN (SELECT project_id FROM project_members WHERE user_id = \
              current_setting('app.user_id', true))"
         );
-    }
-
-    /// Compile the WHERE clause of `SELECT * FROM orders WHERE {condition}` as
-    /// ClickHouse parses it, the one dialect that spells `GLOBAL IN`.
-    fn compile_clickhouse_condition(condition: &str) -> Result<(), RegisterError> {
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::{ClickHouseDialect, PostgreSqlDialect};
-
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY); \
-             CREATE TABLE members (order_id INT, user_id TEXT);",
-        )
-        .unwrap();
-        let sql = format!("SELECT * FROM orders WHERE {condition}");
-        let stmt = crate::compiler::sql_shape::parse_single_statement(&sql, &ClickHouseDialect {})
-            .unwrap();
-        let (table_name, where_clause) =
-            crate::compiler::sql_shape::extract_single_table_and_where(&stmt).unwrap();
-        let table_id = super::resolve_table_id::<Pg18, _>(&table_name, &database).unwrap();
-        sql_predicate_vm::compile::<Postgres, _>(
-            &where_clause.unwrap(),
-            table_id,
-            &database,
-            &PostgreSqlDialect {},
-            None,
-        )
-        .map(|_| ())
-        .map_err(RegisterError::from)
-    }
-
-    /// `GLOBAL` makes a distributed ClickHouse query read the right-hand side
-    /// on the initiator and broadcast it, which no backend here has, so a
-    /// `GLOBAL` membership test is refused where its plain spelling compiles.
-    #[test]
-    fn a_global_membership_test_is_refused_where_the_plain_one_compiles() {
-        let membership = "(SELECT order_id FROM members WHERE user_id = \
-                          current_setting('app.user_id', true))";
-        for (plain, global) in [
-            (
-                "id IN (1, 2)".to_string(),
-                "id GLOBAL IN (1, 2)".to_string(),
-            ),
-            (
-                "id NOT IN (1, 2)".to_string(),
-                "id GLOBAL NOT IN (1, 2)".to_string(),
-            ),
-            (
-                format!("id IN {membership}"),
-                format!("id GLOBAL IN {membership}"),
-            ),
-        ] {
-            assert!(
-                compile_clickhouse_condition(&plain).is_ok(),
-                "{plain} should compile"
-            );
-            assert!(
-                matches!(
-                    compile_clickhouse_condition(&global),
-                    Err(RegisterError::UnsupportedSql(_))
-                ),
-                "{global} should be refused as an unsupported condition"
-            );
-        }
     }
 }

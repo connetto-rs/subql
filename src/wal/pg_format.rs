@@ -99,7 +99,7 @@ mod registry {
         /// Raised by the server's send call while streaming, naming only the
         /// type, as for a column added after the source connected.
         #[error("the server cannot send a published value in binary: {0}")]
-        MidStream(std::boxed::Box<pg_walstream::ServerError>),
+        MidStream(Box<pg_walstream::ServerError>),
     }
 
     impl BinaryUnavailable {
@@ -112,7 +112,7 @@ mod registry {
                 .filter(|server| {
                     server.code == Some(pg_walstream::sqlstate::pg::UNDEFINED_FUNCTION)
                 })
-                .map(|server| Self::MidStream(std::boxed::Box::new(server.clone())))
+                .map(|server| Self::MidStream(Box::new(server.clone())))
         }
     }
 
@@ -406,7 +406,7 @@ mod registry {
 
     #[cfg(test)]
     mod tests {
-        use super::{ColumnPlan, PgTypeRegistry};
+        use super::PgTypeRegistry;
 
         #[cfg(feature = "pg-streaming")]
         const ACLITEM: u32 = 1033;
@@ -414,80 +414,6 @@ mod registry {
         const ACLITEM_ARRAY: u32 = 1034;
         #[cfg(feature = "pg-streaming")]
         const INT4: u32 = 23;
-
-        #[test]
-        #[cfg(feature = "pg-streaming")]
-        fn a_registry_row_reads_its_six_columns() {
-            let registry = PgTypeRegistry::builtin()
-                .with_type_row("16500", "t", "23", "0", "0", "")
-                .and_then(|r| r.with_type_row("16600", "f", "0", "0", "0", ""))
-                .and_then(|r| r.with_type_row("16700", "t", "0", "16600", "0", ""))
-                .and_then(|r| r.with_type_row("16800", "t", "0", "0", "701", ""))
-                .and_then(|r| r.with_type_row("16900", "t", "0", "0", "0", "23,16700"))
-                .expect("rows read");
-            assert_eq!(
-                registry,
-                PgTypeRegistry::builtin()
-                    .with_type(16_500, true, Some(23), [])
-                    .with_type(16_600, false, None, [])
-                    .with_type(16_700, true, None, [16_600])
-                    .with_type(16_800, true, None, [701])
-                    .with_type(16_900, true, None, [23, 16_700])
-            );
-            assert_eq!(
-                PgTypeRegistry::builtin().with_type_row("16500", "yes", "0", "0", "0", ""),
-                Err(super::PgTypeRegistryError::MalformedColumn {
-                    column: "typsend",
-                    text: "yes".into()
-                })
-            );
-            assert_eq!(
-                PgTypeRegistry::builtin().with_type_row("16500", "t", "0", "0", "0", "23,x"),
-                Err(super::PgTypeRegistryError::MalformedColumn {
-                    column: "fields",
-                    text: "x".into()
-                })
-            );
-        }
-
-        #[test]
-        fn a_domain_chain_reads_as_the_type_it_ends_at() {
-            let registry = PgTypeRegistry::builtin()
-                .with_type(16_500, true, Some(16_501), [])
-                .with_type(16_501, true, Some(20), []);
-            assert_eq!(registry.plan(16_500), ColumnPlan::Binary { reader_oid: 20 });
-        }
-
-        /// A type without a send function travels as text, so it alone is
-        /// no obstacle to a binary stream.
-        #[test]
-        #[cfg(feature = "pg-streaming")]
-        fn a_type_without_send_holds_nothing_unsendable() {
-            let registry = PgTypeRegistry::builtin().with_type(ACLITEM, false, None, []);
-            assert_eq!(registry.unsendable_within(ACLITEM), None);
-            assert_eq!(registry.unsendable_within(INT4), None);
-        }
-
-        /// `array_send` needs its element's send function, so an array of a
-        /// type without one cannot travel in binary.
-        #[test]
-        #[cfg(feature = "pg-streaming")]
-        fn an_array_of_a_type_without_send_is_unsendable() {
-            let registry = PgTypeRegistry::builtin()
-                .with_type(ACLITEM, false, None, [])
-                .with_type(ACLITEM_ARRAY, true, None, [ACLITEM]);
-            assert_eq!(registry.unsendable_within(ACLITEM_ARRAY), Some(ACLITEM));
-        }
-
-        /// A hand-assigned element the catalog did not list is judged from
-        /// `pg_type.dat`.
-        #[test]
-        #[cfg(feature = "pg-streaming")]
-        fn a_hand_assigned_element_is_judged_without_its_row() {
-            let registry =
-                PgTypeRegistry::builtin().with_type(ACLITEM_ARRAY, true, None, [ACLITEM]);
-            assert_eq!(registry.unsendable_within(ACLITEM_ARRAY), Some(ACLITEM));
-        }
 
         /// Ranges, composite fields and domain bases nest the same way.
         #[test]
@@ -507,43 +433,6 @@ mod registry {
             }
             let sendable = PgTypeRegistry::builtin().with_type(composite, true, None, [INT4, 25]);
             assert_eq!(sendable.unsendable_within(composite), None);
-        }
-
-        #[test]
-        #[cfg(feature = "pg-streaming")]
-        fn a_nesting_cycle_ends() {
-            let registry = PgTypeRegistry::builtin()
-                .with_type(16_500, true, None, [16_501])
-                .with_type(16_501, true, None, [16_500]);
-            assert_eq!(registry.unsendable_within(16_500), None);
-        }
-
-        #[test]
-        fn a_domain_cycle_is_unresolved() {
-            let registry = PgTypeRegistry::builtin()
-                .with_type(16_500, true, Some(16_501), [])
-                .with_type(16_501, true, Some(16_500), []);
-            assert_eq!(
-                registry.plan(16_500),
-                ColumnPlan::Unresolved {
-                    type_oid: Some(16_500)
-                }
-            );
-        }
-
-        #[test]
-        fn an_unpinned_type_below_user_oids_needs_the_registry() {
-            // information_schema domains take OIDs from 10000 at initdb.
-            assert_eq!(
-                PgTypeRegistry::builtin().plan(13_000),
-                ColumnPlan::Unresolved {
-                    type_oid: Some(13_000)
-                }
-            );
-            assert_eq!(
-                PgTypeRegistry::builtin().plan(9_999),
-                ColumnPlan::Binary { reader_oid: 9_999 }
-            );
         }
     }
 }

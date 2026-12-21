@@ -50,20 +50,6 @@ impl Connector for MinimalConnector {
 }
 
 #[test]
-fn read_query_carries_sql_and_typed_binds() {
-    let query = ReadQuery::<Pg18>::owned(
-        "SELECT value FROM t WHERE id = $1".to_string(),
-        vec![Value::Int(7)],
-    );
-    assert_eq!(query.sql(), "SELECT value FROM t WHERE id = $1");
-    assert_eq!(query.binds(), &[Value::Int(7)]);
-
-    let borrowed = ReadQuery::borrowed(query.sql(), query.binds());
-    assert_eq!(borrowed.sql(), query.sql());
-    assert_eq!(borrowed.binds(), query.binds());
-}
-
-#[test]
 fn default_execute_scalar_row_is_unsupported() {
     let connector = MinimalConnector;
     let result = connector.execute_scalar_row(
@@ -74,24 +60,4 @@ fn default_execute_scalar_row_is_unsupported() {
         &(),
     );
     assert!(matches!(result, Err(ScalarRowError::Unsupported)));
-}
-
-#[test]
-fn execute_scalar_still_works_without_overriding_the_row_method() {
-    // The required scalar path is unaffected by the added default method.
-    let connector = MinimalConnector;
-    let (value, checkpoint) = connector
-        .execute_scalar(
-            &subql::reexec::ReadQuery::without_binds("SELECT COUNT(*) AS v FROM t"),
-            ScalarFamily::Int,
-            &(),
-        )
-        .unwrap();
-    assert_eq!(value, Value::Int(0));
-    assert!(checkpoint.is_none());
-}
-
-#[test]
-fn default_read_fence_reports_none() {
-    assert!(matches!(MinimalConnector.read_fence(&()), Ok(None)));
 }

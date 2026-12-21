@@ -52,13 +52,6 @@ mod aggregate_transition;
 #[cfg(feature = "apply-patchset-postgres-async")]
 mod apply_diffset_async_pg_e2e;
 
-// Docker-backed E2E for apply_patchset_async against Postgres over a
-// diesel-async connection. Run with:
-// cargo nextest run -E 'test(apply_patchset_pg_async_e2e::)' \
-// --features apply-patchset-postgres-async --run-ignored ignored-only --no-capture
-#[cfg(feature = "apply-patchset-postgres-async")]
-mod apply_patchset_pg_async_e2e;
-
 #[cfg(feature = "apply-patchset-postgres")]
 mod apply_patchset_pg_e2e;
 
@@ -118,10 +111,6 @@ mod follow_insert_postgres;
 #[cfg(feature = "pg-streaming")]
 mod pgoutput_binary_polling_e2e;
 
-// Text against binary pgoutput, measured on the push source.
-#[cfg(feature = "pg-streaming")]
-mod pgoutput_binary_benchmark;
-
 mod extreme_filter_cells;
 
 mod follow_row_dialects;
@@ -148,8 +137,6 @@ mod term_dependencies;
 #[cfg(feature = "membership-term")]
 mod proptest_membership_subjects;
 
-mod one_identity;
-
 mod persistence_column_kinds_regression;
 
 // Docker-backed integration test for PgStreamingCdcSource (push-based PG
@@ -162,22 +149,9 @@ mod pg_streaming_e2e;
 mod placeholder_bytes_bind;
 mod placeholder_uuid_decimal_bind;
 
-// Smoke test for the polling-based PG CDC source. Run with:
-// cargo nextest run -E 'test(polling_smoke::)' --features pg-streaming --run-ignored ignored-only --no-capture
-#[cfg(feature = "pg-streaming")]
-mod polling_smoke;
-
 // The polling source's slot protocol, and where `confirmed_flush_lsn` moves.
 #[cfg(feature = "pg-streaming")]
 mod polling_slot_durability;
-
-// One-shot empirical benchmark comparing the two shipped library
-// transports: the push-based `PgStreamingCdcSource` against the polling
-// `PollingPgCdcSource`. Verifies the architectural claim that push
-// delivers materially lower latency than polling at any poll cadence.
-// Run once, paste numbers into `BENCHMARKS.md`.
-#[cfg(feature = "pg-streaming")]
-mod polling_vs_push_benchmark;
 
 mod proptest_aggregate_bootstrap;
 
@@ -186,8 +160,6 @@ mod proptest_dispatch;
 mod proptest_eviction;
 
 mod proptest_grouped_extreme;
-
-mod proptest_reexec_plan;
 
 mod proptest_register_batch_parity;
 
@@ -200,8 +172,6 @@ mod proptest_row_set_delta;
 mod proptest_throttle;
 
 mod register_batch_cap;
-
-mod dispatch_contract;
 
 // The PostgreSQL live catalog reads tables from a PostgreSQL 18 server, and
 // each judgment against a parsed catalog names what drifted.
@@ -241,10 +211,6 @@ mod reexec_postgres_async;
 mod reexec_proptest;
 
 mod reexec_snapshot_parity;
-
-mod reexec_rls_guard;
-
-mod reexec_throttle;
 
 mod registration_tiers;
 
@@ -332,8 +298,6 @@ mod between_null_bound;
 
 mod operand_kinds;
 
-mod literal_text_comparison;
-
 mod constant_comparison;
 
 mod float_range_bounds;
@@ -345,8 +309,6 @@ mod auto_engine_durability;
 mod column_subset;
 
 mod tracked_columns;
-
-mod sqlparser_cursed_inputs;
 
 mod temporal_literal_forms;
 

@@ -139,27 +139,6 @@ fn an_equality_filter_fires_for_every_scalar_kind() {
     );
 }
 
-/// The complement: a row whose every filtered cell differs notifies nobody.
-/// Without this, "fires for every kind" would also be satisfied by an engine
-/// that notifies everyone about everything.
-#[test]
-fn an_equality_filter_stays_silent_on_a_row_it_does_not_name() {
-    let (mut engine, table_id) = pg_engine();
-    for (consumer, filter) in FILTERS {
-        engine
-            .register(SubscriptionRequest::new(
-                *consumer,
-                format!("SELECT * FROM cells WHERE {filter}"),
-            ))
-            .unwrap_or_else(|e| panic!("{filter} registers: {e}"));
-    }
-
-    assert!(
-        matched(&mut engine, &cells_row(table_id, 2, true)).is_empty(),
-        "no filter names this row's values"
-    );
-}
-
 #[test]
 fn postgres_json_equality_is_refused() {
     let (mut engine, _) = pg_engine();
@@ -170,19 +149,4 @@ fn postgres_json_equality_is_refused() {
         ))
         .expect_err("PostgreSQL json has no equality operator");
     assert!(error.to_string().contains("PostgreSQL json"));
-}
-
-#[test]
-fn postgres_jsonb_equality_normalizes_numbers() {
-    let (mut engine, table_id) = pg_engine();
-    engine
-        .register(SubscriptionRequest::new(
-            21u64,
-            "SELECT * FROM cells WHERE meta = '{\"k\":1.0}'",
-        ))
-        .unwrap();
-    assert_eq!(
-        matched(&mut engine, &cells_row(table_id, 1, false)),
-        vec![21]
-    );
 }

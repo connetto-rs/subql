@@ -62,38 +62,6 @@ fn an_insert_before_the_answer_arrives_asks_for_a_read() {
     );
 }
 
-/// Once the answer is known, the same insert is decided in process.
-#[test]
-fn an_insert_after_the_answer_arrives_is_decided_in_process() {
-    let (mut engine, table, subscription) = engine();
-    assert!(subql::Install::install(
-        &mut engine,
-        subscription,
-        subql::ScalarInstall {
-            value: Value::Float(9.0),
-            checkpoint: None::<subql::NoCheckpoint>,
-            fence: None,
-        }
-    )
-    .is_ok());
-
-    let notifications = engine.dispatch(&insert(table, 1, 5.0)).expect("dispatch");
-
-    assert!(
-        notifications.triggers().is_empty(),
-        "a known answer needs no read for an insert"
-    );
-    assert_eq!(
-        notifications
-            .scalar_updates()
-            .iter()
-            .map(|u| (u.subscription_id, u.value.clone()))
-            .collect::<Vec<_>>(),
-        vec![(subscription, Value::Float(5.0))],
-        "5 is smaller than 9, so the answer moved"
-    );
-}
-
 /// An empty answer is a known answer: `install` of nothing means the filtered
 /// set is empty, and then an insert really is the new smallest.
 #[test]

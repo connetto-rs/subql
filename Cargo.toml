@@ -215,9 +215,8 @@ sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main
 # Structured fuzzing (needed by regression tests)
 arbitrary = { version = "1", features = ["derive"] }
 
-# Cross-DB CDC integration test (`tests/cdc_cross_db.rs`) plus the
-# DieselConnector integration test (`tests/reexec_diesel.rs`) which uses
-# in-memory SQLite. `numeric`, `chrono`, and `serde_json` let the
+# The PostgreSQL and SQLite connections the integration tests open.
+# `numeric`, `chrono`, and `serde_json` let the
 # round-trip tests load a `NUMERIC` / `DECIMAL` column back as
 # `bigdecimal::BigDecimal`, the temporal columns back as `chrono` types,
 # and the `JSON` / `JSONB` columns back as `serde_json::Value` for the
@@ -240,9 +239,9 @@ diesel-async = { version = "0.10", default-features = false, features = ["postgr
 # Property-based testing
 proptest = "1"
 
-# Multi-task async runtime for tests that need real concurrency (e.g.
-# `tests/reexec_throttle.rs`, which observes peak in-flight connector
-# calls during a batch). Just enough features to spawn tasks and sleep.
+# Multi-task async runtime for tests that need real concurrency, such as
+# `tests/it/proptest_throttle.rs`, which observes peak in-flight connector
+# calls during a batch. Just enough features to spawn tasks and sleep.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
 
 # Non-poisoning locks in test fixtures. Matches the workspace rs-parking-lot

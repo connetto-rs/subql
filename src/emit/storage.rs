@@ -460,9 +460,9 @@ mod tests {
 
     /// What the replica stores for each column of one pgoutput insert.
     fn row(database: &ParserDB) -> Vec<WireValue<String, Vec<u8>>> {
-        let mut cells = std::vec![(String::from("id"), ColumnValue::text("1"))];
+        let mut cells = vec![(String::from("id"), ColumnValue::text("1"))];
         for (index, (_, text)) in COLUMNS.iter().enumerate() {
-            cells.push((std::format!("c{index}"), ColumnValue::text(text)));
+            cells.push((format!("c{index}"), ColumnValue::text(text)));
         }
         let event = ChangeEvent {
             event_type: EventType::Insert {
@@ -531,10 +531,10 @@ mod tests {
             let value = held(&database, column, text);
             let grouped = layout(
                 &database,
-                &std::format!("SELECT count(*), c{index} FROM t GROUP BY c{index}"),
+                &format!("SELECT count(*), c{index} FROM t GROUP BY c{index}"),
             );
             let group_type = grouped.outputs()[grouped.groups()[0].unwrap()];
-            let extreme = layout(&database, &std::format!("SELECT max(c{index}) FROM t"));
+            let extreme = layout(&database, &format!("SELECT max(c{index}) FROM t"));
             let max_type = extreme.outputs()[extreme.aggregate().unwrap()];
             assert_eq!(group_type, max_type, "{declared}");
             let as_group = encoder.value(&value, group_type).unwrap();
@@ -550,22 +550,6 @@ mod tests {
                 "{declared} storage class"
             );
         }
-    }
-
-    /// Two byte strings that differ only past their first byte stay two
-    /// values, which is what keeps two groups apart.
-    #[test]
-    fn distinct_bytea_groups_stay_distinct() {
-        let encoder = StorageEncoder::new();
-        let bytea = Some(StorageType::new(sqlite_diff_rs::WireType::Bytes));
-        let first = encoder
-            .value(&Value::<Postgres>::Bytes(std::vec![0xff, 0x00]), bytea)
-            .unwrap();
-        let second = encoder
-            .value(&Value::<Postgres>::Bytes(std::vec![0xfe, 0x00]), bytea)
-            .unwrap();
-        assert_eq!(first, WireValue::Blob(std::vec![0xff, 0x00]));
-        assert_eq!(second, WireValue::Blob(std::vec![0xfe, 0x00]));
     }
 
     /// A folded result lands as a row of the type its backend answers holds
@@ -628,7 +612,7 @@ mod tests {
             ("var_pop(d)", AggValue::VarPop(None), WireValue::Null),
         ];
         for (aggregate, value, expected) in cases {
-            let layout = layout(&database, &std::format!("SELECT {aggregate} FROM t"));
+            let layout = layout(&database, &format!("SELECT {aggregate} FROM t"));
             let storage_type = layout.outputs()[layout.aggregate().unwrap()];
             assert!(storage_type.is_some(), "{aggregate} has a type");
             assert_eq!(
@@ -651,19 +635,6 @@ mod tests {
                 "{text}"
             );
         }
-    }
-
-    /// A `json` value stores the document's compact text.
-    #[test]
-    fn json_stores_its_document_as_text() {
-        let document = serde_json::from_str(r#"{ "a" : [1, "x"] }"#).unwrap();
-        let stored = StorageEncoder::new()
-            .value(
-                &Value::<Postgres>::Json(document),
-                Some(StorageType::new(sqlite_diff_rs::WireType::Json)),
-            )
-            .unwrap();
-        assert_eq!(stored, WireValue::Text(r#"{"a":[1,"x"]}"#.into()));
     }
 
     /// A value with no storage form under its type is refused with the

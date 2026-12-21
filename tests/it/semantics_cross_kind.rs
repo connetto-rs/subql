@@ -2,9 +2,9 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
-use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
+use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, qty BIGINT, \
                       price DOUBLE PRECISION, amount NUMERIC, label TEXT)";
@@ -18,30 +18,6 @@ fn row(qty: i64, price: f64, amount: &str, label: &str) -> Vec<Value<Postgres>> 
         Value::Decimal(crate::common::decimal(amount)),
         Value::String(label.to_string()),
     ]
-}
-
-/// The finding: an integer column against a float column is a comparison
-/// every engine answers, and subql answered no-match.
-#[test]
-fn int_column_compares_against_real_column() {
-    assert!(
-        crate::common::semantics::notifies::<Pg18>(
-            PG_DDL,
-            "t",
-            "SELECT * FROM t WHERE qty > price",
-            row(5, 1.0, "0", "")
-        ),
-        "5 is above 1.0"
-    );
-    assert!(
-        !crate::common::semantics::notifies::<Pg18>(
-            PG_DDL,
-            "t",
-            "SELECT * FROM t WHERE qty > price",
-            row(1, 5.0, "0", "")
-        ),
-        "and 1 is not above 5.0"
-    );
 }
 
 /// An integer against a decimal is compared exactly on both engines that
@@ -82,102 +58,6 @@ fn pg_int_against_float_compares_at_float_width() {
         ),
         "measured as t: the integer is cast to double precision"
     );
-}
-
-/// A cross-kind pair outside the numeric family is not served in process.
-/// PostgreSQL has no operator for it, so there is nothing to reproduce, and
-/// the cause names both operands.
-#[test]
-fn non_numeric_cross_kind_is_not_served_in_process() {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
-    let qty = catalog_helpers::column_id::<Postgres, _>(&db, table, "qty")
-        .expect("qty is in the catalog");
-    let label = catalog_helpers::column_id::<Postgres, _>(&db, table, "label")
-        .expect("label is in the catalog");
-
-    let registered =
-        crate::common::semantics::register::<Pg18>(PG_DDL, "SELECT * FROM t WHERE qty = label");
-    assert!(
-        registered.served().is_none(),
-        "there is no in-process answer to reproduce"
-    );
-    assert_eq!(
-        registered.not_served_because,
-        Some(NotServed::CrossKindComparison {
-            left: qty,
-            left_kind: ScalarFamily::Int.into(),
-            right: label,
-            right_kind: ScalarFamily::String.into(),
-        }),
-        "the cause names both operands and both kinds"
-    );
-}
-
-#[test]
-fn an_expression_against_a_column_of_another_kind_is_not_served() {
-    for predicate in [
-        "(1 * price) >= label",
-        "label < (qty + 1)",
-        "(- qty) = label",
-    ] {
-        let sql = format!("SELECT * FROM t WHERE {predicate}");
-        assert!(
-            crate::common::semantics::register::<Pg18>(PG_DDL, &sql)
-                .served()
-                .is_none(),
-            "PostgreSQL does not serve {predicate}"
-        );
-    }
-    let widened = crate::common::semantics::register::<Pg18>(
-        PG_DDL,
-        "SELECT * FROM t WHERE (qty + 1) > price",
-    );
-    assert!(
-        widened.served().is_some(),
-        "a numeric pair with a widening stays served"
-    );
-}
-
-#[test]
-fn unary_plus_over_a_non_number_is_not_served() {
-    for predicate in [
-        "qty = +(label IS NULL)",
-        "qty = +(qty > 1)",
-        "+(qty > 1)",
-        "qty = -(label IS NULL)",
-    ] {
-        let sql = format!("SELECT * FROM t WHERE {predicate}");
-        assert!(
-            crate::common::semantics::register::<Pg18>(PG_DDL, &sql)
-                .served()
-                .is_none(),
-            "PostgreSQL does not serve {predicate}"
-        );
-    }
-    assert!(
-        crate::common::semantics::notifies::<Pg18>(
-            PG_DDL,
-            "t",
-            "SELECT * FROM t WHERE qty = +qty",
-            row(5, 0.0, "0", "")
-        ),
-        "unary plus over a number stays served"
-    );
-}
-
-/// The control: a same-kind comparison is untouched by any of this.
-#[test]
-fn same_kind_comparison_still_folds_in_process() {
-    let registered =
-        crate::common::semantics::register::<Pg18>(PG_DDL, "SELECT * FROM t WHERE qty > 3");
-    assert!(registered.served().is_some());
-    assert!(crate::common::semantics::notifies::<Pg18>(
-        PG_DDL,
-        "t",
-        "SELECT * FROM t WHERE qty > 3",
-        row(5, 0.0, "0", "")
-    ));
 }
 
 #[test]

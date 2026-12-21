@@ -1379,7 +1379,7 @@ enum RowEffect {
 pub enum QueryRuntime<V: PgVersion + 'static, C: Checkpoint = crate::NoCheckpoint> {
     Partial(MinMaxQuery<V, C>),
     /// Grouped extrema with a checkpoint-aware seed window.
-    Grouped(std::boxed::Box<GroupedMinMaxQuery<V, C>>),
+    Grouped(Box<GroupedMinMaxQuery<V, C>>),
     /// Re-read in full on any relevant change, holding nothing.
     Total(TotalQuery),
     /// Ask only about the rows that changed.

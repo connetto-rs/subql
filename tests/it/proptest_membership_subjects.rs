@@ -11,8 +11,8 @@
 //! What it reads is delivery, so it settles the admission state and nothing
 //! about the narrowings reported on the way there. Reporting each change once
 //! and only when the answer moved is what
-//! `changed_membership::a_row_moving_between_two_held_subjects_reports_nothing`
-//! covers, and that one fails where this property still passes.
+//! `changed_membership::a_value_two_subjects_grant_survives_one_of_them_leaving`
+//! covers.
 
 use proptest::prelude::*;
 use sql_traits::structs::ParserDB;

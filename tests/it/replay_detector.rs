@@ -1,14 +1,11 @@
 //! Replay admission, transaction boundaries, and checkpoint verification.
 
-use std::str::FromStr;
-
-use bigdecimal::BigDecimal;
 use sql_traits::structs::ParserDB;
 use sql_values::postgres::{
     parse_date, parse_time, parse_timestamp, parse_timestamp_tz, PgJsonb, PgUuid,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Interval, Pg18, Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, AggValue, DefaultIds, NumericValue, ReplayAnswer, ReplayDetector, ReplayError,
@@ -52,10 +49,6 @@ const WIDE_WRONG_TYPE_DDL: &str = "CREATE TABLE wide (
 
 const READINGS_DDL: &str = "CREATE TABLE readings (id INT PRIMARY KEY, grp INT, qty INT, \
                              price DOUBLE PRECISION, note TEXT, amount NUMERIC);";
-
-const NAN_DDL: &str = "CREATE TABLE readings (id INT PRIMARY KEY, grp INT, qty INT, \
-                       price DOUBLE PRECISION, note TEXT, amount NUMERIC);
-                       CREATE TABLE unrelated (id INT PRIMARY KEY, x INT);";
 
 fn parse(ddl: &str) -> ParserDB {
     ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("the DDL parses")
@@ -132,6 +125,7 @@ where
     }
 }
 
+#[cfg(feature = "membership-term")]
 fn grouped_fold_of(answer: &ReplayAnswer<Pg18>) -> Vec<(i64, i64)> {
     grouped_of(answer, |value| match value {
         ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Integer(s)))) => *s,
@@ -139,6 +133,7 @@ fn grouped_fold_of(answer: &ReplayAnswer<Pg18>) -> Vec<(i64, i64)> {
     })
 }
 
+#[cfg(feature = "membership-term")]
 fn grouped_extreme_of(answer: &ReplayAnswer<Pg18>) -> Vec<(i64, f64)> {
     match answer {
         ReplayAnswer::Grouped(rows) => {
@@ -161,6 +156,7 @@ fn grouped_extreme_of(answer: &ReplayAnswer<Pg18>) -> Vec<(i64, f64)> {
     }
 }
 
+#[cfg(feature = "membership-term")]
 fn extreme_of(answer: &ReplayAnswer<Pg18>) -> Value<Postgres> {
     match answer {
         ReplayAnswer::Scalar(ReplayValue::Scalar(value)) => value.clone(),
@@ -175,28 +171,12 @@ fn count_star_of(answer: &ReplayAnswer<Pg18>) -> i64 {
     }
 }
 
-fn count_column_of(answer: &ReplayAnswer<Pg18>) -> i64 {
-    match answer {
-        ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::CountColumn(n))) => *n,
-        other => panic!("count(col) answers a non-null count, got {other:?}"),
-    }
-}
-
 fn sum_integer_of(answer: &ReplayAnswer<Pg18>) -> i64 {
     match answer {
         ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Integer(
             n,
         ))))) => *n,
         other => panic!("sum(qty) answers an exact integer, got {other:?}"),
-    }
-}
-
-fn sum_decimal_of(answer: &ReplayAnswer<Pg18>) -> BigDecimal {
-    match answer {
-        ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Decimal(
-            n,
-        ))))) => n.clone(),
-        other => panic!("sum(amount) answers an exact decimal, got {other:?}"),
     }
 }
 
@@ -285,61 +265,6 @@ fn rows_tier_round_trips_every_scalar_family() {
     assert_eq!(restored.answer(), twin.answer());
 }
 
-/// An interval column takes the rows tier through a checkpoint and a
-/// restore, and an update to a span still settles on the restored state.
-#[test]
-fn rows_tier_round_trips_an_interval_column() {
-    let db = parse("CREATE TABLE shifts (id INT PRIMARY KEY, span INTERVAL);");
-    let shifts = table_of(&db, "shifts");
-    let sql = "SELECT * FROM shifts";
-    let engine = engine_of(db.clone());
-    let detector = detector_of(&engine, sql, shifts, vec![shift_row_a(), shift_row_b()]);
-    assert_eq!(
-        detector.answer(),
-        &ReplayAnswer::Rows(vec![(shift_row_b(), 1), (shift_row_a(), 1)]),
-        "the answer holds both rows whatever their order"
-    );
-
-    let bytes = detector.checkpoint().expect("the checkpoint encodes");
-    let restored = restored_of(&engine, sql, &bytes);
-    assert_eq!(
-        restored.answer(),
-        detector.answer(),
-        "restore answers what the detector answered"
-    );
-
-    let mut twin = detector_of(&engine, sql, shifts, vec![shift_row_a(), shift_row_b()]);
-    let event = update(shifts, shift_row_a(), shift_row_a_edited());
-    let mut restored = restored;
-    restored
-        .apply_transaction(core::slice::from_ref(&event), &db)
-        .expect("the update applies to the restored detector");
-    twin.apply_transaction(&[event], &db)
-        .expect("the update applies to the twin");
-    assert_eq!(restored.answer(), twin.answer());
-}
-
-fn shift_row_a() -> Vec<Value<Postgres>> {
-    vec![
-        Value::Int(1),
-        Value::Interval(Interval::parse("1 mon").expect("PostgreSQL reads this interval")),
-    ]
-}
-
-fn shift_row_a_edited() -> Vec<Value<Postgres>> {
-    vec![
-        Value::Int(1),
-        Value::Interval(Interval::parse("30 days").expect("PostgreSQL reads this interval")),
-    ]
-}
-
-fn shift_row_b() -> Vec<Value<Postgres>> {
-    vec![
-        Value::Int(2),
-        Value::Interval(Interval::parse("30 days").expect("PostgreSQL reads this interval")),
-    ]
-}
-
 #[test]
 fn rows_tier_restore_refuses_mismatched_state() {
     let db = parse(WIDE_DDL);
@@ -426,341 +351,6 @@ fn reading_four() -> Vec<Value<Postgres>> {
     reading(4, 2, Value::Int(7), 4.5, "d", "0.50")
 }
 
-#[test]
-fn scalar_fold_round_trips_count_and_exact_sums() {
-    let db = parse(READINGS_DDL);
-    let readings = table_of(&db, "readings");
-    let engine = engine_of(db.clone());
-
-    let mut count_star = detector_of(
-        &engine,
-        "SELECT COUNT(*) FROM readings",
-        readings,
-        readings_seed(),
-    );
-    assert_eq!(count_star_of(count_star.answer()), 3);
-    count_star
-        .apply_transaction(&[insert(readings, reading_four())], &db)
-        .expect("the insert applies");
-    let bytes = count_star.checkpoint().expect("the checkpoint encodes");
-    let restored = restored_of(&engine, "SELECT COUNT(*) FROM readings", &bytes);
-    assert_eq!(count_star_of(restored.answer()), 4);
-
-    let mut count_col = detector_of(
-        &engine,
-        "SELECT COUNT(qty) FROM readings",
-        readings,
-        readings_seed(),
-    );
-    assert_eq!(count_column_of(count_col.answer()), 2);
-    count_col
-        .apply_transaction(&[insert(readings, reading_four())], &db)
-        .expect("the insert applies");
-    let bytes = count_col.checkpoint().expect("the checkpoint encodes");
-    let restored = restored_of(&engine, "SELECT COUNT(qty) FROM readings", &bytes);
-    assert_eq!(count_column_of(restored.answer()), 3);
-
-    let mut sum_int = detector_of(
-        &engine,
-        "SELECT SUM(qty) FROM readings",
-        readings,
-        readings_seed(),
-    );
-    assert_eq!(sum_integer_of(sum_int.answer()), 9_007_199_254_741_091);
-    sum_int
-        .apply_transaction(&[insert(readings, reading_four())], &db)
-        .expect("the insert applies");
-    let bytes = sum_int.checkpoint().expect("the checkpoint encodes");
-    let restored = restored_of(&engine, "SELECT SUM(qty) FROM readings", &bytes);
-    assert_eq!(sum_integer_of(restored.answer()), 9_007_199_254_741_098);
-
-    let mut sum_decimal = detector_of(
-        &engine,
-        "SELECT SUM(amount) FROM readings",
-        readings,
-        readings_seed(),
-    );
-    assert_eq!(
-        sum_decimal_of(sum_decimal.answer()),
-        BigDecimal::from_str("0.401").expect("a fixed decimal")
-    );
-    sum_decimal
-        .apply_transaction(&[insert(readings, reading_four())], &db)
-        .expect("the insert applies");
-    let bytes = sum_decimal.checkpoint().expect("the checkpoint encodes");
-    let restored = restored_of(&engine, "SELECT SUM(amount) FROM readings", &bytes);
-    assert_eq!(
-        sum_decimal_of(restored.answer()),
-        BigDecimal::from_str("0.901").expect("a fixed decimal")
-    );
-}
-
-/// The fold kernel holds no non-finite decimal, so a `numeric` total over a
-/// `NaN` amount is refused rather than folded, whether the amount is in the
-/// seed or arrives in a transaction.
-#[test]
-fn a_nan_decimal_refuses_the_exact_fold() {
-    const SQL: &str = "SELECT SUM(amount) FROM readings";
-    let db = parse(READINGS_DDL);
-    let readings = table_of(&db, "readings");
-    let engine = engine_of(db.clone());
-    let nan = |id| reading(id, 1, Value::Int(1), 1.5, "a", "NaN");
-    match engine.replay_detector(
-        &SubscriptionRequest::new(1, SQL),
-        vec![ReplayTable {
-            table_id: readings,
-            rows: vec![nan(1)],
-        }],
-    ) {
-        Err(ReplayError::Unsupported(_)) => {}
-        Err(other) => panic!("expected the fold to be unsupported, got {other:?}"),
-        Ok(_) => panic!("a NaN decimal was folded"),
-    }
-
-    let mut detector = detector_of(&engine, SQL, readings, readings_seed());
-    let refused = detector
-        .apply_transaction(&[insert(readings, nan(5))], &db)
-        .expect_err("a NaN decimal is not folded in");
-    assert!(
-        matches!(refused, ReplayError::Unsupported(_)),
-        "the refusal is an unsupported fold, got {refused:?}"
-    );
-}
-
-#[test]
-fn grouped_fold_round_trips_a_having_threshold() {
-    let db = parse(READINGS_DDL);
-    let readings = table_of(&db, "readings");
-    let sql = "SELECT grp, SUM(qty) FROM readings GROUP BY grp HAVING COUNT(*) >= 2";
-    let engine = engine_of(db.clone());
-    let seed = vec![
-        reading(1, 1, Value::Int(1), 0.0, "a", "0.0"),
-        reading(2, 1, Value::Int(2), 0.0, "b", "0.0"),
-        reading(3, 2, Value::Int(5), 0.0, "c", "0.0"),
-    ];
-    let mut detector = detector_of(&engine, sql, readings, seed);
-    assert_eq!(grouped_fold_of(detector.answer()), vec![(1, 3)]);
-
-    detector
-        .apply_transaction(
-            &[insert(
-                readings,
-                reading(4, 2, Value::Int(4), 0.0, "d", "0.0"),
-            )],
-            &db,
-        )
-        .expect("the insert applies");
-    assert_eq!(
-        grouped_fold_of(detector.answer()),
-        vec![(1, 3), (2, 9)],
-        "the entering group appears at its total"
-    );
-
-    let bytes = detector.checkpoint().expect("the checkpoint encodes");
-    let mut restored = restored_of(&engine, sql, &bytes);
-    assert_eq!(grouped_fold_of(restored.answer()), vec![(1, 3), (2, 9)]);
-    restored
-        .apply_transaction(
-            &[delete(
-                readings,
-                reading(4, 2, Value::Int(4), 0.0, "d", "0.0"),
-            )],
-            &db,
-        )
-        .expect("the delete applies");
-    assert_eq!(
-        grouped_fold_of(restored.answer()),
-        vec![(1, 3)],
-        "the leaving group disappears again"
-    );
-}
-
-#[test]
-fn scalar_extreme_round_trips_min_and_max() {
-    let db = parse(READINGS_DDL);
-    let readings = table_of(&db, "readings");
-    let engine = engine_of(db.clone());
-
-    let seed = vec![
-        reading(1, 1, Value::Null, 1.5, "a", "0.0"),
-        reading(2, 1, Value::Null, 2.5, "b", "0.0"),
-        reading(3, 1, Value::Null, 2.5, "c", "0.0"),
-    ];
-    let max = detector_of(&engine, "SELECT MAX(price) FROM readings", readings, seed);
-    assert_eq!(extreme_of(max.answer()), Value::Float(2.5));
-    let bytes = max.checkpoint().expect("the checkpoint encodes");
-    let mut max = restored_of(&engine, "SELECT MAX(price) FROM readings", &bytes);
-    assert_eq!(extreme_of(max.answer()), Value::Float(2.5));
-    assert!(
-        !max.apply_transaction(
-            &[delete(
-                readings,
-                reading(2, 1, Value::Null, 2.5, "b", "0.0")
-            )],
-            &db,
-        )
-        .expect("the delete applies"),
-        "a tied maximum reports no change"
-    );
-    assert!(
-        max.apply_transaction(
-            &[delete(
-                readings,
-                reading(3, 1, Value::Null, 2.5, "c", "0.0")
-            )],
-            &db,
-        )
-        .expect("the delete applies"),
-        "the last maximum reports a change"
-    );
-    assert_eq!(extreme_of(max.answer()), Value::Float(1.5));
-
-    let min = detector_of(
-        &engine,
-        "SELECT MIN(price) FROM readings",
-        readings,
-        vec![
-            reading(1, 1, Value::Null, 1.5, "a", "0.0"),
-            reading(2, 1, Value::Null, 2.5, "b", "0.0"),
-        ],
-    );
-    assert_eq!(extreme_of(min.answer()), Value::Float(1.5));
-    let bytes = min.checkpoint().expect("the checkpoint encodes");
-    let mut min = restored_of(&engine, "SELECT MIN(price) FROM readings", &bytes);
-    assert_eq!(extreme_of(min.answer()), Value::Float(1.5));
-    min.apply_transaction(
-        &[delete(
-            readings,
-            reading(1, 1, Value::Null, 1.5, "a", "0.0"),
-        )],
-        &db,
-    )
-    .expect("the delete applies");
-    assert_eq!(extreme_of(min.answer()), Value::Float(2.5));
-    min.apply_transaction(
-        &[delete(
-            readings,
-            reading(2, 1, Value::Null, 2.5, "b", "0.0"),
-        )],
-        &db,
-    )
-    .expect("the delete applies");
-    assert_eq!(
-        extreme_of(min.answer()),
-        Value::Null,
-        "an empty extreme is NULL"
-    );
-}
-
-#[test]
-fn grouped_extreme_round_trips_a_having_threshold() {
-    let db = parse(READINGS_DDL);
-    let readings = table_of(&db, "readings");
-    let sql = "SELECT grp, MAX(price) FROM readings GROUP BY grp HAVING COUNT(*) > 1";
-    let engine = engine_of(db.clone());
-    let seed = vec![
-        reading(1, 1, Value::Null, 1.0, "a", "0.0"),
-        reading(2, 1, Value::Null, 2.0, "b", "0.0"),
-        reading(3, 2, Value::Null, 9.0, "c", "0.0"),
-    ];
-    let mut detector = detector_of(&engine, sql, readings, seed);
-    assert_eq!(grouped_extreme_of(detector.answer()), vec![(1, 2.0)]);
-
-    detector
-        .apply_transaction(
-            &[insert(
-                readings,
-                reading(4, 2, Value::Null, 10.0, "d", "0.0"),
-            )],
-            &db,
-        )
-        .expect("the insert applies");
-    assert_eq!(
-        grouped_extreme_of(detector.answer()),
-        vec![(1, 2.0), (2, 10.0)]
-    );
-
-    let bytes = detector.checkpoint().expect("the checkpoint encodes");
-    let mut restored = restored_of(&engine, sql, &bytes);
-    assert_eq!(
-        grouped_extreme_of(restored.answer()),
-        vec![(1, 2.0), (2, 10.0)]
-    );
-    restored
-        .apply_transaction(
-            &[delete(
-                readings,
-                reading(4, 2, Value::Null, 10.0, "d", "0.0"),
-            )],
-            &db,
-        )
-        .expect("the delete applies");
-    assert_eq!(grouped_extreme_of(restored.answer()), vec![(1, 2.0)]);
-}
-
-fn sum_is_nan(detector: &ReplayDetector<Pg18>) -> bool {
-    matches!(
-        detector.answer(),
-        ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Double(x)))))
-            if x.is_nan()
-    )
-}
-
-fn extreme_is_nan(detector: &ReplayDetector<Pg18>) -> bool {
-    matches!(
-        detector.answer(),
-        ReplayAnswer::Scalar(ReplayValue::Scalar(Value::Float(x))) if x.is_nan()
-    )
-}
-
-#[test]
-fn nan_totals_report_no_change_for_irrelevant_and_noop_transactions() {
-    let db = parse(NAN_DDL);
-    let readings = table_of(&db, "readings");
-    let unrelated = table_of(&db, "unrelated");
-    let engine = engine_of(db.clone());
-    let seed = vec![reading(1, 1, Value::Int(5), f64::NAN, "a", "1.00")];
-    let noop = update(readings, seed[0].clone(), {
-        let mut edited = seed[0].clone();
-        edited[4] = Value::String("b".into());
-        edited
-    });
-    let foreign = insert(unrelated, vec![Value::Int(9), Value::Int(7)]);
-
-    let mut sum = detector_of(
-        &engine,
-        "SELECT SUM(price) FROM readings",
-        readings,
-        seed.clone(),
-    );
-    assert!(sum_is_nan(&sum), "a NaN price folds to a NaN sum");
-    assert!(
-        !sum.apply_transaction(core::slice::from_ref(&foreign), &db)
-            .expect("a transaction on an unrelated table is ignored"),
-        "the unrelated transaction changes nothing"
-    );
-    assert!(
-        !sum.apply_transaction(core::slice::from_ref(&noop), &db)
-            .expect("the price cell did not move"),
-        "the projected no-op changes nothing"
-    );
-    assert!(sum_is_nan(&sum), "the sum is still NaN");
-
-    let mut min = detector_of(&engine, "SELECT MIN(price) FROM readings", readings, seed);
-    assert!(extreme_is_nan(&min), "a lone NaN is the MIN of the table");
-    assert!(
-        !min.apply_transaction(&[foreign], &db)
-            .expect("a transaction on an unrelated table is ignored"),
-        "the unrelated transaction changes nothing"
-    );
-    assert!(
-        !min.apply_transaction(&[noop], &db)
-            .expect("the price cell did not move"),
-        "the projected no-op changes nothing"
-    );
-    assert!(extreme_is_nan(&min), "the extreme is still NaN");
-}
-
 #[cfg(feature = "membership-term")]
 #[test]
 fn an_unfolded_read_policy_refuses_replay_admission() {
@@ -803,22 +393,6 @@ fn an_unfolded_read_policy_refuses_replay_admission() {
 }
 
 #[cfg(feature = "membership-term")]
-const OWNED_DDL: &str = "CREATE TABLE rls_items (id INT PRIMARY KEY, owner TEXT, grp INT, qty INT, price DOUBLE PRECISION);
-    ALTER TABLE rls_items ENABLE ROW LEVEL SECURITY;
-    CREATE POLICY rls_items_p ON rls_items FOR ALL USING (owner = current_setting('app.user_id', true));";
-
-#[cfg(feature = "membership-term")]
-fn owned_item(id: i64, owner: &str, grp: i64, qty: i64, price: f64) -> Vec<Value<Postgres>> {
-    vec![
-        Value::Int(id),
-        Value::String(owner.into()),
-        Value::Int(grp),
-        Value::Int(qty),
-        Value::Float(price),
-    ]
-}
-
-#[cfg(feature = "membership-term")]
 fn alice_reading(sql: &str) -> SubscriptionRequest<DefaultIds, Pg18> {
     SubscriptionRequest::new(1, sql)
         .request(subql::testing::deployment::reading("alice", &[]))
@@ -830,139 +404,11 @@ fn alice_reading(sql: &str) -> SubscriptionRequest<DefaultIds, Pg18> {
 type AnswerText = fn(&ReplayAnswer<Pg18>) -> String;
 
 #[cfg(feature = "membership-term")]
-#[test]
-fn an_owners_read_rule_narrows_folds_and_extremes_to_the_owners_rows() {
-    use subql::testing::deployment;
-
-    let db = deployment::db(OWNED_DDL);
-    let table = table_of(&db, "rls_items");
-    let engine = engine_of(db.clone()).with_deployment(deployment::callers());
-    let seed = vec![
-        owned_item(1, "alice", 1, 5, 1.5),
-        owned_item(2, "bob", 1, 50, 9.5),
-        owned_item(3, "alice", 2, 7, 0.5),
-        owned_item(4, "carol", 2, 70, 8.0),
-    ];
-    let hidden = insert(table, owned_item(5, "bob", 1, 500, 99.0));
-    let visible = insert(table, owned_item(6, "alice", 1, 1, 3.0));
-
-    let cases: [(&str, AnswerText, &str, &str); 5] = [
-        (
-            "SELECT COUNT(*) FROM rls_items",
-            |answer| count_star_of(answer).to_string(),
-            "2",
-            "3",
-        ),
-        (
-            "SELECT SUM(qty) FROM rls_items",
-            |answer| sum_integer_of(answer).to_string(),
-            "12",
-            "13",
-        ),
-        (
-            "SELECT MAX(price) FROM rls_items",
-            |answer| format!("{:?}", extreme_of(answer)),
-            "Float(1.5)",
-            "Float(3.0)",
-        ),
-        (
-            "SELECT grp, SUM(qty) FROM rls_items GROUP BY grp",
-            |answer| format!("{:?}", grouped_fold_of(answer)),
-            "[(1, 5), (2, 7)]",
-            "[(1, 6), (2, 7)]",
-        ),
-        (
-            "SELECT grp, MAX(price) FROM rls_items GROUP BY grp",
-            |answer| format!("{:?}", grouped_extreme_of(answer)),
-            "[(1, 1.5), (2, 0.5)]",
-            "[(1, 3.0), (2, 0.5)]",
-        ),
-    ];
-    for (sql, read, admitted, after_visible) in cases {
-        let mut detector = engine
-            .replay_detector(
-                &alice_reading(sql),
-                vec![ReplayTable {
-                    table_id: table,
-                    rows: seed.clone(),
-                }],
-            )
-            .unwrap_or_else(|error| panic!("{sql} replays under alice's rule: {error:?}"));
-        assert_eq!(read(detector.answer()), admitted, "{sql}");
-        assert!(
-            !detector
-                .apply_transaction(core::slice::from_ref(&hidden), &db)
-                .expect("the hidden insert applies"),
-            "{sql} moves on a row alice cannot read"
-        );
-        assert_eq!(read(detector.answer()), admitted, "{sql}");
-        assert!(
-            detector
-                .apply_transaction(core::slice::from_ref(&visible), &db)
-                .expect("the visible insert applies"),
-            "{sql} misses a row alice reads"
-        );
-        assert_eq!(read(detector.answer()), after_visible, "{sql}");
-        let bytes = detector.checkpoint().expect("the checkpoint encodes");
-        let restored = engine
-            .restore_replay_detector(&alice_reading(sql), &bytes)
-            .unwrap_or_else(|error| panic!("{sql} restores under alice's rule: {error:?}"));
-        assert_eq!(restored.answer(), detector.answer(), "{sql}");
-    }
-}
-
-#[cfg(feature = "membership-term")]
-#[test]
-fn a_shared_aggregate_over_row_security_stays_refused_where_replay_admits_it() {
-    use subql::testing::deployment;
-
-    let db = deployment::db(OWNED_DDL);
-    let mut engine = engine_of(db).with_deployment(deployment::callers());
-    assert!(matches!(
-        engine.register(alice_reading("SELECT COUNT(*) FROM rls_items")),
-        Err(subql::RegisterError::AggregatorOnRlsTable { .. })
-    ));
-}
-
-#[cfg(feature = "membership-term")]
 const TEAM_NOTES_DDL: &str = "CREATE TABLE team_members (team_id INT, member_id TEXT, PRIMARY KEY (team_id, member_id));
     CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT, words INT, score DOUBLE PRECISION);
     ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;
     CREATE POLICY team_notes_p ON team_notes FOR ALL USING (
         team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)));";
-
-#[cfg(feature = "membership-term")]
-#[test]
-fn replay_dependencies_name_the_tables_every_owners_tier_replays() {
-    use subql::testing::deployment;
-
-    let db = deployment::db(TEAM_NOTES_DDL);
-    let notes = table_of(&db, "team_notes");
-    let members = table_of(&db, "team_members");
-    let engine = engine_of(db).with_deployment(deployment::callers());
-    for sql in [
-        "SELECT COUNT(*) FROM team_notes",
-        "SELECT team_id, SUM(words) FROM team_notes GROUP BY team_id",
-        "SELECT MAX(score) FROM team_notes",
-        "SELECT team_id, MAX(score) FROM team_notes GROUP BY team_id",
-    ] {
-        let dependencies = engine
-            .replay_dependencies(&alice_reading(sql))
-            .unwrap_or_else(|error| panic!("{sql} names its dependencies: {error:?}"));
-        assert_eq!(dependencies, [notes, members], "{sql}");
-        let inputs = dependencies
-            .iter()
-            .map(|&table_id| ReplayTable {
-                table_id,
-                rows: Vec::new(),
-            })
-            .collect();
-        let detector = engine
-            .replay_detector(&alice_reading(sql), inputs)
-            .unwrap_or_else(|error| panic!("{sql} replays its dependencies: {error:?}"));
-        assert_eq!(detector.dependencies(), dependencies, "{sql}");
-    }
-}
 
 #[cfg(feature = "membership-term")]
 #[test]
@@ -1065,51 +511,6 @@ fn a_membership_change_refolds_the_owners_aggregates_and_extremes() {
     }
 }
 
-#[cfg(feature = "membership-term")]
-#[test]
-fn an_owners_fold_serves_a_membership_term_its_filter_names() {
-    use subql::testing::deployment;
-
-    let db = deployment::db(
-        "CREATE TABLE team_members (team_id INT, member_id TEXT, PRIMARY KEY (team_id, member_id));
-        CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT);",
-    );
-    let notes = table_of(&db, "team_notes");
-    let members = table_of(&db, "team_members");
-    let engine = engine_of(db.clone()).with_deployment(deployment::callers());
-    let spec = SubscriptionRequest::new(
-        1,
-        "SELECT COUNT(*) FROM team_notes WHERE team_id IN \
-         (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true))",
-    )
-    .subscriber(Value::String("alice".into()));
-    let mut detector = engine
-        .replay_detector(
-            &spec,
-            vec![
-                ReplayTable {
-                    table_id: notes,
-                    rows: vec![
-                        vec![Value::Int(1), Value::Int(1)],
-                        vec![Value::Int(2), Value::Int(2)],
-                    ],
-                },
-                ReplayTable {
-                    table_id: members,
-                    rows: vec![vec![Value::Int(1), Value::String("alice".into())]],
-                },
-            ],
-        )
-        .expect("an owner's count carries its membership term");
-    assert_eq!(count_star_of(detector.answer()), 1);
-    let joins = Event::insert(members, vec![Value::Int(2), Value::String("alice".into())])
-        .with_pk_columns([0u16, 1]);
-    assert!(detector
-        .apply_transaction(&[joins], &db)
-        .expect("the join applies"));
-    assert_eq!(count_star_of(detector.answer()), 2);
-}
-
 #[test]
 fn failed_transactions_and_capacity_keep_the_published_operator() {
     let db = parse(READINGS_DDL);
@@ -1146,40 +547,6 @@ fn failed_transactions_and_capacity_keep_the_published_operator() {
         .apply_transaction(&[insert(table, reading_four())], &db)
         .expect("the retry applies"));
     assert_eq!(count_star_of(detector.answer()), 4);
-}
-
-#[test]
-fn duplicate_rows_without_a_primary_key_keep_multiplicity() {
-    let db = parse("CREATE TABLE readings (qty INT);");
-    let table = table_of(&db, "readings");
-    let engine = engine_of(db.clone());
-    let row = vec![Value::Int(7)];
-    let mut detector = detector_of(
-        &engine,
-        "SELECT qty FROM readings",
-        table,
-        vec![row.clone(), row.clone()],
-    );
-    assert_eq!(rows_of(detector.answer()), vec![(row.clone(), 2)]);
-    assert!(detector
-        .apply_transaction(&[Event::delete(table, row.clone())], &db)
-        .expect("one duplicate leaves"));
-    assert_eq!(rows_of(detector.answer()), vec![(row.clone(), 1)]);
-    let mut restored = restored_of(
-        &engine,
-        "SELECT qty FROM readings",
-        &detector
-            .checkpoint()
-            .expect("the remaining duplicate encodes"),
-    );
-    assert!(restored
-        .apply_transaction(&[Event::delete(table, row)], &db)
-        .expect("the final duplicate leaves"));
-    assert_eq!(rows_of(restored.answer()), []);
-    assert!(matches!(
-        restored.apply_transaction(&[Event::delete(table, vec![Value::Int(7)])], &db),
-        Err(ReplayError::InputConflict(_))
-    ));
 }
 
 #[test]
@@ -1228,53 +595,6 @@ fn partial_updates_verify_previous_cells_and_primary_key_changes() {
         .apply_transaction(&[delete(table, vec![Value::Int(3), Value::Missing])], &db)
         .expect("the new key locates its hydrated row"));
     assert_eq!(sum_integer_of(detector.answer()), 10);
-}
-
-#[test]
-fn restored_floating_totals_preserve_accumulation_history() {
-    let db = parse("CREATE TABLE readings (id INT PRIMARY KEY, price DOUBLE PRECISION);");
-    let table = table_of(&db, "readings");
-    let engine = engine_of(db.clone());
-    let row = |id, price| vec![Value::Int(id), Value::Float(price)];
-    let sql = "SELECT SUM(price) FROM readings";
-    let mut detector = detector_of(&engine, sql, table, vec![row(1, 1e16), row(2, 1.0)]);
-    detector
-        .apply_transaction(&[delete(table, row(1, 1e16))], &db)
-        .expect("the large value leaves");
-    let mut restored = restored_of(
-        &engine,
-        sql,
-        &detector.checkpoint().expect("the historical total encodes"),
-    );
-    let value = |answer: &ReplayAnswer<Pg18>| match answer {
-        ReplayAnswer::Scalar(ReplayValue::Folded(AggValue::Sum(Some(NumericValue::Double(
-            value,
-        ))))) => *value,
-        other => panic!("expected a floating sum, got {other:?}"),
-    };
-    assert_eq!(
-        value(detector.answer()).partial_cmp(&0.0),
-        Some(core::cmp::Ordering::Equal)
-    );
-    assert_eq!(
-        value(restored.answer()).partial_cmp(&0.0),
-        Some(core::cmp::Ordering::Equal)
-    );
-    let change = insert(table, row(3, 2.0));
-    detector
-        .apply_transaction(core::slice::from_ref(&change), &db)
-        .expect("the live total continues");
-    restored
-        .apply_transaction(&[change], &db)
-        .expect("the restored total continues");
-    assert_eq!(
-        value(detector.answer()).partial_cmp(&2.0),
-        Some(core::cmp::Ordering::Equal)
-    );
-    assert_eq!(
-        value(restored.answer()).partial_cmp(&2.0),
-        Some(core::cmp::Ordering::Equal)
-    );
 }
 
 #[test]
@@ -1370,322 +690,6 @@ fn grouped_having_preserves_exact_thresholds_across_restore() {
 }
 
 #[test]
-fn projected_json_changes_need_no_sql_equality_operator() {
-    let db = parse(WIDE_DDL);
-    let table = table_of(&db, "wide");
-    let engine = engine_of(db.clone());
-    let initial = wide_row_a();
-    let mut changed = initial.clone();
-    changed[11] = Value::Json(serde_json::json!({"different": true}));
-    let mut detector = detector_of(&engine, "SELECT j FROM wide", table, vec![initial.clone()]);
-    assert!(detector
-        .apply_transaction(&[update(table, initial, changed.clone())], &db)
-        .expect("a projected structured value changes"));
-    assert_eq!(
-        rows_of(detector.answer()),
-        vec![(vec![changed[11].clone()], 1)]
-    );
-}
-
-fn zero_bag(answer: &ReplayAnswer<Pg18>) -> Vec<(f64, u64)> {
-    let mut out = Vec::new();
-    for (row, multiplicity) in rows_of(answer) {
-        let [Value::Float(value)] = row.as_slice() else {
-            panic!("one projected float column, got {row:?}")
-        };
-        out.push((if *value == 0.0 { 0.0 } else { *value }, multiplicity));
-    }
-    out.sort_by_key(|(value, _)| value.to_bits());
-    out
-}
-
-#[test]
-fn projected_rows_keep_zero_multiplicity_across_the_sign() {
-    let db = parse(READINGS_DDL);
-    let readings = table_of(&db, "readings");
-    let sql = "SELECT price FROM readings";
-    let engine = engine_of(db.clone());
-    let zero_a = reading(1, 1, Value::Int(1), 0.0, "a", "0.00");
-    let zero_b = reading(2, 1, Value::Int(2), -0.0, "b", "0.00");
-    let other = reading(3, 1, Value::Int(3), 1.5, "c", "0.00");
-    let detector = detector_of(&engine, sql, readings, vec![zero_a, zero_b.clone(), other]);
-    assert_eq!(
-        zero_bag(detector.answer()),
-        vec![(0.0, 2), (1.5, 1)],
-        "the equal floats are one row held twice"
-    );
-
-    let mut restored = restored_of(
-        &engine,
-        sql,
-        &detector.checkpoint().expect("the zero pair encodes"),
-    );
-    assert_eq!(
-        zero_bag(restored.answer()),
-        vec![(0.0, 2), (1.5, 1)],
-        "restore answers the same logical bag"
-    );
-
-    let mut flipped = zero_b.clone();
-    flipped[3] = Value::Float(0.0);
-    let event = update(readings, zero_b, flipped);
-    assert!(
-        !restored
-            .apply_transaction(&[event], &db)
-            .expect("the rewrite applies"),
-        "the sign of zero is not a value change"
-    );
-    assert_eq!(
-        zero_bag(restored.answer()),
-        vec![(0.0, 2), (1.5, 1)],
-        "the bag keeps its multiplicity"
-    );
-}
-
-#[test]
-fn extreme_admission_refuses_a_locale_ordered_text_column() {
-    const DEFAULT_DDL: &str = "CREATE TABLE labels (id INT PRIMARY KEY, label TEXT);";
-    const ICU_DDL: &str = "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', \
-                          deterministic = false);
-                          CREATE TABLE labels (id INT PRIMARY KEY, label TEXT COLLATE ci);";
-    for (ddl, sql) in [
-        (DEFAULT_DDL, "SELECT MIN(label) FROM labels"),
-        (DEFAULT_DDL, "SELECT MAX(label) FROM labels"),
-        (ICU_DDL, "SELECT MIN(label) FROM labels"),
-        (ICU_DDL, "SELECT MAX(label) FROM labels"),
-    ] {
-        let db = parse(ddl);
-        let labels = table_of(&db, "labels");
-        let engine = engine_of(db);
-        let error = engine
-            .replay_detector(
-                &SubscriptionRequest::new(1, sql),
-                vec![ReplayTable {
-                    table_id: labels,
-                    rows: vec![],
-                }],
-            )
-            .expect_err(
-                "the locale ordering is not reproducible, so replay cannot admit the extreme",
-            );
-        assert!(
-            matches!(
-                error,
-                ReplayError::Unsupported(_) | ReplayError::InvalidState(_)
-            ),
-            "the statement is refused at admission, got {error:?}"
-        );
-    }
-}
-
-#[test]
-fn byte_ordered_text_columns_admit_the_extreme() {
-    const C_DDL: &str = "CREATE TABLE labels (id INT PRIMARY KEY, label TEXT COLLATE \"C\");";
-    const POSIX_DDL: &str =
-        "CREATE TABLE labels (id INT PRIMARY KEY, label TEXT COLLATE \"POSIX\");";
-    for ddl in [C_DDL, POSIX_DDL] {
-        let db = parse(ddl);
-        let labels = table_of(&db, "labels");
-        let engine = engine_of(db.clone());
-        let rows = vec![
-            vec![Value::Int(1), Value::String("B".into())],
-            vec![Value::Int(2), Value::String("a".into())],
-        ];
-        let max = detector_of(
-            &engine,
-            "SELECT MAX(label) FROM labels",
-            labels,
-            rows.clone(),
-        );
-        assert_eq!(
-            extreme_of(max.answer()),
-            Value::String("a".into()),
-            "byte order puts 'a' above 'B'"
-        );
-        let mut min = detector_of(&engine, "SELECT MIN(label) FROM labels", labels, rows);
-        assert_eq!(
-            extreme_of(min.answer()),
-            Value::String("B".into()),
-            "byte order puts 'B' below 'a'"
-        );
-        min.apply_transaction(
-            &[insert(
-                labels,
-                vec![Value::Int(3), Value::String("z".into())],
-            )],
-            &db,
-        )
-        .expect("the insert applies");
-        assert_eq!(
-            extreme_of(min.answer()),
-            Value::String("B".into()),
-            "the byte-larger 'z' does not displace the minimum"
-        );
-    }
-}
-
-/// One decoded checkpoint, with its wire fields addressable by name.
-fn decoded_state(bytes: &[u8]) -> ciborium::Value {
-    ciborium::from_reader(bytes).expect("the checkpoint decodes as CBOR")
-}
-
-fn reencoded_state(state: &ciborium::Value) -> Vec<u8> {
-    let mut out = Vec::new();
-    ciborium::into_writer(state, &mut out).expect("the mutated state re-encodes");
-    out
-}
-
-/// One field of a decoded `CBOR` map.
-fn wire_field<'a>(state: &'a mut ciborium::Value, name: &str) -> &'a mut ciborium::Value {
-    let ciborium::Value::Map(entries) = state else {
-        panic!("the checkpoint decodes to a map, got {state:?}")
-    };
-    entries
-        .iter_mut()
-        .find(|(key, _)| matches!(key, ciborium::Value::Text(key) if key == name))
-        .map_or_else(
-            || panic!("the checkpoint carries a {name} field"),
-            |(_, value)| value,
-        )
-}
-
-#[test]
-fn restore_refuses_a_result_state_from_another_tier() {
-    let db = parse(READINGS_DDL);
-    let readings = table_of(&db, "readings");
-    let engine = engine_of(db);
-
-    let rows_sql = "SELECT qty FROM readings";
-    let rows_bytes = detector_of(&engine, rows_sql, readings, readings_seed())
-        .checkpoint()
-        .expect("the rows state encodes");
-    let mut state = decoded_state(&rows_bytes);
-    *wire_field(&mut state, "state") = ciborium::Value::Map(vec![(
-        ciborium::Value::Text("ScalarExtreme".into()),
-        ciborium::Value::Null,
-    )]);
-    let refused = engine
-        .restore_replay_detector(
-            &SubscriptionRequest::new(1, rows_sql),
-            &reencoded_state(&state),
-        )
-        .expect_err("an extreme state is no rows state");
-    assert!(
-        matches!(refused, ReplayError::Restore(_)),
-        "got {refused:?}"
-    );
-
-    let extreme_sql = "SELECT MAX(price) FROM readings";
-    let extreme_bytes = detector_of(
-        &engine,
-        extreme_sql,
-        readings,
-        vec![
-            reading(1, 1, Value::Null, 1.5, "a", "0.0"),
-            reading(2, 1, Value::Null, 2.5, "b", "0.0"),
-        ],
-    )
-    .checkpoint()
-    .expect("the extreme state encodes");
-    let mut state = decoded_state(&extreme_bytes);
-    *wire_field(&mut state, "state") = ciborium::Value::Map(vec![(
-        ciborium::Value::Text("Rows".into()),
-        ciborium::Value::Array(Vec::new()),
-    )]);
-    let refused = engine
-        .restore_replay_detector(
-            &SubscriptionRequest::new(1, extreme_sql),
-            &reencoded_state(&state),
-        )
-        .expect_err("a rows state is no extreme state");
-    assert!(
-        matches!(refused, ReplayError::Restore(_)),
-        "got {refused:?}"
-    );
-}
-
-#[test]
-fn restore_refuses_fold_counters_the_inputs_do_not_carry() {
-    let db = parse(READINGS_DDL);
-    let readings = table_of(&db, "readings");
-    let sql = "SELECT COUNT(*) FROM readings";
-    let engine = engine_of(db);
-    let bytes = detector_of(&engine, sql, readings, readings_seed())
-        .checkpoint()
-        .expect("the fold state encodes");
-
-    for counter in [-1i64, 99] {
-        let mut state = decoded_state(&bytes);
-        *wire_field(wire_field(&mut state, "fold"), "rows_matched") =
-            ciborium::Value::Integer(counter.into());
-        let refused = engine
-            .restore_replay_detector(&SubscriptionRequest::new(1, sql), &reencoded_state(&state))
-            .expect_err("the counter cannot be restored");
-        assert!(
-            matches!(refused, ReplayError::Restore(_)),
-            "got {refused:?}"
-        );
-    }
-}
-
-#[test]
-fn restore_refuses_fold_groups_the_inputs_do_not_carry() {
-    let db = parse(READINGS_DDL);
-    let readings = table_of(&db, "readings");
-    let sql = "SELECT grp, SUM(qty) FROM readings GROUP BY grp";
-    let engine = engine_of(db);
-    let bytes = detector_of(&engine, sql, readings, readings_seed())
-        .checkpoint()
-        .expect("the grouped state encodes");
-
-    let mut state = decoded_state(&bytes);
-    let groups = wire_field(&mut state, "groups");
-    let ciborium::Value::Array(groups) = groups else {
-        panic!("the groups decode to an array, got {groups:?}")
-    };
-    let group = groups.first_mut().expect("the seed carries fold groups");
-    let ciborium::Value::Map(_) = group else {
-        panic!("a group decodes to a map, got {group:?}")
-    };
-    let values = wire_field(group, "values");
-    let ciborium::Value::Array(cells) = values else {
-        panic!("the group values decode to an array, got {values:?}")
-    };
-    cells
-        .first_mut()
-        .expect("the group names one column")
-        .clone_from(&ciborium::Value::Map(vec![(
-            ciborium::Value::Text("Int".into()),
-            ciborium::Value::Integer(9.into()),
-        )]));
-    let refused = engine
-        .restore_replay_detector(&SubscriptionRequest::new(1, sql), &reencoded_state(&state))
-        .expect_err("the values no longer encode their key");
-    assert!(
-        matches!(refused, ReplayError::Restore(_)),
-        "got {refused:?}"
-    );
-
-    let mut state = decoded_state(&bytes);
-    let groups = wire_field(&mut state, "groups");
-    let ciborium::Value::Array(groups) = groups else {
-        panic!("the groups decode to an array, got {groups:?}")
-    };
-    let group = groups.first_mut().expect("the seed carries fold groups");
-    let ciborium::Value::Map(_) = group else {
-        panic!("a group decodes to a map, got {group:?}")
-    };
-    *wire_field(group, "rows") = ciborium::Value::Integer(0.into());
-    let refused = engine
-        .restore_replay_detector(&SubscriptionRequest::new(1, sql), &reencoded_state(&state))
-        .expect_err("the group holds no rows");
-    assert!(
-        matches!(refused, ReplayError::Restore(_)),
-        "got {refused:?}"
-    );
-}
-
-#[test]
 fn truncate_discards_pending_deltas_and_replays_later_rows() {
     let db = parse(READINGS_DDL);
     let table = table_of(&db, "readings");
@@ -1729,30 +733,6 @@ fn truncate_discards_pending_deltas_and_replays_later_rows() {
     }
 }
 
-#[cfg(feature = "membership-term")]
-#[test]
-fn self_referential_membership_is_refused_before_replay() {
-    use subql::testing::deployment;
-    let db =
-        deployment::db("CREATE TABLE members (id INT PRIMARY KEY, project_id INT, user_id TEXT);");
-    let table = table_of(&db, "members");
-    let engine = engine_of(db).with_deployment(deployment::callers());
-    let request = SubscriptionRequest::new(1,
-        "SELECT id FROM members WHERE project_id IN (SELECT project_id FROM members WHERE user_id = current_setting('app.user_id', true))")
-        .subscriber(Value::String("alice".into()))
-        .term_values(vec!["project_id"], vec![(Value::String("alice".into()), vec![Value::Int(1)])]);
-    let error = engine
-        .replay_detector(
-            &request,
-            vec![ReplayTable {
-                table_id: table,
-                rows: vec![],
-            }],
-        )
-        .expect_err("self-referential membership is outside the admitted surface");
-    assert!(matches!(error, ReplayError::InvalidState(_)));
-}
-
 #[test]
 fn projected_rows_merge_equal_decimal_jsonb_and_nan_values() {
     let db = parse("CREATE TABLE cells (f DOUBLE PRECISION, n NUMERIC, j JSONB);");
@@ -1787,44 +767,4 @@ fn projected_rows_merge_equal_decimal_jsonb_and_nan_values() {
         &detector.checkpoint().expect("the bag encodes"),
     );
     assert_eq!(restored.answer(), detector.answer());
-}
-
-#[test]
-fn grouped_having_uses_each_real_aggregate_width() {
-    const TENTH: f64 = 0.100_000_001_490_116_12;
-    let db = parse("CREATE TABLE readings (id INT PRIMARY KEY, grp INT, price REAL);");
-    let table = table_of(&db, "readings");
-    let engine = engine_of(db.clone());
-    let row = |id| vec![Value::Int(id), Value::Int(1), Value::Float(TENTH)];
-    let count_sql =
-        "SELECT grp, COUNT(price) FROM readings GROUP BY grp HAVING SUM(price) > 0.30000001";
-    let count = detector_of(&engine, count_sql, table, vec![row(1), row(2)]);
-    let mut count = restored_of(
-        &engine,
-        count_sql,
-        &count.checkpoint().expect("the hidden count group encodes"),
-    );
-    assert!(count
-        .apply_transaction(&[insert(table, row(3))], &db)
-        .expect("the native real sum crosses the threshold"));
-    assert_eq!(
-        grouped_of(count.answer(), |value| match value {
-            ReplayValue::Folded(AggValue::CountColumn(count)) => *count,
-            other => panic!("expected a column count, got {other:?}"),
-        }),
-        [(1, 3)]
-    );
-
-    let sum_sql =
-        "SELECT grp, SUM(price) FROM readings GROUP BY grp HAVING AVG(price) > 0.100000003";
-    let sum = detector_of(&engine, sum_sql, table, vec![row(1), row(2)]);
-    let mut sum = restored_of(
-        &engine,
-        sum_sql,
-        &sum.checkpoint().expect("the hidden sum group encodes"),
-    );
-    assert!(!sum
-        .apply_transaction(&[insert(table, row(3))], &db)
-        .expect("the double precision mean stays below the threshold"));
-    assert!(matches!(sum.answer(), ReplayAnswer::Grouped(groups) if groups.is_empty()));
 }

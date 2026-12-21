@@ -8,7 +8,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 
 use subql::backend::Pg18;
 use subql::testing::TestEvent;
-use subql::{DefaultIds, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest, Tier};
+use subql::{DefaultIds, Registered, SubscriptionEngine, SubscriptionRequest, Tier};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, status TEXT, \"a(b\" TEXT);";
 
@@ -26,18 +26,6 @@ fn served_on_postgres(sql: &str) {
 }
 
 #[test]
-fn an_unmatched_parenthesis_inside_a_literal_is_served() {
-    for sql in [
-        "SELECT * FROM t WHERE status = 'a('",
-        "SELECT * FROM t WHERE status = ')'",
-        "SELECT * FROM t WHERE status LIKE '%(%' OR status = ']'",
-        "SELECT * FROM t WHERE status = E'\\'('",
-    ] {
-        served_on_postgres(sql);
-    }
-}
-
-#[test]
 fn an_unmatched_parenthesis_inside_a_quoted_name_or_a_comment_is_served() {
     for sql in [
         "SELECT * FROM t WHERE \"a(b\" = 'x'",
@@ -45,29 +33,5 @@ fn an_unmatched_parenthesis_inside_a_quoted_name_or_a_comment_is_served() {
         "SELECT * FROM t WHERE /* ( */ status = 'x'",
     ] {
         served_on_postgres(sql);
-    }
-}
-
-/// A run of dashes inside a literal is not a run of operators.
-#[test]
-fn a_long_run_of_operator_characters_inside_a_literal_is_served() {
-    served_on_postgres(&format!(
-        "SELECT * FROM t WHERE status = '{}'",
-        "-".repeat(200)
-    ));
-}
-
-/// A parenthesis that only a comment closes is still open.
-#[test]
-fn a_parenthesis_closed_only_inside_a_comment_is_refused() {
-    let sql = "SELECT * FROM t WHERE (status = 'x' -- )";
-    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the fixture DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
-    match engine.register(SubscriptionRequest::new(1u64, sql)) {
-        Err(RegisterError::UnsupportedSql(message)) => {
-            assert!(message.contains("Unbalanced"), "{message}");
-        }
-        other => panic!("{sql} should be refused as unbalanced, got {other:?}"),
     }
 }

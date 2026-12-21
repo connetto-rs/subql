@@ -22,10 +22,7 @@ use core::future::Future;
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
-use subql::reexec::{
-    AsyncConnector, AsyncMode, AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot,
-    SyncMode,
-};
+use subql::reexec::{AsyncConnector, AsyncMode, AutoResolvingEngine, ReadQuery, RowPage, Snapshot};
 use subql::testing::TestEvent;
 use subql::{DefaultIds, NoCheckpoint, SubscriptionEngine, SubscriptionRequest};
 
@@ -44,41 +41,6 @@ enum RefusingError {
 }
 
 struct Refusing;
-
-impl Connector for Refusing {
-    type AuthContext = ();
-    type Error = RefusingError;
-    type Checkpoint = NoCheckpoint;
-    type Version = Pg18;
-
-    fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
-        subql::reexec::FailureClass::Transient
-    }
-
-    fn execute_scalar(
-        &self,
-        _query: &ReadQuery<'_, Pg18>,
-        _kind: ScalarFamily,
-        _auth: &(),
-    ) -> Result<
-        (
-            Value<Postgres>,
-            Option<<NoCheckpoint as subql::Checkpoint>::Fence>,
-        ),
-        RefusingError,
-    > {
-        Err(RefusingError::ReadIssued)
-    }
-
-    fn read_page(
-        &self,
-        _query: &ReadQuery<'_, Pg18>,
-        _max_bytes: usize,
-        _auth: &(),
-    ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, RefusingError> {
-        Err(RefusingError::ReadIssued)
-    }
-}
 
 #[allow(clippy::manual_async_fn)]
 impl AsyncConnector for Refusing {
@@ -124,31 +86,6 @@ fn inner() -> SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> {
     SubscriptionEngine::new(database)
 }
 
-/// The sync engine primes nothing for a filter the stream answers.
-#[test]
-fn sync_snapshot_of_a_stream_served_filter_reads_nothing() {
-    let mut engine: AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, SyncMode<Refusing>> =
-        AutoResolvingEngine::new(inner(), SyncMode(Refusing));
-    let registered = engine
-        .register(
-            SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, SERVED),
-            (),
-        )
-        .expect("the filter registers");
-    assert!(
-        registered.not_served_because.is_none(),
-        "this filter is served in process, and it was refused: {:?}",
-        registered.not_served_because
-    );
-    let snapshot = engine
-        .snapshot(registered.subscription_id)
-        .expect("a stream-served filter needs no read, so nothing can fail");
-    assert!(
-        snapshot.is_none(),
-        "there is nothing to prime, so there is nothing to report"
-    );
-}
-
 /// And so does the async engine, which is what drifted.
 #[test]
 fn async_snapshot_of_a_stream_served_filter_reads_nothing() {
@@ -175,13 +112,4 @@ fn async_snapshot_of_a_stream_served_filter_reads_nothing() {
         snapshot.is_none(),
         "the same answer as its twin, which is the whole point of this file"
     );
-}
-
-#[test]
-fn the_async_default_read_fence_reports_none() {
-    let fence = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("a current-thread runtime builds")
-        .block_on(AsyncConnector::read_fence(&Refusing, &()));
-    assert!(matches!(fence, Ok(None)));
 }

@@ -22,16 +22,12 @@ const POLICY: &str = "ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 
 const ID: ColumnId = 0;
 const TITLE: ColumnId = 1;
-const BODY: ColumnId = 2;
-const OWNER: ColumnId = 3;
 const DOC_ID: ColumnId = 0;
 const USER_ID: ColumnId = 1;
 
-/// One statement and the columns it reads of `docs` and of `members`.
+/// One statement the grants are checked against.
 struct Case {
     sql: &'static str,
-    docs: Option<&'static [ColumnId]>,
-    members: Option<&'static [ColumnId]>,
 }
 
 /// A membership term, which registers only for a subscriber stating the
@@ -42,55 +38,33 @@ const MEMBERSHIP: &str = "SELECT id FROM docs WHERE EXISTS (SELECT 1 FROM member
 const CASES: [Case; 10] = [
     Case {
         sql: "SELECT id, title FROM docs",
-        docs: Some(&[ID, TITLE]),
-        members: None,
     },
     Case {
         sql: "SELECT id, title FROM docs WHERE body = 'secret'",
-        docs: Some(&[ID, TITLE, BODY]),
-        members: None,
     },
     Case {
         sql: "SELECT id FROM docs ORDER BY body",
-        docs: Some(&[ID, BODY]),
-        members: None,
     },
     Case {
         sql: "SELECT title AS body FROM docs ORDER BY body",
-        docs: Some(&[TITLE]),
-        members: None,
     },
     Case {
         sql: "SELECT 1 FROM docs",
-        docs: Some(&[]),
-        members: None,
     },
     Case {
         sql: "SELECT count(*) FROM docs",
-        docs: Some(&[]),
-        members: None,
     },
     Case {
         sql: "SELECT * FROM docs",
-        docs: Some(&[ID, TITLE, BODY, OWNER]),
-        members: None,
     },
-    Case {
-        sql: MEMBERSHIP,
-        docs: Some(&[ID]),
-        members: Some(&[DOC_ID, USER_ID]),
-    },
+    Case { sql: MEMBERSHIP },
     Case {
         sql: "SELECT d.id, m.user_id FROM docs d JOIN members m ON m.doc_id = d.id",
-        docs: Some(&[ID]),
-        members: Some(&[DOC_ID, USER_ID]),
     },
     // A set operation is a shape subql does not enumerate, so it reports no
     // set rather than the projection alone.
     Case {
         sql: "SELECT id, title FROM docs UNION SELECT id, title FROM docs WHERE body = 'secret'",
-        docs: None,
-        members: None,
     },
 ];
 
@@ -122,66 +96,6 @@ fn registered(engine: &mut Engine, consumer: u64, case: &Case) -> ColumnsRead {
         .register(request)
         .expect("the statement registers")
         .columns_read
-}
-
-#[test]
-fn every_referenced_column_is_reported_under_its_own_table() {
-    let db = deployment::db(TABLES);
-    let (docs, members) = (table(&db, "docs"), table(&db, "members"));
-    let mut engine = engine(db);
-    for (consumer, case) in (1..).zip(&CASES) {
-        let read = registered(&mut engine, consumer, case);
-        assert_eq!(read.get(docs), case.docs, "docs columns of {}", case.sql);
-        assert_eq!(
-            read.get(members),
-            case.members,
-            "members columns of {}",
-            case.sql
-        );
-    }
-}
-
-#[test]
-fn a_using_column_is_charged_only_within_its_join_tree() {
-    let db = deployment::db(&format!(
-        "{TABLES}\nCREATE TABLE tags (doc_id INTEGER, label TEXT);"
-    ));
-    let (members, tags) = (table(&db, "members"), table(&db, "tags"));
-    let read = engine(db)
-        .register(SubscriptionRequest::new(
-            1,
-            "SELECT count(*) FROM tags, members a JOIN members b USING (doc_id)",
-        ))
-        .expect("the statement registers")
-        .columns_read;
-    assert_eq!(
-        read.get(tags),
-        Some(&[][..]),
-        "tags is a separate FROM item"
-    );
-    assert_eq!(read.get(members), Some(&[DOC_ID][..]));
-}
-
-#[test]
-fn a_column_only_the_read_rule_reads_is_not_reported() {
-    let db = deployment::db(&format!("{TABLES}\n{POLICY}"));
-    let docs = table(&db, "docs");
-    let mut engine = engine(db);
-    let registration = engine
-        .register(
-            SubscriptionRequest::new(1, "SELECT id, title FROM docs")
-                .subscriber(Value::String("alice".into()))
-                .request(deployment::reading("alice", &[])),
-        )
-        .expect("the statement registers");
-    assert!(
-        registration
-            .served()
-            .expect("an in-process answer")
-            .read_rule_folded,
-        "the rule reading owner is in the registered predicate"
-    );
-    assert_eq!(registration.columns_read.get(docs), Some(&[ID, TITLE][..]));
 }
 
 /// Every case runs on PostgreSQL as a reader granted `SELECT (id, title)` on

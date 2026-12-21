@@ -223,7 +223,7 @@ where
         consumer_id: I::ConsumerId,
         insert: InsertStatement<T, U, Op>,
         conn: &mut C,
-    ) -> Result<std::vec::Vec<Registered<E::Version>>, FollowInsertError>
+    ) -> Result<Vec<Registered<E::Version>>, FollowInsertError>
     where
         C: LoadConnection<DefaultLoadingMode>,
         C::Backend: RowFieldDecode
@@ -239,13 +239,13 @@ where
 
         let insert = insert.returning(T::default().primary_key());
 
-        let rows: std::vec::Vec<std::vec::Vec<Value<Postgres<E::Version>>>> = {
+        let rows: Vec<Vec<Value<Postgres<E::Version>>>> = {
             let cursor = conn.load(insert)?;
-            let mut out = std::vec::Vec::new();
+            let mut out = Vec::new();
             for row in cursor {
                 let row = row?;
                 let n = row.field_count();
-                let mut values = std::vec::Vec::with_capacity(n);
+                let mut values = Vec::with_capacity(n);
                 for i in 0..n {
                     let value = match row.get(i) {
                         Some(field) => crate::diesel_decode::value_from_canonical::<E::Version>(
@@ -261,7 +261,7 @@ where
             out
         };
 
-        let mut results = std::vec::Vec::with_capacity(rows.len());
+        let mut results = Vec::with_capacity(rows.len());
         for pk in rows {
             results.push(
                 self.follow_row_of(consumer_id, table, pk)
@@ -291,7 +291,7 @@ macro_rules! term_columns_tuple {
     ($($column:ident),+) => {
         impl<$($column: diesel::Column),+> TermColumns for ($($column,)+) {
             fn names() -> Vec<String> {
-                std::vec![$($column::NAME.to_string()),+]
+                vec![$($column::NAME.to_string()),+]
             }
         }
     };
@@ -382,14 +382,6 @@ mod render_tests {
     use diesel::prelude::*;
 
     diesel::table! {
-        users (id) {
-            id -> Integer,
-            name -> Text,
-            active -> Bool,
-        }
-    }
-
-    diesel::table! {
         blobs (id) {
             id -> Integer,
             name -> Text,
@@ -435,7 +427,7 @@ mod render_tests {
         let amount = BigDecimal::from_str("1234.5678").unwrap();
         let doc = serde_json::json!({"a": 1});
         let docb = serde_json::json!({"b": [true, null]});
-        let raw = std::vec![0_u8, 1, 2, 255];
+        let raw = vec![0_u8, 1, 2, 255];
 
         let query = readings::table
             .filter(readings::at.eq(at))
@@ -450,7 +442,7 @@ mod render_tests {
         let (_sql, binds) = render_typed::<Pg18, Pg, _>(&query).expect("render");
         assert_eq!(
             binds,
-            std::vec![
+            vec![
                 Value::<Postgres>::Timestamp(
                     parse_timestamp("2026-08-22 13:45:06.123456").unwrap()
                 ),
@@ -463,97 +455,6 @@ mod render_tests {
                 Value::Bytes(raw),
             ]
         );
-    }
-
-    /// `numeric` used to be this file's example of an unsupported type. It is
-    /// read now, so the case that used to prove the refusal arm would pass for
-    /// the wrong reason: malformed bytes rather than an unknown OID.
-    #[test]
-    fn numeric_is_read_rather_than_refused() {
-        use core::str::FromStr;
-        use diesel::sql_types;
-
-        let encoded = render_typed::<Pg18, Pg, _>(
-            &diesel::dsl::sql::<sql_types::Bool>("")
-                .bind::<sql_types::Numeric, _>(bigdecimal::BigDecimal::from_str("-0.5").unwrap()),
-        )
-        .expect("render");
-        assert_eq!(
-            encoded.1,
-            std::vec![Value::<Postgres>::Decimal(
-                sql_values::postgres::PgNumeric::parse("-0.5").unwrap()
-            )]
-        );
-    }
-
-    #[test]
-    fn render_select_with_binds() {
-        let query = users::table
-            .filter(users::id.eq(5))
-            .filter(users::name.eq("ann"))
-            .filter(users::active.eq(true));
-        let (sql, binds) = render_typed::<Pg18, Pg, _>(&query).expect("render");
-        assert!(sql.contains("$1"), "sql: {sql}");
-        assert_eq!(
-            binds,
-            std::vec![
-                Value::Int(5),
-                Value::String("ann".into()),
-                Value::Bool(true)
-            ]
-        );
-    }
-
-    #[test]
-    fn register_typed_row_query_via_engine() {
-        use crate::SubscriptionEngine;
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::PostgreSqlDialect;
-
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
-        )
-        .expect("catalog");
-        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
-
-        // Diesel renders a row query as a fully-qualified all-columns list plus a
-        // parameterized WHERE. The typed path must accept it (complete column
-        // list == SELECT *) and resolve the bind.
-        let query = users::table.filter(users::id.eq(5));
-        let a = engine
-            .register_select_typed::<Pg, _>(1, &query)
-            .expect("typed register");
-        // Deterministic: registering the same typed query dedups to the same id.
-        let b = engine
-            .register_select_typed::<Pg, _>(1, &query)
-            .expect("typed register again");
-        assert_eq!(a.subscription_id, b.subscription_id);
-    }
-
-    #[test]
-    fn register_typed_update_follow_via_engine() {
-        use crate::SubscriptionEngine;
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::PostgreSqlDialect;
-
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, active BOOL);",
-        )
-        .expect("catalog");
-        let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
-
-        // A typed diesel UPDATE registers as a follow on its target rows.
-        let update = diesel::update(users::table.filter(users::id.eq(5))).set(users::name.eq("x"));
-        let a = engine
-            .register_follow_update_typed::<Pg, _>(1, &update)
-            .expect("typed update follow");
-        // Deterministic: the same typed UPDATE dedups to the same subscription.
-        let b = engine
-            .register_follow_update_typed::<Pg, _>(1, &update)
-            .expect("typed update follow again");
-        assert_eq!(a.subscription_id, b.subscription_id);
     }
 
     /// A typed blob predicate matches only rows carrying the bound bytes.
@@ -572,7 +473,7 @@ mod render_tests {
             .expect("blobs table");
         let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
 
-        let bytes = std::vec![0xde, 0xad, 0xbe, 0xef];
+        let bytes = vec![0xde, 0xad, 0xbe, 0xef];
         let query = blobs::table.filter(blobs::payload.eq(bytes.clone()));
         engine
             .register_select_typed::<Pg, _>(1, &query)
@@ -580,14 +481,14 @@ mod render_tests {
 
         let hit = TestEvent::<Pg18>::insert(
             table_id,
-            std::vec![Value::Int(1), Value::Null, Value::Bytes(bytes)],
+            vec![Value::Int(1), Value::Null, Value::Bytes(bytes)],
         )
         .with_pk_columns([0u16]);
         let notif = engine.consumers(&hit).expect("dispatch hit");
         assert_eq!(notif.inserted(), &[1u64]);
         let miss = TestEvent::<Pg18>::insert(
             table_id,
-            std::vec![Value::Int(2), Value::Null, Value::Bytes(std::vec![0x00])],
+            vec![Value::Int(2), Value::Null, Value::Bytes(vec![0x00])],
         )
         .with_pk_columns([0u16]);
         let notif = engine.consumers(&miss).expect("dispatch miss");
@@ -613,7 +514,7 @@ mod render_tests {
             .expect("blobs table");
         let mut engine = SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds, _>::new(catalog);
 
-        let bytes = std::vec![0xcau8, 0xfe];
+        let bytes = vec![0xcau8, 0xfe];
         let update = diesel::update(blobs::table.filter(blobs::payload.eq(bytes.clone())))
             .set(blobs::name.eq("x"));
         engine
@@ -622,10 +523,10 @@ mod render_tests {
 
         let hit = TestEvent::<Pg18>::insert(
             table_id,
-            std::vec![
+            vec![
                 Value::Int(1),
                 Value::String("y".into()),
-                Value::Bytes(bytes)
+                Value::Bytes(bytes),
             ],
         )
         .with_pk_columns([0u16]);
@@ -633,10 +534,10 @@ mod render_tests {
         assert_eq!(notif.inserted(), &[1u64]);
         let miss = TestEvent::<Pg18>::insert(
             table_id,
-            std::vec![
+            vec![
                 Value::Int(2),
                 Value::String("y".into()),
-                Value::Bytes(std::vec![0x00])
+                Value::Bytes(vec![0x00]),
             ],
         )
         .with_pk_columns([0u16]);

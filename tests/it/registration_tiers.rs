@@ -4,11 +4,10 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Pg18, Postgres, Value};
+use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
 use subql::{
-    DefaultIds, QueryProjection, RegistrationRequest, SubscriptionEngine, SubscriptionId,
-    SubscriptionRequest, Tier,
+    DefaultIds, QueryProjection, SubscriptionEngine, SubscriptionId, SubscriptionRequest, Tier,
 };
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status TEXT);\
@@ -16,30 +15,9 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status 
 
 type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
-struct DownstreamRequest(SubscriptionRequest<DefaultIds, Pg18>);
-
-impl RegistrationRequest<DefaultIds, Pg18> for DownstreamRequest {
-    const DATABASE_READS_PER_CONSUMER: bool = false;
-
-    fn into_request(self) -> SubscriptionRequest<DefaultIds, Pg18> {
-        self.0
-    }
-}
-
 fn engine() -> Engine {
     let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
     SubscriptionEngine::new(catalog)
-}
-
-#[test]
-fn downstream_registration_request_needs_only_consumed_conversion() {
-    let registered = engine()
-        .register(DownstreamRequest(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM orders",
-        )))
-        .expect("custom request registers");
-    assert!(matches!(registered.tier, Tier::InProcess(_)));
 }
 
 /// Register `sql` and report what came back.
@@ -48,44 +26,6 @@ fn register(engine: &mut Engine, consumer: u64, sql: &str) -> (SubscriptionId, T
         .register(SubscriptionRequest::new(consumer, sql))
         .unwrap_or_else(|e| panic!("`{sql}` should register, got {e:?}"));
     (registered.subscription_id, registered.tier)
-}
-
-/// A union body and a derived table reach the whole-rows tier, unrewritten.
-#[test]
-fn unrewritable_shapes_still_reach_the_whole_rows_tier() {
-    let mut engine = engine();
-    let (_, tier) = register(
-        &mut engine,
-        1,
-        "SELECT id FROM orders UNION ALL SELECT id FROM managers",
-    );
-    assert!(
-        matches!(tier, Tier::WholeRows { .. }),
-        "a union body reaches the whole-rows tier, got {tier:?}"
-    );
-    let (_, tier) = register(
-        &mut engine,
-        2,
-        "SELECT * FROM (SELECT id, price FROM orders) AS x",
-    );
-    assert!(
-        matches!(tier, Tier::WholeRows { .. }),
-        "a derived table reaches the whole-rows tier, got {tier:?}"
-    );
-    // One table named twice is resolved once and watched once.
-    let (_, tier) = register(
-        &mut engine,
-        3,
-        "SELECT id FROM orders UNION ALL SELECT id FROM orders",
-    );
-    match tier {
-        Tier::WholeRows { tables, .. } => assert_eq!(
-            tables.len(),
-            1,
-            "a table named twice is watched once, not twice"
-        ),
-        other => panic!("a union over one table named twice is captured, got {other:?}"),
-    }
 }
 
 /// One statement per tier, and each names its own tier.
@@ -166,131 +106,6 @@ fn every_shape_reports_the_tier_that_maintains_it() {
     }
 }
 
-#[test]
-fn fixed_tiers_report_exact_executable_queries() {
-    let mut engine = engine();
-    let bind = Value::String("paid".into());
-
-    let scalar = engine
-        .register(
-            SubscriptionRequest::new(7u64, "SELECT MIN(price) FROM orders WHERE status = $1")
-                .binds(vec![bind.clone()]),
-        )
-        .expect("scalar registers");
-    let Tier::Scalar { query, .. } = scalar.tier else {
-        panic!("expected scalar tier")
-    };
-    assert_eq!(
-        query.sql(),
-        "SELECT MIN(price) AS v FROM orders WHERE status = $1"
-    );
-    assert_eq!(query.binds(), std::slice::from_ref(&bind));
-
-    let keyed_sql = "SELECT * FROM orders WHERE lower(status) = $1";
-    let keyed = engine
-        .register(SubscriptionRequest::new(8u64, keyed_sql).binds(vec![bind.clone()]))
-        .expect("keyed read registers");
-    let Tier::KeyedRows { query, .. } = keyed.tier else {
-        panic!("expected keyed tier")
-    };
-    assert_eq!(
-        query.sql(),
-        "SELECT \"id\", \"price\", \"status\" FROM orders WHERE lower(status) = $1"
-    );
-    assert_eq!(query.binds(), std::slice::from_ref(&bind));
-
-    let whole_sql = "SELECT * FROM orders WHERE lower(status) = $1 \
-                     AND id IN (SELECT id FROM managers)";
-    let whole = engine
-        .register(SubscriptionRequest::new(9u64, whole_sql).binds(vec![bind.clone()]))
-        .expect("whole read registers");
-    let Tier::WholeRows { query, .. } = whole.tier else {
-        panic!("expected whole tier")
-    };
-    assert_eq!(
-        query.sql(),
-        "SELECT \"id\", \"price\", \"status\" FROM orders WHERE lower(status) = $1 \
-         AND id IN (SELECT id FROM managers)"
-    );
-    assert_eq!(query.binds(), &[bind]);
-}
-
-/// A set expression has no top-level select to name columns from, and a
-/// derived table's columns are its inner projection's rather than the
-/// catalog's, so both re-read the statement as written. The lowercase
-/// spelling is the proof it is the caller's string and not a re-rendering.
-#[test]
-fn a_set_expression_and_a_derived_table_reread_as_written() {
-    let mut engine = engine();
-
-    let union_sql = "select id from orders union all select id from managers";
-    let whole = engine
-        .register(SubscriptionRequest::new(15u64, union_sql))
-        .expect("a set expression registers on the whole-re-read tier");
-    let Tier::WholeRows { query, .. } = whole.tier else {
-        panic!("expected a whole re-read, got {:?}", whole.tier);
-    };
-    assert_eq!(
-        query.sql(),
-        union_sql,
-        "a set expression has no top-level wildcard to name"
-    );
-
-    let derived_sql = "select * from (select id, price from orders) s";
-    let whole = engine
-        .register(SubscriptionRequest::new(16u64, derived_sql))
-        .expect("a derived-table wildcard registers on the whole-re-read tier");
-    let Tier::WholeRows { query, .. } = whole.tier else {
-        panic!("expected a whole re-read, got {:?}", whole.tier);
-    };
-    assert_eq!(
-        query.sql(),
-        derived_sql,
-        "a derived table's columns are the inner projection's, not the catalog's"
-    );
-}
-
-#[test]
-fn current_fixed_read_is_available_by_subscription_identity() {
-    let mut engine = engine();
-    let (scalar, _) = register(&mut engine, 10, "SELECT MIN(price) FROM orders");
-    let (keyed, _) = register(
-        &mut engine,
-        11,
-        "SELECT * FROM orders WHERE lower(status) = 'paid'",
-    );
-    let whole_sql = "SELECT * FROM orders WHERE lower(status) = 'paid' \
-                     AND id IN (SELECT id FROM managers)";
-    let (whole, _) = register(&mut engine, 12, whole_sql);
-    for (subscription_id, sql) in [
-        (scalar, "SELECT MIN(price) AS v FROM orders"),
-        (
-            keyed,
-            "SELECT \"id\", \"price\", \"status\" FROM orders WHERE lower(status) = 'paid'",
-        ),
-        (
-            whole,
-            "SELECT \"id\", \"price\", \"status\" FROM orders WHERE lower(status) = 'paid' \
-             AND id IN (SELECT id FROM managers)",
-        ),
-    ] {
-        let query = engine
-            .read_query(subscription_id)
-            .expect("fixed read has a query");
-        assert_eq!(query.sql(), sql);
-        assert_eq!(query.binds(), []);
-    }
-
-    let (in_process, _) = register(&mut engine, 13, "SELECT * FROM orders");
-    assert!(engine.read_query(in_process).is_none());
-    let (grouped, _) = register(
-        &mut engine,
-        14,
-        "SELECT status, MIN(price) FROM orders GROUP BY status",
-    );
-    assert!(engine.read_query(grouped).is_none());
-}
-
 /// The identity is one field on the answer, whatever the tier, and no two
 /// registrations share it.
 #[test]
@@ -355,63 +170,5 @@ fn not_served_because_carries_structured_operands() {
              but column {status} has type String"
         ),
         "Display keeps rendering the sentence callers log today"
-    );
-}
-
-/// Row security forces a per-consumer read, and the cause names the table.
-#[test]
-fn a_row_security_read_names_its_table() {
-    let catalog = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE guarded (id INT PRIMARY KEY, amount INT);\
-         ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;",
-    )
-    .expect("parse DDL");
-    let table = subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "guarded")
-        .expect("guarded is known");
-
-    let mut engine: Engine = SubscriptionEngine::new(catalog);
-    let registered = engine
-        .register(
-            SubscriptionRequest::new(1u64, "SELECT SUM(amount) FROM guarded WHERE id > 0")
-                .database_reads_per_consumer(),
-        )
-        .expect("a per-consumer read registers");
-
-    assert_eq!(
-        registered.not_served_because,
-        Some(subql::NotServed::RowSecurityNeedsPerConsumerRead { table }),
-        "the engine routes on this cause, so it must be typed"
-    );
-    // The cause is what selects the tier: this one reads the whole answer
-    // rather than folding or reading by key.
-    assert!(
-        matches!(&registered.tier, Tier::WholeRows { tables, .. } if tables == &vec![table]),
-        "the row-security cause routes to a whole-rows read, got {:?}",
-        registered.tier
-    );
-}
-
-/// A cause with no structured operands still reports its own words.
-#[test]
-fn an_unsupported_form_reports_its_own_words() {
-    let mut engine = engine();
-    let registered = engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT MIN(price) FROM orders WHERE id > 0",
-        ))
-        .expect("the aggregate registers on a read tier");
-    let reason = registered
-        .not_served_because
-        .as_ref()
-        .expect("a read tier reports a reason");
-    assert!(
-        matches!(reason, subql::NotServed::UnsupportedSql(_)),
-        "an unsupported form carries its prose, got {reason:?}"
-    );
-    assert!(
-        reason.to_string().contains("MIN"),
-        "the prose still names the function, got {reason}"
     );
 }

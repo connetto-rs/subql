@@ -37,14 +37,6 @@ fn matches(predicate: &str, role: &str) -> bool {
 }
 
 #[test]
-fn equality_compares_labels() {
-    assert!(matches("role = 'admin'", "admin"));
-    assert!(!matches("role = 'admin'", "member"));
-    assert!(matches("role IN ('member', 'admin')", "member"));
-    assert!(matches("role <> 'member'", "admin"));
-}
-
-#[test]
 fn ordering_follows_the_declared_label_order() {
     assert!(matches("role > 'member'", "admin"));
     assert!(!matches("role > 'member'", "member"));

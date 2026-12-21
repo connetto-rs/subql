@@ -120,7 +120,7 @@ pub fn resolve_table_parts<V: PgVersion + 'static, DB: DatabaseLike>(
     let unqualified_id = catalog_helpers::table_id_in_schema::<V, DB>(database, None, table);
     resolve_table_ids(qualified_id, unqualified_id, || {
         (
-            schema.map(|schema| std::format!("{schema}.{table}")),
+            schema.map(|schema| format!("{schema}.{table}")),
             table.to_string(),
         )
     })

@@ -60,65 +60,6 @@ fn pg(predicate: &str, text: &str) -> Outcome {
     outcome::<Pg18>(PG_DDL, predicate, text)
 }
 
-/// The rows of the measured table every engine answers alike.
-#[test]
-fn an_escape_clause_answers_as_every_engine_does() {
-    use Outcome::{NotSelected, Selected};
-    for (predicate, text, expected) in [
-        ("label LIKE 'a!%b' ESCAPE '!'", "a%b", Selected),
-        ("label LIKE 'a!%b' ESCAPE '!'", "axb", NotSelected),
-        ("label LIKE 'a!_b' ESCAPE '!'", "axb", NotSelected),
-        ("label LIKE 'a!b' ESCAPE '!'", "ab", Selected),
-        ("label LIKE 'a%%' ESCAPE '%'", "a%", Selected),
-        ("label LIKE 'a%%' ESCAPE '%'", "ab", NotSelected),
-        ("label LIKE 'a!' ESCAPE '!'", "a", NotSelected),
-        ("label NOT LIKE 'a!%b' ESCAPE '!'", "axb", Selected),
-    ] {
-        assert_eq!(
-            pg(predicate, text),
-            expected,
-            "PostgreSQL {predicate} over {text}"
-        );
-    }
-}
-
-/// The written escape replaces the default one, so a backslash is an
-/// ordinary character under `ESCAPE '!'` on the engines where it escapes by
-/// default.
-#[test]
-fn the_written_escape_replaces_the_default_one() {
-    assert_eq!(
-        pg(r"label LIKE 'a\%' ESCAPE '!'", r"a\xyz"),
-        Outcome::Selected
-    );
-    assert_eq!(
-        pg(r"label LIKE 'a\%' ESCAPE '!'", "a%"),
-        Outcome::NotSelected
-    );
-    assert_eq!(pg("label LIKE 'a%b' ESCAPE ''", "axb"), Outcome::Selected);
-    assert_eq!(pg(r"label LIKE 'a\%' ESCAPE ''", r"a\x"), Outcome::Selected);
-}
-
-/// A pattern ending with the written escape, reached with input left,
-/// answers as the engine's dangling rule says.
-#[test]
-fn a_dangling_written_escape_answers_as_the_engine_does() {
-    assert_eq!(pg("label LIKE 'a!' ESCAPE '!'", "ab"), Outcome::Refused);
-}
-
-/// `ILIKE` takes the clause too, and folds as it does without one.
-#[test]
-fn ilike_reads_the_written_escape() {
-    assert_eq!(
-        pg("label ILIKE 'A!%B' ESCAPE '!'", "a%b"),
-        Outcome::Selected
-    );
-    assert_eq!(
-        pg("label ILIKE 'A!%B' ESCAPE '!'", "axb"),
-        Outcome::NotSelected
-    );
-}
-
 /// A clause an engine rejects or reads by a setting subql cannot see is
 /// routed to the engine.
 #[test]

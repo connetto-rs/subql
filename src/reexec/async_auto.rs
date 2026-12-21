@@ -740,7 +740,7 @@ where
             return Ok(None);
         };
         let query = ctx.query.clone();
-        Ok(Some(ResolveJob::Keyed(std::boxed::Box::new(KeyedJob {
+        Ok(Some(ResolveJob::Keyed(Box::new(KeyedJob {
             plan,
             keys,
             query,
@@ -822,7 +822,7 @@ where
                     max_keys,
                 } = *job;
                 let mut scoped = super::plan::ScopedRead::new(&plan).map_err(|e| {
-                    ReExecError::Dispatch(crate::DispatchError::VmError(std::format!("{e}")))
+                    ReExecError::Dispatch(crate::DispatchError::VmError(format!("{e}")))
                 })?;
                 let mut columns = Vec::new();
                 let mut present: KeyedRows<E::Version> = Vec::new();
@@ -832,7 +832,7 @@ where
                 // unbounded request disables the only read ceiling it has.
                 for batch in super::auto::KeyBatches::new(&keys, max_keys) {
                     let Some(sql) = scoped.render::<E::Version>(batch).map_err(|e| {
-                        ReExecError::Dispatch(crate::DispatchError::VmError(std::format!("{e}")))
+                        ReExecError::Dispatch(crate::DispatchError::VmError(format!("{e}")))
                     })?
                     else {
                         continue;
@@ -868,9 +868,7 @@ where
                             super::auto::KeyedPage::Resume(remaining) => remaining,
                         };
                         let Some(next) = scoped.render::<E::Version>(&remaining).map_err(|e| {
-                            ReExecError::Dispatch(crate::DispatchError::VmError(std::format!(
-                                "{e}"
-                            )))
+                            ReExecError::Dispatch(crate::DispatchError::VmError(format!("{e}")))
                         })?
                         else {
                             break;

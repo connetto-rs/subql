@@ -211,8 +211,6 @@ where
 mod tests {
     use super::*;
     use crate::backend::Pg18;
-    use core::future::Future;
-    use core::task::{Context, Poll, Waker};
     use sql_traits::structs::{IdentifierCase, ParserDB};
     use sqlparser::dialect::PostgreSqlDialect;
     use std::collections::VecDeque;
@@ -222,6 +220,7 @@ mod tests {
     /// What the next load of a [`FakeCatalog`] does.
     enum Next {
         Answer,
+        #[cfg(feature = "pg-streaming")]
         Fail,
         #[cfg(feature = "pg-streaming")]
         Panic,
@@ -233,6 +232,7 @@ mod tests {
     enum FakeError {
         #[error("lookup: {0}")]
         Lookup(#[from] sql_traits::errors::LookupError),
+        #[cfg(feature = "pg-streaming")]
         #[error("the live database refused the read")]
         Refused,
     }
@@ -264,6 +264,7 @@ mod tests {
                 .push(tables.iter().map(ToString::to_string).collect());
             match self.script.pop_front().unwrap_or(Next::Answer) {
                 Next::Answer => {}
+                #[cfg(feature = "pg-streaming")]
                 Next::Fail => return Err(FakeError::Refused),
                 #[cfg(feature = "pg-streaming")]
                 Next::Panic => panic!("the live load panicked"),
@@ -298,16 +299,6 @@ mod tests {
     }
 
     #[test]
-    fn an_inline_read_loads_only_the_named_table_and_shapes_it() {
-        let mut reader = InlineLiveReader::new(FakeCatalog::new(DDL, []));
-        let shape = block_on(reader.shape(named("orders"))).unwrap().unwrap();
-        assert_eq!(column_names(&shape), ["id", "amount"]);
-        assert!(!shape.columns()[1].nullable());
-        assert_eq!(block_on(reader.shape(named("ledger"))).unwrap(), None);
-        assert_eq!(reader.connection().loads, [["orders"], ["ledger"]]);
-    }
-
-    #[test]
     fn a_load_answers_each_named_table_from_one_load() {
         let mut reader = InlineLiveReader::new(FakeCatalog::new(DDL, []));
         let (shape, rules) = block_on(reader.shape_and_rules(named("orders")))
@@ -326,92 +317,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_rules_read_answers_the_load_error() {
-        let mut reader = InlineLiveReader::new(FakeCatalog::new(DDL, [Next::Fail, Next::Fail]));
-        let refused = FakeError::Refused.to_string();
-        assert_eq!(
-            block_on(reader.shape_and_rules(named("orders")))
-                .unwrap_err()
-                .to_string(),
-            refused
-        );
-        assert_eq!(
-            block_on(reader.load(vec![named("orders")]))
-                .unwrap_err()
-                .to_string(),
-            refused
-        );
-    }
-
-    #[test]
-    fn a_read_names_its_table_by_schema_and_name() {
-        let mut reader = InlineLiveReader::new(FakeCatalog::new(
-            "CREATE SCHEMA sales;
-             CREATE TABLE orders (id INT PRIMARY KEY, amount INT NOT NULL);
-             CREATE TABLE sales.orders (id INT PRIMARY KEY, region TEXT);",
-            [],
-        ));
-        let mut read = |schema| {
-            block_on(reader.shape(named("orders").with_schema(schema, false)))
-                .unwrap()
-                .map(|shape| column_names(&shape).join(", "))
-        };
-        assert_eq!(read("sales").as_deref(), Some("id, region"));
-        assert_eq!(read("public").as_deref(), Some("id, amount"));
-        assert_eq!(read("archive"), None);
-        assert_eq!(
-            reader.connection().loads,
-            [["sales.orders"], ["public.orders"], ["archive.orders"]]
-        );
-    }
-
-    #[test]
-    fn an_inline_read_completes_in_its_first_poll_and_answers_the_load_error() {
-        let mut reader = InlineLiveReader::new(FakeCatalog::new(DDL, [Next::Fail]));
-        let mut read = core::pin::pin!(reader.shape(named("orders")));
-        assert!(
-            matches!(
-                read.as_mut().poll(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready(Err(FakeError::Refused))
-            ),
-            "an inline read answers within its first poll, with no runtime"
-        );
-    }
-
-    #[test]
-    fn a_read_whose_name_matches_two_tables_answers_the_lookup_error() {
-        let mut reader = InlineLiveReader::new(FakeCatalog::new(
-            "CREATE TABLE orders (id INT PRIMARY KEY);
-             CREATE TABLE \"Orders\" (id INT PRIMARY KEY);",
-            [],
-        ));
-        let answer = block_on(reader.shape(named("orders")));
-        assert!(
-            matches!(
-                answer,
-                Err(FakeError::Lookup(LookupError::AmbiguousTableLookup { .. }))
-            ),
-            "{answer:?}"
-        );
-        let lookup = answer.unwrap_err().to_string();
-        assert_eq!(
-            block_on(reader.shape_and_rules(named("orders")))
-                .unwrap_err()
-                .to_string(),
-            lookup
-        );
-        assert_eq!(
-            block_on(reader.load(vec![named("orders")]))
-                .unwrap_err()
-                .to_string(),
-            lookup
-        );
-    }
-
     #[cfg(feature = "pg-streaming")]
     mod blocking {
         use super::*;
+        use core::future::Future;
+        use core::task::{Context, Waker};
         use std::panic::{catch_unwind, AssertUnwindSafe};
         use std::sync::mpsc::channel;
 

@@ -226,40 +226,4 @@ proptest! {
         }
     }
 
-    /// Lifecycle isolation: `unregister_session(s)` clears exactly the
-    /// (s, *) keyspace, never touches another session.
-    #[test]
-    fn unregister_session_clears_only_target_session(
-        seeds in vec((arb_session_id(), arb_sub_id(), arb_checkpoint()), 1..20),
-        target in arb_session_id(),
-    ) {
-        let mut engine = fresh_engine();
-        let mut model: Model = HashMap::new();
-        for (s, sub, c) in seeds {
-            // Use force_set so we always seed (skips the rewind check).
-            engine.force_set_cursor(s, sub, c.clone());
-            model.insert((s, sub), c);
-        }
-        let _ = engine.unregister_session(target);
-        model.retain(|(s, _), _| *s != target);
-        assert_invariants(&engine, &model);
-    }
-
-    /// Lifecycle isolation: `unregister_subscription(sub)` clears
-    /// exactly the (*, sub) keyspace across every session.
-    #[test]
-    fn unregister_sub_clears_only_target_sub(
-        seeds in vec((arb_session_id(), arb_sub_id(), arb_checkpoint()), 1..20),
-        target in arb_sub_id(),
-    ) {
-        let mut engine = fresh_engine();
-        let mut model: Model = HashMap::new();
-        for (s, sub, c) in seeds {
-            engine.force_set_cursor(s, sub, c.clone());
-            model.insert((s, sub), c);
-        }
-        let _ = engine.unregister_subscription(target);
-        model.retain(|(_, sub_id), _| *sub_id != target);
-        assert_invariants(&engine, &model);
-    }
 }

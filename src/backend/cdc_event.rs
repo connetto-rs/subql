@@ -6,7 +6,7 @@ use crate::backend::{
     RowKind, ScalarKindOf, TableId, Value,
 };
 use core::cell::OnceCell;
-use std::{borrow::Cow, boxed::Box, vec::Vec};
+use std::borrow::Cow;
 
 /// What a row image says about one cell.
 ///
@@ -525,7 +525,7 @@ where
         .map(Value::Custom)
         .ok_or_else(|| crate::ValueError::Custom {
             column,
-            custom: std::format!("{custom:?}"),
+            custom: format!("{custom:?}"),
         })
 }
 
@@ -541,9 +541,7 @@ where
 ///
 /// Returns `None` when postcard cannot encode the tuple.
 #[must_use]
-pub fn encode_value_key<V: PgVersion + 'static>(
-    values: &[Value<Postgres<V>>],
-) -> Option<std::vec::Vec<u8>> {
+pub fn encode_value_key<V: PgVersion + 'static>(values: &[Value<Postgres<V>>]) -> Option<Vec<u8>> {
     postcard::to_allocvec(values).ok()
 }
 
@@ -605,15 +603,15 @@ mod cell_presence_tests {
             fn pk_columns<DB: sql_traits::prelude::DatabaseLike>(
                 &self,
                 _db: &DB,
-            ) -> std::vec::Vec<crate::ColumnId> {
+            ) -> Vec<crate::ColumnId> {
                 vec![0]
             }
 
             fn changed_columns<DB: sql_traits::prelude::DatabaseLike>(
                 &self,
                 _db: &DB,
-            ) -> std::vec::Vec<crate::ColumnId> {
-                std::vec::Vec::new()
+            ) -> Vec<crate::ColumnId> {
+                Vec::new()
             }
 
             fn value_at<DB: sql_traits::prelude::DatabaseLike>(
@@ -674,10 +672,7 @@ mod value_key_tests {
                 &[2, 5, 1, b'a', 5, 1, b'b'],
             ),
             (
-                vec![
-                    Value::String("ab".into()),
-                    Value::String(std::string::String::new()),
-                ],
+                vec![Value::String("ab".into()), Value::String(String::new())],
                 &[2, 5, 2, b'a', b'b', 5, 0],
             ),
             (vec![Value::Null], &[1, 1]),
@@ -729,7 +724,6 @@ mod canonical_group_key_tests {
     };
     use sql_traits::structs::TargetName;
     use sql_values::postgres::PgJsonb;
-    use std::{string::String, vec};
 
     fn column(kind: ScalarFamily) -> ColumnComparison<NoCustom> {
         column_with_collation(kind, ColumnCollation::DatabaseDefault)

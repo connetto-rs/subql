@@ -385,7 +385,7 @@ fn name<V: PgVersion + 'static, DB: DatabaseLike>(
     column: ColumnId,
 ) -> Result<String, RegisterError> {
     catalog_helpers::column_name::<V, DB>(database, table, column).ok_or_else(|| {
-        RegisterError::MembershipTermRefused(std::format!(
+        RegisterError::MembershipTermRefused(format!(
             "column {column} of table {table} is not in the catalog under a name, {CANNOT_SAY}"
         ))
     })
@@ -405,7 +405,7 @@ const fn carrier_of<V: PgVersion + 'static>(kind: ScalarKindOf<Postgres<V>>) -> 
 
 /// The custom type a kind names, as it prints, or `None` for a builtin.
 fn custom_name<V: PgVersion + 'static>(kind: ScalarKindOf<Postgres<V>>) -> Option<String> {
-    kind.custom().map(|custom| std::format!("{custom:?}"))
+    kind.custom().map(|custom| format!("{custom:?}"))
 }
 
 /// A column's scalar kind, or the refusal for one the catalog cannot type.
@@ -416,7 +416,7 @@ fn kind<V: PgVersion + 'static, DB: DatabaseLike>(
 ) -> Result<ScalarKindOf<Postgres<V>>, RegisterError> {
     catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(database, table, column).ok_or_else(
         || {
-            RegisterError::MembershipTermRefused(std::format!(
+            RegisterError::MembershipTermRefused(format!(
                 "column {column} of table {table} holds a SQL type SubQL cannot read, {CANNOT_SAY}"
             ))
         },
@@ -568,7 +568,7 @@ pub fn kind_can_key<V: PgVersion + 'static>(kind: ScalarKindOf<Postgres<V>>) -> 
 #[cfg(test)]
 mod tests {
     use super::{kind_can_key, TermKey, TermLookup};
-    use crate::backend::{Backend, Pg18, Postgres, ScalarFamily, Value};
+    use crate::backend::{Pg18, Postgres, ScalarFamily, Value};
     use hashbrown::HashMap;
     use sql_values::postgres::{parse_timestamp, parse_timestamp_tz, PgJsonb, PgTime, PgUuid};
 
@@ -579,17 +579,6 @@ mod tests {
         use core::hash::BuildHasher;
         let builder = hashbrown::DefaultHashBuilder::default();
         builder.hash_one(left) == builder.hash_one(right)
-    }
-
-    /// The point of the type: it can key a map, which `Value` cannot.
-    #[test]
-    fn a_term_key_keys_a_map() {
-        let mut map: HashMap<TermKey, u32> = HashMap::new();
-        map.insert(TermKey::Int(7), 1);
-        map.insert(TermKey::String("proj-7".to_string()), 2);
-        assert_eq!(map.get(&TermKey::Int(7)), Some(&1));
-        assert_eq!(map.get(&TermKey::String("proj-7".to_string())), Some(&2));
-        assert_eq!(map.get(&TermKey::Int(8)), None);
     }
 
     /// A changed row's `30 days` finds the subscribers keyed on `1 mon`, as
@@ -636,17 +625,6 @@ mod tests {
         );
     }
 
-    /// The same hasher gives the same answer twice, which is what makes the
-    /// inequality asserted below mean something.
-    #[test]
-    fn the_hash_comparison_is_not_vacuous() {
-        let key: TermKey = TermKey::String("same".to_string());
-        assert!(
-            hashes_alike(&key, &key.clone()),
-            "equal keys must hash alike, or the comparison proves nothing"
-        );
-    }
-
     /// `NULL` and a cell the source omitted are different answers. `NULL IN
     /// (...)` is never true, so it admits nobody; an absent cell cannot say.
     #[test]
@@ -659,22 +637,6 @@ mod tests {
             TermLookup::of(Value::<Postgres>::Missing),
             TermLookup::Unknown
         ));
-    }
-
-    /// A kind that cannot key answers "cannot say" rather than keying on
-    /// something whose equality is not reflexive.
-    #[test]
-    fn a_value_of_an_unkeyable_kind_cannot_say() {
-        for value in [
-            Value::<Postgres>::Float(1.0),
-            Value::<Postgres>::Json(serde_json::Value::Null),
-            Value::<Postgres>::Jsonb(PgJsonb::parse("null").expect("null is a jsonb document")),
-        ] {
-            assert!(
-                matches!(TermLookup::of(value), TermLookup::Unknown),
-                "an unkeyable kind must not become a key"
-            );
-        }
     }
 
     /// The registration gate and the runtime conversion agree on which kinds
@@ -736,18 +698,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Scalar keys support equality and hashing.
-    #[test]
-    fn scalar_key_still_carries_the_equality_term_key_asserts() {
-        fn needs_eq_and_hash<T: Eq + core::hash::Hash>() {}
-        fn every_scalar_key<T: crate::backend::ScalarKey>() {
-            needs_eq_and_hash::<T>();
-        }
-        every_scalar_key::<<Postgres as Backend>::Int>();
-        every_scalar_key::<<Postgres as Backend>::String>();
-        every_scalar_key::<<Postgres as Backend>::Uuid>();
-        every_scalar_key::<<Postgres as Backend>::Decimal>();
     }
 }

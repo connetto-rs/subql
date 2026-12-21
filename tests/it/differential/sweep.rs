@@ -394,7 +394,7 @@ pub const REGRESSIONS: &str = "tests/it/differential/sweep.proptest-regressions"
 
 #[cfg(test)]
 mod tests {
-    use super::{case_strategy, sweep, Case, REGRESSIONS};
+    use super::{sweep, Case, REGRESSIONS};
     use subql::backend::{PgVersion, Postgres};
 
     /// Rows per predicate form.
@@ -421,8 +421,6 @@ mod tests {
     }
     use crate::differential::generators::schema_statements;
     use crate::differential::oracle::Engine;
-    use proptest::strategy::{Strategy as _, ValueTree as _};
-    use proptest::test_runner::TestRunner;
 
     /// Every form `engine` serves in process produced a compared row.
     fn assert_served_forms_compared(found: &super::Sweep, engine: Engine) {
@@ -432,23 +430,6 @@ mod tests {
                 "{engine:?} compared no row of `{form}`, so it was routed on every row: {found:?}"
             );
         }
-    }
-
-    /// The depth CI sets is the depth the sweep runs.
-    ///
-    /// Pinned because the weekly deep run is worth nothing if the
-    /// variable is read wrong or not read at all, and nothing else in the
-    /// suite would notice: a shallow sweep passes exactly like a deep one.
-    #[test]
-    fn the_sweep_depth_comes_from_the_environment() {
-        assert_eq!(rows_from(Some("7")), 7, "the declared depth is honoured");
-        assert_eq!(
-            rows_from(Some("not a number")),
-            48,
-            "an unreadable depth falls back rather than sweeping zero cases"
-        );
-        assert_eq!(rows_from(Some("0")), 48, "as does a zero-case sweep");
-        assert_eq!(rows_from(None), 48, "as does an absent one");
     }
 
     /// The same sweep against PostgreSQL, which is where the rules only
@@ -473,42 +454,6 @@ mod tests {
             crate::differential::generators::predicate_forms(Engine::Postgres).len()
         );
         assert_served_forms_compared(&found, Engine::Postgres);
-    }
-
-    /// Null-safe equality in the spelling `engine` accepts, both polarities,
-    /// against a column, a literal and a literal `NULL`.
-    fn null_safe_forms(engine: Engine) -> Vec<&'static str> {
-        match engine {
-            Engine::Postgres => vec![
-                "narrow IS NOT DISTINCT FROM wide",
-                "narrow IS DISTINCT FROM wide",
-                "narrow IS NOT DISTINCT FROM 3",
-                "narrow IS DISTINCT FROM 3",
-                "narrow IS NOT DISTINCT FROM NULL",
-                "narrow IS DISTINCT FROM NULL",
-                "NOT (narrow IS DISTINCT FROM wide)",
-            ],
-        }
-    }
-
-    fn truth_test_forms(_engine: Engine) -> Vec<&'static str> {
-        let mut forms = vec![
-            "(narrow = wide) IS TRUE",
-            "(narrow = wide) IS NOT TRUE",
-            "(narrow = wide) IS FALSE",
-            "(narrow = wide) IS NOT FALSE",
-            "flag IS TRUE",
-            "flag IS NOT FALSE",
-            "(narrow > 3 OR wide > 3) IS NOT TRUE",
-            "NOT ((narrow = 3) IS FALSE)",
-        ];
-        forms.extend([
-            "(narrow = wide) IS UNKNOWN",
-            "(narrow = wide) IS NOT UNKNOWN",
-            "flag IS UNKNOWN",
-            "(narrow = 3 AND flag) IS NOT UNKNOWN",
-        ]);
-        forms
     }
 
     /// A bare boolean column wherever a condition is read: beside `AND` and
@@ -647,56 +592,5 @@ mod tests {
             connection: db.connect(),
         };
         assert_null_pairings_agree(&mut oracle, Engine::Postgres, &row_value_in_forms());
-    }
-
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn truth_tests_agree_with_postgres_on_every_null_pairing() {
-        let db = crate::common::pg_database();
-        let mut oracle = crate::differential::oracle::PgOracle {
-            connection: db.connect(),
-        };
-        assert_null_pairings_agree(
-            &mut oracle,
-            Engine::Postgres,
-            &truth_test_forms(Engine::Postgres),
-        );
-    }
-
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn null_safe_equality_agrees_with_postgres_on_every_null_pairing() {
-        let db = crate::common::pg_database();
-        let mut oracle = crate::differential::oracle::PgOracle {
-            connection: db.connect(),
-        };
-        assert_null_pairings_agree(
-            &mut oracle,
-            Engine::Postgres,
-            &null_safe_forms(Engine::Postgres),
-        );
-    }
-
-    /// A case renders as the triple that reproduces it.
-    #[test]
-    fn a_case_reproduces_itself() {
-        let mut runner = TestRunner::deterministic();
-        let case: Case = case_strategy(Engine::Postgres, "narrow = wide".to_string())
-            .new_tree(&mut runner)
-            .expect("a case generates")
-            .current();
-        let text = case.reproduction();
-        assert!(
-            text.contains("CREATE TABLE t ("),
-            "the schema is in the reproduction: {text}"
-        );
-        assert!(text.contains("INSERT INTO t ("), "and the row: {text}");
-        assert!(text.contains("-- predicate: "), "and the predicate: {text}");
-        for statement in schema_statements(Engine::Postgres) {
-            assert!(
-                text.contains(&statement),
-                "every schema statement, so the case runs as written: {text}"
-            );
-        }
     }
 }

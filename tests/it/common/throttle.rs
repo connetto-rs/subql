@@ -1,9 +1,5 @@
-//! Shared fixture for the two concurrency-throttle tests.
-//!
-//! `reexec_throttle` drives it deterministically and pins the cap-1
-//! serialisation floor. `proptest_throttle` drives it over 32 randomised
-//! cases. Only the fixture is shared: the drivers measure different things
-//! and both are kept.
+//! Fixture for the concurrency-throttle property test, which drives it over
+//! 32 randomised cases.
 //!
 //! The connector delays every `execute_scalar` long enough that calls
 //! overlap under a multi-task runtime, bumps an `inflight` counter and
@@ -40,8 +36,7 @@ pub type Engine = AutoResolvingEngine<
 >;
 
 /// Async connector that delays every `execute_scalar` and exposes
-/// peak-inflight + total-call counters. Mirrors the shape used by
-/// `tests/it/reexec_throttle.rs`.
+/// peak-inflight + total-call counters.
 pub struct ConcurrencyProbingConnector {
     values: Mutex<Vec<Value<Postgres>>>,
     inflight: AtomicUsize,

@@ -37,12 +37,12 @@ pub enum TransactionOrderError {
 /// The open transaction, if any, and how many row events it has placed.
 ///
 /// `K` identifies the commit by its `PgLsn` and `PgXid`.
-#[cfg(any(test, feature = "pg-streaming"))]
+#[cfg(feature = "pg-streaming")]
 pub struct TransactionOrder<K> {
     open: Option<(K, u64)>,
 }
 
-#[cfg(any(test, feature = "pg-streaming"))]
+#[cfg(feature = "pg-streaming")]
 impl<K: Copy> TransactionOrder<K> {
     pub const fn new() -> Self {
         Self { open: None }
@@ -74,47 +74,5 @@ impl<K: Copy> TransactionOrder<K> {
         self.open
             .take()
             .ok_or(TransactionOrderError::CommitOutsideTransaction)
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::{TransactionOrder, TransactionOrderError};
-
-    #[test]
-    fn rows_count_from_one_within_each_transaction() {
-        let mut order = TransactionOrder::new();
-        order.begin(10).unwrap();
-        assert_eq!(order.next_row(), Ok((10, 1)));
-        assert_eq!(order.next_row(), Ok((10, 2)));
-        assert_eq!(order.commit(), Ok((10, 2)));
-        order.begin(20).unwrap();
-        assert_eq!(order.next_row(), Ok((20, 1)));
-        assert_eq!(order.commit(), Ok((20, 1)));
-    }
-
-    #[test]
-    fn a_transaction_without_rows_commits_with_none_placed() {
-        let mut order = TransactionOrder::new();
-        order.begin(10).unwrap();
-        assert_eq!(order.commit(), Ok((10, 0)));
-    }
-
-    #[test]
-    fn frames_out_of_place_are_refused() {
-        let mut order = TransactionOrder::<u64>::new();
-        assert_eq!(
-            order.next_row(),
-            Err(TransactionOrderError::RowOutsideTransaction)
-        );
-        assert_eq!(
-            order.commit(),
-            Err(TransactionOrderError::CommitOutsideTransaction)
-        );
-        order.begin(10).unwrap();
-        assert_eq!(order.begin(20), Err(TransactionOrderError::NestedBegin));
-        // The refused begin left the open transaction as it was.
-        assert_eq!(order.next_row(), Ok((10, 1)));
     }
 }

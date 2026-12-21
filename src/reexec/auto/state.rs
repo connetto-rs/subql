@@ -207,11 +207,4 @@ impl<I: IdTypes, C: crate::Checkpoint, V: PgVersion + 'static> ReadQueue<I, C, V
     pub fn snapshot(&self) -> Vec<crate::reexec::ReExecutionTrigger<I, C, V>> {
         self.entries.iter().flatten().cloned().collect()
     }
-
-    /// Storage slots held, tombstones included: the reclamation tests'
-    /// window into what [`Self::len`] cannot see.
-    #[cfg(test)]
-    pub fn entry_slots(&self) -> usize {
-        self.entries.len()
-    }
 }

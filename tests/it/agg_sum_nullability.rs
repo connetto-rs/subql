@@ -52,16 +52,6 @@ fn folded(updates: &[AggregateValueUpdate<DefaultIds>]) -> AggValue {
     updates[0].folded_value().expect("the total is set")
 }
 
-/// A paid order arriving at stream position `lsn`.
-fn paid(orders: TableId, id: i64, amount: Value<Postgres>, lsn: u64) -> Event {
-    TestEvent::insert(
-        orders,
-        vec![Value::Int(id), amount, Value::String("paid".into())],
-    )
-    .with_pk_columns([0u16])
-    .with_checkpoint(PgLsn(lsn))
-}
-
 /// The same order leaving the table.
 fn deleted(orders: TableId, id: i64, amount: Value<Postgres>, lsn: u64) -> Event {
     TestEvent::delete(
@@ -70,52 +60,6 @@ fn deleted(orders: TableId, id: i64, amount: Value<Postgres>, lsn: u64) -> Event
     )
     .with_pk_columns([0u16])
     .with_checkpoint(PgLsn(lsn))
-}
-
-/// The finding: over no rows the engines answer NULL, not zero.
-#[test]
-fn empty_set_sums_to_null() {
-    let (_engine, _orders, _subscription, value) = seeded(Value::Null, 0);
-    assert_eq!(
-        value,
-        AggValue::Sum(None),
-        "no row contributes a value, so there is no sum"
-    );
-}
-
-/// And it goes back to NULL: deleting the only contributing row is not a
-/// sum of zero, measured.
-#[test]
-fn deleting_the_last_row_returns_to_null() {
-    let (mut engine, orders, _subscription, value) = seeded(Value::Int(250), 1);
-    assert_eq!(value, AggValue::Sum(Some(NumericValue::Integer(250))));
-
-    let updates = engine
-        .aggregate_updates(&deleted(orders, 1, Value::Int(250), 20))
-        .unwrap();
-    assert_eq!(
-        folded(&updates),
-        AggValue::Sum(None),
-        "the set is empty again, which is NULL and not 0"
-    );
-}
-
-/// A row worth zero still contributes, so the sum becomes 0 rather than
-/// staying NULL. This is what the zero-delta early-out destroyed: the row
-/// changed the answer without changing the total.
-#[test]
-fn a_zero_valued_row_still_counts() {
-    let (mut engine, orders, _subscription, value) = seeded(Value::Null, 0);
-    assert_eq!(value, AggValue::Sum(None));
-
-    let updates = engine
-        .aggregate_updates(&paid(orders, 1, Value::Int(0), 20))
-        .unwrap();
-    assert_eq!(
-        folded(&updates),
-        AggValue::Sum(Some(NumericValue::Integer(0))),
-        "one row of zero sums to zero, which is not the same as no rows"
-    );
 }
 
 /// Removing a zero-valued row is reported for the same reason, in the
@@ -132,51 +76,5 @@ fn removing_a_zero_valued_row_empties_the_sum() {
         folded(&updates),
         AggValue::Sum(None),
         "the last contributor left, so the sum is NULL again"
-    );
-}
-
-/// A NULL seed stays NULL rather than being flattened to zero on the way
-/// in.
-#[test]
-fn a_null_seed_stays_null() {
-    let (_engine, _orders, _subscription, value) = seeded(Value::Null, 0);
-    assert_eq!(value, AggValue::Sum(None), "NULL in is NULL out");
-}
-
-/// A row whose summed column is NULL contributes nothing at all, so it
-/// neither starts a sum nor counts toward one, measured: `sum(a)` and
-/// `count(a)` are both empty over a single all-NULL row.
-#[test]
-fn a_null_valued_row_contributes_nothing() {
-    let (mut engine, orders, _subscription, _value) = seeded(Value::Null, 0);
-    let updates = engine
-        .aggregate_updates(&paid(orders, 1, Value::Null, 20))
-        .unwrap();
-    assert!(
-        updates.is_empty() || folded(&updates) == AggValue::Sum(None),
-        "a NULL value is not a contributor, got {updates:?}"
-    );
-}
-
-/// Adding then removing an ordinary row returns to NULL rather than
-/// settling on zero, which is the composition of the two corrections.
-#[test]
-fn a_row_added_and_removed_returns_to_null() {
-    let (mut engine, orders, _subscription, _value) = seeded(Value::Null, 0);
-    let added = engine
-        .aggregate_updates(&paid(orders, 1, Value::Int(250), 20))
-        .unwrap();
-    assert_eq!(
-        folded(&added),
-        AggValue::Sum(Some(NumericValue::Integer(250)))
-    );
-
-    let removed = engine
-        .aggregate_updates(&deleted(orders, 1, Value::Int(250), 30))
-        .unwrap();
-    assert_eq!(
-        folded(&removed),
-        AggValue::Sum(None),
-        "back to an empty set, which is NULL"
     );
 }

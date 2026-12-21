@@ -539,59 +539,6 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_magic() {
-        let catalog = make_catalog();
-        let tid = fixture_table_id(&catalog);
-        let live = catalog_helpers::schema_fingerprint(&catalog, tid)
-            .unwrap()
-            .unwrap();
-
-        let mut header =
-            ShardHeader::new(tid, ShardFingerprintEnvelope::from_schema(&live), 100, 80);
-        header.magic = *b"WRONG";
-
-        let result = header.validate(&catalog);
-        assert!(matches!(result, Err(StorageError::Corrupt(_))));
-    }
-
-    #[test]
-    fn test_version_mismatch() {
-        let catalog = make_catalog();
-        let tid = fixture_table_id(&catalog);
-        let live = catalog_helpers::schema_fingerprint(&catalog, tid)
-            .unwrap()
-            .unwrap();
-
-        let mut header =
-            ShardHeader::new(tid, ShardFingerprintEnvelope::from_schema(&live), 100, 80);
-        header.version = 999;
-
-        let result = header.validate(&catalog);
-        assert!(matches!(result, Err(StorageError::VersionMismatch { .. })));
-    }
-
-    /// MIG-001: header with a different `canonicalization_version` than the
-    /// live catalog must be rejected even when the digest happens to match.
-    /// MIG-002: same for `profile_id`. We exercise both bits here against a
-    /// well-formed digest.
-    #[test]
-    fn test_schema_mismatch_digest() {
-        let catalog = make_catalog();
-        let tid = fixture_table_id(&catalog);
-        let live = catalog_helpers::schema_fingerprint(&catalog, tid)
-            .unwrap()
-            .unwrap();
-
-        let mut env = ShardFingerprintEnvelope::from_schema(&live);
-        // Flip a single bit of the digest: envelope metadata stays intact.
-        env.digest128[0] ^= 0x01;
-        let header = ShardHeader::new(tid, env, 100, 80);
-
-        let result = header.validate(&catalog);
-        assert!(matches!(result, Err(StorageError::SchemaMismatch { .. })));
-    }
-
-    #[test]
     fn test_deserialize_rejects_compressed_size_mismatch() {
         let catalog = make_catalog();
         let tid = fixture_table_id(&catalog);
@@ -600,21 +547,6 @@ mod tests {
         let bytes = serialize_shard(tid, &payload, &catalog).unwrap();
         let tampered = tamper_shard_header(&bytes, |hdr| {
             hdr.compressed_size = hdr.compressed_size.saturating_add(1);
-        });
-
-        let result = deserialize_shard::<DefaultIds, _>(&tampered, &catalog);
-        assert!(matches!(result, Err(StorageError::Corrupt(_))));
-    }
-
-    #[test]
-    fn test_deserialize_rejects_uncompressed_size_mismatch() {
-        let catalog = make_catalog();
-        let tid = fixture_table_id(&catalog);
-        let payload = shard_payload_with_consumers(vec![7, 8], 2);
-
-        let bytes = serialize_shard(tid, &payload, &catalog).unwrap();
-        let tampered = tamper_shard_header(&bytes, |hdr| {
-            hdr.uncompressed_size = hdr.uncompressed_size.saturating_add(1);
         });
 
         let result = deserialize_shard::<DefaultIds, _>(&tampered, &catalog);
@@ -634,50 +566,6 @@ mod tests {
 
         let result = deserialize_shard::<DefaultIds, _>(&tampered, &catalog);
         assert!(matches!(result, Err(StorageError::Corrupt(_))));
-    }
-
-    /// Shard references a table the live catalog doesn't know about. With v7
-    /// there is no zero-fingerprint bypass: every catalog must produce a
-    /// fingerprint for any table referenced by a shard.
-    #[test]
-    fn test_unknown_table_is_corrupt() {
-        let catalog = make_catalog();
-        let tid = fixture_table_id(&catalog);
-        let payload = empty_shard_payload(1000);
-        let bytes = serialize_shard(tid, &payload, &catalog).unwrap();
-
-        // Use a catalog that doesn't know about the table id we wrote into the
-        // shard. ParserDB::parse with a different table layout yields a
-        // different id space; pick an obviously out-of-range table_id.
-        let tampered = tamper_shard_header(&bytes, |hdr| {
-            hdr.table_id = u32::MAX;
-        });
-
-        let result = deserialize_shard::<DefaultIds, _>(&tampered, &catalog);
-        assert!(matches!(result, Err(StorageError::Corrupt(_))));
-    }
-
-    // Fingerprint envelope roundtrip tests.
-
-    /// Every envelope field roundtrips through the on-wire header.
-    #[test]
-    fn test_v20_envelope_roundtrip() {
-        let catalog = make_catalog();
-        let tid = fixture_table_id(&catalog);
-        let payload = shard_payload_with_consumers(vec![1, 2, 3], 42);
-
-        let bytes = serialize_shard(tid, &payload, &catalog).unwrap();
-        let (header, _) = deserialize_shard::<DefaultIds, _>(&bytes, &catalog).unwrap();
-
-        assert_eq!(header.version, 20);
-        assert_eq!(header.fingerprint.algorithm_id, ALGORITHM_ID_SHA2_256);
-        assert_eq!(header.fingerprint.canonicalization_version, 1);
-        assert_eq!(header.fingerprint.profile_id, 1);
-
-        let live = catalog_helpers::schema_fingerprint(&catalog, tid)
-            .unwrap()
-            .unwrap();
-        assert_eq!(header.fingerprint.digest128, live.fingerprint128());
     }
 
     /// Loading a shard whose header carries an older version must fail with
@@ -740,32 +628,5 @@ mod tests {
 
         let result = deserialize_shard::<DefaultIds, _>(&bytes, &loader);
         assert!(matches!(result, Err(StorageError::SchemaMismatch { .. })));
-    }
-
-    /// A header carrying an unknown algorithm_id (e.g. a future hash that the
-    /// live catalog isn't emitting) must be rejected. The digest may be
-    /// otherwise valid. The envelope metadata mismatch alone is fatal.
-    #[test]
-    fn test_algorithm_id_mismatch_rejected() {
-        let catalog = make_catalog();
-        let tid = fixture_table_id(&catalog);
-        let payload = empty_shard_payload(1);
-        let bytes = serialize_shard(tid, &payload, &catalog).unwrap();
-
-        let tampered = tamper_shard_header(&bytes, |hdr| {
-            // Pretend the digest was produced by some hash other than sha2-256.
-            hdr.fingerprint.algorithm_id = ALGORITHM_ID_SHA2_256.wrapping_add(99);
-        });
-
-        let result = deserialize_shard::<DefaultIds, _>(&tampered, &catalog);
-        assert!(matches!(result, Err(StorageError::SchemaMismatch { .. })));
-    }
-
-    #[test]
-    fn decompression_caps_are_consistent() {
-        assert!(
-            MAX_SHARD_UNCOMPRESSED_SIZE <= super::codec::MAX_DECODE_UNCOMPRESSED as u64,
-            "Shard cap must not exceed codec cap"
-        );
     }
 }

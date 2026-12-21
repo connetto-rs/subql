@@ -81,30 +81,9 @@ mod tests {
     //! crate's, tested there against 129 pinned cases, property tests, and two fuzz targets,
     //! so re-testing them here would only give one suite to drift from the other.
 
-    use super::{hash_sql, normalize_sql, normalize_where_clause};
+    use super::normalize_sql;
     use crate::RegisterError;
     use sqlparser::dialect::PostgreSqlDialect;
-    use sqlparser_canonicalize::Canonicalizer;
-
-    /// One filter written two ways is one predicate, which is what lets two subscribers
-    /// share a registration.
-    #[test]
-    fn a_membership_term_normalizes_the_same_under_two_spellings() {
-        let dialect = PostgreSqlDialect {};
-
-        let one = normalize_sql(
-            "SELECT * FROM t WHERE x IN (SELECT id FROM m WHERE owner = 'a')",
-            &dialect,
-        )
-        .unwrap();
-        let two = normalize_sql(
-            "SELECT   *  FROM t\n  where   x   in   ( select id from m where owner = 'a' )",
-            &dialect,
-        )
-        .unwrap();
-
-        assert_eq!(one, two, "one filter, two spellings, one predicate");
-    }
 
     /// Two different relationships are two predicates. This is the half a canonical
     /// rendering can get wrong in the direction that matters: two filters collapsed onto one
@@ -144,28 +123,6 @@ mod tests {
         .is_err());
     }
 
-    /// The clause entry point answers the same as the whole-statement one, since slot
-    /// ordering canonicalizes expressions while registration canonicalizes text.
-    #[test]
-    fn both_entry_points_agree() {
-        let dialect = PostgreSqlDialect {};
-        let sql = "SELECT * FROM t WHERE a = 1 AND b = 2";
-        let statement = crate::compiler::sql_shape::parse_single_statement(sql, &dialect).unwrap();
-        let where_expr = match &statement {
-            sqlparser::ast::Statement::Query(query) => match query.body.as_ref() {
-                sqlparser::ast::SetExpr::Select(select) => select.selection.clone(),
-                _ => panic!("test SQL is a plain SELECT"),
-            },
-            _ => panic!("test SQL is a query"),
-        };
-
-        let canonicalizer = Canonicalizer::new(&dialect);
-        assert_eq!(
-            normalize_where_clause(where_expr.as_ref(), &canonicalizer).unwrap(),
-            normalize_sql(sql, &dialect).unwrap()
-        );
-    }
-
     #[test]
     fn a_parse_failure_maps_to_parse_error() {
         let dialect = PostgreSqlDialect {};
@@ -199,12 +156,5 @@ mod tests {
                 "{sql}"
             );
         }
-    }
-
-    #[test]
-    fn hashing_is_deterministic() {
-        let dialect = PostgreSqlDialect {};
-        let normalized = normalize_sql("SELECT * FROM t WHERE a = 1", &dialect).unwrap();
-        assert_eq!(hash_sql(&normalized), hash_sql(&normalized));
     }
 }

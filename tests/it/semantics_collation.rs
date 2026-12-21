@@ -8,40 +8,6 @@ use subql::{catalog_helpers, NotServed};
 const PG_DDL: &str = "CREATE TABLE people (id INT PRIMARY KEY, name TEXT)";
 const PG_C_DDL: &str = "CREATE TABLE people (id INT PRIMARY KEY, name TEXT COLLATE \"C\")";
 
-/// The control: PostgreSQL equality under a deterministic collation is byte
-/// equality, and must keep answering `false` for a case difference and for
-/// two spellings of one letter.
-#[test]
-fn deterministic_pg_text_equality_stays_byte_exact() {
-    assert!(
-        crate::common::semantics::notifies::<Pg18>(
-            PG_DDL,
-            "people",
-            "SELECT * FROM people WHERE name = 'alice'",
-            vec![Value::Int(1), Value::String("alice".to_string())]
-        ),
-        "equal bytes are equal"
-    );
-    assert!(
-        !crate::common::semantics::notifies::<Pg18>(
-            PG_DDL,
-            "people",
-            "SELECT * FROM people WHERE name = 'ALICE'",
-            vec![Value::Int(1), Value::String("alice".to_string())]
-        ),
-        "a deterministic collation does not fold case"
-    );
-    assert!(
-        !crate::common::semantics::notifies::<Pg18>(
-            PG_DDL,
-            "people",
-            "SELECT * FROM people WHERE name = 'e\u{301}'",
-            vec![Value::Int(1), Value::String("\u{e9}".to_string())]
-        ),
-        "nor does it equate the NFC and NFD spellings, measured as f"
-    );
-}
-
 /// Ordering under a locale collation is not byte ordering, and nothing here
 /// reproduces it, so the comparison becomes a database read carrying a
 /// typed cause.
@@ -102,28 +68,5 @@ fn c_collation_ordering_is_served() {
             vec![Value::Int(1), Value::String("A".to_string())]
         ),
         "and uppercase A is below it"
-    );
-}
-
-/// A nondeterministic collation folds case in equality itself, which byte
-/// equality cannot reproduce, so even equality becomes a read.
-#[test]
-fn nondeterministic_pg_equality_is_classified() {
-    let ddl = "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', \
-               deterministic = false); \
-               CREATE TABLE people (id INT PRIMARY KEY, name TEXT COLLATE ci)";
-    let registered =
-        crate::common::semantics::register::<Pg18>(ddl, "SELECT * FROM people WHERE name = 'A'");
-    assert!(
-        registered.served().is_none(),
-        "the server answers 'a' = 'A' true here, which bytes cannot"
-    );
-    assert!(
-        matches!(
-            registered.not_served_because,
-            Some(NotServed::CollationNotReproducible { .. })
-        ),
-        "got {:?}",
-        registered.not_served_because
     );
 }

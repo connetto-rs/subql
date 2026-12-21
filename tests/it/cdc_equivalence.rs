@@ -129,9 +129,7 @@ fn canonicalize<E: CdcEvent<Version = Pg18>>(ev: &E, db: &ParserDB) -> Canonical
 /// Guards against a hang, and deliberately does not budget latency. This test
 /// compares the two event streams for equality, and CI runs eight Docker-backed
 /// tests at once, where a five second budget failed on an event that takes
-/// under one and a half seconds locally. The claim that delivery rides the
-/// wire rather than a tick belongs to
-/// `pg_streaming_e2e::next_item_delivers_an_insert_without_waiting_for_a_tick`.
+/// under one and a half seconds locally.
 const DRAIN_HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// The events and commits of the next `transactions` transactions.

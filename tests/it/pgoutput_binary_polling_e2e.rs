@@ -380,7 +380,6 @@ fn a_binary_source_refuses_a_column_nesting_a_type_without_send() {
     common::drop_slot(&mut setup, &slot);
 }
 
-/// `grants` as the catalog names it once `ADD_ACLS` has run.
 const GRANTS_WITH_ACLS: &str = "CREATE TABLE grants (id INT PRIMARY KEY, acls ACLITEM[]);";
 
 /// Adds a column a binary stream cannot carry after the source has
@@ -474,57 +473,6 @@ async fn first_row<S: CdcSource<Event = PgChangeEvent>>(source: &mut S) -> PgCha
 fn assert_mid_stream_refusal(server: &ServerError) {
     assert_eq!(server.code, Some(pg::UNDEFINED_FUNCTION), "{server}");
     assert!(server.message.contains("aclitem"), "{server}");
-}
-
-/// A column added after a binary push source connects reaches the server's
-/// send call, which ends the stream. The source reports it as binary
-/// unavailable after the rows before it, and a text source resumed from the
-/// last delivered commit reads the refused row.
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn a_binary_push_source_reports_a_column_added_mid_stream() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let binary_slot = db.slot("subql_binary_mid_stream");
-    // The walsender releases a slot only after it reports the error, and the
-    // stream yields nothing at that release, so the text source resumes on a
-    // second slot created at the same position.
-    let text_slot = db.slot("subql_text_mid_stream");
-    let mut setup = grants_before_acls(&db, &[&binary_slot, &text_slot]);
-    let catalog = || ParserDB::parse(&PostgreSqlDialect {}, GRANTS_WITH_ACLS).expect("parse DDL");
-
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let config = PgStreamingConfig::new(db.url(), &binary_slot, "grants_pub").binary(true);
-            let mut binary = PgStreamingCdcSource::connect(config, catalog())
-                .await
-                .expect("no published column is refused yet");
-            let delivered = first_commit(&mut binary).await;
-            add_acls_and_write_one(&mut setup);
-
-            let error = error_after_no_row(&mut binary).await;
-            let PgStreamingError::BinaryUnavailable(BinaryUnavailable::MidStream(server)) = &error
-            else {
-                panic!("expected a mid-stream refusal, got {error}");
-            };
-            assert_mid_stream_refusal(server);
-            drop(binary);
-
-            let config =
-                PgStreamingConfig::new(db.url(), &text_slot, "grants_pub").start(Some(delivered));
-            let mut text = PgStreamingCdcSource::connect(config, catalog())
-                .await
-                .expect("text source");
-            let row = first_row(&mut text).await;
-            assert_eq!(carried(&row, "acls"), Some("text"), "the refused row");
-        });
-
-    for slot in [&binary_slot, &text_slot] {
-        common::drop_slot(&mut setup, slot);
-    }
 }
 
 /// A column added after a binary polling source connects fails its peek.

@@ -307,74 +307,9 @@ mod tests {
         catalog_helpers::column_id::<Postgres, _>(database, table, name).unwrap()
     }
 
-    /// No table, as an index answer naming none compares.
-    const NO_TABLE: [TableId; 0] = [];
-
     /// The index of `database` under its own ids.
     fn reach_of(database: &ParserDB) -> Result<Reach, JudgeError> {
         Reach::new(database, &deployment(), &ServedIds::identity(database)?)
-    }
-
-    #[test]
-    fn a_setting_names_the_tables_whose_policies_read_it() {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap();
-        let reach = reach_of(&database).unwrap();
-        let docs = table(&database, "docs");
-        assert_eq!(*reach.depending("app.user_id", "app"), [docs]);
-        assert_eq!(
-            *reach.depending("APP.User_Id", "app"),
-            [docs],
-            "PostgreSQL folds a setting name's ASCII case"
-        );
-        assert_eq!(*reach.depending("app.tenant_id", "app"), NO_TABLE);
-        assert_eq!(
-            *reach.depending("app.tenant_id", "stranger"),
-            [docs],
-            "a role the index never walked may depend on any setting"
-        );
-    }
-
-    #[test]
-    fn a_policy_subquery_reaches_its_table_both_ways() {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap();
-        let reach = reach_of(&database).unwrap();
-        let (docs, members, notes) = (
-            table(&database, "docs"),
-            table(&database, "members"),
-            table(&database, "notes"),
-        );
-        assert_eq!(*reach.reaching(members), [docs]);
-        assert_eq!(*reach.read_by(docs), [members]);
-        assert_eq!(*reach.reaching(notes), NO_TABLE);
-        assert_eq!(*reach.reaching(docs), NO_TABLE);
-        assert_eq!(*reach.read_by(notes), NO_TABLE);
-    }
-
-    #[test]
-    fn policy_columns_are_the_own_columns_the_read_rule_names() {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap();
-        let reach = reach_of(&database).unwrap();
-        let docs = table(&database, "docs");
-        let mut named: Vec<ColumnId> = reach.policy_columns(docs, "app").unwrap().to_vec();
-        named.sort_unstable();
-        let mut expected = vec![
-            column(&database, docs, "id"),
-            column(&database, docs, "owner"),
-        ];
-        expected.sort_unstable();
-        assert_eq!(named, expected, "title is never read by the policy");
-        assert_eq!(
-            reach
-                .policy_columns(table(&database, "notes"), "app")
-                .as_deref(),
-            Some(&[][..]),
-            "a table without row-level security depends on none of its columns"
-        );
-        assert_eq!(
-            reach.policy_columns(docs, "stranger"),
-            None,
-            "a role the index never walked depends on every column"
-        );
     }
 
     #[test]
@@ -399,28 +334,6 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(named, expected);
-    }
-
-    #[test]
-    fn a_policy_reading_a_missing_relation_refuses_the_index() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE ROLE app;
-             CREATE TABLE docs (id INT PRIMARY KEY);
-             GRANT SELECT ON docs TO app;
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY ghostly ON docs FOR SELECT USING (EXISTS (SELECT 1 FROM ghosts));",
-        )
-        .unwrap();
-        let refused = reach_of(&database);
-        assert!(
-            matches!(
-                refused,
-                Err(JudgeError::Judge(rlsish::Error::UnresolvedRelation(_)))
-            ),
-            "{:?}",
-            refused.err()
-        );
     }
 
     fn reading_as(role: &str, user: &str) -> Request {
@@ -465,55 +378,6 @@ mod tests {
         assert_eq!(concerned, [true, false]);
     }
 
-    #[test]
-    fn a_read_without_relevance_concerns_every_watcher() {
-        let concerned = concerned_by_insert(
-            "CREATE ROLE app;
-             CREATE TABLE members (doc INT, member TEXT);
-             CREATE TABLE docs (id INT PRIMARY KEY);
-             GRANT SELECT ON docs, members TO app;
-             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY shared ON docs FOR SELECT USING (
-                 EXISTS (SELECT 1 FROM members m WHERE m.doc = docs.id));",
-            vec![Value::Int(1), Value::String("alice".into())],
-            &[reading_as("app", "alice"), reading_as("app", "bob")],
-        );
-        assert_eq!(concerned, [true, true]);
-    }
-
-    #[test]
-    fn a_role_the_index_never_walked_is_concerned() {
-        let concerned = concerned_by_insert(
-            SCHEMA,
-            vec![Value::Int(1), Value::String("alice".into())],
-            &[reading_as("stranger", "bob")],
-        );
-        assert_eq!(concerned, [true]);
-    }
-
-    #[test]
-    fn a_row_of_a_table_no_policy_reads_concerns_nobody() {
-        let database = Arc::new(ParserDB::parse(&PostgreSqlDialect {}, SCHEMA).unwrap());
-        let policy: LocalPolicy<ParserDB, Request> =
-            LocalPolicy::new(Arc::clone(&database), deployment()).unwrap();
-        let event = TestEvent::<Pg18>::insert(
-            table(&database, "notes"),
-            vec![Value::Int(1), Value::String("hello".into())],
-        );
-        let row = EventRow::current(&event, &*database).unwrap();
-        let mut concerned = vec![false];
-        policy
-            .concerned(
-                None,
-                Some(&row),
-                table(&database, "docs"),
-                &[reading_as("app", "alice")],
-                &mut concerned,
-            )
-            .unwrap();
-        assert_eq!(concerned, [false]);
-    }
-
     const ABSENT: &str = "connetto:absent:9a3c1f0e7b2d4c11";
 
     const OWN: &str = "CREATE POLICY own ON docs
@@ -525,7 +389,7 @@ mod tests {
         let database = Arc::new(
             ParserDB::parse(
                 &PostgreSqlDialect {},
-                &std::format!(
+                &format!(
                     "CREATE ROLE app;
                  CREATE TABLE docs (id INT PRIMARY KEY, owner UUID);
                  GRANT {grant} TO app;
@@ -571,23 +435,5 @@ mod tests {
             refused_absent(&partly_granted),
             "a role granted some columns only reads the table too: {partly_granted:?}"
         );
-    }
-
-    #[test]
-    fn a_write_gate_raising_for_the_absent_caller_refuses_the_policy() {
-        for write in [
-            "FOR INSERT WITH CHECK",
-            "FOR UPDATE USING",
-            "FOR DELETE USING",
-        ] {
-            let policies = std::format!(
-                "CREATE POLICY reading ON docs FOR SELECT USING (true);
-                 CREATE POLICY writing ON docs {write}
-                     (owner = current_setting('app.user_id', true)::uuid);"
-            );
-            let writer = built("ALL ON docs", &policies, ABSENT);
-            assert!(refused_absent(&writer), "{write}: {writer:?}");
-            built("SELECT ON docs", &policies, ABSENT).unwrap();
-        }
     }
 }

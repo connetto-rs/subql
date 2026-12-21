@@ -417,17 +417,17 @@ fn agg_values_agree(engine: &AggValue, oracle: &AggValue, c: &AggComponents) -> 
 /// [`crate::AggregateBootstrap`] projects.
 fn seed_row(spec: &AggSpec, c: &AggComponents) -> Vec<Value<Postgres>> {
     match spec {
-        AggSpec::CountStar => std::vec![Value::Int(c.count_star)],
-        AggSpec::CountColumn { .. } => std::vec![Value::Int(c.count_col)],
+        AggSpec::CountStar => vec![Value::Int(c.count_star)],
+        AggSpec::CountColumn { .. } => vec![Value::Int(c.count_col)],
         // SUM and AVG read the same pair: the total and its contributors.
         AggSpec::Sum { .. } | AggSpec::Avg { .. } => {
-            std::vec![c.sum_cell(), Value::Int(c.numeric)]
+            vec![c.sum_cell(), Value::Int(c.numeric)]
         }
         AggSpec::VarPop { .. }
         | AggSpec::VarSamp { .. }
         | AggSpec::StddevPop { .. }
         | AggSpec::StddevSamp { .. } => {
-            std::vec![c.sum_cell(), c.deviations_cell(), Value::Int(c.numeric)]
+            vec![c.sum_cell(), c.deviations_cell(), Value::Int(c.numeric)]
         }
     }
 }

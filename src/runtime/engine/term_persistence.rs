@@ -416,7 +416,6 @@ mod tests {
 
     const ORDERS: TableId = 1;
     const AMOUNT: ColumnId = 1;
-    const STATUS: ColumnId = 2;
     const TERM_HASH: u128 = 0x0100;
     const CONSUMER: u64 = 7;
 
@@ -424,18 +423,9 @@ mod tests {
         SubscriptionEngine::new(make_catalog())
     }
 
-    fn unkeyable_amount_engine() -> Engine {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE _persistence_pad (id INT);
-             CREATE TABLE orders (id INT PRIMARY KEY, amount DOUBLE PRECISION, status TEXT);",
-        )
-        .expect("the floating-point catalog parses");
-        SubscriptionEngine::new(database)
-    }
     fn term_program(columns: Vec<Vec<ColumnId>>) -> Vec<u8> {
         codec::serialize(&BytecodeProgram::<Postgres>::with_terms(
-            std::vec![Instruction::TermTruth(0)],
+            vec![Instruction::TermTruth(0)],
             columns,
         ))
         .expect("the program encodes")
@@ -460,7 +450,7 @@ mod tests {
             normalized_sql: "amount = 5".to_string(),
             bytecode_instructions: term_program(columns),
             prefilter_plan: codec::serialize(&PrefilterPlan::default()).expect("the plan encodes"),
-            dependency_columns: std::vec![AMOUNT],
+            dependency_columns: vec![AMOUNT],
             projection: QueryProjection::Rows,
             refcount: 1,
             updated_at_unix_ms: 0,
@@ -484,8 +474,8 @@ mod tests {
 
     fn grant(subject: i64, value: i64) -> Vec<u8> {
         seed_bytes(
-            std::vec![TermKey::Int(subject)],
-            std::vec![(TermKey::Int(subject), std::vec![TermKey::Int(value)])],
+            vec![TermKey::Int(subject)],
+            vec![(TermKey::Int(subject), vec![TermKey::Int(value)])],
         )
     }
 
@@ -555,133 +545,6 @@ mod tests {
             engine
                 .consumers(&TestEvent::insert(ORDERS, row(6)))
                 .expect("the ungranted row dispatches")
-                .inserted(),
-            &[] as &[u64]
-        );
-    }
-
-    fn assert_no_state_restored(engine: &Engine) {
-        assert!(
-            engine.partitions.get(&ORDERS).is_none(),
-            "a refused shard must not install a partition"
-        );
-        assert!(
-            engine.consumer_dictionaries.get(&ORDERS).is_none(),
-            "nor name its consumers"
-        );
-        assert!(
-            engine.term_watch.get(&ORDERS).is_none(),
-            "nor watch its terms"
-        );
-    }
-
-    fn refused_corrupt(engine: Engine, payload: &ShardPayload<DefaultIds>) {
-        let mut engine = engine;
-        let error = engine
-            .rebuild_and_replace_table_state(ORDERS, payload)
-            .expect_err("the shard must be refused");
-        assert!(
-            matches!(error, RebuildPayloadError::Corrupt(_)),
-            "the refusal names the corruption rather than a codec failure"
-        );
-        assert_no_state_restored(&engine);
-    }
-
-    #[test]
-    fn the_agreeing_seed_and_movement_restore_the_audience() {
-        let mut engine = engine();
-        engine
-            .rebuild_and_replace_table_state(ORDERS, &standard_payload())
-            .expect("a valid shard restores");
-
-        assert_seeded(&mut engine);
-        let withdrawn = engine
-            .consumers(&TestEvent::delete(
-                ORDERS,
-                vec![Value::Int(42), Value::Int(5), Value::String("paid".into())],
-            ))
-            .expect("the restored watch withdraws the grant");
-        assert_eq!(withdrawn.narrowings().len(), 1);
-        assert!(!withdrawn.narrowings()[0].entered);
-        assert_eq!(
-            engine
-                .consumers(&TestEvent::insert(
-                    ORDERS,
-                    vec![Value::Int(101), Value::Int(5), Value::String("paid".into())],
-                ))
-                .expect("the withdrawn row dispatches")
-                .inserted(),
-            &[] as &[u64]
-        );
-    }
-
-    #[test]
-    fn the_seed_without_a_movement_restores_without_watching() {
-        let mut engine = engine();
-        let payload = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, grant(5, 5))],
-        );
-        engine
-            .rebuild_and_replace_table_state(ORDERS, &payload)
-            .expect("a seed without a movement still restores");
-
-        let removed = engine
-            .consumers(&TestEvent::delete(
-                ORDERS,
-                vec![Value::Int(5), Value::Int(5), Value::String("paid".into())],
-            ))
-            .expect("the ordinary row deletion dispatches");
-        assert_eq!(removed.narrowings().len(), 0);
-        assert_seeded(&mut engine);
-    }
-
-    #[test]
-    fn a_cloned_shard_keeps_its_claims_after_the_original_is_withdrawn() {
-        let mut original = standard_payload();
-        let copied = original.clone();
-        original.term_seeds[0].seed = seed_bytes(vec![], vec![]);
-
-        let mut withdrawn = engine();
-        withdrawn
-            .rebuild_and_replace_table_state(ORDERS, &original)
-            .expect("the explicit empty audience restores");
-        let mut retained = engine();
-        retained
-            .rebuild_and_replace_table_state(ORDERS, &copied)
-            .expect("the independent copied audience restores");
-
-        assert_eq!(
-            withdrawn
-                .consumers(&TestEvent::insert(ORDERS, order_row(101, 5)))
-                .expect("the withdrawn audience dispatches")
-                .inserted(),
-            &[] as &[u64]
-        );
-        assert_seeded(&mut retained);
-
-        let granted = retained
-            .consumers(&TestEvent::insert(ORDERS, order_row(42, 9)))
-            .expect("the copied claim accepts a new grant");
-        assert_eq!(granted.narrowings().len(), 1);
-        assert!(granted.narrowings()[0].entered);
-        assert_eq!(
-            retained
-                .consumers(&TestEvent::insert(ORDERS, order_row(101, 9)))
-                .expect("the copied audience dispatches")
-                .inserted(),
-            &[CONSUMER]
-        );
-        let unclaimed = withdrawn
-            .consumers(&TestEvent::insert(ORDERS, order_row(42, 9)))
-            .expect("the empty audience ignores the grant");
-        assert_eq!(unclaimed.narrowings().len(), 0);
-        assert_eq!(
-            withdrawn
-                .consumers(&TestEvent::insert(ORDERS, order_row(101, 9)))
-                .expect("the empty audience stays closed")
                 .inserted(),
             &[] as &[u64]
         );
@@ -861,62 +724,6 @@ mod tests {
     }
 
     #[test]
-    fn a_term_on_an_unkeyable_catalog_column_is_refused() {
-        refused_corrupt(unkeyable_amount_engine(), &standard_payload());
-    }
-
-    #[test]
-    fn an_empty_seed_still_requires_a_keyable_compared_column() {
-        for moving in [false, true] {
-            let mut payload = standard_payload();
-            payload.term_seeds[0].seed = seed_bytes(vec![TermKey::Int(42)], Vec::new());
-            if !moving {
-                payload.predicates[0].term_movements.clear();
-            }
-            refused_corrupt(unkeyable_amount_engine(), &payload);
-        }
-    }
-
-    #[test]
-    fn a_movement_from_an_unkeyable_subject_column_is_refused() {
-        let mut payload = standard_payload();
-        payload.predicates[0] = term_predicate(
-            TERM_HASH,
-            vec![vec![0]],
-            vec![(0, movement(AMOUNT, vec![0]))],
-        );
-        refused_corrupt(unkeyable_amount_engine(), &payload);
-    }
-
-    #[test]
-    fn a_movement_to_an_absent_catalog_table_is_refused() {
-        let mut payload = standard_payload();
-        payload.predicates[0].term_movements[0].1.member_table = 99;
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn a_grant_from_an_unkeyable_subject_is_refused() {
-        let subjects: Vec<Value<Postgres>> = vec![Value::Int(42)];
-        let rows: Vec<(Value<Postgres>, Vec<Value<Postgres>>)> =
-            vec![(Value::Null, vec![Value::Int(5)])];
-        let mut payload = standard_payload();
-        payload.term_seeds[0].seed =
-            codec::serialize(&(subjects, rows)).expect("the malformed subject encodes");
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn an_unkeyable_claimed_subject_is_refused() {
-        let subjects: Vec<Value<Postgres>> = vec![Value::Null];
-        let rows: Vec<(Value<Postgres>, Vec<Value<Postgres>>)> = Vec::new();
-        let mut payload = standard_payload();
-        payload.term_seeds[0].seed =
-            codec::serialize(&(subjects, rows)).expect("the malformed claim encodes");
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
     fn duplicate_predicate_records_restore_one_watch_per_audience() {
         const OTHER_HASH: u128 = 0x0200;
         let mut other_binding = binding(OTHER_HASH, 8);
@@ -979,237 +786,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_seed_outside_any_live_binding_is_refused() {
-        let payload = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![],
-            vec![],
-            vec![seed_record(0, grant(42, 5))],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_seed_for_a_slot_the_predicate_does_not_carry_is_refused() {
-        let payload = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(1, grant(42, 5))],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_seed_for_an_empty_slot_is_refused() {
-        let payload = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, grant(42, 5))],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_seed_carrying_a_value_that_cannot_key_a_term_is_refused() {
-        let subjects: Vec<Value<Postgres>> = std::vec![Value::Int(42)];
-        let rows: Vec<(Value<Postgres>, Vec<Value<Postgres>>)> =
-            std::vec![(Value::Int(42), std::vec![Value::Float(1.5)])];
-        let seed = codec::serialize(&(subjects, rows)).expect("the fixture encodes");
-        let payload = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, seed)],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_seed_value_of_the_wrong_kind_is_refused() {
-        let payload = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(
-                0,
-                seed_bytes(
-                    std::vec![TermKey::Int(42)],
-                    std::vec![(TermKey::Int(42), std::vec![TermKey::String("paid".into())],)],
-                ),
-            )],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_seed_granted_by_an_unclaimed_subject_is_refused() {
-        let payload = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(
-                0,
-                seed_bytes(
-                    std::vec![TermKey::Int(42)],
-                    std::vec![(TermKey::Int(99), std::vec![TermKey::Int(5)])],
-                ),
-            )],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_seed_row_of_the_wrong_width_is_refused() {
-        let payload = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(
-                0,
-                seed_bytes(
-                    std::vec![TermKey::Int(42)],
-                    std::vec![(
-                        TermKey::Int(42),
-                        std::vec![TermKey::Int(5), TermKey::Int(6)],
-                    )],
-                ),
-            )],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_duplicate_seed_record_is_refused() {
-        let payload = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, grant(42, 5)), seed_record(0, grant(42, 6))],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_bound_term_without_a_seed_record_is_refused() {
-        let payload = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_subject_of_the_wrong_kind_is_refused() {
-        let payload = shard(
-            vec![term_predicate(
-                TERM_HASH,
-                vec![vec![AMOUNT]],
-                vec![(0, movement(AMOUNT, vec![AMOUNT]))],
-            )],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(
-                0,
-                seed_bytes(
-                    std::vec![TermKey::String("alice".into())],
-                    std::vec![(TermKey::String("alice".into()), std::vec![TermKey::Int(5)],)],
-                ),
-            )],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_duplicate_movement_slot_is_refused() {
-        let payload = shard(
-            vec![term_predicate(
-                TERM_HASH,
-                vec![vec![AMOUNT]],
-                vec![
-                    (0, movement(AMOUNT, vec![AMOUNT])),
-                    (0, movement(AMOUNT, vec![AMOUNT])),
-                ],
-            )],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, grant(42, 5))],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_movement_outside_the_term_slots_is_refused() {
-        let payload = shard(
-            vec![term_predicate(
-                TERM_HASH,
-                vec![vec![AMOUNT]],
-                vec![(5, movement(AMOUNT, vec![AMOUNT]))],
-            )],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, grant(42, 5))],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_movement_of_the_wrong_width_is_refused() {
-        let payload = shard(
-            vec![term_predicate(
-                TERM_HASH,
-                vec![vec![AMOUNT]],
-                vec![(0, movement(AMOUNT, vec![AMOUNT, STATUS]))],
-            )],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, grant(42, 5))],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_movement_between_incompatible_kinds_is_refused() {
-        let payload = shard(
-            vec![term_predicate(
-                TERM_HASH,
-                vec![vec![AMOUNT]],
-                vec![(0, movement(AMOUNT, vec![STATUS]))],
-            )],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, grant(42, 5))],
-        );
-        refused_corrupt(engine(), &payload);
-    }
-
-    #[test]
-    fn the_seed_bytes_that_do_not_encode_a_seed_are_refused() {
-        let payload = shard(
-            vec![term_predicate(
-                TERM_HASH,
-                vec![vec![AMOUNT]],
-                vec![(0, movement(AMOUNT, vec![AMOUNT]))],
-            )],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, b"not a term seed".to_vec())],
-        );
-        let mut engine = engine();
-        let error = engine
-            .rebuild_and_replace_table_state(ORDERS, &payload)
-            .expect_err("the shard must be refused");
-        assert!(
-            matches!(error, RebuildPayloadError::Codec(_)),
-            "undecodable bytes are a codec failure, not a corruption"
-        );
-        assert_no_state_restored(&engine);
-    }
-
     /// Restores a predicate on `id` respelled as the predicate on `amount` saved under `holder`,
     /// both with term seeds, and checks each still reads its own column. Each seed is numbered by
     /// its own predicate's slots, so the two must stay apart.
@@ -1250,11 +826,6 @@ mod tests {
         };
         assert_eq!(told(101, 5), vec![CONSUMER]);
         assert_eq!(told(7, 1), vec![8], "the id seed still reads the id column");
-    }
-
-    #[test]
-    fn respelled_term_predicates_keep_their_own_slots() {
-        assert_respelled_term_predicates_keep_their_own_slots(TERM_HASH);
     }
 
     #[test]

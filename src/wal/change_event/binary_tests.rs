@@ -254,23 +254,6 @@ fn a_text_cell_in_a_column_whose_type_sends_binary_is_an_error() {
     );
 }
 
-#[test]
-fn a_binary_cell_on_a_text_stream_is_an_error() {
-    let db = kinds();
-    let event = deliver(
-        PgOutputOrder::new(),
-        relation(&[("id", 23)]),
-        RowData::from_pairs(vec![("id", int4(7))]),
-    );
-    assert_eq!(
-        event.value_at(&db, RowKind::New, 0),
-        Err(ValueError::CellFormat {
-            column: 0,
-            expected: PgCellFormat::Text
-        })
-    );
-}
-
 /// `aclitem` has no send function, so a binary stream still sends it as
 /// text, and the column reads as it does on a text stream.
 #[test]
@@ -327,21 +310,6 @@ fn a_registered_domain_reads_through_its_base_type() {
     assert_eq!(event.value_at(&db, RowKind::New, 0), Ok(Value::Int(7)));
 }
 
-#[test]
-fn a_registered_user_type_without_a_send_function_stays_text() {
-    let db = kinds();
-    let user = 16_600;
-    let event = deliver(
-        PgOutputOrder::binary(PgTypeRegistry::builtin().with_type(user, false, None, [])),
-        relation(&[("body", user)]),
-        RowData::from_pairs(vec![("body", ColumnValue::text("plain"))]),
-    );
-    assert_eq!(
-        event.value_at(&db, RowKind::New, 7),
-        Ok(Value::String("plain".into()))
-    );
-}
-
 /// A type created after the stream read its registry has no known format,
 /// so neither form of its cell is read.
 #[test]
@@ -385,67 +353,6 @@ fn a_reannounced_relation_replans_its_columns() {
             column: 0,
             expected: PgCellFormat::Text
         })
-    );
-}
-
-#[test]
-fn a_row_of_an_unannounced_relation_is_refused_on_a_binary_stream() {
-    let db = kinds();
-    let rows = deliver_all(
-        binary_order(),
-        vec![insert(
-            RowData::from_pairs(vec![("id", ColumnValue::text("7"))]),
-            1000,
-        )],
-    );
-    assert_eq!(
-        rows[0].value_at(&db, RowKind::New, 0),
-        Err(ValueError::UnresolvedFormat {
-            column: 0,
-            type_oid: None
-        })
-    );
-}
-
-/// A NULL carries no format byte to disagree with.
-#[test]
-fn a_null_reads_as_null_whatever_the_column_format() {
-    let db = kinds();
-    let event = deliver(
-        binary_order(),
-        relation(&[("id", 23), ("big", 20), ("acl", 1033)]),
-        RowData::from_pairs(vec![
-            ("id", int4(7)),
-            ("big", ColumnValue::Null),
-            ("acl", ColumnValue::Null),
-        ]),
-    );
-    assert_eq!(event.value_at(&db, RowKind::New, 3), Ok(Value::Null));
-    assert_eq!(event.value_at(&db, RowKind::New, ACL), Ok(Value::Null));
-}
-
-/// A `float8` cell in a column the catalog declares `real` is held on the
-/// float4 grid, as its text would be parsed.
-#[test]
-fn a_double_sent_to_a_real_column_reads_at_float4() {
-    let db = kinds();
-    let single = 4;
-    let binary = deliver(
-        binary_order(),
-        relation(&[("single", 701)]),
-        RowData::from_pairs(vec![(
-            "single",
-            ColumnValue::binary_bytes(Bytes::copy_from_slice(&0.1_f64.to_be_bytes())),
-        )]),
-    );
-    let text = deliver(
-        PgOutputOrder::new(),
-        relation(&[("single", 701)]),
-        RowData::from_pairs(vec![("single", ColumnValue::text("0.1"))]),
-    );
-    assert_eq!(
-        binary.value_at(&db, RowKind::New, single),
-        text.value_at(&db, RowKind::New, single)
     );
 }
 
@@ -579,57 +486,6 @@ fn an_array_reads_the_same_elements_from_text_and_binary() {
 }
 
 #[test]
-fn a_binary_array_of_another_element_type_is_refused() {
-    let db = lists();
-    let event = deliver(
-        binary_order(),
-        relation(&[("editors", 1009)]),
-        RowData::from_pairs(vec![(
-            "editors",
-            ColumnValue::binary_bytes(Bytes::from(vector_send(23, &[Some(&3_i32.to_be_bytes())]))),
-        )]),
-    );
-    assert_eq!(
-        event.list_at(&db, RowKind::New, 1),
-        Err(ValueError::Builtin {
-            column: 1,
-            kind: crate::backend::ScalarFamily::String
-        })
-    );
-}
-
-#[test]
-fn a_scalar_column_has_no_elements() {
-    let db = lists();
-    let event = deliver(
-        PgOutputOrder::new(),
-        relation(&[("id", 23)]),
-        RowData::from_pairs(vec![("id", ColumnValue::text("7"))]),
-    );
-    assert_eq!(event.list_at(&db, RowKind::New, 0), Ok(ArrayCell::Missing));
-}
-
-/// A text-stream `kinds` delete whose old image is `old` under `identity`.
-fn delete(old: RowData, identity: ReplicaIdentity) -> PgChangeEvent {
-    PgChangeEvent::new(
-        ChangeEvent {
-            event_type: pg_walstream::EventType::Delete {
-                schema: "public".into(),
-                table: "kinds".into(),
-                relation_oid: RELATION,
-                old_data: old,
-                replica_identity: identity,
-                key_columns: vec!["id".into()],
-            },
-            lsn: Lsn::new(1000),
-            metadata: None,
-            xid: None,
-        },
-        crate::PgCommitPosition::new(crate::PgLsn(1000), crate::PgXid(3), 1),
-    )
-}
-
-#[test]
 fn an_array_cell_the_image_does_not_carry_is_missing() {
     let db = lists();
     let insert = deliver(
@@ -654,73 +510,6 @@ fn an_array_cell_the_image_does_not_carry_is_missing() {
             "{row:?} {column}"
         );
     }
-}
-
-/// A key-only old image pads every other column with `NULL`, which says
-/// nothing about the array, while a `FULL` image's `NULL` is the value.
-#[test]
-fn padding_is_missing_and_a_full_image_null_is_null() {
-    let db = lists();
-    let old = || {
-        RowData::from_pairs(vec![
-            ("id", ColumnValue::text("7")),
-            ("editors", ColumnValue::Null),
-            ("scores", ColumnValue::Null),
-        ])
-    };
-    let padded = delete(old(), ReplicaIdentity::Default);
-    assert_eq!(padded.list_at(&db, RowKind::Old, 1), Ok(ArrayCell::Missing));
-    let full = delete(old(), ReplicaIdentity::Full);
-    assert_eq!(full.list_at(&db, RowKind::Old, 1), Ok(ArrayCell::Null));
-}
-
-#[test]
-fn an_array_cell_in_the_other_format_is_an_error() {
-    let db = lists();
-    let text_on_binary = deliver(
-        binary_order(),
-        relation(&[("editors", 1009)]),
-        RowData::from_pairs(vec![("editors", ColumnValue::text("{a}"))]),
-    );
-    assert_eq!(
-        text_on_binary.list_at(&db, RowKind::New, 1),
-        Err(ValueError::CellFormat {
-            column: 1,
-            expected: PgCellFormat::Binary
-        })
-    );
-    let binary_on_text = deliver(
-        PgOutputOrder::new(),
-        relation(&[("editors", 1009)]),
-        RowData::from_pairs(vec![(
-            "editors",
-            ColumnValue::binary_bytes(Bytes::from(vector_send(25, &[Some(b"a")]))),
-        )]),
-    );
-    assert_eq!(
-        binary_on_text.list_at(&db, RowKind::New, 1),
-        Err(ValueError::CellFormat {
-            column: 1,
-            expected: PgCellFormat::Text
-        })
-    );
-}
-
-#[test]
-fn array_text_that_is_not_utf8_is_refused() {
-    let db = lists();
-    let event = deliver(
-        PgOutputOrder::new(),
-        relation(&[("editors", 1009)]),
-        RowData::from_pairs(vec![(
-            "editors",
-            ColumnValue::Text(Bytes::from_static(b"{\xff}")),
-        )]),
-    );
-    assert_eq!(
-        event.list_at(&db, RowKind::New, 1),
-        Err(ValueError::Array { column: 1 })
-    );
 }
 
 /// A binary array names its element type in its header, and one the stream

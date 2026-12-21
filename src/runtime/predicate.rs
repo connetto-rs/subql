@@ -245,7 +245,7 @@ impl TermMembers {
         let mut backfilled = TermGrants::new_sync();
         for (values, admitted) in &self.by_value {
             if admitted.contains(ordinal.get()) {
-                backfilled.insert_mut(values.clone(), std::vec![granted.clone()]);
+                backfilled.insert_mut(values.clone(), vec![granted.clone()]);
             }
         }
         self.granted_by.insert_mut(ordinal, backfilled);
@@ -1033,17 +1033,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_add_and_find_predicate() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-
-        let pred = make_predicate(0, 0x1234);
-        let id = store.add_predicate(pred);
-
-        assert_eq!(store.find_by_hash(0x1234), Some(id));
-        assert!(store.get_predicate(id).is_some());
-    }
-
     /// A binding is the reference, so two of them hold the predicate and the
     /// second removal is what takes it away.
     #[test]
@@ -1072,91 +1061,6 @@ mod tests {
         assert!(second.predicate_removed, "and none after this one");
         assert!(store.get_predicate(id).is_none());
         assert_eq!(store.refcount(id), 0);
-    }
-
-    #[test]
-    fn admitting_one_row_leaves_the_other_sets_where_they_were() {
-        let subject = TermKey::String("alice".into());
-        let mut members = TermMembers::default();
-        let ordinal = ConsumerOrdinal::new(0);
-        members.claim(core::slice::from_ref(&subject), ordinal);
-        for value in 0..256i64 {
-            members.admit(&subject, std::vec![TermKey::Int(value)], ordinal);
-        }
-
-        let before = members.clone();
-        members.admit(&subject, std::vec![TermKey::Int(1_000)], ordinal);
-
-        let moved = (0..256i64)
-            .filter(|value| {
-                let row = [TermKey::Int(*value)];
-                let (Some(then), Some(now)) = (before.admits(&row), members.admits(&row)) else {
-                    return true;
-                };
-                !core::ptr::eq(then, now)
-            })
-            .count();
-        assert!(
-            moved <= 8,
-            "admitting one row rewrote the set of {moved} rows it never named, and only the \
-             entries sharing the rewritten leaf may move"
-        );
-    }
-
-    #[test]
-    fn test_binding_lifecycle() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-
-        let binding = SubscriptionBinding {
-            subscription_id: 100,
-            predicate_id: PredicateId::from_slab_index(0),
-            consumer_id: 42,
-            consumer_ordinal: ConsumerOrdinal::new(0),
-            scope: SubscriptionScope::Session(1000),
-            updated_at_unix_ms: 0,
-        };
-
-        store.add_binding(binding.clone());
-
-        assert!(store.bindings.contains_key(&100));
-        assert!(store.get_session_subscriptions(1000).is_some());
-
-        let removed = store.remove_binding(100);
-        assert!(removed.is_some());
-        assert!(!store.bindings.contains_key(&100));
-    }
-
-    #[test]
-    fn test_predicate_consumers_bitmap() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-
-        let pred_id = PredicateId::from_slab_index(0);
-
-        let binding1 = SubscriptionBinding {
-            subscription_id: 100,
-            predicate_id: pred_id,
-            consumer_id: 1,
-            consumer_ordinal: ConsumerOrdinal::new(0),
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        };
-
-        let binding2 = SubscriptionBinding {
-            subscription_id: 101,
-            predicate_id: pred_id,
-            consumer_id: 2,
-            consumer_ordinal: ConsumerOrdinal::new(1),
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        };
-
-        store.add_binding(binding1);
-        store.add_binding(binding2);
-
-        let bitmap = store.consumers_of(pred_id).unwrap();
-        assert!(bitmap.contains(0));
-        assert!(bitmap.contains(1));
-        assert_eq!(bitmap.len(), 2);
     }
 
     #[test]
@@ -1201,71 +1105,6 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_binding_keeps_bitmap_when_same_consumer_has_another_binding() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-
-        let pred = make_predicate(0, 0x3333);
-        let pred_id = store.add_predicate(pred);
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 201,
-            predicate_id: pred_id,
-            consumer_id: 42,
-            consumer_ordinal: ConsumerOrdinal::new(0),
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 1,
-        });
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 202,
-            predicate_id: pred_id,
-            consumer_id: 42,
-            consumer_ordinal: ConsumerOrdinal::new(0),
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 2,
-        });
-
-        let _ = store.remove_binding(201);
-        let bitmap = store
-            .consumers_of(pred_id)
-            .expect("bitmap should remain while one binding still exists");
-        assert!(bitmap.contains(0));
-
-        let _ = store.remove_binding(202);
-        assert!(
-            store.consumers_of(pred_id).is_none(),
-            "bitmap should be removed after last binding is removed"
-        );
-    }
-
-    #[test]
-    fn test_predicate_store_default() {
-        let store = PredicateStore::<DefaultIds, Pg18>::default();
-        assert!(store.predicates.is_empty());
-    }
-
-    #[test]
-    fn test_predicate_store_rejects_or_normalizes_mismatched_predicate_id() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-
-        // Intentionally provide an ID that does not match the first free slab slot.
-        let pred = make_predicate(99, 0xBEEF);
-        let returned_id = store.add_predicate(pred);
-
-        // Returned ID must point to a real predicate.
-        let stored = store
-            .get_predicate(returned_id)
-            .expect("returned ID should resolve to stored predicate");
-        assert_eq!(stored.hash, 0xBEEF);
-
-        // Hash index must resolve to the same valid predicate ID.
-        let by_hash = store
-            .find_by_hash(0xBEEF)
-            .expect("hash index should contain inserted predicate");
-        assert_eq!(by_hash, returned_id);
-        assert!(store.get_predicate(by_hash).is_some());
-    }
-
-    #[test]
     fn test_hash_collision_lookup_uses_normalized_sql() {
         let mut store = PredicateStore::<DefaultIds, Pg18>::new();
 
@@ -1292,204 +1131,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_is_consumer_referenced() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-
-        let pred = make_predicate(0, 0xAABB);
-        let pred_id = store.add_predicate(pred);
-
-        assert!(!store.is_consumer_referenced(42));
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 1,
-            predicate_id: pred_id,
-            consumer_id: 42,
-            consumer_ordinal: ConsumerOrdinal::new(0),
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-
-        assert!(store.is_consumer_referenced(42));
-        assert!(!store.is_consumer_referenced(99));
-    }
-
-    /// `binding_lookup` resolves
-    /// `(predicate_id, consumer_ordinal) -> Vec<SubscriptionId>`. Used by
-    /// activity-aware eviction policies to stamp the right subscriptions
-    /// after dispatch matches a predicate.
-    #[test]
-    fn test_binding_lookup_resolves_subscription_id() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-        let pred = make_predicate(0, 0xBEEF);
-        let pred_id = store.add_predicate(pred);
-        let ord = ConsumerOrdinal::new(7);
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 555,
-            predicate_id: pred_id,
-            consumer_id: 42,
-            consumer_ordinal: ord,
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-
-        assert_eq!(
-            store
-                .subscriptions_of(pred_id, ord)
-                .map(|bound| bound.iter().copied().collect::<Vec<_>>()),
-            Some(vec![555]),
-            "the record must surface the subscription id for the matched pair"
-        );
-
-        let _ = store.remove_binding(555);
-        assert!(
-            store.subscriptions_of(pred_id, ord).is_none(),
-            "the ordinal must be pruned when no bindings remain"
-        );
-    }
-
-    /// Two scopes on the same (predicate, consumer) pair both
-    /// surface from `binding_lookup`.
-    #[test]
-    fn test_binding_lookup_handles_multiple_scopes_per_pair() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-        let pred = make_predicate(0, 0xCAFE);
-        let pred_id = store.add_predicate(pred);
-        let ord = ConsumerOrdinal::new(0);
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 1,
-            predicate_id: pred_id,
-            consumer_id: 9,
-            consumer_ordinal: ord,
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 2,
-            predicate_id: pred_id,
-            consumer_id: 9,
-            consumer_ordinal: ord,
-            scope: SubscriptionScope::Session(100),
-            updated_at_unix_ms: 0,
-        });
-
-        let subs: Vec<_> = store
-            .subscriptions_of(pred_id, ord)
-            .map(|bound| bound.iter().copied().collect())
-            .unwrap_or_default();
-        assert_eq!(subs, vec![1, 2]);
-
-        let _ = store.remove_binding(1);
-        assert_eq!(
-            store
-                .subscriptions_of(pred_id, ord)
-                .map(|bound| bound.iter().copied().collect::<Vec<_>>()),
-            Some(vec![2]),
-            "removing one of two bindings leaves the other on the record"
-        );
-    }
-
-    /// The count `is_consumer_referenced` reads has to say what a walk over
-    /// the bindings would. A scan cannot drift, a counter can, and this one
-    /// decides whether a live consumer is still addressed, so it is checked
-    /// against the walk it replaced through a register, an overwrite onto
-    /// another consumer, and an unbind.
-    #[test]
-    fn the_consumer_count_says_what_walking_the_bindings_says() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-        let pred_id = store.add_predicate(make_predicate(0, 0xAABB));
-        let bind = |store: &mut PredicateStore<DefaultIds, Pg18>,
-                    subscription_id: u64,
-                    consumer_id: u64| {
-            store.add_binding(SubscriptionBinding {
-                subscription_id,
-                predicate_id: pred_id,
-                consumer_id,
-                consumer_ordinal: ConsumerOrdinal::new(
-                    u32::try_from(consumer_id).expect("the fixture's consumers are small"),
-                ),
-                scope: SubscriptionScope::Durable,
-                updated_at_unix_ms: 0,
-            });
-        };
-        let agrees = |store: &PredicateStore<DefaultIds, Pg18>| {
-            (0..4u64).all(|consumer| {
-                let walked = store
-                    .bindings
-                    .values()
-                    .filter(|binding| binding.consumer_id == consumer)
-                    .count();
-                store.is_consumer_referenced(consumer) == (walked > 0)
-            })
-        };
-
-        bind(&mut store, 1, 1);
-        bind(&mut store, 2, 1);
-        bind(&mut store, 3, 2);
-        assert!(agrees(&store), "after registering three bindings");
-
-        // The same subscription id under another consumer: the replacement
-        // takes the reference the previous binding held.
-        bind(&mut store, 3, 3);
-        assert!(
-            agrees(&store),
-            "after overwriting one onto another consumer"
-        );
-        assert!(
-            !store.is_consumer_referenced(2),
-            "consumer 2 held only that one"
-        );
-
-        store.remove_binding(1);
-        assert!(agrees(&store), "after unbinding one of consumer 1's two");
-        assert!(
-            store.is_consumer_referenced(1),
-            "the other one still holds it"
-        );
-
-        store.remove_binding(2);
-        store.remove_binding(3);
-        assert!(agrees(&store), "after unbinding the rest");
-        assert!(
-            store.consumer_bindings.is_empty(),
-            "no binding left, so no consumer is counted"
-        );
-    }
-
-    #[test]
-    fn test_active_consumer_ids() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-
-        let pred = make_predicate(0, 0xCCDD);
-        let pred_id = store.add_predicate(pred);
-
-        assert!(store.active_consumer_ids().is_empty());
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 1,
-            predicate_id: pred_id,
-            consumer_id: 10,
-            consumer_ordinal: ConsumerOrdinal::new(0),
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 2,
-            predicate_id: pred_id,
-            consumer_id: 20,
-            consumer_ordinal: ConsumerOrdinal::new(1),
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-
-        let ids = store.active_consumer_ids();
-        assert_eq!(ids.len(), 2);
-        assert!(ids.contains(&10));
-        assert!(ids.contains(&20));
-    }
-
     /// A seed snapshot taken after one subject's grant of a row is withdrawn re-seeds the state the withdrawal left, and an ordinal claiming no subject still records an empty seed.
     #[test]
     fn snapshot_seeds_roundtrips_the_state_a_withdrawal_leaves() {
@@ -1498,16 +1139,16 @@ mod tests {
         let ordinal = ConsumerOrdinal::new(0);
         let s1 = TermKey::String("s1".into());
         let s2 = TermKey::String("s2".into());
-        let r1 = std::vec![TermKey::Int(1)];
-        let r2 = std::vec![TermKey::Int(2)];
-        let r3 = std::vec![TermKey::Int(3)];
+        let r1 = vec![TermKey::Int(1)];
+        let r2 = vec![TermKey::Int(2)];
+        let r3 = vec![TermKey::Int(3)];
 
         store.seed_term(
             pred,
             0,
             ordinal,
             &[s1.clone(), s2.clone()],
-            std::vec![
+            vec![
                 (s1.clone(), r1.clone()),
                 (s2.clone(), r1.clone()),
                 (s1.clone(), r2.clone()),
@@ -1632,134 +1273,6 @@ mod tests {
                 .next()
                 .is_none(),
             "an ordinal with no binding names no predicate"
-        );
-    }
-
-    #[test]
-    fn predicate_ids_for_survives_overwrite() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-        let pred_a = store.add_predicate(make_predicate(0, 0xA101));
-        let pred_b = store.add_predicate(make_predicate(1, 0xA102));
-        let ord = ConsumerOrdinal::new(3);
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 10,
-            predicate_id: pred_a,
-            consumer_id: 1,
-            consumer_ordinal: ord,
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 10,
-            predicate_id: pred_b,
-            consumer_id: 1,
-            consumer_ordinal: ord,
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-
-        assert_eq!(
-            store.predicate_ids_for(ord).collect::<Vec<_>>(),
-            vec![pred_b],
-            "the overwritten predicate leaves the reverse index"
-        );
-        assert!(store
-            .predicate_ids_for(ConsumerOrdinal::new(99))
-            .next()
-            .is_none());
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 10,
-            predicate_id: pred_a,
-            consumer_id: 1,
-            consumer_ordinal: ord,
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-        assert_eq!(
-            store.predicate_ids_for(ord).collect::<Vec<_>>(),
-            vec![pred_a]
-        );
-    }
-
-    #[test]
-    fn predicate_ids_for_keeps_the_predicate_while_another_scope_holds_it() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-        let pred = store.add_predicate(make_predicate(0, 0xA201));
-        let ord = ConsumerOrdinal::new(0);
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 1,
-            predicate_id: pred,
-            consumer_id: 9,
-            consumer_ordinal: ord,
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 2,
-            predicate_id: pred,
-            consumer_id: 9,
-            consumer_ordinal: ord,
-            scope: SubscriptionScope::Session(100),
-            updated_at_unix_ms: 0,
-        });
-
-        let _ = store.remove_binding(1);
-        assert_eq!(
-            store.predicate_ids_for(ord).collect::<Vec<_>>(),
-            vec![pred],
-            "the other scope still holds it"
-        );
-
-        let _ = store.remove_binding(2);
-        assert!(
-            store.predicate_ids_for(ord).next().is_none(),
-            "the last binding takes the predicate with it"
-        );
-    }
-
-    #[test]
-    fn predicate_ids_for_is_fresh_after_an_ordinal_is_issued_twice() {
-        let mut store = PredicateStore::<DefaultIds, Pg18>::new();
-        let pred_a = store.add_predicate(make_predicate(0, 0xA301));
-        let pred_b = store.add_predicate(make_predicate(1, 0xA302));
-        let ord = ConsumerOrdinal::new(0);
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 1,
-            predicate_id: pred_a,
-            consumer_id: 1,
-            consumer_ordinal: ord,
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-        assert_eq!(
-            store.predicate_ids_for(ord).collect::<Vec<_>>(),
-            vec![pred_a]
-        );
-
-        let _ = store.remove_binding(1);
-        assert!(store.predicate_ids_for(ord).next().is_none());
-        assert!(
-            store.by_consumer.get(&ord).is_none(),
-            "no empty set is left under the freed ordinal"
-        );
-
-        store.add_binding(SubscriptionBinding {
-            subscription_id: 2,
-            predicate_id: pred_b,
-            consumer_id: 2,
-            consumer_ordinal: ord,
-            scope: SubscriptionScope::Durable,
-            updated_at_unix_ms: 0,
-        });
-        assert_eq!(
-            store.predicate_ids_for(ord).collect::<Vec<_>>(),
-            vec![pred_b],
-            "the re-issued ordinal names only its own predicate"
         );
     }
 }

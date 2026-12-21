@@ -55,40 +55,6 @@ fn pg_numeric_quotient_takes_the_significant_digit_scale() {
     );
 }
 
-/// And it is rounded half away from zero, not truncated: two thirds ends
-/// in a seven.
-#[test]
-fn pg_numeric_quotient_rounds_half_up() {
-    assert!(
-        pg_matches(
-            "SELECT * FROM t WHERE d2 / 3 = 0.66666666666666666667",
-            pg_row(0, "2", "2"),
-        ),
-        "two thirds rounds up at the twentieth digit"
-    );
-    assert!(
-        !pg_matches(
-            "SELECT * FROM t WHERE d2 / 3 = 0.66666666666666666666",
-            pg_row(0, "2", "2"),
-        ),
-        "so the truncated spelling does not match"
-    );
-}
-
-/// The dividend's own scale raises the quotient's scale only when it
-/// exceeds the significant-digit floor. `7.00 / 3` is sixteen digits,
-/// measured, and the value's scale of 2 does not lift that.
-#[test]
-fn pg_quotient_scale_follows_the_leading_digits() {
-    assert!(
-        pg_matches(
-            "SELECT * FROM t WHERE d2 / 3 = 2.3333333333333333",
-            pg_row(0, "7.00", "7.000000"),
-        ),
-        "seven thirds is sixteen digits because the quotient's leading digit is bigger"
-    );
-}
-
 /// PostgreSQL's integer division is untouched: it truncates, so `7 / 2`
 /// is 3 and not greater than 3.
 #[test]

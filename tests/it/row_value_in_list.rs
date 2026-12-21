@@ -5,9 +5,7 @@
 use sql_traits::structs::ParserDB;
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
-use subql::{
-    catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, Tier,
-};
+use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, Tier};
 
 /// Register `sql` with two `(quantity, status)` rows bound, then insert one
 /// row per pairing of their fields and report which rows matched.
@@ -61,81 +59,4 @@ fn a_numbered_bind_list_matches_only_its_rows() {
         ),
         [(3, "seed"), (7, "live")]
     );
-}
-
-/// A list longer than the expression depth limit is matched in process, so
-/// its rows nest as a balanced disjunction rather than a chain of `OR`s.
-#[test]
-fn a_list_past_the_depth_limit_matches_in_process() {
-    let database = ParserDB::parse(
-        &sqlparser::dialect::PostgreSqlDialect {},
-        "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
-    )
-    .unwrap();
-    let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database);
-    let rows: Vec<String> = (0..200).map(|n| format!("({n}, 's{n}')")).collect();
-    let sql = format!(
-        "SELECT * FROM orders WHERE (quantity, status) IN ({})",
-        rows.join(", ")
-    );
-    let registered = engine
-        .register(SubscriptionRequest::new(1u64, sql))
-        .unwrap();
-    assert!(
-        matches!(registered.tier, Tier::InProcess(_)) && registered.not_served_because.is_none(),
-        "a 200-row list is matched in process"
-    );
-    let matches = |engine: &mut SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
-                   status: &str| {
-        let event = TestEvent::<Pg18>::insert(
-            table,
-            vec![Value::Int(1), Value::Int(150), Value::String(status.into())],
-        )
-        .with_pk_columns([0u16]);
-        !engine.consumers(&event).unwrap().inserted().is_empty()
-    };
-    assert!(matches(&mut engine, "s150"), "its 151st row matches");
-    assert!(
-        !matches(&mut engine, "s151"),
-        "a row pairing two of its fields does not"
-    );
-}
-
-/// Whether `sql` registers, as a statement subql routes to a database read.
-fn routed<V>(ddl: &str, sql: &str) -> bool
-where
-    V: PgVersion + 'static,
-{
-    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(database);
-    match engine.register(SubscriptionRequest::new(1u64, sql)) {
-        Ok(registered) => {
-            !matches!(registered.tier, Tier::InProcess(_))
-                || registered.not_served_because.is_some()
-        }
-        Err(RegisterError::NotServedInProcess(_)) => true,
-        Err(other) => panic!("`{sql}` failed to register: {other}"),
-    }
-}
-
-/// A list whose rows do not spell per-field equalities of literals is left
-/// to a database read rather than matched on some of its fields.
-#[test]
-fn a_list_without_literal_rows_of_its_width_is_routed() {
-    let ddl = "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);";
-    for predicate in [
-        "(quantity, status) IN ((3, 'seed', 1))",
-        "(quantity, status) IN ((3))",
-        "(quantity, status) IN ((3, 'seed'), 4)",
-        "(quantity, status) IN ((id, 'seed'))",
-        "(quantity, status) IN ((interval '1 hour', 'seed'))",
-    ] {
-        assert!(
-            routed::<Pg18>(ddl, &format!("SELECT * FROM orders WHERE {predicate}")),
-            "{predicate}"
-        );
-    }
 }

@@ -68,7 +68,7 @@ pub struct SubscriptionRequest<I: IdTypes, V: PgVersion + 'static = Pg18> {
     /// SQL plus these values.
     ///
     /// Binds use the observed PostgreSQL version.
-    pub(crate) binds: std::vec::Vec<Value<Postgres<V>>>,
+    pub(crate) binds: Vec<Value<Postgres<V>>>,
     /// The one value a term naming the caller's identity admits.
     ///
     /// Required by a filter carrying one, written
@@ -93,7 +93,7 @@ pub struct SubscriptionRequest<I: IdTypes, V: PgVersion + 'static = Pg18> {
     /// what the filter admits.
     ///
     /// An empty set admits no rows.
-    pub(crate) subjects: std::vec::Vec<Value<Postgres<V>>>,
+    pub(crate) subjects: Vec<Value<Postgres<V>>>,
     /// The role and session settings this subscriber reads as, which settle
     /// the subscribed table's read rule and the read rules of a membership
     /// table a term reads through.
@@ -119,7 +119,7 @@ pub struct SubscriptionRequest<I: IdTypes, V: PgVersion + 'static = Pg18> {
     /// to it, with no row to withdraw values whose membership never existed.
     pub(crate) term_values: StatedTermValues<V>,
     /// Columns whose UPDATE a column subset reports although no projected cell moved.
-    pub(crate) tracked_columns: std::vec::Vec<String>,
+    pub(crate) tracked_columns: Vec<String>,
 }
 
 impl<I: IdTypes, V: PgVersion + 'static> Clone for SubscriptionRequest<I, V> {
@@ -142,11 +142,10 @@ impl<I: IdTypes, V: PgVersion + 'static> Clone for SubscriptionRequest<I, V> {
 /// Value rows stated per membership term: the compared column names, then the
 /// rows, each one the subject granting it and the values following the names'
 /// order.
-pub type StatedTermValues<V> =
-    std::vec::Vec<(std::vec::Vec<String>, std::vec::Vec<StatedTermRow<V>>)>;
+pub type StatedTermValues<V> = Vec<(Vec<String>, Vec<StatedTermRow<V>>)>;
 
 /// A subject and its stated membership values.
-pub type StatedTermRow<V> = (Value<Postgres<V>>, std::vec::Vec<Value<Postgres<V>>>);
+pub type StatedTermRow<V> = (Value<Postgres<V>>, Vec<Value<Postgres<V>>>);
 
 impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     /// Create a new subscription request with default scope (`Durable`)
@@ -157,12 +156,12 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
             scope: SubscriptionScope::Durable,
             sql: sql.into(),
             updated_at_unix_ms: 0,
-            binds: std::vec::Vec::new(),
+            binds: Vec::new(),
             subscriber: None,
-            subjects: std::vec::Vec::new(),
+            subjects: Vec::new(),
             request: None,
-            term_values: std::vec::Vec::new(),
-            tracked_columns: std::vec::Vec::new(),
+            term_values: Vec::new(),
+            tracked_columns: Vec::new(),
         }
     }
 
@@ -185,7 +184,7 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     /// SQL, in placeholder order (default: none). Used by the typed
     /// diesel API.
     #[must_use]
-    pub fn binds(mut self, binds: std::vec::Vec<Value<Postgres<V>>>) -> Self {
+    pub fn binds(mut self, binds: Vec<Value<Postgres<V>>>) -> Self {
         self.binds = binds;
         self
     }
@@ -283,8 +282,8 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     #[must_use]
     pub fn term_values<C: Into<String>>(
         mut self,
-        columns: std::vec::Vec<C>,
-        rows: std::vec::Vec<StatedTermRow<V>>,
+        columns: Vec<C>,
+        rows: Vec<StatedTermRow<V>>,
     ) -> Self {
         self.term_values
             .push((columns.into_iter().map(Into::into).collect(), rows));

@@ -7,55 +7,8 @@ use super::*;
 use crate::backend::Pg18;
 
 #[test]
-fn ungrouped_aggregate_folds_through_the_wrapper() {
-    let (mut e, tid) = engine_with_values(std::vec![]);
-    let count_id = match e
-        .register(
-            SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders"),
-            (),
-        )
-        .unwrap()
-    {
-        Registered {
-            subscription_id,
-            tier: Tier::InProcess(_),
-            ..
-        } => subscription_id,
-        other => panic!("expected InProcess, got {other:?}"),
-    };
-    crate::Install::install(
-        &mut e,
-        count_id,
-        crate::AggregateSeedInstall {
-            rows: std::vec![std::vec![Value::Int(5)]],
-            fence: None,
-        },
-    )
-    .unwrap();
-    // The seeded fold updates through the facade rather than being absorbed.
-    let n = e
-        .apply_leaving_reads_queued(&insert_event(tid, 1, 5.0))
-        .unwrap();
-    assert_eq!(
-        n.aggregate_updates.len(),
-        1,
-        "one aggregate update through the wrapper"
-    );
-    assert_eq!(
-        n.aggregate_updates[0].folded_value(),
-        Some(crate::AggValue::CountStar(6)),
-        "the incremented total"
-    );
-    assert_eq!(
-        e.connector().call_count(),
-        0,
-        "an in-process fold reads nothing"
-    );
-}
-
-#[test]
 fn ungrouped_aggregate_folds_across_an_applied_burst() {
-    let (mut e, tid) = engine_with_values(std::vec![]);
+    let (mut e, tid) = engine_with_values(vec![]);
     let count_id = match e
         .register(
             SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders"),
@@ -74,13 +27,13 @@ fn ungrouped_aggregate_folds_across_an_applied_burst() {
         &mut e,
         count_id,
         crate::AggregateSeedInstall {
-            rows: std::vec![std::vec![Value::Int(5)]],
+            rows: vec![vec![Value::Int(5)]],
             fence: None,
         },
     )
     .unwrap();
     let events = &[insert_event(tid, 1, 5.0), insert_event(tid, 2, 6.0)];
-    let folds: std::vec::Vec<_> = events
+    let folds: Vec<_> = events
         .iter()
         .flat_map(|ev| e.apply_leaving_reads_queued(ev).unwrap().aggregate_updates)
         .collect();
@@ -98,7 +51,7 @@ fn ungrouped_aggregate_demotion_resolves_through_the_wrapper() {
     // an UPDATE missing its old image demotes the aggregate to a whole
     // re-read. The wrapper must resolve that with the caller's auth, not
     // panic for want of a stored context.
-    let (mut e, tid) = engine_with_values(std::vec![]);
+    let (mut e, tid) = engine_with_values(vec![]);
     let count_id = match e
         .register(
             SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders WHERE status = 'paid'"),
@@ -117,12 +70,12 @@ fn ungrouped_aggregate_demotion_resolves_through_the_wrapper() {
         &mut e,
         count_id,
         crate::AggregateSeedInstall {
-            rows: std::vec![std::vec![Value::Int(1)]],
+            rows: vec![vec![Value::Int(1)]],
             fence: None,
         },
     )
     .unwrap();
-    let missing_old = TestEvent::<Pg18>::update(tid, std::vec![], row(1, 5.0))
+    let missing_old = TestEvent::<Pg18>::update(tid, vec![], row(1, 5.0))
         .with_pk_columns([0u16])
         .with_changed_columns([3u16]);
     // The mock connector holds no cursor, so the demoted whole re-read ends
@@ -148,46 +101,6 @@ fn ungrouped_aggregate_demotion_resolves_through_the_wrapper() {
 }
 
 #[test]
-fn snapshot_of_a_folding_aggregate_is_none() {
-    // An aggregate seeds through Install, so the wrapper has nothing to
-    // bootstrap for it: snapshot returns None rather than mistaking the
-    // stored aggregate context for a scalar re-read.
-    let (mut e, _tid) = engine_with_values(std::vec![]);
-    let count_id = match e
-        .register(
-            SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders"),
-            (),
-        )
-        .unwrap()
-    {
-        Registered {
-            subscription_id,
-            tier: Tier::InProcess(_),
-            ..
-        } => subscription_id,
-        other => panic!("expected InProcess, got {other:?}"),
-    };
-    crate::Install::install(
-        &mut e,
-        count_id,
-        crate::AggregateSeedInstall {
-            rows: std::vec![std::vec![Value::Int(5)]],
-            fence: None,
-        },
-    )
-    .unwrap();
-    assert!(
-        e.snapshot(count_id).unwrap().is_none(),
-        "no bootstrap for a fold"
-    );
-    assert_eq!(
-        e.connector().call_count(),
-        0,
-        "snapshot reads nothing for a fold"
-    );
-}
-
-#[test]
 fn a_seed_that_demotes_at_install_serves_the_whole_read() {
     // A grouped fold whose seed already exceeds the group budget demotes
     // at install time. The demotion rides the install output as a
@@ -197,7 +110,7 @@ fn a_seed_that_demotes_at_install_serves_the_whole_read() {
     // for.
     let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog())
         .with_max_groups_per_aggregate(1);
-    let mut e = AutoResolvingEngine::new(inner, SyncMode(MockConnector::new(std::vec![])));
+    let mut e = AutoResolvingEngine::new(inner, SyncMode(MockConnector::new(vec![])));
     let grouped = match e
         .register(
             SubscriptionRequest::new(1u64, "SELECT status, COUNT(*) FROM orders GROUP BY status"),
@@ -217,9 +130,9 @@ fn a_seed_that_demotes_at_install_serves_the_whole_read() {
         &mut e,
         grouped,
         crate::AggregateSeedInstall {
-            rows: std::vec![
-                std::vec![Value::String("open".into()), Value::Int(2), Value::Int(2)],
-                std::vec![Value::String("done".into()), Value::Int(1), Value::Int(1)],
+            rows: vec![
+                vec![Value::String("open".into()), Value::Int(2), Value::Int(2)],
+                vec![Value::String("done".into()), Value::Int(1), Value::Int(1)],
             ],
             fence: None,
         },

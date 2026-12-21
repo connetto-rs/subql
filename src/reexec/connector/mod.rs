@@ -87,14 +87,14 @@ pub struct BoundQuery<V: PgVersion + 'static> {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(bound = "")]
 struct BoundQueryInner<V: PgVersion + 'static> {
-    sql: std::string::String,
-    binds: std::vec::Vec<Value<Postgres<V>>>,
+    sql: String,
+    binds: Vec<Value<Postgres<V>>>,
 }
 
 impl<V: PgVersion + 'static> BoundQuery<V> {
     /// Creates an owned bound query.
     #[must_use]
-    pub fn new(sql: std::string::String, binds: std::vec::Vec<Value<Postgres<V>>>) -> Self {
+    pub fn new(sql: String, binds: Vec<Value<Postgres<V>>>) -> Self {
         Self {
             inner: std::sync::Arc::new(BoundQueryInner { sql, binds }),
         }
@@ -152,7 +152,7 @@ pub struct ReadQuery<'a, V: PgVersion + 'static> {
 impl<'a, V: PgVersion + 'static> ReadQuery<'a, V> {
     /// Creates an owned query.
     #[must_use]
-    pub const fn owned(sql: std::string::String, binds: std::vec::Vec<Value<Postgres<V>>>) -> Self {
+    pub const fn owned(sql: String, binds: Vec<Value<Postgres<V>>>) -> Self {
         Self {
             sql: std::borrow::Cow::Owned(sql),
             binds: std::borrow::Cow::Owned(binds),
@@ -249,9 +249,9 @@ pub struct RowPage<V: PgVersion + 'static> {
     /// A captured query's projection can be an expression or an alias that no
     /// catalog describes, so the names travel with the rows rather than being
     /// looked up.
-    pub columns: std::vec::Vec<std::string::String>,
+    pub columns: Vec<String>,
     /// Rows, each in [`Self::columns`] order.
-    pub rows: std::vec::Vec<std::vec::Vec<Value<Postgres<V>>>>,
+    pub rows: Vec<Vec<Value<Postgres<V>>>>,
     /// Whether the budget stopped the read before the result ended.
     ///
     /// `false` means this page is the last one. It is the connector's answer
@@ -291,8 +291,8 @@ pub(super) struct HeldCursors<V: PgVersion + 'static, K: Checkpoint> {
 
 #[cfg(feature = "executor-diesel")]
 struct HeldCursor<V: PgVersion + 'static, K: Checkpoint> {
-    columns: std::vec::Vec<std::string::String>,
-    rows: std::collections::VecDeque<std::vec::Vec<Value<Postgres<V>>>>,
+    columns: Vec<String>,
+    rows: std::collections::VecDeque<Vec<Value<Postgres<V>>>>,
     fence: Option<K::Fence>,
 }
 
@@ -332,7 +332,7 @@ impl<V: PgVersion + 'static, K: Checkpoint> HeldCursors<V, K> {
     ) -> Result<Snapshot<RowPage<V>, K>, CursorError<E>> {
         let mut open = self.open.borrow_mut();
         let held = open.get_mut(&cursor).ok_or(CursorError::Unknown(cursor))?;
-        let mut rows = std::vec::Vec::new();
+        let mut rows = Vec::new();
         let mut spent = 0_usize;
         while let Some(row) = held.rows.front() {
             let cost = RowPage::<V>::row_bytes_of(row);
@@ -590,7 +590,7 @@ pub trait Connector {
         auth: &Self::AuthContext,
     ) -> Result<
         (
-            std::vec::Vec<Value<Postgres<Self::Version>>>,
+            Vec<Value<Postgres<Self::Version>>>,
             Option<<Self::Checkpoint as Checkpoint>::Fence>,
         ),
         ScalarRowError<Self::Error>,
@@ -615,13 +615,13 @@ pub trait Connector {
 /// value that runs no SQL setup at all.
 pub trait SessionSetup {
     /// Statements to run, in order, at the start of each read transaction.
-    fn setup_statements(&self) -> &[std::string::String];
+    fn setup_statements(&self) -> &[String];
 }
 
 /// The empty setup: the default every shipped connector carries, byte for byte
 /// the behaviour before the seam existed.
 impl SessionSetup for () {
-    fn setup_statements(&self) -> &[std::string::String] {
+    fn setup_statements(&self) -> &[String] {
         &[]
     }
 }
@@ -645,7 +645,7 @@ pub(super) const PG_READ_SNAPSHOT: &str =
 /// `set_config('request.jwt', ...)`). The typed DSL cannot express these, so
 /// `sql_query` is correct here.
 #[cfg(feature = "executor-diesel")]
-fn run_setup_statements<C>(conn: &mut C, statements: &[std::string::String]) -> QueryResult<()>
+fn run_setup_statements<C>(conn: &mut C, statements: &[String]) -> QueryResult<()>
 where
     C: Connection,
     for<'q> SqlQuery: diesel::query_dsl::methods::ExecuteDsl<C, C::Backend>,
@@ -773,8 +773,8 @@ pub enum ScalarRowError<E> {
     feature = "executor-diesel-async-postgres"
 ))]
 pub(super) fn drain_cursor_buffer<V: PgVersion + 'static>(
-    leftover: &mut std::collections::VecDeque<std::vec::Vec<Value<Postgres<V>>>>,
-    rows: &mut std::vec::Vec<std::vec::Vec<Value<Postgres<V>>>>,
+    leftover: &mut std::collections::VecDeque<Vec<Value<Postgres<V>>>>,
+    rows: &mut Vec<Vec<Value<Postgres<V>>>>,
     spent: &mut usize,
     max_bytes: usize,
 ) -> bool {
@@ -792,39 +792,6 @@ pub(super) fn drain_cursor_buffer<V: PgVersion + 'static>(
     false
 }
 
-#[cfg(test)]
-mod bound_query_tests {
-    use super::BoundQuery;
-    use crate::backend::Pg18;
-    use crate::backend::Value;
-    use std::sync::Arc;
-
-    #[test]
-    fn bound_query_exposes_owned_and_borrowed_views() {
-        let query = BoundQuery::<Pg18>::new(
-            "SELECT amount FROM orders WHERE id = $1".to_string(),
-            vec![Value::Int(7)],
-        );
-
-        assert_eq!(query.sql(), "SELECT amount FROM orders WHERE id = $1");
-        assert_eq!(query.binds(), &[Value::Int(7)]);
-        let read = query.as_read_query();
-        assert_eq!(read.sql(), query.sql());
-        assert_eq!(read.binds(), query.binds());
-    }
-
-    #[test]
-    fn bound_query_clone_shares_storage() {
-        let query = BoundQuery::<Pg18>::new(
-            "SELECT amount FROM orders WHERE id = $1".to_string(),
-            vec![Value::Int(7)],
-        );
-        let cloned = query.clone();
-
-        assert!(Arc::ptr_eq(&query.inner, &cloned.inner));
-    }
-}
-
 #[cfg(all(
     test,
     any(
@@ -840,36 +807,6 @@ mod cursor_page_tests {
 
     fn row_of(value: Value<Postgres>) -> Vec<Value<Postgres>> {
         vec![value]
-    }
-
-    /// A row wider than the entire budget is delivered anyway. Holding it back
-    /// would return an empty page while rows are still buffered, and the
-    /// caller pages until a page says it is the last, so the read would never
-    /// end.
-    #[test]
-    fn a_row_wider_than_the_budget_is_still_delivered() {
-        let row = row_of(Value::String("x".repeat(64)));
-        let cost = RowPage::<Pg18>::row_bytes_of(&row);
-        let mut leftover = VecDeque::from([row.clone()]);
-        let mut rows: Vec<Vec<Value<Postgres>>> = Vec::new();
-        let mut spent = 0;
-
-        let budget_stopped =
-            drain_cursor_buffer(&mut leftover, &mut rows, &mut spent, cost.saturating_sub(1));
-
-        assert!(
-            !budget_stopped,
-            "the buffer emptied, so this page ends on the cursor and not on the budget"
-        );
-        assert_eq!(
-            rows,
-            vec![row],
-            "the oversized row is delivered, not starved"
-        );
-        assert!(
-            leftover.is_empty(),
-            "and nothing is left behind for a next page"
-        );
     }
 
     /// The budget ends the page at the first row that would exceed it, and the

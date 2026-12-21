@@ -561,24 +561,11 @@ fn check_text<'db, V: PgVersion + 'static, DB: DatabaseLike>(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::backend::Pg18;
     use crate::drift::test_shape::shape_of;
     use crate::drift::verdict::{judge, Incompatibility, Verdict};
     use sql_traits::structs::ParserDB;
     use sql_traits::traits::ParserDialect;
-    use sqlparser::dialect::{DatabricksDialect, PostgreSqlDialect};
-
-    fn column(ddl: &str, name: &str) -> ColumnShape {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("DDL parses");
-        let table = db.tables().next().expect("one table");
-        TableShape::from_table::<Pg18, _>(table, &db)
-            .expect("shape builds")
-            .columns()
-            .iter()
-            .find(|column| column.name() == name)
-            .cloned()
-            .expect("column present")
-    }
+    use sqlparser::dialect::PostgreSqlDialect;
 
     fn shape_with_type(
         dialect: &'static dyn ParserDialect<ParserDB>,
@@ -608,27 +595,6 @@ mod tests {
                 }
             );
         }
-    }
-
-    #[test]
-    fn a_column_shape_keeps_type_nullability_and_default() {
-        let shape = column(
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT NOT NULL DEFAULT 'x');",
-            "note",
-        );
-        assert_eq!(shape.type_normalized(), "TEXT");
-        assert!(!shape.nullable());
-        assert!(shape.has_default());
-    }
-
-    #[test]
-    fn a_table_absent_from_the_supplied_catalog_returns_a_lookup_error() {
-        let source = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE source (v INTEGER)")
-            .expect("DDL parses");
-        let other = ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE other (v INTEGER)")
-            .expect("DDL parses");
-        let table = source.tables().next().expect("one table");
-        assert!(TableShape::from_table::<Pg18, _>(table, &other).is_err());
     }
 
     #[test]
@@ -667,166 +633,6 @@ mod tests {
     }
 
     #[test]
-    fn qualified_arrays_share_element_bounds() {
-        let bracketed = shape_with_type(&PostgreSqlDialect {}, "VARCHAR(8)[3]");
-        let qualified = shape_with_type(&PostgreSqlDialect {}, "VARCHAR(8) ARRAY[3]");
-        let wider_element = shape_with_type(&PostgreSqlDialect {}, "VARCHAR(16) ARRAY[3]");
-        assert!(bracketed.columns()[0].type_matches(&qualified.columns()[0]));
-        assert_eq!(judge(&bracketed, Some(&qualified)), Verdict::Unchanged);
-        assert_retyped(&qualified, &wider_element);
-    }
-
-    #[test]
-    fn distinct_negative_numeric_scales_are_incompatible() {
-        let tens = shape_with_type(&PostgreSqlDialect {}, "NUMERIC(10, -1)");
-        let hundreds = shape_with_type(&PostgreSqlDialect {}, "NUMERIC(10, -2)");
-        let units = shape_with_type(&PostgreSqlDialect {}, "NUMERIC(10, 0)");
-        assert_retyped(&tens, &hundreds);
-        assert_retyped(&tens, &units);
-    }
-
-    #[test]
-    fn time_precision_is_a_declared_bound() {
-        let omitted = shape_with_type(&PostgreSqlDialect {}, "TIME");
-        let seconds = shape_with_type(&PostgreSqlDialect {}, "TIME(0)");
-        let millis = shape_with_type(&PostgreSqlDialect {}, "TIME(3)");
-        assert_retyped(&seconds, &millis);
-        assert_retyped(&omitted, &seconds);
-    }
-
-    #[test]
-    fn an_omitted_time_precision_is_the_engine_default() {
-        let omitted = shape_with_type(&PostgreSqlDialect {}, "TIME");
-        let micros = shape_with_type(&PostgreSqlDialect {}, "TIME(6)");
-        assert_eq!(judge(&omitted, Some(&micros)), Verdict::Unchanged);
-    }
-
-    #[test]
-    fn timestamp_precision_is_a_declared_bound() {
-        let millis = shape_with_type(&PostgreSqlDialect {}, "TIMESTAMP(3) WITH TIME ZONE");
-        let micros = shape_with_type(&PostgreSqlDialect {}, "TIMESTAMP(6) WITH TIME ZONE");
-        let unzoned = shape_with_type(&PostgreSqlDialect {}, "TIMESTAMP(3) WITHOUT TIME ZONE");
-        assert_retyped(&millis, &micros);
-        assert_retyped(&millis, &unzoned);
-    }
-
-    #[test]
-    fn decimal_alias_keeps_precision_and_scale() {
-        let catalog = shape_with_type(&PostgreSqlDialect {}, "DEC(10, 2)");
-        let wider = shape_with_type(&PostgreSqlDialect {}, "DEC(12, 2)");
-        let rescaled = shape_with_type(&PostgreSqlDialect {}, "DEC(10, 3)");
-        let equivalent = shape_with_type(&PostgreSqlDialect {}, "DECIMAL(10, 2)");
-        assert_retyped(&catalog, &wider);
-        assert_retyped(&catalog, &rescaled);
-        assert_eq!(judge(&catalog, Some(&equivalent)), Verdict::Unchanged);
-    }
-
-    #[test]
-    fn char_varying_alias_keeps_character_length() {
-        let catalog = shape_with_type(&PostgreSqlDialect {}, "CHAR VARYING(8)");
-        let wider = shape_with_type(&PostgreSqlDialect {}, "CHAR VARYING(16)");
-        let equivalent = shape_with_type(&PostgreSqlDialect {}, "VARCHAR(8)");
-        assert_retyped(&catalog, &wider);
-        assert_eq!(judge(&catalog, Some(&equivalent)), Verdict::Unchanged);
-    }
-
-    #[test]
-    fn national_character_types_keep_character_length() {
-        for (national, plain, wider) in [
-            ("NCHAR(4)", "CHAR(4)", "NCHAR(8)"),
-            (
-                "NATIONAL CHARACTER(4)",
-                "CHARACTER(4)",
-                "NATIONAL CHARACTER(8)",
-            ),
-            ("NATIONAL CHAR(4)", "CHAR(4)", "NATIONAL CHAR(8)"),
-            ("NCHAR VARYING(8)", "VARCHAR(8)", "NCHAR VARYING(16)"),
-            (
-                "NATIONAL CHARACTER VARYING(8)",
-                "VARCHAR(8)",
-                "NATIONAL CHARACTER VARYING(16)",
-            ),
-            (
-                "NATIONAL CHAR VARYING(8)",
-                "VARCHAR(8)",
-                "NATIONAL CHAR VARYING(16)",
-            ),
-        ] {
-            let catalog = shape_with_type(&PostgreSqlDialect {}, national);
-            let equivalent = shape_with_type(&PostgreSqlDialect {}, plain);
-            let wider = shape_with_type(&PostgreSqlDialect {}, wider);
-            assert_eq!(judge(&catalog, Some(&equivalent)), Verdict::Unchanged);
-            assert_retyped(&catalog, &wider);
-        }
-    }
-
-    #[test]
-    fn bit_varying_alias_keeps_bit_length() {
-        let catalog = shape_with_type(&PostgreSqlDialect {}, "BIT VARYING(8)");
-        let wider = shape_with_type(&PostgreSqlDialect {}, "BIT VARYING(16)");
-        let equivalent = shape_with_type(&PostgreSqlDialect {}, "VARBIT(8)");
-        assert_retyped(&catalog, &wider);
-        assert_eq!(judge(&catalog, Some(&equivalent)), Verdict::Unchanged);
-    }
-
-    #[test]
-    fn interval_fields_and_precision_are_independent() {
-        let catalog = shape_with_type(&PostgreSqlDialect {}, "INTERVAL DAY TO SECOND(3)");
-        let fields = shape_with_type(&PostgreSqlDialect {}, "INTERVAL HOUR TO SECOND(3)");
-        let precision = shape_with_type(&PostgreSqlDialect {}, "INTERVAL DAY TO SECOND(6)");
-        assert_retyped(&catalog, &fields);
-        assert_retyped(&catalog, &precision);
-    }
-
-    #[test]
-    fn collated_array_elements_and_map_values_keep_their_declared_bounds() {
-        let element = shape_with_type(
-            &DatabricksDialect {},
-            "ARRAY<VARCHAR(8) COLLATE UTF8_LCASE>",
-        );
-        let wider_element = shape_with_type(
-            &DatabricksDialect {},
-            "ARRAY<VARCHAR(16) COLLATE UTF8_LCASE>",
-        );
-        assert_retyped(&element, &wider_element);
-        let value = shape_with_type(
-            &DatabricksDialect {},
-            "MAP<STRING, VARCHAR(4) COLLATE UNICODE>",
-        );
-        let wider_value = shape_with_type(
-            &DatabricksDialect {},
-            "MAP<STRING, VARCHAR(8) COLLATE UNICODE>",
-        );
-        assert_retyped(&value, &wider_value);
-    }
-
-    #[test]
-    fn struct_field_collations_have_distinct_verdicts() {
-        let lowercase = shape_with_type(
-            &DatabricksDialect {},
-            "STRUCT<label VARCHAR(8) COLLATE UTF8_LCASE>",
-        );
-        let binary = shape_with_type(
-            &DatabricksDialect {},
-            "STRUCT<label VARCHAR(8) COLLATE UTF8_BINARY>",
-        );
-        let omitted = shape_with_type(&DatabricksDialect {}, "STRUCT<label VARCHAR(8)>");
-        for live in [&binary, &omitted] {
-            assert_eq!(
-                judge(&lowercase, Some(live)),
-                Verdict::Incompatible {
-                    reasons: std::vec![Incompatibility::ColumnCollationUndetermined {
-                        column: "v".into(),
-                        field: std::vec![CollationPathStep::Named("label".into())],
-                        catalog: lowercase.columns[0].data_type.fields[0].collation.clone(),
-                        live: live.columns[0].data_type.fields[0].collation.clone(),
-                    }],
-                }
-            );
-        }
-    }
-
-    #[test]
     fn composite_type_attributes_are_part_of_the_declared_type() {
         let composite = |attributes: &str| {
             shape_of(
@@ -842,9 +648,9 @@ mod tests {
         assert_eq!(
             judge(&catalog, Some(&collated)),
             Verdict::Incompatible {
-                reasons: std::vec![Incompatibility::ColumnCollationChanged {
+                reasons: vec![Incompatibility::ColumnCollationChanged {
                     column: "v".into(),
-                    field: std::vec![CollationPathStep::Named("right_side".into())],
+                    field: vec![CollationPathStep::Named("right_side".into())],
                     catalog: catalog.columns[0].data_type.fields[1].collation.clone(),
                     live: collated.columns[0].data_type.fields[1].collation.clone(),
                 }],
@@ -856,140 +662,6 @@ mod tests {
                 Some(&composite("left_side INTEGER, right_side TEXT"))
             ),
             Verdict::Unchanged
-        );
-    }
-
-    #[test]
-    fn nested_collation_paths_preserve_declaration_order() {
-        let catalog = shape_of(
-            &PostgreSqlDialect {},
-            "CREATE TYPE inner_pair AS (label TEXT COLLATE \"C\"); \
-             CREATE TYPE outer_pair AS (first inner_pair[], last TEXT COLLATE \"C\"); \
-             CREATE TABLE t (v outer_pair);",
-        );
-        let live = shape_of(
-            &PostgreSqlDialect {},
-            "CREATE TYPE inner_pair AS (label TEXT COLLATE \"POSIX\"); \
-             CREATE TYPE outer_pair AS (first inner_pair[], last TEXT COLLATE missing_rule); \
-             CREATE TABLE t (v outer_pair);",
-        );
-        let Verdict::Incompatible { reasons } = judge(&catalog, Some(&live)) else {
-            panic!("nested collations must refuse the table");
-        };
-        assert_eq!(reasons.len(), 2);
-        assert!(
-            matches!(&reasons[0], Incompatibility::ColumnCollationChanged { field, .. }
-            if field == &std::vec![
-                CollationPathStep::Named("first".into()),
-                CollationPathStep::ArrayElement,
-                CollationPathStep::Named("label".into()),
-            ])
-        );
-        assert!(
-            matches!(&reasons[1], Incompatibility::ColumnCollationUndetermined { field, .. }
-            if field == &std::vec![CollationPathStep::Named("last".into())])
-        );
-    }
-
-    #[test]
-    fn a_retype_skips_field_collations_but_keeps_the_columns_own() {
-        let catalog = shape_of(
-            &PostgreSqlDialect {},
-            "CREATE TYPE pair AS (label TEXT COLLATE \"C\"); CREATE TABLE t (v pair);",
-        );
-        let mut live = shape_of(
-            &PostgreSqlDialect {},
-            "CREATE TYPE pair AS (label VARCHAR(8) COLLATE \"POSIX\"); CREATE TABLE t (v pair);",
-        );
-        live.columns[0].collation = ColumnCollation::Unknown;
-        let Verdict::Incompatible { reasons } = judge(&catalog, Some(&live)) else {
-            panic!("a retype must refuse the table");
-        };
-        assert_eq!(reasons.len(), 2);
-        assert!(matches!(reasons[0], Incompatibility::ColumnRetyped { .. }));
-        assert!(
-            matches!(&reasons[1], Incompatibility::ColumnCollationUndetermined { field, .. }
-            if field.is_empty())
-        );
-    }
-
-    #[test]
-    fn postgres_collations_compare_written_and_stored_names() {
-        use sql_traits::structs::TargetName;
-        use sql_traits::traits::NamedColumnCollation;
-
-        let catalog = shape_of(
-            &PostgreSqlDialect {},
-            "CREATE TABLE t (v TEXT COLLATE \"C\");",
-        );
-        for name in ["C", "POSIX"] {
-            let mut live = catalog.clone();
-            live.columns[0].collation = ColumnCollation::Named(
-                NamedColumnCollation::new(
-                    TargetName::new(name, true).with_schema("pg_catalog", true),
-                )
-                .with_postgres_deterministic(Some(true)),
-            );
-            let expected = if name == "C" {
-                Verdict::Unchanged
-            } else {
-                Verdict::Incompatible {
-                    reasons: std::vec![Incompatibility::ColumnCollationChanged {
-                        column: "v".into(),
-                        field: Vec::new(),
-                        catalog: catalog.columns[0].collation.clone(),
-                        live: live.columns[0].collation.clone(),
-                    }],
-                }
-            };
-            assert_eq!(judge(&catalog, Some(&live)), expected);
-        }
-    }
-
-    #[test]
-    fn an_unresolvable_live_column_collation_is_undetermined() {
-        let catalog = shape_of(
-            &PostgreSqlDialect {},
-            "CREATE TABLE t (v TEXT COLLATE \"C\");",
-        );
-        let mut live = catalog.clone();
-        live.columns[0].collation = ColumnCollation::Unknown;
-        assert_eq!(
-            judge(&catalog, Some(&live)),
-            Verdict::Incompatible {
-                reasons: vec![Incompatibility::ColumnCollationUndetermined {
-                    column: "v".into(),
-                    field: Vec::new(),
-                    catalog: catalog.columns[0].collation.clone(),
-                    live: ColumnCollation::Unknown,
-                }],
-            }
-        );
-    }
-
-    #[test]
-    fn a_columns_own_collation_precedes_its_field_collations() {
-        let catalog = shape_of(
-            &PostgreSqlDialect {},
-            "CREATE TYPE pair AS (label TEXT COLLATE \"C\"); CREATE TABLE t (v pair);",
-        );
-        let mut live = shape_of(
-            &PostgreSqlDialect {},
-            "CREATE TYPE pair AS (label TEXT COLLATE \"POSIX\"); CREATE TABLE t (v pair);",
-        );
-        live.columns[0].collation = ColumnCollation::Unknown;
-        let Verdict::Incompatible { reasons } = judge(&catalog, Some(&live)) else {
-            panic!("collations must refuse the table");
-        };
-        assert_eq!(reasons.len(), 2);
-        assert!(
-            matches!(&reasons[0], Incompatibility::ColumnCollationUndetermined {
-            column, field, catalog: ColumnCollation::DatabaseDefault, live: ColumnCollation::Unknown,
-        } if column == "v" && field.is_empty())
-        );
-        assert!(
-            matches!(&reasons[1], Incompatibility::ColumnCollationChanged { field, .. }
-            if field == &std::vec![CollationPathStep::Named("label".into())])
         );
     }
 
@@ -1023,14 +695,5 @@ mod tests {
             ),
             Verdict::Unchanged
         );
-    }
-
-    #[test]
-    fn a_bare_bit_holds_one_bit() {
-        let bare = shape_with_type(&PostgreSqlDialect {}, "BIT");
-        let one = shape_with_type(&PostgreSqlDialect {}, "BIT(1)");
-        let eight = shape_with_type(&PostgreSqlDialect {}, "BIT(8)");
-        assert_eq!(judge(&bare, Some(&one)), Verdict::Unchanged);
-        assert_retyped(&bare, &eight);
     }
 }

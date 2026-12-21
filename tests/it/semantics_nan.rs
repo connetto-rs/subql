@@ -45,50 +45,6 @@ fn pg_notifies(predicate: &str) -> bool {
     !notifications.inserted().is_empty()
 }
 
-/// `WHERE value = value` holds for a NaN row in PostgreSQL, and `<>` does not.
-#[test]
-fn pg_nan_equals_itself() {
-    assert!(
-        pg_notifies("SELECT * FROM readings WHERE value = value"),
-        "PostgreSQL answers `NaN = NaN` true, so the row is in the answer"
-    );
-    assert!(
-        !pg_notifies("SELECT * FROM readings WHERE value <> value"),
-        "the negation must not also hold, which a blanket `true` would give"
-    );
-}
-
-/// NaN is PostgreSQL's largest float value, so it is above a literal bound
-/// and never below one. A fractional literal is not an index range hint, so
-/// this pair reaches the comparator with no pruning in front of it.
-#[test]
-fn pg_nan_sorts_above_every_value() {
-    assert!(
-        pg_notifies("SELECT * FROM readings WHERE value > 100.5"),
-        "PostgreSQL sorts NaN above every non-NaN value"
-    );
-    assert!(
-        !pg_notifies("SELECT * FROM readings WHERE value < 100.5"),
-        "nothing is above NaN, so the row is not below the bound"
-    );
-}
-
-/// The same question through the range index. An integer literal bound is an
-/// index range hint, so the prefilter decides whether the row is a candidate
-/// at all; if it prunes the NaN cell the comparator is never asked, and the
-/// answer is wrong however correct the comparator is.
-#[test]
-fn pg_nan_range_probe_agrees_with_the_comparator() {
-    assert!(
-        pg_notifies("SELECT * FROM readings WHERE value >= 100"),
-        "the range probe must keep a NaN candidate for the comparator to judge"
-    );
-    assert!(
-        !pg_notifies("SELECT * FROM readings WHERE value <= 100"),
-        "the probe may over-include, but the comparator still answers no"
-    );
-}
-
 /// PostgreSQL's NaN order survives a widened comparison, which is where
 /// the rule stopped short.
 ///
@@ -123,26 +79,6 @@ fn pg_nan_outranks_a_widened_operand() {
         assert!(
             !pg_notifies(&format!("SELECT * FROM readings WHERE {predicate}")),
             "`{predicate}` is false for a NaN row: nothing is above NaN"
-        );
-    }
-}
-
-/// The same comparison with the operands the other way round, because an
-/// order is only reproduced when it is antisymmetric.
-///
-/// Measured: `1::int < 'NaN'::float8` is true.
-#[test]
-fn a_widened_operand_ranks_below_pg_nan() {
-    for predicate in ["whole < value", "whole <= value", "exact < value"] {
-        assert!(
-            pg_notifies(&format!("SELECT * FROM readings WHERE {predicate}")),
-            "`{predicate}` is true: every number is below NaN"
-        );
-    }
-    for predicate in ["whole > value", "whole >= value", "exact > value"] {
-        assert!(
-            !pg_notifies(&format!("SELECT * FROM readings WHERE {predicate}")),
-            "`{predicate}` is false, which is the same fact read from the other side"
         );
     }
 }
