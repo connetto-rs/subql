@@ -7,9 +7,10 @@ use diesel::sql_types::{Array, Bool, Nullable, Text};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl as _, TransactionManager as _};
 use futures_util::future::{try_join, try_join_all};
+use futures_util::TryFutureExt as _;
 use hashbrown::HashMap;
 use parking_lot::Mutex;
-use rlsish::{Answer, Request, Residual, ResidualGate, SetResidual};
+use rlsish::{Answer, Request, Residual, ResidualGate, SetResidual, WriteResidual};
 use sql_traits::structs::Deployment;
 
 use super::judging::{JudgeError, Question, Rules, WriteJudgement};
@@ -24,6 +25,7 @@ const SAVEPOINT: &str = "SAVEPOINT subql_visibility";
 const ROLLBACK_TO_SAVEPOINT: &str = "ROLLBACK TO SAVEPOINT subql_visibility";
 const PLANNING_SAVEPOINT: &str = "SAVEPOINT subql_planning";
 const ROLLBACK_TO_PLANNING_SAVEPOINT: &str = "ROLLBACK TO SAVEPOINT subql_planning";
+const INSUFFICIENT_PRIVILEGE: &str = "42501";
 
 diesel::define_sql_function! {
     /// PostgreSQL's `set_config`, which sets `role` as `SET ROLE` does.
@@ -39,6 +41,16 @@ pub enum PostgresPolicyError {
     /// PostgreSQL could not be reached, or the transaction asking it broke.
     #[error(transparent)]
     Database(#[from] DieselAsyncError),
+    /// PostgreSQL raised an error other than a row-level security refusal
+    /// running a write `rlsish` answers with the write itself, which leaves
+    /// the policy's answer unknown.
+    #[error("the write raised SQLSTATE {sqlstate}: {message}")]
+    WriteRaised {
+        /// The SQLSTATE PostgreSQL raised.
+        sqlstate: String,
+        /// PostgreSQL's message.
+        message: String,
+    },
 }
 
 impl From<rlsish::Error> for PostgresPolicyError {
@@ -72,6 +84,17 @@ impl From<diesel::result::Error> for PostgresPolicyError {
 /// statements raises is denied, since a raising clause leaves the read
 /// raising or plan-dependent. Each residual is built once per table,
 /// statement and role.
+///
+/// A write whose policy reads a column a firing `BEFORE` row trigger may
+/// assign is asked as `rlsish` renders the write itself, run behind a
+/// savepoint under the watcher's role and settings in a transaction that is
+/// not read-only and is rolled back, so PostgreSQL judges the row its
+/// triggers leave. The write is allowed when it changes the row and denied
+/// when it leaves the row alone or PostgreSQL refuses it with SQLSTATE
+/// `42501`, as it refuses a row-level security check. Any other error it
+/// raises returns [`PostgresPolicyError::WriteRaised`]. Each such check fires
+/// the write's triggers and draws the sequence values its defaults read,
+/// which the rollback does not return.
 ///
 /// A connection or transaction failure returns
 /// [`PostgresPolicyError::Database`], which leaves every watcher not yet
@@ -111,7 +134,12 @@ struct Literals {
 impl Literals {
     /// The row version `gate` reads.
     fn of(&self, gate: &ResidualGate) -> &str {
-        if gate.resulting {
+        self.version(gate.resulting)
+    }
+
+    /// The resulting row where `resulting` holds, else the existing row.
+    fn version(&self, resulting: bool) -> &str {
+        if resulting {
             self.resulting.as_deref()
         } else {
             self.existing.as_deref()
@@ -263,7 +291,7 @@ impl<W, V> PostgresPolicy<W, V> {
             match &*residual {
                 SetResidual::Exempt => record(verdicts, position, &Answer::Allowed),
                 SetResidual::Raised(_) | SetResidual::Planned(_) => {}
-                SetResidual::Gates(_) => asked.push(SetGroup {
+                SetResidual::Gates(_) | SetResidual::Written(_) => asked.push(SetGroup {
                     question,
                     residual,
                     members: vec![(position, request)],
@@ -273,6 +301,7 @@ impl<W, V> PostgresPolicy<W, V> {
         let mut groups = Vec::with_capacity(asked.len());
         for group in asked {
             let SetResidual::Gates(gates) = &*group.residual else {
+                groups.push(group);
                 continue;
             };
             let requests: Vec<&Request> =
@@ -302,12 +331,63 @@ impl<W, V> PostgresPolicy<W, V> {
     ) -> Result<(), PostgresPolicyError> {
         let mut connection = self.pool.get().await.map_err(DieselAsyncError::Pool)?;
         PgTransaction::begin_transaction(&mut *connection).await?;
+        let transaction_access = if groups
+            .iter()
+            .any(|group| matches!(*group.residual, SetResidual::Written(_)))
+        {
+            "SET TRANSACTION READ WRITE"
+        } else {
+            "SET TRANSACTION READ ONLY"
+        };
         let ran = async {
             // Transaction control, which the query DSL does not express.
-            diesel::sql_query("SET TRANSACTION READ ONLY")
+            diesel::sql_query(transaction_access)
                 .execute(&mut *connection)
                 .await?;
             for group in groups {
+                if let SetResidual::Written(write) = &*group.residual {
+                    for &(position, request) in &group.members {
+                        let connected: &AsyncPgConnection = &connection;
+                        let mut shared = connected;
+                        // A savepoint the connection fails to open fails the
+                        // rollback after it.
+                        let written = diesel::sql_query(SAVEPOINT)
+                            .execute(&mut shared)
+                            .and_then(|_| async move {
+                                let mut writer = connected;
+                                diesel::select(set_config("role", &request.role, true))
+                                    .execute(&mut writer)
+                                    .await?;
+                                for (name, value) in &request.settings {
+                                    diesel::select(set_config(name, value, true))
+                                        .execute(&mut writer)
+                                        .await?;
+                                }
+                                // The write is rlsish's SQL for the statement,
+                                // which no typed query can stand for.
+                                let statement = diesel::sql_query(write.statement.as_str())
+                                    .into_boxed()
+                                    .bind::<Text, _>(literals.version(true));
+                                let statement = if write.existing {
+                                    statement.bind::<Text, _>(literals.version(false))
+                                } else {
+                                    statement
+                                };
+                                statement.execute(&mut writer).await
+                            })
+                            .await;
+                        rollback_to_savepoint(&mut connection).await?;
+                        match written.map_err(write_error) {
+                            Ok(rows) => {
+                                record(verdicts, position, &WriteResidual::answer(Ok(rows)));
+                            }
+                            Err(Some(error)) => return Err(error),
+                            // PostgreSQL's RLS policies refused the write.
+                            Err(None) => {}
+                        }
+                    }
+                    continue;
+                }
                 savepoint(&mut connection).await?;
                 let asked = ask_set(&connection, group, literals).await;
                 rollback_to_savepoint(&mut connection).await?;
@@ -471,6 +551,22 @@ async fn plan(
             )))
         }
         Err(error) => Err(error),
+    }
+}
+
+/// The error a write failing with `error` raises, none where PostgreSQL's
+/// RLS policies refused it.
+fn write_error(error: diesel::result::Error) -> Option<PostgresPolicyError> {
+    match error {
+        diesel::result::Error::DatabaseError(_, information) => {
+            let state = information.sqlstate();
+            let sqlstate = state.as_ref().map_or("XX000", |state| state.as_str());
+            (sqlstate != INSUFFICIENT_PRIVILEGE).then(|| PostgresPolicyError::WriteRaised {
+                sqlstate: String::from(sqlstate),
+                message: String::from(information.message()),
+            })
+        }
+        error => Some(error.into()),
     }
 }
 
@@ -675,5 +771,21 @@ where
         self.rules
             .reach()
             .depending(setting, &watcher.request().role)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{write_error, PostgresPolicyError};
+    use crate::reexec::DieselAsyncError;
+
+    #[test]
+    fn a_write_error_postgres_did_not_raise_is_a_database_error() {
+        assert!(matches!(
+            write_error(diesel::result::Error::NotFound),
+            Some(PostgresPolicyError::Database(DieselAsyncError::Diesel(
+                diesel::result::Error::NotFound
+            )))
+        ));
     }
 }

@@ -5,14 +5,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use diesel::connection::SimpleConnection;
-use diesel::sql_types::{Array, Nullable, Text};
-use diesel::{Connection, PgConnection, QueryDsl, QueryResult, QueryableByName, RunQueryDsl};
+use diesel::sql_types::{Array, Bool, Nullable, Text};
+use diesel::{
+    Connection, ExpressionMethods, PgConnection, QueryDsl, QueryResult, QueryableByName,
+    RunQueryDsl,
+};
 use diesel_async::pooled_connection::bb8::Pool;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::AsyncPgConnection;
 use pg_walstream::{ChangeEvent, ColumnValue, Lsn, RowData};
 use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
+use sql_values::postgres::parse_timestamp_tz;
 use sqlparser::ast::DataType;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::reexec::DieselAsyncError;
@@ -43,6 +48,22 @@ diesel::table! {
         owner -> Text,
         body -> Text,
     }
+}
+
+diesel::table! {
+    resources (id) {
+        id -> Integer,
+        kind -> Text,
+        owner -> Text,
+        parent_id -> Nullable<Integer>,
+        parent_kind -> Nullable<Text>,
+        archived_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::define_sql_function! {
+    /// PostgreSQL's `set_config`, which sets `role` as `SET ROLE` does.
+    fn set_config(name: Text, value: Text, local: Bool) -> Text;
 }
 
 const USERS: [&str; 3] = ["alice", "bob", "carol"];
@@ -499,17 +520,27 @@ fn tasks_schema(role: &str) -> String {
 /// Whether PostgreSQL applies `statement` for `role` writing as `user`,
 /// rolled back either way.
 fn applied(pg: &mut PgConnection, role: &str, user: &str, statement: &str) -> bool {
+    applied_by(pg, role, user, |connection| {
+        diesel::sql_query(statement).execute(connection)
+    })
+}
+
+/// Whether PostgreSQL applies `write` for `role` writing as `user`, rolled
+/// back either way.
+fn applied_by(
+    pg: &mut PgConnection,
+    role: &str,
+    user: &str,
+    write: impl FnOnce(&mut PgConnection) -> QueryResult<usize>,
+) -> bool {
     let mut outcome = None;
     let _ = pg.transaction::<(), diesel::result::Error, _>(|connection| {
-        // Session control, which the query DSL does not express.
-        diesel::sql_query(format!("SET LOCAL ROLE {role}")).execute(connection)?;
-        diesel::sql_query("SELECT set_config('app.user_id', $1, true)")
-            .bind::<Text, _>(user)
-            .execute(connection)?;
-        outcome = Some(match diesel::sql_query(statement).execute(connection) {
+        diesel::select(set_config("role", role, true)).execute(connection)?;
+        diesel::select(set_config("app.user_id", user, true)).execute(connection)?;
+        outcome = Some(match write(connection) {
             Ok(rows) => rows > 0,
             Err(diesel::result::Error::DatabaseError(..)) => false,
-            Err(error) => panic!("{statement}: {error}"),
+            Err(error) => panic!("the write runs: {error}"),
         });
         Err(diesel::result::Error::RollbackTransaction)
     });
@@ -839,6 +870,403 @@ fn a_write_is_checked_on_the_columns_postgres_fills_in() {
                 .push(looped.may_write(write, &watcher).await.expect("judged") == Verdict::Allow);
         }
         assert_eq!(verdicts, postgres, "alice writes as PostgreSQL checks her");
+    });
+}
+
+/// `resources_insert` and `resources_update` read `parent_kind`, which the
+/// `SECURITY DEFINER` trigger `resources_copy_archive` copies from a parent
+/// the writer may not read, and `archived_at`, which
+/// `resources_stamp_archived_at` stamps, as connetto-schema's triggers do.
+fn resources_schema(role: &str) -> String {
+    format!(
+        "CREATE ROLE {role};
+         CREATE ROLE {role}_copier BYPASSRLS;
+         CREATE TABLE resources(
+           id INT PRIMARY KEY,
+           kind TEXT NOT NULL,
+           owner TEXT NOT NULL,
+           parent_id INT,
+           parent_kind TEXT,
+           archived_at TIMESTAMPTZ,
+           UNIQUE (id, kind),
+           CHECK ((parent_id IS NULL) = (parent_kind IS NULL)),
+           CONSTRAINT resources_parent_fkey
+             FOREIGN KEY (parent_id, parent_kind) REFERENCES resources (id, kind)
+         );
+         CREATE FUNCTION stamp_archived_at() RETURNS TRIGGER
+         LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+         BEGIN
+           IF NEW.archived_at IS NOT NULL THEN
+             IF TG_OP = 'UPDATE' AND OLD.archived_at IS NOT NULL THEN
+               NEW.archived_at := OLD.archived_at;
+             ELSE
+               NEW.archived_at := now();
+             END IF;
+           END IF;
+           RETURN NEW;
+         END
+         $$;
+         CREATE FUNCTION copy_resource_archive() RETURNS TRIGGER
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+         BEGIN
+           SELECT parent.kind INTO NEW.parent_kind
+             FROM public.resources parent WHERE parent.id = NEW.parent_id;
+           RETURN NEW;
+         END
+         $$;
+         ALTER FUNCTION copy_resource_archive() OWNER TO {role}_copier;
+         CREATE TRIGGER resources_stamp_archived_at BEFORE INSERT OR UPDATE OF archived_at
+           ON resources FOR EACH ROW EXECUTE FUNCTION stamp_archived_at();
+         CREATE TRIGGER resources_copy_archive BEFORE INSERT
+           ON resources FOR EACH ROW EXECUTE FUNCTION copy_resource_archive();
+         GRANT SELECT ON resources TO {role}_copier;
+         GRANT SELECT, INSERT, UPDATE (archived_at) ON resources TO {role};
+         ALTER TABLE resources ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE resources FORCE ROW LEVEL SECURITY;
+         CREATE POLICY resources_select ON resources FOR SELECT
+           USING (owner = current_setting('app.user_id', true));
+         CREATE POLICY resources_insert ON resources FOR INSERT
+           WITH CHECK (owner = current_setting('app.user_id', true)
+             AND archived_at IS NULL AND parent_kind = 'folder');
+         CREATE POLICY resources_update ON resources FOR UPDATE
+           USING (owner = current_setting('app.user_id', true))
+           WITH CHECK (archived_at IS NULL OR archived_at > '2020-01-01 00:00:00+00');"
+    )
+}
+
+const RESOURCES: &str = "SET session_replication_role = replica;
+     INSERT INTO resources VALUES
+       (1, 'folder', 'alice', NULL, NULL, NULL),
+       (2, 'folder', 'bob', NULL, NULL, NULL),
+       (3, 'project', 'alice', NULL, NULL, NULL),
+       (4, 'folder', 'alice', NULL, NULL, '2010-01-01 00:00:00+00');
+     SET session_replication_role = DEFAULT;";
+
+/// A `resources` row `alice` owns, as she hands it to a write.
+#[derive(Clone, Copy)]
+struct Resource {
+    id: i32,
+    kind: &'static str,
+    parent_id: Option<i32>,
+    parent_kind: Option<&'static str>,
+    archived_at: Option<&'static str>,
+}
+
+impl Resource {
+    /// The row as a write carries it.
+    fn event(self, table: TableId) -> TestEvent<Pg18> {
+        let text =
+            |value: Option<&str>| value.map_or(Value::Null, |value| Value::String(value.into()));
+        TestEvent::<Pg18>::insert(
+            table,
+            vec![
+                Value::Int(self.id.into()),
+                Value::String(self.kind.into()),
+                Value::String("alice".into()),
+                self.parent_id
+                    .map_or(Value::Null, |id| Value::Int(id.into())),
+                text(self.parent_kind),
+                self.archived_at.map_or(Value::Null, |at| {
+                    Value::TimestampTz(parse_timestamp_tz(at).expect("an instant"))
+                }),
+            ],
+        )
+        .with_pk_columns([0u16])
+    }
+
+    /// `archived_at` as diesel binds it.
+    fn archived_at(self) -> Option<DateTime<Utc>> {
+        self.archived_at.map(|at| {
+            DateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S%#z")
+                .expect("an instant")
+                .with_timezone(&Utc)
+        })
+    }
+
+    /// Inserts the row.
+    fn insert(self, connection: &mut PgConnection) -> QueryResult<usize> {
+        diesel::insert_into(resources::table)
+            .values((
+                resources::id.eq(self.id),
+                resources::kind.eq(self.kind),
+                resources::owner.eq("alice"),
+                resources::parent_id.eq(self.parent_id),
+                resources::parent_kind.eq(self.parent_kind),
+                resources::archived_at.eq(self.archived_at()),
+            ))
+            .execute(connection)
+    }
+
+    /// Sets the stored row's `archived_at` to this row's.
+    fn archive(self, connection: &mut PgConnection) -> QueryResult<usize> {
+        diesel::update(resources::table.find(self.id))
+            .set(resources::archived_at.eq(self.archived_at()))
+            .execute(connection)
+    }
+
+    /// The row archived at `at`.
+    const fn archiving(self, at: &'static str) -> Self {
+        Self {
+            archived_at: Some(at),
+            ..self
+        }
+    }
+
+    /// Whether `policy` lets `watcher` insert the row.
+    async fn may_insert(
+        self,
+        policy: &PostgresPolicy<Request>,
+        database: &subql::PgDieselDatabase,
+        table: TableId,
+        watcher: &Request,
+    ) -> Result<Verdict, PostgresPolicyError> {
+        let event = self.event(table);
+        let new = EventRow::current(&event, database).expect("a post-image");
+        let write = RowWrite::Insert {
+            new: &new,
+            assigned: &[0, 1, 2, 3, 4, 5],
+        };
+        policy.may_write(write, watcher).await
+    }
+
+    /// Whether `policy` lets `watcher` set the stored row's `archived_at` to
+    /// `at`.
+    async fn may_archive(
+        self,
+        at: &'static str,
+        policy: &PostgresPolicy<Request>,
+        database: &subql::PgDieselDatabase,
+        table: TableId,
+        watcher: &Request,
+    ) -> Result<Verdict, PostgresPolicyError> {
+        let existing = self.event(table);
+        let archiving = self.archiving(at).event(table);
+        let old = EventRow::current(&existing, database).expect("a post-image");
+        let new = EventRow::current(&archiving, database).expect("a post-image");
+        let write = RowWrite::Update {
+            old: &old,
+            new: &new,
+            assigned: &[5],
+            read: &[0],
+        };
+        policy.may_write(write, watcher).await
+    }
+}
+
+/// A write whose policy reads a column a `BEFORE` row trigger assigns is
+/// answered by running it as the watcher and rolling it back, so it is
+/// judged on the row the triggers leave, a parent the writer cannot read
+/// included. A refusal other than the policy's is an error.
+#[test]
+fn a_write_is_checked_on_the_row_its_before_triggers_leave() {
+    let server = common::pg_database();
+    let role = format!("archiver_{}", server.name());
+    let ddl = resources_schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&format!("{ddl} {RESOURCES}"))
+        .expect("the schema and rows load");
+    let database = Arc::new(server.read());
+    let table = catalog_helpers::table_id::<Postgres>(&database, "resources").expect("resources");
+    let project = |parent_id, parent_kind, archived_at| Resource {
+        id: 10,
+        kind: "project",
+        parent_id,
+        parent_kind,
+        archived_at,
+    };
+    let inserts = [
+        project(Some(1), Some("folder"), None),
+        project(Some(2), None, None),
+        project(Some(3), Some("folder"), None),
+        project(Some(1), Some("folder"), Some("2000-01-01 00:00:00+00")),
+        project(None, None, None),
+    ];
+    let unarchived = Resource {
+        id: 1,
+        kind: "folder",
+        parent_id: None,
+        parent_kind: None,
+        archived_at: None,
+    };
+    let archived = Resource {
+        id: 4,
+        archived_at: Some("2010-01-01 00:00:00+00"),
+        ..unarchived
+    };
+    let updates = [
+        (unarchived, "2000-01-01 00:00:00+00"),
+        (archived, "2030-01-01 00:00:00+00"),
+    ];
+    let mut postgres: Vec<bool> = inserts
+        .iter()
+        .map(|row| applied_by(&mut pg, &role, "alice", |connection| row.insert(connection)))
+        .collect();
+    for (row, at) in updates {
+        postgres.push(applied_by(&mut pg, &role, "alice", |connection| {
+            row.archiving(at).archive(connection)
+        }));
+    }
+    assert_eq!(postgres, [true, true, false, false, false, true, false]);
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        )
+        .expect("the policies walk");
+        let watcher = reading(&role, "alice");
+        let mut verdicts = Vec::new();
+        for row in inserts {
+            let verdict = row.may_insert(&looped, &database, table, &watcher).await;
+            verdicts.push(verdict.expect("judged") == Verdict::Allow);
+        }
+        for (row, at) in updates {
+            let verdict = row
+                .may_archive(at, &looped, &database, table, &watcher)
+                .await;
+            verdicts.push(verdict.expect("judged") == Verdict::Allow);
+        }
+        assert_eq!(verdicts, postgres, "alice writes as PostgreSQL checks her");
+
+        let duplicate = Resource {
+            id: 1,
+            ..inserts[0]
+        };
+        let judged = duplicate
+            .may_insert(&looped, &database, table, &watcher)
+            .await;
+        assert!(
+            matches!(
+                &judged,
+                Err(PostgresPolicyError::WriteRaised { sqlstate, .. }) if sqlstate == "23505"
+            ),
+            "got {judged:?}"
+        );
+    });
+    let stored: i64 = resources::table
+        .count()
+        .get_result(&mut pg)
+        .expect("the rows count");
+    assert_eq!(stored, 4, "every check is rolled back");
+}
+
+/// A watcher PostgreSQL cannot act as, under a role dropped since the
+/// catalog was read or with a setting PostgreSQL does not know, gets an
+/// error for a write answered by running it, never a denial, while a read
+/// the loop-back answers is denied it.
+#[test]
+fn a_watcher_postgres_cannot_act_as_raises_for_a_run_write() {
+    let server = common::pg_database();
+    let role = format!("archiver_{}", server.name());
+    let gone = format!("{role}_gone");
+    let ddl = resources_schema(&role);
+    let mut pg = server.connect();
+    pg.batch_execute(&format!(
+        "{ddl} {RESOURCES} CREATE ROLE {gone};
+         GRANT SELECT, INSERT, UPDATE (archived_at) ON resources TO {gone};
+         CREATE TABLE notices(id INT PRIMARY KEY, owner TEXT NOT NULL);
+         GRANT SELECT ON notices TO {gone};
+         ALTER TABLE notices ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY notices_read ON notices FOR SELECT
+           USING (owner IN (SELECT owner FROM resources));"
+    ))
+    .expect("the schema and rows load");
+    let database = Arc::new(server.read());
+    pg.batch_execute(&format!("DROP OWNED BY {gone}; DROP ROLE {gone};"))
+        .expect("the role is dropped");
+    let table = catalog_helpers::table_id::<Postgres>(&database, "resources").expect("resources");
+    let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
+        .expect("a caller setting");
+    let deployment =
+        Deployment::new(&role, [role.as_str(), gone.as_str()], vec![caller]).expect("a deployment");
+    let mut unknown = reading(&role, "alice");
+    unknown.settings.insert("nodot".into(), "x".into());
+    let row = Resource {
+        id: 10,
+        kind: "project",
+        parent_id: Some(1),
+        parent_kind: Some("folder"),
+        archived_at: None,
+    };
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<Request> =
+            PostgresPolicy::new(Arc::clone(&database), deployment, pool(&server.url()).await)
+                .expect("the policies walk");
+        for (watcher, expected) in [(reading(&gone, "alice"), "22023"), (unknown, "42704")] {
+            let judged = row.may_insert(&looped, &database, table, &watcher).await;
+            assert!(
+                matches!(
+                    &judged,
+                    Err(PostgresPolicyError::WriteRaised { sqlstate, .. }) if sqlstate == expected
+                ),
+                "{}: got {judged:?}",
+                watcher.role
+            );
+        }
+        let notices = catalog_helpers::table_id::<Postgres>(&database, "notices").expect("notices");
+        let event = TestEvent::<Pg18>::insert(
+            notices,
+            vec![Value::Int(1.into()), Value::String("alice".into())],
+        )
+        .with_pk_columns([0u16]);
+        let row = EventRow::current(&event, &database).expect("a post-image");
+        let mut verdicts = Vec::new();
+        Verdict::reset(&mut verdicts, 1);
+        looped
+            .may_see(&row, &[reading(&gone, "alice")], &mut verdicts)
+            .await
+            .expect("a refused statement denies the read");
+        assert_eq!(verdicts, [Verdict::Deny]);
+    });
+}
+
+/// A connection PostgreSQL closes while it runs a write is a database
+/// error, never an answer.
+#[test]
+fn a_connection_closed_under_a_run_write_is_a_database_error() {
+    let server = common::pg_database();
+    let role = format!("fuser_{}", server.name());
+    let mut pg = server.connect();
+    pg.batch_execute(&format!(
+        "CREATE ROLE {role};
+         CREATE TABLE fuses(id INT PRIMARY KEY, blown BOOLEAN);
+         CREATE FUNCTION blow() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER AS $$
+         BEGIN
+           PERFORM pg_terminate_backend(pg_backend_pid());
+           NEW.blown := true;
+           RETURN NEW;
+         END
+         $$;
+         CREATE TRIGGER fuses_blow BEFORE INSERT ON fuses FOR EACH ROW EXECUTE FUNCTION blow();
+         GRANT INSERT ON fuses TO {role};
+         ALTER TABLE fuses ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY fuses_insert ON fuses FOR INSERT WITH CHECK (blown);"
+    ))
+    .expect("the schema loads");
+    let database = Arc::new(server.read());
+    let fuses = catalog_helpers::table_id::<Postgres>(&database, "fuses").expect("fuses");
+
+    common::multi_thread_rt().block_on(async {
+        let looped: PostgresPolicy<Request> = PostgresPolicy::new(
+            Arc::clone(&database),
+            deployment(&role),
+            pool(&server.url()).await,
+        )
+        .expect("the policies walk");
+        let event = TestEvent::<Pg18>::insert(fuses, vec![Value::Int(1.into()), Value::Null])
+            .with_pk_columns([0u16]);
+        let row = EventRow::current(&event, &database).expect("a post-image");
+        let write = RowWrite::Insert {
+            new: &row,
+            assigned: &[0],
+        };
+        let judged = looped.may_write(write, &reading(&role, "alice")).await;
+        assert!(
+            matches!(judged, Err(PostgresPolicyError::Database(_))),
+            "got {judged:?}"
+        );
     });
 }
 
