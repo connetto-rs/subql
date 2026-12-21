@@ -15,14 +15,12 @@
 //! required.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
 use sql_values::postgres::{PgDate, PgTime, PgTimestamp, PgTimestampTz, PgUuid};
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
-type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 const PG_DDL: &str = "CREATE TABLE cells (id INT PRIMARY KEY, flag BOOL, tally BIGINT, \
                       ratio DOUBLE PRECISION, label TEXT, payload BYTEA, key UUID, \
@@ -46,9 +44,8 @@ const FILTERS: &[(u64, &str)] = &[
 ];
 
 fn pg_engine() -> (PgEngine, TableId) {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("parse DDL");
-    let table_id =
-        catalog_helpers::table_id::<Postgres, _>(&db, "cells").expect("table cells exists");
+    let db = crate::common::catalog(PG_DDL);
+    let table_id = catalog_helpers::table_id::<Postgres>(&db, "cells").expect("table cells exists");
     (SubscriptionEngine::new(db), table_id)
 }
 
@@ -122,21 +119,41 @@ fn matched(engine: &mut PgEngine, event: &TestEvent<Pg18>) -> Vec<u64> {
 /// Every kind's equality filter hears about the row that satisfies it.
 #[test]
 fn an_equality_filter_fires_for_every_scalar_kind() {
-    let (mut engine, table_id) = pg_engine();
-    for (consumer, filter) in FILTERS {
-        engine
-            .register(SubscriptionRequest::new(
-                *consumer,
-                format!("SELECT * FROM cells WHERE {filter}"),
-            ))
-            .unwrap_or_else(|e| panic!("{filter} registers: {e}"));
+    {
+        let (mut engine, table_id) = pg_engine();
+        for (consumer, filter) in FILTERS {
+            engine
+                .register(SubscriptionRequest::new(
+                    *consumer,
+                    format!("SELECT * FROM cells WHERE {filter}"),
+                ))
+                .unwrap_or_else(|e| panic!("{filter} registers: {e}"));
+        }
+
+        let expected: Vec<u64> = FILTERS.iter().map(|(consumer, _)| *consumer).collect();
+        assert_eq!(
+            matched(&mut engine, &cells_row(table_id, 1, false)),
+            expected
+        );
+        assert_eq!(
+            matched(&mut engine, &cells_row(table_id, 2, true)),
+            [0_u64; 0]
+        );
     }
 
-    let expected: Vec<u64> = FILTERS.iter().map(|(consumer, _)| *consumer).collect();
-    assert_eq!(
-        matched(&mut engine, &cells_row(table_id, 1, false)),
-        expected
-    );
+    {
+        let (mut engine, table_id) = pg_engine();
+        engine
+            .register(SubscriptionRequest::new(
+                21u64,
+                "SELECT * FROM cells WHERE meta = '{\"k\":1.0}'",
+            ))
+            .unwrap();
+        assert_eq!(
+            matched(&mut engine, &cells_row(table_id, 1, false)),
+            vec![21]
+        );
+    }
 }
 
 #[test]

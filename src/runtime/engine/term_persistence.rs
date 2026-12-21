@@ -1,7 +1,6 @@
 //! Current term audiences and membership watches in durable shards.
 
 use hashbrown::{HashMap, HashSet};
-use sql_traits::prelude::DatabaseLike;
 
 use crate::backend::{CdcEvent, PgVersion, Postgres, ScalarKindOf, Value, ValueKindOf};
 use crate::catalog_helpers;
@@ -68,12 +67,12 @@ fn encode_term_seed<V: PgVersion + 'static>(seed: TermSeed) -> Result<Vec<u8>, S
     codec::serialize(&(subjects, rows))
 }
 
-fn column_kind<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+fn column_kind<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
     table: TableId,
     column: ColumnId,
 ) -> Result<ScalarKindOf<Postgres<V>>, RebuildPayloadError> {
-    match catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(database, table, column) {
+    match catalog_helpers::column_scalar_kind::<Postgres<V>>(database, table, column) {
         Some(kind) if kind_can_key::<V>(kind) => Ok(kind),
         _ => Err(RebuildPayloadError::Corrupt(format!(
             "term column {column} of table {table} has no keyable catalog kind"
@@ -266,7 +265,7 @@ fn rebuild_term_watches<V: PgVersion + 'static, I: IdTypes>(
     Ok(watches)
 }
 
-impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> SubscriptionEngine<E, I, DB> {
+impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
     pub(super) fn snapshot_term_seeds(
         table_id: TableId,
         store: &PredicateStore<I, E::Version>,
@@ -350,7 +349,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike> SubscriptionEngine<E, I, DB> {
             if let Some(kind) = kinds.get(&(table, column)) {
                 return Ok(*kind);
             }
-            let kind = column_kind::<E::Version, _>(&self.database, table, column)?.value_kind();
+            let kind = column_kind::<E::Version>(&self.database, table, column)?.value_kind();
             kinds.insert((table, column), kind);
             Ok::<_, RebuildPayloadError>(kind)
         };
@@ -403,64 +402,128 @@ mod tests {
     use crate::compiler::{BytecodeProgram, Instruction, PrefilterPlan};
     use crate::persistence::codec;
     use crate::persistence::shard::{
-        BindingData, ConsumerDictData, PredicateData, ShardPayload, TermSeedData,
+        serialize_shard, BindingData, ConsumerDictData, PredicateData, ShardPayload, TermSeedData,
     };
-    use crate::persistence::test_support::make_catalog;
     use crate::term::{TermKey, TermMovement, TermSeed};
     use crate::testing::TestEvent;
     use crate::{ColumnId, DefaultIds, SubscriptionScope, TableId};
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
 
-    type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
-
-    const ORDERS: TableId = 1;
-    const AMOUNT: ColumnId = 1;
+    type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
     const TERM_HASH: u128 = 0x0100;
     const CONSUMER: u64 = 7;
+    const DDL: &str = "CREATE TABLE _persistence_pad (id INT PRIMARY KEY, amount INT, status TEXT);
+         CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
-    fn engine() -> Engine {
-        SubscriptionEngine::new(make_catalog())
+    struct Fixture {
+        engine: Engine,
+        orders: TableId,
+        other: TableId,
+        identifier: ColumnId,
+        amount: ColumnId,
     }
 
-    fn term_program(columns: Vec<Vec<ColumnId>>) -> Vec<u8> {
-        codec::serialize(&BytecodeProgram::<Postgres>::with_terms(
-            vec![Instruction::TermTruth(0)],
-            columns,
-        ))
-        .expect("the program encodes")
-    }
+    impl Fixture {
+        fn new() -> Self {
+            let database = crate::testdb::database(DDL);
+            let orders = crate::catalog_helpers::table_id::<Postgres>(&database, "orders")
+                .expect("orders exists");
+            let other = crate::catalog_helpers::table_id::<Postgres>(&database, "_persistence_pad")
+                .expect("the other table exists");
+            let identifier = crate::catalog_helpers::column_id::<Postgres>(&database, orders, "id")
+                .expect("the identifier exists");
+            let amount = crate::catalog_helpers::column_id::<Postgres>(&database, orders, "amount")
+                .expect("the amount exists");
+            Self {
+                engine: SubscriptionEngine::new(database),
+                orders,
+                other,
+                identifier,
+                amount,
+            }
+        }
 
-    fn movement(subject: ColumnId, keys: Vec<ColumnId>) -> TermMovement {
-        TermMovement {
-            member_table: ORDERS,
-            member_keys: keys,
-            member_subject: subject,
-            restated: None,
+        fn predicate(&self, hash: u128, column: ColumnId, watched: bool) -> PredicateData {
+            PredicateData {
+                hash,
+                normalized_sql: "amount = 5".into(),
+                bytecode_instructions: codec::serialize(&BytecodeProgram::<Postgres>::with_terms(
+                    vec![Instruction::TermTruth(0)],
+                    vec![vec![column]],
+                ))
+                .expect("the program encodes"),
+                prefilter_plan: codec::serialize(&PrefilterPlan::default())
+                    .expect("the plan encodes"),
+                dependency_columns: vec![column],
+                projection: QueryProjection::Rows,
+                refcount: 1,
+                updated_at_unix_ms: 0,
+                term_movements: if watched {
+                    vec![(
+                        0,
+                        TermMovement {
+                            member_table: self.orders,
+                            member_keys: vec![self.amount],
+                            member_subject: self.identifier,
+                            restated: None,
+                        },
+                    )]
+                } else {
+                    vec![]
+                },
+            }
+        }
+
+        fn payload(&self) -> ShardPayload<DefaultIds> {
+            ShardPayload {
+                predicates: vec![self.predicate(TERM_HASH, self.amount, true)],
+                bindings: vec![binding(TERM_HASH, CONSUMER, 1)],
+                consumer_dict: ConsumerDictData {
+                    ordinal_to_consumer: vec![CONSUMER],
+                },
+                term_seeds: vec![seed_record(TERM_HASH, CONSUMER, grant(42, 5))],
+                created_at_unix_ms: 0,
+            }
+        }
+
+        fn replace(
+            &mut self,
+            table: TableId,
+            payload: &ShardPayload<DefaultIds>,
+        ) -> Result<crate::MergeReport, crate::MergeError> {
+            let directory = tempfile::tempdir().expect("the shard directory opens");
+            let path = directory.path().join("replacement.shard");
+            let bytes =
+                serialize_shard(table, payload, self.engine.database()).expect("the shard encodes");
+            std::fs::write(&path, bytes).expect("the shard writes");
+            let job = self.engine.merge_shards_background(table, &[path])?;
+            assert!(
+                self.engine
+                    .wait_for_merge(job, std::time::Duration::from_secs(10))?,
+                "merge {job:?} timed out"
+            );
+            Ok(self
+                .engine
+                .try_complete_merge(job)?
+                .expect("the merge completed"))
+        }
+
+        fn recipients(&mut self, table: TableId, identifier: i64, amount: i64) -> Vec<u64> {
+            self.engine
+                .consumers(&TestEvent::insert(table, order_row(identifier, amount)))
+                .expect("the row dispatches")
+                .inserted()
+                .to_vec()
+        }
+
+        fn assert_seeded(&mut self) {
+            assert_eq!(self.recipients(self.orders, 101, 5), [CONSUMER]);
+            assert_eq!(self.recipients(self.orders, 101, 6), [0_u64; 0]);
         }
     }
 
-    fn term_predicate(
-        hash: u128,
-        columns: Vec<Vec<ColumnId>>,
-        movements: Vec<(u16, TermMovement)>,
-    ) -> PredicateData {
-        PredicateData {
-            hash,
-            normalized_sql: "amount = 5".to_string(),
-            bytecode_instructions: term_program(columns),
-            prefilter_plan: codec::serialize(&PrefilterPlan::default()).expect("the plan encodes"),
-            dependency_columns: vec![AMOUNT],
-            projection: QueryProjection::Rows,
-            refcount: 1,
-            updated_at_unix_ms: 0,
-            term_movements: movements,
-        }
-    }
-
-    fn binding(hash: u128, consumer: u64) -> BindingData<DefaultIds> {
+    fn binding(hash: u128, consumer: u64, subscription: u64) -> BindingData<DefaultIds> {
         BindingData {
-            subscription_id: 1,
+            subscription_id: subscription,
             predicate_hash: hash,
             consumer_id: consumer,
             scope: SubscriptionScope::Durable,
@@ -479,364 +542,269 @@ mod tests {
         )
     }
 
-    fn seed_record(slot: u16, seed: Vec<u8>) -> TermSeedData<DefaultIds> {
+    fn seed_record(hash: u128, consumer: u64, seed: Vec<u8>) -> TermSeedData<DefaultIds> {
         TermSeedData {
-            predicate_hash: TERM_HASH,
-            consumer_id: CONSUMER,
-            slot,
+            predicate_hash: hash,
+            consumer_id: consumer,
+            slot: 0,
             seed,
         }
     }
 
-    fn shard(
-        predicates: Vec<PredicateData>,
-        bindings: Vec<BindingData<DefaultIds>>,
-        consumers: Vec<u64>,
-        seeds: Vec<TermSeedData<DefaultIds>>,
-    ) -> ShardPayload<DefaultIds> {
-        ShardPayload {
-            predicates,
-            bindings,
-            consumer_dict: ConsumerDictData {
-                ordinal_to_consumer: consumers,
-            },
-            term_seeds: seeds,
-            created_at_unix_ms: 0,
-        }
-    }
-
-    fn standard_payload() -> ShardPayload<DefaultIds> {
-        shard(
-            vec![term_predicate(
-                TERM_HASH,
-                vec![vec![AMOUNT]],
-                vec![(0, movement(0, vec![AMOUNT]))],
-            )],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, grant(42, 5))],
-        )
-    }
-
-    fn order_row(id: i64, amount: i64) -> Vec<Value<Postgres>> {
+    fn order_row(identifier: i64, amount: i64) -> Vec<Value<Postgres>> {
         vec![
-            Value::Int(id),
+            Value::Int(identifier),
             Value::Int(amount),
             Value::String("paid".into()),
         ]
     }
 
-    fn assert_seeded(engine: &mut Engine) {
-        let row = |amount| {
-            vec![
-                Value::Int(101),
-                Value::Int(amount),
-                Value::String("paid".into()),
-            ]
-        };
-        assert_eq!(
-            engine
-                .consumers(&TestEvent::insert(ORDERS, row(5)))
-                .expect("the granted row dispatches")
-                .inserted(),
-            &[CONSUMER]
-        );
-        assert_eq!(
-            engine
-                .consumers(&TestEvent::insert(ORDERS, row(6)))
-                .expect("the ungranted row dispatches")
-                .inserted(),
-            &[] as &[u64]
-        );
-    }
-
     #[test]
     fn replacing_a_watched_term_with_a_static_term_removes_the_old_watch() {
-        let mut engine = engine();
-        engine
-            .rebuild_and_replace_table_state(ORDERS, &standard_payload())
+        let mut fixture = Fixture::new();
+        let mut payload = fixture.payload();
+        fixture
+            .replace(fixture.orders, &payload)
             .expect("the watched audience restores");
-        let replacement = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, grant(5, 5))],
-        );
-        engine
-            .rebuild_and_replace_table_state(ORDERS, &replacement)
+        payload.predicates[0].term_movements.clear();
+        fixture
+            .replace(fixture.orders, &payload)
             .expect("the static audience replaces it");
-
-        let ordinary = engine
-            .consumers(&TestEvent::insert(ORDERS, order_row(5, 9)))
-            .expect("the ordinary row dispatches");
-        assert_eq!(ordinary.narrowings().len(), 0);
-        assert_eq!(
-            engine
-                .consumers(&TestEvent::insert(ORDERS, order_row(101, 9)))
-                .expect("the ungranted row dispatches")
-                .inserted(),
-            &[] as &[u64]
-        );
-        assert_seeded(&mut engine);
+        let notification = fixture
+            .engine
+            .consumers(&TestEvent::insert(fixture.orders, order_row(42, 9)))
+            .expect("the former membership dispatches");
+        assert_eq!(notification.narrowings(), []);
+        assert_eq!(fixture.recipients(fixture.orders, 101, 9), [0_u64; 0]);
+        fixture.assert_seeded();
     }
 
     #[test]
     fn replacing_one_table_preserves_another_tables_membership_watch() {
-        const OTHER: TableId = 0;
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE _persistence_pad (id INT PRIMARY KEY, amount INT, status TEXT);
-             CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
-        )
-        .expect("both watched tables parse");
-        let mut engine: Engine = SubscriptionEngine::new(database);
-        let mut watched = standard_payload();
-        watched.predicates[0].term_movements[0].1.member_table = OTHER;
-        engine
-            .rebuild_and_replace_table_state(ORDERS, &watched)
-            .expect("the first watched audience restores");
-        let mut other = watched.clone();
-        other.bindings[0].subscription_id = 2;
-        other.bindings[0].consumer_id = 8;
-        other.consumer_dict.ordinal_to_consumer[0] = 8;
+        let mut fixture = Fixture::new();
+        let mut payload = fixture.payload();
+        payload.predicates[0].term_movements[0].1.member_table = fixture.other;
+        fixture
+            .replace(fixture.orders, &payload)
+            .expect("the first audience restores");
+        let mut other = payload.clone();
+        other.bindings[0] = binding(TERM_HASH, 8, 2);
+        other.consumer_dict.ordinal_to_consumer = vec![8];
         other.term_seeds[0].consumer_id = 8;
-        engine
-            .rebuild_and_replace_table_state(OTHER, &other)
-            .expect("the other watched audience restores");
-
-        let replacement = shard(
-            vec![term_predicate(TERM_HASH, vec![vec![AMOUNT]], vec![])],
-            vec![binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER],
-            vec![seed_record(0, grant(5, 5))],
-        );
-        engine
-            .rebuild_and_replace_table_state(ORDERS, &replacement)
-            .expect("only the first audience is replaced");
-
-        let granted = engine
-            .consumers(&TestEvent::insert(OTHER, order_row(42, 9)))
-            .expect("the surviving watch receives its grant");
+        fixture
+            .replace(fixture.other, &other)
+            .expect("the other audience restores");
+        payload.predicates[0].term_movements.clear();
+        fixture
+            .replace(fixture.orders, &payload)
+            .expect("the first audience is replaced");
+        let granted = fixture
+            .engine
+            .consumers(&TestEvent::insert(fixture.other, order_row(42, 9)))
+            .expect("the surviving watch receives the grant");
         let [narrowing] = granted.narrowings() else {
-            panic!("one surviving watch must change its audience")
+            panic!("one surviving watch must change")
         };
-        assert_eq!(narrowing.table, OTHER);
+        assert_eq!(narrowing.table, fixture.other);
         assert_eq!(narrowing.subscription, 2);
         assert!(narrowing.entered);
-        assert_eq!(
-            engine
-                .consumers(&TestEvent::insert(OTHER, order_row(101, 9)))
-                .expect("the surviving audience dispatches")
-                .inserted(),
-            &[8]
-        );
-        assert_eq!(
-            engine
-                .consumers(&TestEvent::insert(ORDERS, order_row(101, 9)))
-                .expect("the replaced audience dispatches")
-                .inserted(),
-            &[] as &[u64]
-        );
-        assert_seeded(&mut engine);
+        assert_eq!(fixture.recipients(fixture.other, 101, 9), [8]);
+        assert_eq!(fixture.recipients(fixture.orders, 101, 9), [0_u64; 0]);
+        fixture.assert_seeded();
     }
 
     #[test]
     fn refusing_a_corrupt_replacement_keeps_the_current_audience_and_watch() {
-        let mut engine = engine();
-        engine
-            .rebuild_and_replace_table_state(ORDERS, &standard_payload())
-            .expect("the current audience restores");
-        let mut corrupt = standard_payload();
-        corrupt.term_seeds[0].seed = b"not a term seed".to_vec();
-        assert!(matches!(
-            engine.rebuild_and_replace_table_state(ORDERS, &corrupt),
-            Err(RebuildPayloadError::Codec(_))
-        ));
-        assert_seeded(&mut engine);
-
-        let withdrawn = engine
-            .consumers(&TestEvent::delete(ORDERS, order_row(42, 5)))
-            .expect("the original watch still withdraws its grant");
+        let mut fixture = Fixture::new();
+        let payload = fixture.payload();
+        fixture
+            .replace(fixture.orders, &payload)
+            .expect("the audience restores");
+        for corruption in 0..10 {
+            let mut corrupt = payload.clone();
+            match corruption {
+                0 => corrupt.term_seeds[0].seed = b"not a term seed".to_vec(),
+                1 => corrupt.term_seeds[0].slot = 1,
+                2 => corrupt.term_seeds[0].consumer_id = 99,
+                3 => corrupt.term_seeds.clear(),
+                4 => {
+                    corrupt.term_seeds[0].seed = seed_bytes(
+                        vec![TermKey::Int(42)],
+                        vec![(TermKey::Int(99), vec![TermKey::Int(5)])],
+                    );
+                }
+                5 => {
+                    corrupt.term_seeds[0].seed =
+                        seed_bytes(vec![TermKey::Int(42)], vec![(TermKey::Int(42), vec![])]);
+                }
+                6 => {
+                    corrupt.term_seeds[0].seed = seed_bytes(
+                        vec![TermKey::Int(42)],
+                        vec![(TermKey::Int(42), vec![TermKey::String("five".into())])],
+                    );
+                }
+                7 => corrupt.predicates[0].term_movements[0].1.member_table = u32::MAX,
+                8 => corrupt.predicates[0].term_movements[0]
+                    .1
+                    .member_keys
+                    .clear(),
+                _ => corrupt.predicates[0].term_movements[0].1.member_subject = u16::MAX,
+            }
+            assert!(
+                matches!(
+                    fixture.replace(fixture.orders, &corrupt),
+                    Err(crate::MergeError::BuildFailed(_))
+                ),
+                "corruption {corruption}"
+            );
+            fixture.assert_seeded();
+        }
+        let withdrawn = fixture
+            .engine
+            .consumers(&TestEvent::delete(fixture.orders, order_row(42, 5)))
+            .expect("the original watch withdraws");
         assert_eq!(withdrawn.narrowings().len(), 1);
         assert!(!withdrawn.narrowings()[0].entered);
-        assert_eq!(
-            engine
-                .consumers(&TestEvent::insert(ORDERS, order_row(101, 5)))
-                .expect("the withdrawal changes the original audience")
-                .inserted(),
-            &[] as &[u64]
-        );
+        assert_eq!(fixture.recipients(fixture.orders, 101, 5), [0_u64; 0]);
     }
 
+    #[cfg(feature = "membership-term")]
     #[test]
     fn canonical_seed_order_preserves_each_subjects_grants() {
-        let subjects = vec![TermKey::Int(99), TermKey::Int(7), TermKey::Int(42)];
-        let rows = vec![
-            (TermKey::Int(99), vec![TermKey::Int(9)]),
-            (TermKey::Int(7), vec![TermKey::Int(6)]),
-            (TermKey::Int(42), vec![TermKey::Int(5)]),
-        ];
-        let encoded = seed_bytes(subjects.clone(), rows.clone());
-        assert_eq!(
-            encoded,
-            seed_bytes(
-                subjects.into_iter().rev().collect(),
-                rows.into_iter().rev().collect(),
-            )
-        );
-        let mut payload = standard_payload();
-        payload.term_seeds[0].seed = encoded;
-        let mut engine = engine();
-        engine
-            .rebuild_and_replace_table_state(ORDERS, &payload)
-            .expect("the canonical multi-subject audience restores");
+        use crate::testing::deployment;
+        use crate::SubscriptionRequest;
 
-        for amount in [5, 6, 9] {
+        const MEMBERSHIP_DDL: &str =
+            "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);
+             CREATE TABLE memberships (subject TEXT, amount INT);";
+        const QUERY: &str = "SELECT * FROM orders WHERE amount IN
+            (SELECT amount FROM memberships WHERE subject = ANY(string_to_array(current_setting('app.subjects', true), ',')))";
+        let directory = tempfile::tempdir().expect("the store opens");
+        let database = crate::testdb::deployment_database(MEMBERSHIP_DDL);
+        let orders = crate::catalog_helpers::table_id::<Postgres>(&database, "orders")
+            .expect("orders exists");
+        let members = crate::catalog_helpers::table_id::<Postgres>(&database, "memberships")
+            .expect("memberships exists");
+        let mut engine: Engine = Engine::with_storage(database, directory.path().to_path_buf())
+            .expect("the engine opens")
+            .into_parts()
+            .0
+            .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
+        engine
+            .register(
+                SubscriptionRequest::new(CONSUMER, QUERY)
+                    .subjects(
+                        ["99", "7", "42"]
+                            .map(|subject| Value::String(subject.into()))
+                            .to_vec(),
+                    )
+                    .term_values(
+                        vec!["amount"],
+                        [("99", 9), ("7", 6), ("42", 5)]
+                            .into_iter()
+                            .map(|(subject, amount)| {
+                                (Value::String(subject.into()), vec![Value::Int(amount)])
+                            })
+                            .collect(),
+                    ),
+            )
+            .expect("the subjects register");
+        engine
+            .snapshot_table(orders)
+            .expect("the subscriptions persist");
+        drop(engine);
+        let database = crate::testdb::deployment_database(MEMBERSHIP_DDL);
+        let mut restored: Engine = Engine::with_storage(database, directory.path().to_path_buf())
+            .expect("the engine reopens")
+            .into_parts()
+            .0
+            .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
+        for (subject, amount, remaining) in
+            [("42", 5, vec![6, 9]), ("99", 9, vec![6]), ("7", 6, vec![])]
+        {
+            let withdrawn = restored
+                .consumers(&TestEvent::delete(
+                    members,
+                    vec![Value::String(subject.into()), Value::Int(amount)],
+                ))
+                .expect("the subject withdraws its grant");
+            assert_eq!(withdrawn.narrowings().len(), 1);
+            assert!(!withdrawn.narrowings()[0].entered);
             assert_eq!(
-                engine
-                    .consumers(&TestEvent::insert(ORDERS, order_row(101, amount)))
-                    .expect("each distinct grant dispatches")
+                restored
+                    .consumers(&TestEvent::insert(orders, order_row(101, amount)))
+                    .expect("the withdrawn grant dispatches")
                     .inserted(),
-                &[CONSUMER]
+                [0_u64; 0]
             );
-        }
-        let withdrawn = engine
-            .consumers(&TestEvent::delete(ORDERS, order_row(42, 5)))
-            .expect("only the named subject loses its grant");
-        assert_eq!(withdrawn.narrowings().len(), 1);
-        assert!(!withdrawn.narrowings()[0].entered);
-        assert_eq!(
-            engine
-                .consumers(&TestEvent::insert(ORDERS, order_row(101, 5)))
-                .expect("the withdrawn grant dispatches")
-                .inserted(),
-            &[] as &[u64]
-        );
-        for amount in [6, 9] {
-            assert_eq!(
-                engine
-                    .consumers(&TestEvent::insert(ORDERS, order_row(101, amount)))
-                    .expect("another subject retains its grant")
-                    .inserted(),
-                &[CONSUMER]
-            );
+            for retained in remaining {
+                assert_eq!(
+                    restored
+                        .consumers(&TestEvent::insert(orders, order_row(101, retained)))
+                        .expect("another subject retains its grant")
+                        .inserted(),
+                    &[CONSUMER]
+                );
+            }
         }
     }
 
     #[test]
     fn duplicate_predicate_records_restore_one_watch_per_audience() {
-        const OTHER_HASH: u128 = 0x0200;
-        let mut other_binding = binding(OTHER_HASH, 8);
-        other_binding.subscription_id = 2;
-        let payload = shard(
-            vec![
-                term_predicate(
-                    OTHER_HASH,
-                    vec![vec![AMOUNT]],
-                    vec![(0, movement(0, vec![AMOUNT]))],
-                ),
-                term_predicate(
-                    TERM_HASH,
-                    vec![vec![AMOUNT]],
-                    vec![(0, movement(0, vec![AMOUNT]))],
-                ),
-                term_predicate(
-                    TERM_HASH,
-                    vec![vec![AMOUNT]],
-                    vec![(0, movement(0, vec![AMOUNT]))],
-                ),
-            ],
-            vec![other_binding, binding(TERM_HASH, CONSUMER)],
-            vec![CONSUMER, 8],
-            vec![
-                TermSeedData {
-                    predicate_hash: OTHER_HASH,
-                    consumer_id: 8,
-                    slot: 0,
-                    seed: grant(42, 9),
-                },
-                seed_record(0, grant(42, 5)),
-            ],
-        );
-        let mut engine = engine();
-        engine
-            .rebuild_and_replace_table_state(ORDERS, &payload)
-            .expect("the two audiences restore without duplicate watches");
-        for (amount, consumer) in [(5, CONSUMER), (9, 8)] {
-            assert_eq!(
-                engine
-                    .consumers(&TestEvent::insert(ORDERS, order_row(101, amount)))
-                    .expect("each restored audience dispatches")
-                    .inserted(),
-                &[consumer]
-            );
-        }
-
-        let granted = engine
-            .consumers(&TestEvent::insert(ORDERS, order_row(42, 11)))
-            .expect("the shared membership reaches both audiences");
+        let mut fixture = Fixture::new();
+        let mut payload = fixture.payload();
+        payload
+            .predicates
+            .push(fixture.predicate(0x0200, fixture.amount, true));
+        payload.predicates.push(payload.predicates[0].clone());
+        payload.bindings.push(binding(0x0200, 8, 2));
+        payload.consumer_dict.ordinal_to_consumer.push(8);
+        payload
+            .term_seeds
+            .push(seed_record(0x0200, 8, grant(42, 9)));
+        fixture
+            .replace(fixture.orders, &payload)
+            .expect("the audiences restore");
+        assert_eq!(fixture.recipients(fixture.orders, 101, 5), [CONSUMER]);
+        assert_eq!(fixture.recipients(fixture.orders, 101, 9), [8]);
+        let granted = fixture
+            .engine
+            .consumers(&TestEvent::insert(fixture.orders, order_row(42, 11)))
+            .expect("the shared membership dispatches");
         assert_eq!(granted.narrowings().len(), 2);
         assert!(granted.narrowings().iter().all(|change| change.entered));
-        assert_eq!(
-            engine
-                .consumers(&TestEvent::insert(ORDERS, order_row(101, 11)))
-                .expect("both audiences admit the new grant")
-                .inserted(),
-            &[CONSUMER, 8]
-        );
-    }
-
-    /// Restores a predicate on `id` respelled as the predicate on `amount` saved under `holder`,
-    /// both with term seeds, and checks each still reads its own column. Each seed is numbered by
-    /// its own predicate's slots, so the two must stay apart.
-    fn assert_respelled_term_predicates_keep_their_own_slots(holder: u128) {
-        const ID: ColumnId = 0;
-        const ON_ID: u128 = 0x0200;
-        let mut on_id = term_predicate(ON_ID, vec![vec![ID]], vec![]);
-        on_id.normalized_sql = "5 = amount".to_string();
-        let mut second = binding(ON_ID, 8);
-        second.subscription_id = 2;
-        let mut first_seed = seed_record(0, grant(42, 5));
-        first_seed.predicate_hash = holder;
-        let payload = shard(
-            vec![term_predicate(holder, vec![vec![AMOUNT]], vec![]), on_id],
-            vec![binding(holder, CONSUMER), second],
-            vec![CONSUMER, 8],
-            vec![
-                first_seed,
-                TermSeedData {
-                    predicate_hash: ON_ID,
-                    consumer_id: 8,
-                    slot: 0,
-                    seed: grant(43, 7),
-                },
-            ],
-        );
-        let mut engine = engine();
-        engine
-            .rebuild_and_replace_table_state(ORDERS, &payload)
-            .expect("both spellings restore");
-
-        let mut told = |id, amount| {
-            engine
-                .consumers(&TestEvent::insert(ORDERS, order_row(id, amount)))
-                .expect("the row dispatches")
-                .inserted()
-                .to_vec()
-        };
-        assert_eq!(told(101, 5), vec![CONSUMER]);
-        assert_eq!(told(7, 1), vec![8], "the id seed still reads the id column");
+        assert_eq!(fixture.recipients(fixture.orders, 101, 11), [CONSUMER, 8]);
     }
 
     #[test]
     fn a_respelled_term_predicate_stays_apart_from_one_saved_under_its_current_hash() {
         let normalized = crate::compiler::normalize_sql(
             "SELECT * FROM t WHERE amount = 5",
-            &PostgreSqlDialect {},
+            &sqlparser::dialect::PostgreSqlDialect {},
         )
         .expect("the predicate canonicalizes");
-        assert_respelled_term_predicates_keep_their_own_slots(crate::compiler::hash_sql(
-            &crate::compiler::parser::projection_hash_input(&normalized, &QueryProjection::Rows),
+        let current = crate::compiler::hash_sql(&crate::compiler::parser::projection_hash_input(
+            &normalized,
+            &QueryProjection::Rows,
         ));
+        for holder in [TERM_HASH, current] {
+            let mut fixture = Fixture::new();
+            let mut payload = fixture.payload();
+            payload.predicates[0] = fixture.predicate(holder, fixture.amount, false);
+            let mut other = fixture.predicate(0x0200, fixture.identifier, false);
+            other.normalized_sql = "5 = amount".into();
+            payload.predicates.push(other);
+            payload.bindings = vec![binding(holder, CONSUMER, 1), binding(0x0200, 8, 2)];
+            payload.consumer_dict.ordinal_to_consumer.push(8);
+            payload.term_seeds = vec![
+                seed_record(holder, CONSUMER, grant(42, 5)),
+                seed_record(0x0200, 8, grant(43, 7)),
+            ];
+            fixture
+                .replace(fixture.orders, &payload)
+                .expect("both spellings restore");
+            assert_eq!(fixture.recipients(fixture.orders, 101, 5), [CONSUMER]);
+            assert_eq!(fixture.recipients(fixture.orders, 7, 1), [8]);
+        }
     }
 }

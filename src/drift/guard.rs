@@ -33,6 +33,8 @@ use core::marker::PhantomData;
 use core::pin::{pin, Pin};
 use core::task::Poll;
 use core::time::Duration;
+use pg_diesel::model_metadata::PgTable;
+use pg_diesel::PgDieselDatabase;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -54,7 +56,7 @@ use crate::wal::{BoundedCdcSource, CdcSource, SourceItem, SourceItemOf};
 pub trait DriftTableSignal: Send + Sync {
     /// The catalog identity of the table this signal is about, or
     /// `None` when the catalog does not know it.
-    fn table<DB: DatabaseLike>(&self, catalog: &DB) -> Option<TableId>;
+    fn table(&self, catalog: &PgDieselDatabase) -> Option<TableId>;
 
     /// Whether the signal reports the table's undrained changes as lost.
     fn changes_lost(&self) -> bool;
@@ -64,8 +66,8 @@ pub trait DriftTableSignal: Send + Sync {
 /// stores, which the catalog answers with its id. pgoutput reports no lost
 /// changes.
 impl DriftTableSignal for crate::wal::PgRelation {
-    fn table<DB: DatabaseLike>(&self, catalog: &DB) -> Option<TableId> {
-        crate::catalog_helpers::table_id_in_schema::<Pg18, DB>(
+    fn table(&self, catalog: &PgDieselDatabase) -> Option<TableId> {
+        crate::catalog_helpers::table_id_in_schema::<Pg18>(
             catalog,
             Some(self.schema()),
             self.table(),
@@ -78,10 +80,10 @@ impl DriftTableSignal for crate::wal::PgRelation {
 }
 
 /// The item a [`DriftGuard`] surfaces in place of the inner source's
-/// schema message, where `D` is the database a live read loads.
+/// schema message.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-pub enum DriftSignal<D> {
+pub enum DriftSignal {
     /// A table is now refused. Its events are dropped until the guard
     /// is dropped, and a restart re-judges it.
     Refused {
@@ -105,13 +107,13 @@ pub enum DriftSignal<D> {
         tables: Vec<TableId>,
         /// The live database the rules were read from, holding every
         /// catalog table the guard has not refused.
-        database: Arc<D>,
+        database: Arc<PgDieselDatabase>,
     },
 }
 
 /// Two [`DriftSignal::RulesChanged`] are equal when they name the same
 /// tables from the same read.
-impl<D> PartialEq for DriftSignal<D> {
+impl PartialEq for DriftSignal {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -136,7 +138,7 @@ impl<D> PartialEq for DriftSignal<D> {
     }
 }
 
-impl<D> Eq for DriftSignal<D> {}
+impl Eq for DriftSignal {}
 
 /// Reads the live shape and access rules of tables from the live database.
 ///
@@ -147,8 +149,6 @@ impl<D> Eq for DriftSignal<D> {}
 pub trait LiveShapeReader: Send {
     /// The error a live read can surface.
     type Error: core::error::Error + Send + Sync + 'static;
-    /// The database one load answers.
-    type Database: DatabaseLike;
 
     /// The `tables` from one load, each with its live shape and rules, in
     /// the order named. The guard names a table as its catalog does, by its
@@ -156,7 +156,7 @@ pub trait LiveShapeReader: Send {
     fn load(
         &mut self,
         tables: Vec<TargetName<'static>>,
-    ) -> impl core::future::Future<Output = Result<LiveLoad<Self::Database>, Self::Error>> + Send + '_;
+    ) -> impl core::future::Future<Output = Result<LiveLoad, Self::Error>> + Send + '_;
 
     /// The live shape of the table `table` names, or `None` when the
     /// database has no such table.
@@ -192,21 +192,21 @@ pub type LiveTable = (TableShape, TableRules);
 /// One load of several tables, the database it answered with each table's
 /// live shape and rules, in the order named, `None` for a table the
 /// database lacks.
-pub type LiveLoad<D> = (D, Vec<Option<LiveTable>>);
+pub type LiveLoad = (PgDieselDatabase, Vec<Option<LiveTable>>);
 
 /// The live shape and rules one load answered for catalog tables, and the
 /// database it loaded.
 #[derive(Clone, Debug)]
-pub struct LiveRules<D> {
-    database: Arc<D>,
+pub struct LiveRules {
+    database: Arc<PgDieselDatabase>,
     rules: BTreeMap<TableId, TableRules>,
     shapes: BTreeMap<TableId, TableShape>,
 }
 
-impl<D> LiveRules<D> {
+impl LiveRules {
     /// The database the load answered.
     #[must_use]
-    pub const fn database(&self) -> &Arc<D> {
+    pub const fn database(&self) -> &Arc<PgDieselDatabase> {
         &self.database
     }
 
@@ -226,12 +226,11 @@ impl<D> LiveRules<D> {
 /// # Errors
 ///
 /// The reader's error when the load fails.
-pub async fn read_live_rules<C, R>(
-    catalog: &C,
+pub async fn read_live_rules<R>(
+    catalog: &PgDieselDatabase,
     reader: &mut R,
-) -> Result<LiveRules<R::Database>, R::Error>
+) -> Result<LiveRules, R::Error>
 where
-    C: DatabaseLike,
     R: LiveShapeReader,
 {
     read_tables_of(catalog, reader, catalog_tables(catalog)).await
@@ -253,7 +252,7 @@ impl RulesFollowing {
     /// so. Every event of the catalog table `marker` makes the guard read
     /// the rules of every table, and the guard drops the event.
     #[must_use]
-    pub fn new<D>(baseline: LiveRules<D>, marker: Option<TableId>) -> Self {
+    pub fn new(baseline: LiveRules, marker: Option<TableId>) -> Self {
         Self {
             baseline: baseline.rules,
             shapes: baseline.shapes,
@@ -359,7 +358,7 @@ impl RefusalView for RefusedTables {
 /// A source that judges every schema change against the catalog and
 /// drops the events of refused tables before the consumer sees them.
 ///
-/// `S` is the wrapped source, `C` the consumer's fixed catalog, `R` the
+/// `S` is the wrapped source, `R` the
 /// live reader for the backend and `T` the timer that starts each
 /// reconciliation run. The guard is one [`CdcSource`]
 /// itself: events, commits and acks of usable tables pass through
@@ -370,16 +369,15 @@ impl RefusalView for RefusedTables {
 /// A failed or cancelled live read is retried by `next_item` before any further output or source items.
 /// A source item that arrives during a reconciliation run or a read of every table's rules is held until it ends, so an event of a table the run refuses is dropped.
 /// Over a [`BoundedCdcSource`] the guard is one too, and a held item at or past a bounded read's boundary waits for a later read.
-pub struct DriftGuard<S, C, R, T>
+pub struct DriftGuard<S, R, T>
 where
     S: CdcSource,
     S::Relation: DriftTableSignal,
-    C: DatabaseLike,
     R: LiveShapeReader,
     T: Timer,
 {
     inner: S,
-    judge: Judge<C, R, <S::Event as CdcEvent>::Version>,
+    judge: Judge<R, <S::Event as CdcEvent>::Version>,
     timer: T,
     /// The reconciliation interval in the timer's microseconds, `None` when
     /// the guard runs no timed run.
@@ -455,8 +453,8 @@ impl<S: BoundedCdcSource> SourceRead<S> for Before<S::Boundary> {
 ///
 /// Kept apart from the inner source, so a run judges while the source's
 /// pending read stays polled.
-struct Judge<C, R: LiveShapeReader, V> {
-    catalog: C,
+struct Judge<R: LiveShapeReader, V> {
+    catalog: PgDieselDatabase,
     reader: R,
     /// The refused tables, shared with the apply path through
     /// [`RefusedTables`].
@@ -470,7 +468,7 @@ struct Judge<C, R: LiveShapeReader, V> {
     /// pass, so the event of any other table is dropped rather than folded.
     judged: Option<BTreeSet<TableId>>,
     /// Signals the guard produced but the consumer has not taken yet.
-    signals: VecDeque<DriftSignal<R::Database>>,
+    signals: VecDeque<DriftSignal>,
     /// The live rules the guard follows, `None` for a consumer that does
     /// not follow them.
     following: Option<Following>,
@@ -490,11 +488,10 @@ struct Following {
     stale: bool,
 }
 
-impl<S, C, R, T> DriftGuard<S, C, R, T>
+impl<S, R, T> DriftGuard<S, R, T>
 where
     S: CdcSource,
     S::Relation: DriftTableSignal,
-    C: DatabaseLike,
     R: LiveShapeReader,
     T: Timer,
 {
@@ -523,7 +520,7 @@ where
     /// fails.
     pub async fn new(
         inner: S,
-        catalog: C,
+        catalog: PgDieselDatabase,
         judged: Option<BTreeSet<TableId>>,
         reader: R,
         interval: Option<Duration>,
@@ -577,7 +574,7 @@ where
     }
 
     /// The catalog the guard judges against.
-    pub const fn catalog(&self) -> &C {
+    pub const fn catalog(&self) -> &PgDieselDatabase {
         &self.judge.catalog
     }
 
@@ -636,11 +633,10 @@ where
     }
 }
 
-impl<S, C, R, T> DriftGuard<S, C, R, T>
+impl<S, R, T> DriftGuard<S, R, T>
 where
     S: CdcSource,
     S::Relation: DriftTableSignal,
-    C: DatabaseLike,
     R: LiveShapeReader,
     T: Timer,
 {
@@ -749,17 +745,16 @@ where
     }
 }
 
-impl<S, C, R, T> CdcSource for DriftGuard<S, C, R, T>
+impl<S, R, T> CdcSource for DriftGuard<S, R, T>
 where
     S: CdcSource,
     S::Relation: DriftTableSignal,
-    C: DatabaseLike,
     R: LiveShapeReader,
     T: Timer,
 {
     type Event = S::Event;
     type Commit = S::Commit;
-    type Relation = DriftSignal<R::Database>;
+    type Relation = DriftSignal;
     type Error = DriftGuardError<S::Error, R::Error>;
 
     fn next_item(
@@ -777,11 +772,10 @@ where
     }
 }
 
-impl<S, C, R, T> BoundedCdcSource for DriftGuard<S, C, R, T>
+impl<S, R, T> BoundedCdcSource for DriftGuard<S, R, T>
 where
     S: BoundedCdcSource,
     S::Relation: DriftTableSignal,
-    C: DatabaseLike,
     R: LiveShapeReader,
     T: Timer,
 {
@@ -802,9 +796,8 @@ where
     }
 }
 
-impl<C, R, V> Judge<C, R, V>
+impl<R, V> Judge<R, V>
 where
-    C: DatabaseLike,
     R: LiveShapeReader,
     V: PgVersion + 'static,
 {
@@ -839,10 +832,7 @@ where
     }
 
     /// Read `tables` in one load, or `None` when there is none to read.
-    async fn read(
-        &mut self,
-        tables: &[TableId],
-    ) -> Result<Option<LiveRules<R::Database>>, R::Error> {
+    async fn read(&mut self, tables: &[TableId]) -> Result<Option<LiveRules>, R::Error> {
         if tables.is_empty() {
             return Ok(None);
         }
@@ -882,7 +872,7 @@ where
         // Every judged id comes from the catalog, so neither lookup fails.
         let Some((catalog_table, catalog_shape)) =
             catalog_table(&self.catalog, table).and_then(|catalog_table| {
-                TableShape::from_table::<V, C>(catalog_table, &self.catalog)
+                TableShape::from_table::<V>(catalog_table, &self.catalog)
                     .ok()
                     .map(|shape| (catalog_table, shape))
             })
@@ -971,7 +961,7 @@ where
     /// Adopt the rules `load` answered as the last read, and queue one
     /// [`DriftSignal::RulesChanged`] naming each table not refused whose
     /// rules changed.
-    fn settle_from(&mut self, load: LiveRules<R::Database>) {
+    fn settle_from(&mut self, load: LiveRules) {
         let Some(following) = self.following.as_mut() else {
             return;
         };
@@ -996,7 +986,7 @@ where
 }
 
 /// The identity of every `catalog` table.
-fn catalog_tables<C: DatabaseLike>(catalog: &C) -> impl Iterator<Item = TableId> + '_ {
+fn catalog_tables(catalog: &PgDieselDatabase) -> impl Iterator<Item = TableId> + '_ {
     catalog
         .tables()
         .filter_map(|table| table.table_id(catalog))
@@ -1004,20 +994,19 @@ fn catalog_tables<C: DatabaseLike>(catalog: &C) -> impl Iterator<Item = TableId>
 }
 
 /// The `catalog` table `table` identifies.
-fn catalog_table<C: DatabaseLike>(catalog: &C, table: TableId) -> Option<&C::Table> {
+fn catalog_table(catalog: &PgDieselDatabase, table: TableId) -> Option<&PgTable> {
     usize::try_from(table)
         .ok()
         .and_then(|index| catalog.table_by_id(index))
 }
 
 /// Read the `catalog` tables `tables` in one load.
-async fn read_tables_of<C, R>(
-    catalog: &C,
+async fn read_tables_of<R>(
+    catalog: &PgDieselDatabase,
     reader: &mut R,
     tables: impl Iterator<Item = TableId>,
-) -> Result<LiveRules<R::Database>, R::Error>
+) -> Result<LiveRules, R::Error>
 where
-    C: DatabaseLike,
     R: LiveShapeReader,
 {
     let (ids, names): (Vec<TableId>, Vec<TargetName<'static>>) = tables
@@ -1093,8 +1082,8 @@ mod tests {
     use core::future::ready;
     use core::task::{Context, Waker};
     use parking_lot::Mutex;
-    use sql_traits::structs::{IdentifierCase, ParserDB};
-    use sqlparser::dialect::PostgreSqlDialect;
+    use pg_diesel::PgDieselDatabase;
+    use sql_traits::structs::IdentifierCase;
     use std::sync::Arc;
 
     use crate::backend::{RowKind, Value};
@@ -1108,7 +1097,7 @@ mod tests {
     /// The smallest step a manual clock takes.
     const TICK: Duration = Duration::from_micros(1);
 
-    type Guard<S> = DriftGuard<S, ParserDB, LiveReader, Arc<ManualClock>>;
+    type Guard<S> = DriftGuard<S, LiveReader, Arc<ManualClock>>;
 
     enum TableSignal {
         SchemaChanged(&'static str),
@@ -1116,9 +1105,9 @@ mod tests {
     }
 
     impl DriftTableSignal for TableSignal {
-        fn table<DB: DatabaseLike>(&self, catalog: &DB) -> Option<TableId> {
+        fn table(&self, catalog: &PgDieselDatabase) -> Option<TableId> {
             let (Self::SchemaChanged(table) | Self::ChangesLost(table)) = self;
-            catalog_helpers::table_id::<Postgres, DB>(catalog, table)
+            catalog_helpers::table_id::<Postgres>(catalog, table)
         }
 
         fn changes_lost(&self) -> bool {
@@ -1135,7 +1124,7 @@ mod tests {
     /// What a test changes and observes of a [`LiveReader`].
     #[derive(Clone)]
     struct LiveProbe {
-        live: Arc<Mutex<ParserDB>>,
+        live: Arc<Mutex<PgDieselDatabase>>,
         gate: Arc<Mutex<ReadGate>>,
         /// Every table a read completed for, in order.
         reads: Arc<Mutex<Vec<String>>>,
@@ -1144,7 +1133,7 @@ mod tests {
     }
 
     impl LiveProbe {
-        fn new(live: ParserDB) -> Self {
+        fn new(live: PgDieselDatabase) -> Self {
             Self {
                 live: Arc::new(Mutex::new(live)),
                 gate: Arc::default(),
@@ -1210,12 +1199,11 @@ mod tests {
 
     impl LiveShapeReader for LiveReader {
         type Error = std::io::Error;
-        type Database = ParserDB;
 
         async fn load(
             &mut self,
             tables: Vec<TargetName<'static>>,
-        ) -> Result<LiveLoad<ParserDB>, Self::Error> {
+        ) -> Result<LiveLoad, Self::Error> {
             let names: Vec<String> = tables.iter().map(ToString::to_string).collect();
             self.pass_gate(&names).await?;
             let catalog = self.0.live.lock().clone();
@@ -1227,7 +1215,7 @@ mod tests {
                         .unwrap()
                         .map(|found| {
                             let rules = TableRules::of(found, &catalog);
-                            let shape = TableShape::from_table::<Pg18, _>(found, &catalog).unwrap();
+                            let shape = TableShape::from_table::<Pg18>(found, &catalog).unwrap();
                             (shape, rules)
                         })
                 })
@@ -1379,24 +1367,24 @@ mod tests {
         }
     }
 
-    fn parse(ddl: &str) -> ParserDB {
-        ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap()
+    fn parse(ddl: &str) -> PgDieselDatabase {
+        crate::testdb::database_in(ddl, &["public", "sales", "sales.region"])
     }
 
-    fn orders_and_ledger() -> ParserDB {
+    fn orders_and_ledger() -> PgDieselDatabase {
         parse(
             "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER);
              CREATE TABLE ledger (id INTEGER PRIMARY KEY);",
         )
     }
 
-    fn table(catalog: &ParserDB, name: &str) -> TableId {
-        catalog_helpers::table_id::<Postgres, _>(catalog, name).unwrap()
+    fn table(catalog: &PgDieselDatabase, name: &str) -> TableId {
+        catalog_helpers::table_id::<Postgres>(catalog, name).unwrap()
     }
 
     fn build_guard<S>(
         source: S,
-        catalog: ParserDB,
+        catalog: PgDieselDatabase,
         probe: &LiveProbe,
         clock: &Arc<ManualClock>,
     ) -> Guard<S>
@@ -1423,16 +1411,17 @@ mod tests {
         CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT);
         CREATE TABLE notes (id INTEGER PRIMARY KEY);
         CREATE FUNCTION is_member(d INTEGER) RETURNS BOOLEAN LANGUAGE sql
-            AS $$ SELECT d > 0 $$;
+            RETURN d > 0;
         CREATE FUNCTION can_read(d INTEGER) RETURNS BOOLEAN LANGUAGE sql
-            AS $$ SELECT is_member(d) $$;
+            RETURN is_member(d);
         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
         CREATE POLICY docs_read ON docs FOR SELECT TO app_user USING (can_read(id));
         GRANT SELECT ON docs TO app_user;
     ";
 
     /// The one load of every `RULES` table a guard reads.
-    const EVERY_TABLE: &str = "docs, notes, policy_changes";
+    const EVERY_TABLE: &str =
+        "\"public\".\"docs\", \"public\".\"notes\", \"public\".\"policy_changes\"";
 
     /// `RULES` with `from` replaced by `to`.
     fn rules_changed(from: &str, to: &str) -> String {
@@ -1478,7 +1467,7 @@ mod tests {
     }
 
     /// The rules of the table `name` in `database`.
-    fn rules_in(database: &ParserDB, name: &str) -> TableRules {
+    fn rules_in(database: &PgDieselDatabase, name: &str) -> TableRules {
         let found = database
             .table_by_target(TargetName::parse(name).unwrap(), IdentifierCase::AsWritten)
             .unwrap()
@@ -1494,7 +1483,7 @@ mod tests {
         changed: &[TableId],
     ) {
         let expected = parse(live);
-        let holds_live_rules = |database: &ParserDB| {
+        let holds_live_rules = |database: &PgDieselDatabase| {
             ["policy_changes", "docs", "notes"]
                 .into_iter()
                 .all(|name| rules_in(database, name) == rules_in(&expected, name))
@@ -1714,7 +1703,10 @@ mod tests {
         clock.advance(INTERVAL);
         assert!(block_on(guard.next_item()).unwrap().is_none());
         assert!(!guard.is_refused(ledger));
-        assert_eq!(probe.reads(), ["orders", "orders"]);
+        assert_eq!(
+            probe.reads(),
+            ["\"public\".\"orders\"", "\"public\".\"orders\""]
+        );
     }
 
     #[test]
@@ -1743,7 +1735,10 @@ mod tests {
         }
         assert_eq!(
             probe.reads(),
-            ["ledger, orders", "ledger, orders"],
+            [
+                "\"public\".\"ledger\", \"public\".\"orders\"",
+                "\"public\".\"ledger\", \"public\".\"orders\"",
+            ],
             "the startup load, then one load of the run"
         );
 
@@ -1755,7 +1750,11 @@ mod tests {
         assert!(poll_once(next.as_mut()).is_pending());
         assert_eq!(
             probe.reads(),
-            ["ledger, orders", "ledger, orders", "orders"],
+            [
+                "\"public\".\"ledger\", \"public\".\"orders\"",
+                "\"public\".\"ledger\", \"public\".\"orders\"",
+                "\"public\".\"orders\"",
+            ],
             "a refused table is not read again"
         );
     }
@@ -1779,7 +1778,7 @@ mod tests {
         let reads = probe.reads();
         let mut names: Vec<&str> = reads[0].split(", ").collect();
         names.sort_unstable();
-        assert_eq!(names, ["orders", "sales.orders"]);
+        assert_eq!(names, ["\"public\".\"orders\"", "\"sales\".\"orders\""]);
 
         probe.set_live(
             "CREATE SCHEMA sales;
@@ -1863,7 +1862,10 @@ mod tests {
         );
         assert_eq!(
             probe.reads(),
-            ["ledger, orders", "ledger, orders"],
+            [
+                "\"public\".\"ledger\", \"public\".\"orders\"",
+                "\"public\".\"ledger\", \"public\".\"orders\"",
+            ],
             "the cancelled run reads every table again"
         );
     }
@@ -1887,7 +1889,7 @@ mod tests {
                 TestEvent::insert(ledger, vec![Value::Int(4)]).with_checkpoint(position),
             ));
             assert!(poll_once(next.as_mut()).is_pending());
-            *probe.failing.lock() = Some("ledger");
+            *probe.failing.lock() = Some("\"public\".\"ledger\"");
             probe.release_reads();
             assert!(matches!(
                 poll_once(next.as_mut()),
@@ -1908,7 +1910,11 @@ mod tests {
         );
         assert_eq!(
             probe.reads(),
-            ["ledger, orders", "ledger, orders", "ledger, orders"],
+            [
+                "\"public\".\"ledger\", \"public\".\"orders\"",
+                "\"public\".\"ledger\", \"public\".\"orders\"",
+                "\"public\".\"ledger\", \"public\".\"orders\"",
+            ],
             "the resumed run reads every table again"
         );
     }
@@ -1965,6 +1971,49 @@ mod tests {
             Some(past),
             "the transaction at the boundary waits for the next read"
         );
+
+        for held_end in [false, true] {
+            let catalog = orders_and_ledger();
+            let ledger = table(&catalog, "ledger");
+            let probe = LiveProbe::new(catalog.clone());
+            let clock = Arc::new(ManualClock::new(0));
+            let queue = Arc::new(Mutex::new(VecDeque::new()));
+            let (source, reported) = KeepaliveSource::new(&queue);
+            let mut guard = build_guard(source, catalog, &probe, &clock);
+            probe.hold_reads();
+            {
+                let initial_boundary = if held_end { PgLsn(200) } else { PgLsn(300) };
+                let mut next = pin!(guard.next_item_before(initial_boundary));
+                assert!(poll_once(next.as_mut()).is_pending());
+                clock.advance(INTERVAL);
+                assert!(poll_once(next.as_mut()).is_pending());
+                if held_end {
+                    *reported.lock() = PgLsn(200);
+                } else {
+                    queue.lock().push_back(SourceItem::Event(
+                        TestEvent::insert(ledger, vec![Value::Int(3)]).with_checkpoint(past),
+                    ));
+                }
+                assert!(poll_once(next.as_mut()).is_pending());
+            }
+            probe.release_reads();
+            if held_end {
+                queue.lock().push_back(SourceItem::Event(
+                    TestEvent::insert(ledger, vec![Value::Int(3)]).with_checkpoint(past),
+                ));
+            } else {
+                assert!(queue.lock().is_empty());
+                assert!(block_on(guard.next_item_before(PgLsn(200)))
+                    .unwrap()
+                    .is_none());
+            }
+            assert_eq!(
+                event_checkpoint::<Guard<KeepaliveSource>>(
+                    block_on(guard.next_item_before(PgLsn(300))).unwrap()
+                ),
+                Some(past),
+            );
+        }
     }
 
     /// An upload naming a refused table under any ASCII case is refused.
@@ -1990,7 +2039,10 @@ mod tests {
         let catalog = parse(
             "CREATE SCHEMA sales;
              CREATE TABLE sales.orders (id INTEGER PRIMARY KEY);
-             CREATE TABLE sales.\"Ledger\" (id INTEGER PRIMARY KEY);",
+             CREATE TABLE sales.\"Ledger\" (id INTEGER PRIMARY KEY);
+             CREATE TABLE sales.\"order.items\" (id INTEGER PRIMARY KEY);
+             CREATE SCHEMA \"sales.region\";
+             CREATE TABLE \"sales.region\".\"order.items\" (id INTEGER PRIMARY KEY);",
         );
         let relation = |schema: &str, name: &str| {
             crate::wal::PgRelation::new(
@@ -2005,6 +2057,17 @@ mod tests {
         for (schema, name, expected) in [
             ("sales", "orders", Some(table(&catalog, "sales.orders"))),
             ("sales", "Ledger", Some(table(&catalog, "sales.\"Ledger\""))),
+            (
+                "sales",
+                "order.items",
+                Some(table(&catalog, "sales.\"order.items\"")),
+            ),
+            (
+                "sales.region",
+                "order.items",
+                Some(table(&catalog, "\"sales.region\".\"order.items\"")),
+            ),
+            ("sales.order", "items", None),
             ("sales", "LEDGER", None),
             ("sales", "ledger", None),
             ("public", "orders", None),
@@ -2054,58 +2117,84 @@ mod tests {
         );
         assert_eq!(
             probe.reads(),
-            [EVERY_TABLE, "docs", EVERY_TABLE],
+            [EVERY_TABLE, "\"public\".\"docs\"", EVERY_TABLE],
             "the schema message reads its one table, and the changed rules settle from one more load"
         );
     }
 
     #[test]
     fn a_marker_event_reads_every_tables_rules_and_never_reaches_the_consumer() {
-        let catalog = parse(RULES);
-        let marker = table(&catalog, "policy_changes");
-        let notes = table(&catalog, "notes");
-        let commit = commit_at(600);
-        let probe = LiveProbe::new(catalog);
-        let source = transaction(vec![insert_at(marker, 600), SourceItem::Commit(commit)]);
-        let mut guard = following_guard(source, &probe, &Arc::new(ManualClock::new(0)));
-        let live = format!("{RULES} GRANT SELECT ON notes TO app_user;");
-        probe.set_live(&live);
-
-        assert_rules_changed(
-            block_on(guard.next_item()).unwrap().as_ref(),
-            &live,
-            &[notes],
-        );
-        assert_eq!(
-            block_on(guard.next_item())
-                .unwrap()
-                .and_then(SourceItem::into_commit),
-            Some(commit),
-            "the marker table's event is dropped"
-        );
+        for changed in [false, true] {
+            let catalog = parse(RULES);
+            let marker = table(&catalog, "policy_changes");
+            let notes = table(&catalog, "notes");
+            let commit = commit_at(600);
+            let probe = LiveProbe::new(catalog);
+            let source = transaction(vec![insert_at(marker, 600), SourceItem::Commit(commit)]);
+            let mut guard = following_guard(source, &probe, &Arc::new(ManualClock::new(0)));
+            let live = if changed {
+                format!("{RULES} GRANT SELECT ON notes TO app_user;")
+            } else {
+                RULES.to_owned()
+            };
+            probe.set_live(&live);
+            if changed {
+                assert_rules_changed(
+                    block_on(guard.next_item()).unwrap().as_ref(),
+                    &live,
+                    &[notes],
+                );
+            }
+            assert_eq!(
+                block_on(guard.next_item())
+                    .unwrap()
+                    .and_then(SourceItem::into_commit),
+                Some(commit),
+            );
+            block_on(guard.ack(commit.position())).unwrap();
+            assert!(block_on(guard.next_item()).unwrap().is_none());
+        }
     }
 
     #[test]
     fn an_idle_run_finds_a_changed_helper_a_policy_reaches_through_another() {
-        let docs = table(&parse(RULES), "docs");
-        let probe = LiveProbe::new(parse(RULES));
-        let clock = Arc::new(ManualClock::new(0));
-        let mut guard = following_guard(IdleSource(Arc::default()), &probe, &clock);
-        let live = rules_changed("AS $$ SELECT d > 0 $$", "AS $$ SELECT d > 1 $$");
-        probe.set_live(&live);
-        let mut next = pin!(guard.next_item());
-        assert!(poll_once(next.as_mut()).is_pending());
-        clock.advance(INTERVAL);
-
-        assert!(
-            matches!(
-                poll_once(next.as_mut()),
-                Poll::Ready(Ok(Some(SourceItem::Relation(DriftSignal::RulesChanged {
-                    tables, ..
-                })))) if tables == [docs]
-            ),
-            "the run must find the changed helper"
+        let recursive = format!(
+            "{RULES} CREATE OR REPLACE FUNCTION is_member(d INTEGER) RETURNS BOOLEAN \
+             LANGUAGE sql RETURN d > 0 OR (d > 1 AND can_read(d - 1));"
         );
+        let unrelated =
+            format!("{RULES} CREATE FUNCTION unrelated() RETURNS INTEGER LANGUAGE sql RETURN 1;");
+        let recursive_changed = recursive.replace("RETURN d > 0", "RETURN d > 1");
+        let unrelated_changed = unrelated.replace("RETURN 1", "RETURN 2");
+        for (baseline, live, changed) in [
+            (
+                RULES.to_owned(),
+                rules_changed("RETURN d > 0", "RETURN d > 1"),
+                true,
+            ),
+            (recursive, recursive_changed, true),
+            (unrelated, unrelated_changed, false),
+        ] {
+            let docs = table(&parse(RULES), "docs");
+            let probe = LiveProbe::new(parse(&baseline));
+            let clock = Arc::new(ManualClock::new(0));
+            let mut guard = following_guard(IdleSource(Arc::default()), &probe, &clock);
+            probe.set_live(&live);
+            let mut next = pin!(guard.next_item());
+            assert!(poll_once(next.as_mut()).is_pending());
+            clock.advance(INTERVAL);
+            let result = poll_once(next.as_mut());
+            if changed {
+                assert!(matches!(
+                    result,
+                    Poll::Ready(Ok(Some(SourceItem::Relation(DriftSignal::RulesChanged {
+                        tables, ..
+                    })))) if tables == [docs]
+                ),);
+            } else {
+                assert!(result.is_pending());
+            }
+        }
     }
 
     #[test]
@@ -2170,7 +2259,7 @@ mod tests {
         );
         assert_eq!(
             probe.reads(),
-            ["docs"],
+            ["\"public\".\"docs\""],
             "the baseline load is the only read"
         );
     }
@@ -2208,7 +2297,7 @@ mod tests {
         );
         assert_eq!(
             probe.reads(),
-            ["ledger, orders"],
+            ["\"public\".\"ledger\", \"public\".\"orders\""],
             "only the startup load read"
         );
     }
@@ -2224,7 +2313,7 @@ mod tests {
         let mut guard = following_guard(source, &probe, &Arc::new(ManualClock::new(0)));
         let live = format!("{RULES} GRANT SELECT ON notes TO app_user;");
         probe.set_live(&live);
-        *probe.failing.lock() = Some("policy_changes");
+        *probe.failing.lock() = Some("\"public\".\"policy_changes\"");
 
         assert!(
             block_on(guard.next_item()).is_err(),
@@ -2277,7 +2366,7 @@ mod tests {
         );
         assert_eq!(
             probe.reads().last().map(String::as_str),
-            Some("notes, policy_changes")
+            Some("\"public\".\"notes\", \"public\".\"policy_changes\"")
         );
     }
 }

@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
@@ -10,10 +8,9 @@ const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, qty BIGINT, \
                       d2 NUMERIC, d6 NUMERIC)";
 
 fn pg_matches(predicate: &str, cells: Vec<Value<Postgres>>) -> bool {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+    let db = crate::common::catalog(PG_DDL);
+    let table = catalog_helpers::table_id::<Postgres>(&db, "t").expect("t is in the catalog");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> = SubscriptionEngine::new(db);
     engine
         .register(SubscriptionRequest::new(1u64, predicate))
         .expect("the predicate registers");
@@ -39,6 +36,20 @@ fn pg_row(qty: i64, d2: &str, d6: &str) -> Vec<Value<Postgres>> {
 /// significant digits, so one third is twenty digits and no more.
 #[test]
 fn pg_numeric_quotient_takes_the_significant_digit_scale() {
+    for (numerator, denominator, quotient) in [
+        ("2", "3", "0.66666666666666666667"),
+        ("-2", "3", "-0.66666666666666666667"),
+        ("1", "6", "0.16666666666666666667"),
+        ("10", "3", "3.3333333333333333"),
+        ("1", "30", "0.03333333333333333333"),
+        ("10000", "3", "3333.3333333333333333"),
+        ("10000", "30000", "0.33333333333333333333"),
+    ] {
+        assert!(pg_matches(
+            &format!("SELECT * FROM t WHERE d2 / d6 = {quotient}"),
+            pg_row(0, numerator, denominator),
+        ));
+    }
     assert!(
         pg_matches(
             "SELECT * FROM t WHERE d2 / 3 > 0.3333333333333333333",

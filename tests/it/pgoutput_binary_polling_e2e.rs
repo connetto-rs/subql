@@ -12,9 +12,8 @@ use std::time::Duration;
 
 use diesel::{sql_query, RunQueryDsl};
 use pg_walstream::{sqlstate::pg, ColumnValue, EventType, ServerError};
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{CdcEvent, RowKind, Value};
+use subql::PgDieselDatabase;
 use subql::{
     catalog_helpers, BinaryUnavailable, CdcSource, DefaultIds, EventKind, PgChangeEvent,
     PgCommitPosition, PgStreamingCdcSource, PgStreamingConfig, PgStreamingError,
@@ -76,9 +75,9 @@ const STATEMENTS: &[&str] = &[
     "DELETE FROM plain WHERE id = 7",
 ];
 
-type Engine = SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<PgChangeEvent, DefaultIds>;
 
-fn engine(catalog: &ParserDB) -> Engine {
+fn engine(catalog: &PgDieselDatabase) -> Engine {
     let mut engine = Engine::new(catalog.clone());
     for (consumer, filter) in (1u64..).zip(FILTERS) {
         engine
@@ -134,7 +133,7 @@ fn carried(event: &PgChangeEvent, name: &str) -> Option<&'static str> {
 /// as its text output, which its send bytes cannot become, so the binary
 /// stream refuses to emit it.
 #[cfg(feature = "pgoutput-emit")]
-fn emits_alike(catalog: &ParserDB, text: &[PgChangeEvent], binary: &[PgChangeEvent]) {
+fn emits_alike(catalog: &PgDieselDatabase, text: &[PgChangeEvent], binary: &[PgChangeEvent]) {
     use sqlite_diff_rs::wire::{ConversionError, DecodeError};
     use subql::emit::{pgoutput_changeset, pgoutput_patchset};
 
@@ -174,7 +173,7 @@ fn emits_alike(catalog: &ParserDB, text: &[PgChangeEvent], binary: &[PgChangeEve
 
 /// Every cell of `binary` reads as its counterpart in `text`, and both
 /// dispatch alike.
-fn reads_alike(catalog: &ParserDB, text: &[PgChangeEvent], binary: &[PgChangeEvent]) {
+fn reads_alike(catalog: &PgDieselDatabase, text: &[PgChangeEvent], binary: &[PgChangeEvent]) {
     let (mut text_engine, mut binary_engine) = (engine(catalog), engine(catalog));
     assert_eq!(text.len(), binary.len());
     for (from_text, from_binary) in text.iter().zip(binary) {
@@ -208,9 +207,7 @@ fn reads_alike(catalog: &ParserDB, text: &[PgChangeEvent], binary: &[PgChangeEve
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn binary_and_text_streams_read_and_dispatch_alike() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let mut setup = db.connect();
     for ddl in TYPES {
@@ -229,11 +226,7 @@ fn binary_and_text_streams_read_and_dispatch_alike() {
     common::create_publication(&mut setup, publication, "kinds, plain");
     common::create_pgoutput_slot(&mut setup, &slot);
 
-    let catalog = ParserDB::parse(
-        &PostgreSqlDialect {},
-        &format!("{}; {}; {TABLE}; {PLAIN};", TYPES[0], TYPES[1]),
-    )
-    .expect("parse DDL");
+    let catalog = db.read();
     let config = || {
         PollingPgCdcConfig::new(db.url(), &slot, publication)
             .poll_interval(Duration::from_millis(20))
@@ -297,90 +290,135 @@ fn binary_and_text_streams_read_and_dispatch_alike() {
 /// binary source refuses a published `aclitem[]` column when it connects.
 /// A column list that leaves the column out publishes nothing to refuse.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn a_binary_source_refuses_a_column_nesting_a_type_without_send() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    // DDL, which the query DSL does not express.
-    sql_query("CREATE TABLE grants (id INT PRIMARY KEY, acls ACLITEM[])")
-        .execute(&mut setup)
-        .expect("create table");
-    let slot = db.slot("subql_binary_unsendable");
-    common::create_publication(&mut setup, "every_column", "grants");
-    common::create_publication(&mut setup, "keys_only", "grants (id)");
-    common::create_pgoutput_slot(&mut setup, &slot);
-    let catalog = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE grants (id INT PRIMARY KEY, acls ACLITEM[]);",
-    )
-    .expect("parse DDL");
-    let config = |publication: &str| PollingPgCdcConfig::new(db.url(), &slot, publication);
+    {
+        let db = common::pg_database();
+        let mut setup = db.connect();
+        sql_query("CREATE TABLE grants (id INT PRIMARY KEY, acls ACLITEM[])")
+            .execute(&mut setup)
+            .expect("create table");
+        let slot = db.slot("subql_binary_unsendable");
+        common::create_publication(&mut setup, "every_column", "grants");
+        common::create_publication(&mut setup, "keys_only", "grants (id)");
+        common::create_pgoutput_slot(&mut setup, &slot);
+        let catalog = db.read();
+        let config = |publication: &str| PollingPgCdcConfig::new(db.url(), &slot, publication);
 
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let refusal =
-                PollingPgCdcSource::connect(config("every_column").binary(true), catalog.clone())
-                    .await
-                    .err()
-                    .expect("the binary source refuses");
-            let PollingPgCdcError::BinaryUnavailable(BinaryUnavailable::AtConnect(column)) =
-                refusal
-            else {
-                panic!("expected an unsendable column, got {refusal}");
-            };
-            assert_eq!(
-                (
-                    column.table(),
-                    column.column(),
-                    column.unsendable_type_oid()
-                ),
-                ("grants", "acls", 1033)
-            );
-            PollingPgCdcSource::connect(config("every_column"), catalog.clone())
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let refusal = PollingPgCdcSource::connect(
+                    config("every_column").binary(true),
+                    catalog.clone(),
+                )
                 .await
-                .expect("a text source takes the column");
-            PollingPgCdcSource::connect(config("keys_only").binary(true), catalog.clone())
+                .err()
+                .expect("the binary source refuses");
+                let PollingPgCdcError::BinaryUnavailable(BinaryUnavailable::AtConnect(column)) =
+                    refusal
+                else {
+                    panic!("expected an unsendable column, got {refusal}");
+                };
+                assert_eq!(
+                    (
+                        column.table(),
+                        column.column(),
+                        column.unsendable_type_oid()
+                    ),
+                    ("grants", "acls", 1033)
+                );
+                PollingPgCdcSource::connect(config("every_column"), catalog.clone())
+                    .await
+                    .expect("a text source takes the column");
+                PollingPgCdcSource::connect(config("keys_only").binary(true), catalog.clone())
+                    .await
+                    .expect("the column list leaves the column out");
+
+                let push = |publication: &str| PgStreamingConfig::new(db.url(), &slot, publication);
+                let refusal = PgStreamingCdcSource::connect(
+                    push("every_column").binary(true),
+                    catalog.clone(),
+                )
                 .await
-                .expect("the column list leaves the column out");
+                .err()
+                .expect("the binary push source refuses");
+                let PgStreamingError::BinaryUnavailable(BinaryUnavailable::AtConnect(column)) =
+                    refusal
+                else {
+                    panic!("expected an unsendable column, got {refusal}");
+                };
+                assert_eq!(
+                    (
+                        column.table(),
+                        column.column(),
+                        column.unsendable_type_oid()
+                    ),
+                    ("grants", "acls", 1033)
+                );
+                drop(
+                    PgStreamingCdcSource::connect(push("every_column"), catalog.clone())
+                        .await
+                        .expect("a text push source takes the column"),
+                );
+                drop(
+                    PgStreamingCdcSource::connect(push("keys_only").binary(true), catalog.clone())
+                        .await
+                        .expect("the column list leaves the column out of the push source"),
+                );
+            });
 
-            let push = |publication: &str| PgStreamingConfig::new(db.url(), &slot, publication);
-            let refusal =
-                PgStreamingCdcSource::connect(push("every_column").binary(true), catalog.clone())
-                    .await
-                    .err()
-                    .expect("the binary push source refuses");
-            let PgStreamingError::BinaryUnavailable(BinaryUnavailable::AtConnect(column)) = refusal
-            else {
-                panic!("expected an unsendable column, got {refusal}");
-            };
-            assert_eq!(
-                (
-                    column.table(),
-                    column.column(),
-                    column.unsendable_type_oid()
-                ),
-                ("grants", "acls", 1033)
-            );
-            drop(
-                PgStreamingCdcSource::connect(push("every_column"), catalog.clone())
-                    .await
-                    .expect("a text push source takes the column"),
-            );
-            drop(
-                PgStreamingCdcSource::connect(push("keys_only").binary(true), catalog.clone())
-                    .await
-                    .expect("the column list leaves the column out of the push source"),
-            );
-        });
+        common::drop_slot(&mut setup, &slot);
+    }
 
-    common::drop_slot(&mut setup, &slot);
+    {
+        let db = common::pg_database();
+        let binary_slot = db.slot("subql_binary_mid_stream");
+        let text_slot = db.slot("subql_text_mid_stream");
+        let mut setup = grants_before_acls(&db, &[&binary_slot, &text_slot]);
+        let catalog = || db.read();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let config =
+                    PgStreamingConfig::new(db.url(), &binary_slot, "grants_pub").binary(true);
+                let mut binary = PgStreamingCdcSource::connect(config, catalog())
+                    .await
+                    .expect("no published column is refused yet");
+                let delivered = first_commit(&mut binary).await;
+                add_acls_and_write_one(&mut setup);
+
+                let error = error_after_no_row(&mut binary).await;
+                let PgStreamingError::BinaryUnavailable(BinaryUnavailable::MidStream(server)) =
+                    &error
+                else {
+                    panic!("expected a mid-stream refusal, got {error}");
+                };
+                assert_mid_stream_refusal(server);
+                drop(binary);
+
+                let config = PgStreamingConfig::new(db.url(), &text_slot, "grants_pub")
+                    .start(Some(delivered));
+                let mut text = PgStreamingCdcSource::connect(config, catalog())
+                    .await
+                    .expect("text source");
+                let row = first_row(&mut text).await;
+                assert_eq!(carried(&row, "acls"), Some("text"), "the refused row");
+            });
+
+        for slot in [&binary_slot, &text_slot] {
+            common::drop_slot(&mut setup, slot);
+        }
+    }
 }
-
-const GRANTS_WITH_ACLS: &str = "CREATE TABLE grants (id INT PRIMARY KEY, acls ACLITEM[]);";
 
 /// Adds a column a binary stream cannot carry after the source has
 /// connected, which the connect-time check therefore never saw.
@@ -480,13 +518,11 @@ fn assert_mid_stream_refusal(server: &ServerError) {
 /// same slot, which the failed peek released, reads the refused row once
 /// the delivered commit is acknowledged.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn a_binary_polling_source_reports_a_column_added_mid_stream() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let slot = db.slot("subql_binary_polling_mid_stream");
     let mut setup = grants_before_acls(&db, &[&slot]);
-    let catalog = || ParserDB::parse(&PostgreSqlDialect {}, GRANTS_WITH_ACLS).expect("parse DDL");
+    let catalog = || db.read();
     let config = || {
         PollingPgCdcConfig::new(db.url(), &slot, "grants_pub")
             .poll_interval(Duration::from_millis(20))

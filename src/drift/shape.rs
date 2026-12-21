@@ -1,31 +1,22 @@
-//! One table's shape as a backend declares it, and the facts a drift
-//! judgment compares.
-//!
-//! A [`TableShape`] is one side of the judgment: the catalog's table, or
-//! the live table as the database has it now. It carries the columns in
-//! order, each with its declared type, nullability and default presence,
-//! the primary key columns in key order, the `CHECK` constraint
-//! expressions in declaration order, spelled under the backend's
-//! [`Backend::CHECK_TEXTS`], and the replica identity where the
-//! backend has one. A catalog side built from a parser catalog has no
-//! replica identity, since a `CREATE TABLE` never declares one.
+//! [`TableShape`] records columns, types, nullability, defaults, primary keys, PostgreSQL's own `CHECK` expression texts and replica identity for drift comparisons.
 
 use crate::backend::{PgVersion, Postgres};
+use pg_diesel::model_metadata::PgTable;
+use pg_diesel::PgDieselDatabase;
 
 use sql_traits::prelude::SqlparserDialect;
 use sql_traits::prelude::{ColumnLike, DatabaseLike, ExpressionScope, SemanticProofs, TableLike};
 use sql_traits::structs::IdentifierCase;
 use sql_traits::traits::{
-    ArrayDimension, CharacterLengthUnit, CheckConstraintLike, ColumnCollation, DataTypeLike,
-    DialectLike, EnumWidth, EnumerationKind, IntervalFields, StructureKind, StructuredField,
-    TypeMatch, TypeMatchLike,
+    ArrayDimension, CharacterLengthUnit, ColumnCollation, DataTypeLike, DialectLike, EnumWidth,
+    EnumerationKind, IntervalFields, StructureKind, StructuredField, TypeMatch, TypeMatchLike,
 };
 use sqlparser::ast::Expr;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_canonicalize::{Canonicalizer, Site};
 
 use super::verdict::{collation_reason, CollationPathStep, Incompatibility};
-use crate::backend::{Backend, CheckTexts, TypeNames};
+use crate::backend::Backend;
 
 /// The replica identity a PostgreSQL table records, `pg_class.relreplident`,
 /// which decides the old values its updates and deletes carry.
@@ -88,11 +79,10 @@ struct FieldShape {
 }
 
 impl FieldShape {
-    fn of<T: DataTypeLike>(
-        field: &StructuredField<'_, T>,
+    fn of(
+        field: &StructuredField<'_, <PgDieselDatabase as DatabaseLike>::DataType>,
         position: usize,
-        database: &T::DB,
-        names: TypeNames,
+        database: &PgDieselDatabase,
     ) -> Self {
         Self {
             step: field
@@ -101,7 +91,7 @@ impl FieldShape {
                     CollationPathStep::Named(name.into())
                 }),
             name_is_quoted: field.name_is_quoted(),
-            data_type: TypeShape::of(field.data_type(), database, names),
+            data_type: TypeShape::of(field.data_type(), database),
             nullable: field.is_nullable(),
             options: field
                 .options()
@@ -267,20 +257,19 @@ impl TypeShape {
         }
     }
 
-    /// The shape of `data_type` as sql-traits answers it, named under `names`.
-    fn of<T: DataTypeLike>(data_type: &T, database: &T::DB, names: TypeNames) -> Self {
+    /// The normalized shape of `data_type`.
+    fn of(
+        data_type: &<PgDieselDatabase as DatabaseLike>::DataType,
+        database: &PgDieselDatabase,
+    ) -> Self {
         let element = data_type
             .array_element(database)
-            .map(|element| Box::new(Self::of(element, database, names)));
+            .map(|element| Box::new(Self::of(element, database)));
         let enforces_dimensions = data_type.enforces_array_dimensions(database);
         // Without an enforced dimension count, an array is named by its element and one `[]`.
         let normalized = match (enforces_dimensions, &element) {
             (Some(false), Some(element)) => format!("{}[]", element.normalized),
-            _ => match names {
-                TypeNames::Declared => data_type.name(database),
-                TypeNames::Postgres => data_type.normalized_name(database),
-            }
-            .into_owned(),
+            _ => data_type.normalized_name(database).into_owned(),
         };
         Self {
             normalized,
@@ -304,12 +293,12 @@ impl TypeShape {
                 .into_iter()
                 .flatten()
                 .enumerate()
-                .map(|(position, field)| FieldShape::of(&field, position, database, names))
+                .map(|(position, field)| FieldShape::of(&field, position, database))
                 .collect(),
             map: data_type.map_entry(database).map(|entry| {
                 Box::new(MapShape {
-                    key: Self::of(entry.key(), database, names),
-                    value: Self::of(entry.value(), database, names),
+                    key: Self::of(entry.key(), database),
+                    value: Self::of(entry.value(), database),
                     value_nullable: entry.value_is_nullable(),
                 })
             }),
@@ -412,8 +401,7 @@ pub struct TableShape {
     columns: Vec<ColumnShape>,
     /// The primary key's column names, in the order the key declares them.
     primary_key: Vec<String>,
-    /// The `CHECK` constraint expressions, in declaration order, spelled
-    /// under the backend's [`Backend::CHECK_TEXTS`].
+    /// PostgreSQL's own `CHECK` expression texts in declaration order.
     checks: Vec<String>,
     /// The replica identity, where the backend has one.
     replica_identity: Option<ReplicaIdentity>,
@@ -429,20 +417,16 @@ impl TableShape {
     ///
     /// A [`sql_traits::errors::LookupError`] when a column, key or check
     /// lookup on the table fails.
-    pub fn from_table<V: PgVersion + 'static, DB: DatabaseLike>(
-        table: &DB::Table,
-        database: &DB,
+    pub fn from_table<V: PgVersion + 'static>(
+        table: &PgTable,
+        database: &PgDieselDatabase,
     ) -> Result<Self, sql_traits::errors::LookupError> {
         let mut columns = Vec::new();
         for column in table.columns(database)? {
             let boolean = database.dialect().is_bool(database, column);
             columns.push(ColumnShape {
-                name: column_name::<V, DB>(column),
-                data_type: TypeShape::of(
-                    column.data_type(database),
-                    database,
-                    Postgres::<V>::TYPE_NAMES,
-                ),
+                name: column_name::<V>(column),
+                data_type: TypeShape::of(column.data_type(database), database),
                 collation: column.collation(database)?.into_owned(),
                 boolean: if boolean.is_yes() {
                     TypeMatch::Yes
@@ -458,11 +442,11 @@ impl TableShape {
         }
         let primary_key = table
             .primary_key_columns(database)?
-            .map(column_name::<V, DB>)
+            .map(column_name::<V>)
             .collect();
         let checks = table
             .check_constraints(database)?
-            .map(|check| check_text::<V, DB>(table, database, check.expression(database)))
+            .map(|check| check_text(table, database, check.expression()))
             .collect();
         Ok(Self {
             dialect: SqlparserDialect::PostgreSql,
@@ -502,8 +486,7 @@ impl TableShape {
         &self.primary_key
     }
 
-    /// The `CHECK` constraint expressions, in declaration order, spelled
-    /// under the backend's [`Backend::CHECK_TEXTS`].
+    /// PostgreSQL's own `CHECK` expression texts in declaration order.
     #[must_use]
     pub fn checks(&self) -> &[String] {
         &self.checks
@@ -524,37 +507,34 @@ impl TableShape {
 }
 
 /// The name `column` compares under in backend `V`.
-fn column_name<V: PgVersion + 'static, DB: DatabaseLike>(column: &DB::Column) -> String {
+fn column_name<V: PgVersion + 'static>(
+    column: &<PgDieselDatabase as DatabaseLike>::Column,
+) -> String {
     Postgres::<V>::COLUMN_NAME_CASE
         .compared_form(column.column_name(), column.column_name_is_quoted())
         .into_owned()
 }
 
-/// The text `expression`, a `CHECK` of `table`, compares under in backend `V`.
-fn check_text<'db, V: PgVersion + 'static, DB: DatabaseLike>(
-    table: &'db DB::Table,
-    database: &'db DB,
+/// The canonical text of a table check.
+fn check_text<'db>(
+    table: &'db PgTable,
+    database: &'db PgDieselDatabase,
     expression: &Expr,
 ) -> String {
-    match Postgres::<V>::CHECK_TEXTS {
-        CheckTexts::Declared => expression.to_string(),
-        CheckTexts::Postgres => {
-            let scope = ExpressionScope::Table(table);
-            SemanticProofs::for_expression(expression, &scope, database, IdentifierCase::Folded)
-                .ok()
-                .and_then(|mut proofs| {
-                    Canonicalizer::normalize_with_context(
-                        &PostgreSqlDialect {},
-                        expression,
-                        &mut proofs.view(),
-                        Site::Check,
-                    )
-                    .ok()
-                    .map(|canonical| canonical.to_string())
-                })
-                .unwrap_or_else(|| expression.to_string())
-        }
-    }
+    let scope = ExpressionScope::Table(table);
+    SemanticProofs::for_expression(expression, &scope, database, IdentifierCase::Folded)
+        .ok()
+        .and_then(|mut proofs| {
+            Canonicalizer::normalize_with_context(
+                &PostgreSqlDialect {},
+                expression,
+                &mut proofs.view(),
+                Site::Check,
+            )
+            .ok()
+            .map(|canonical| canonical.to_string())
+        })
+        .unwrap_or_else(|| expression.to_string())
 }
 
 #[cfg(test)]
@@ -563,14 +543,9 @@ mod tests {
     use super::*;
     use crate::drift::test_shape::shape_of;
     use crate::drift::verdict::{judge, Incompatibility, Verdict};
-    use sql_traits::structs::ParserDB;
-    use sql_traits::traits::ParserDialect;
     use sqlparser::dialect::PostgreSqlDialect;
 
-    fn shape_with_type(
-        dialect: &'static dyn ParserDialect<ParserDB>,
-        data_type: &str,
-    ) -> TableShape {
+    fn shape_with_type(dialect: &dyn sqlparser::dialect::Dialect, data_type: &str) -> TableShape {
         shape_of(dialect, &format!("CREATE TABLE t (v {data_type})"))
     }
 
@@ -599,14 +574,51 @@ mod tests {
 
     #[test]
     fn numeric_precision_and_scale_are_independent_bounds() {
-        let unbounded = shape_with_type(&PostgreSqlDialect {}, "NUMERIC");
-        let precise = shape_with_type(&PostgreSqlDialect {}, "NUMERIC(10)");
-        let wider = shape_with_type(&PostgreSqlDialect {}, "NUMERIC(12)");
-        let scaled = shape_with_type(&PostgreSqlDialect {}, "NUMERIC(10, 2)");
-        let rescaled = shape_with_type(&PostgreSqlDialect {}, "NUMERIC(10, 3)");
-        assert_retyped(&unbounded, &precise);
-        assert_retyped(&precise, &wider);
-        assert_retyped(&scaled, &rescaled);
+        for (catalog_type, live_type) in [
+            ("SMALLINT", "INTEGER"),
+            ("INTEGER", "BIGINT"),
+            ("NUMERIC", "NUMERIC(10)"),
+            ("NUMERIC(10)", "NUMERIC(12)"),
+            ("NUMERIC(10, 2)", "NUMERIC(10, 3)"),
+            ("NUMERIC(10, -2)", "NUMERIC(10, -3)"),
+            ("VARCHAR(8)", "VARCHAR(16)"),
+            ("CHAR(8)", "CHAR(16)"),
+            ("BIT(8)", "BIT(16)"),
+            ("BIT VARYING(8)", "BIT VARYING(16)"),
+            ("TIME(2)", "TIME(3)"),
+            ("TIME(2) WITH TIME ZONE", "TIME(3) WITH TIME ZONE"),
+            ("TIMESTAMP(2)", "TIMESTAMP(3)"),
+            ("TIMESTAMP(2) WITH TIME ZONE", "TIMESTAMP(3) WITH TIME ZONE"),
+            ("INTERVAL YEAR", "INTERVAL YEAR TO MONTH"),
+            ("INTERVAL DAY TO SECOND(2)", "INTERVAL DAY TO SECOND(3)"),
+        ] {
+            assert_retyped(
+                &shape_with_type(&PostgreSqlDialect {}, catalog_type),
+                &shape_with_type(&PostgreSqlDialect {}, live_type),
+            );
+        }
+        for (catalog_type, live_type) in [
+            ("INT", "INTEGER"),
+            ("DECIMAL(10, 2)", "NUMERIC(10, 2)"),
+            ("CHAR VARYING(8)", "VARCHAR(8)"),
+            ("CHARACTER(8)", "CHAR(8)"),
+            ("NATIONAL CHARACTER(8)", "CHAR(8)"),
+            ("NATIONAL CHARACTER VARYING(8)", "VARCHAR(8)"),
+            ("BIT VARYING(8)", "VARBIT(8)"),
+            ("BIT", "BIT(1)"),
+            ("TIME", "TIME(6)"),
+            ("TIMESTAMP", "TIMESTAMP(6)"),
+            ("TIMESTAMPTZ", "TIMESTAMP(6) WITH TIME ZONE"),
+            ("INTERVAL", "INTERVAL(6)"),
+        ] {
+            let catalog = shape_with_type(&PostgreSqlDialect {}, catalog_type);
+            let live = shape_with_type(&PostgreSqlDialect {}, live_type);
+            assert_eq!(
+                judge(&catalog, Some(&live)),
+                Verdict::Unchanged,
+                "{catalog_type} and {live_type}"
+            );
+        }
     }
 
     #[test]

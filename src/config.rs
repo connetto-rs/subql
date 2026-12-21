@@ -173,6 +173,9 @@ mod tests {
         assert_eq!(config.rotation_threshold, loaded.rotation_threshold);
         assert_eq!(config.merge.shard_threshold, loaded.merge.shard_threshold);
         assert_eq!(config.catalog.database_url, loaded.catalog.database_url);
+        assert_eq!(config.merge.interval_secs, loaded.merge.interval_secs);
+        assert_eq!(config.durability_mode, loaded.durability_mode);
+        assert_eq!(config.catalog.dialect, loaded.catalog.dialect);
     }
 
     #[test]
@@ -191,5 +194,10 @@ mod tests {
             },
         };
         assert!(config.validate().is_err());
+        let mut valid = config;
+        valid.rotation_threshold = 1;
+        assert!(valid.validate().is_ok());
+        valid.catalog.database_url.clear();
+        assert!(valid.validate().is_err());
     }
 }

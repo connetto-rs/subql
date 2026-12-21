@@ -12,13 +12,11 @@ const EXTREME: &str = "SELECT MIN(price) FROM orders";
 fn saved_store() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_path_buf();
-    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(
-        catalog(),
-        path.clone(),
-    )
-    .expect("open store")
-    .into_parts()
-    .0;
+    let mut engine =
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::with_storage(catalog(), path.clone())
+            .expect("open store")
+            .into_parts()
+            .0;
     engine
         .register(crate::SubscriptionRequest::new(1u64, EXTREME))
         .expect("the extreme registers");
@@ -36,13 +34,12 @@ fn saved_store() -> (tempfile::TempDir, std::path::PathBuf) {
 fn an_adopted_answer_resolves_through_the_connector() {
     let (_dir, path) = saved_store();
 
-    let restored =
-        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(catalog(), path)
-            .expect("reopen store");
+    let restored = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::with_storage(catalog(), path)
+        .expect("reopen store");
     assert_eq!(restored.reads().restored.len(), 1, "the answer comes back");
     assert_eq!(restored.reads().dropped, [] as [crate::DroppedRead; 0]);
 
-    let orders = crate::catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders")
+    let orders = crate::catalog_helpers::table_id::<Postgres>(&catalog(), "orders")
         .expect("orders table exists");
     let mut engine = AutoResolvingEngine::adopt(
         restored,
@@ -80,12 +77,12 @@ fn an_unadopted_answer_refuses_its_read() {
     let (_dir, path) = saved_store();
 
     let (inner, reads) =
-        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(catalog(), path)
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::with_storage(catalog(), path)
             .expect("reopen store")
             .into_parts();
     let subscription = reads.restored[0].subscription_id;
 
-    let orders = crate::catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders")
+    let orders = crate::catalog_helpers::table_id::<Postgres>(&catalog(), "orders")
         .expect("orders table exists");
     let mut engine =
         AutoResolvingEngine::new(inner, SyncMode(MockConnector::new(vec![Value::Float(7.0)])));
@@ -116,14 +113,12 @@ fn an_adopted_in_process_filter_reads_when_the_stream_cannot_answer() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_path_buf();
 
-    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(
-        catalog(),
-        path.clone(),
-    )
-    .expect("open store")
-    .into_parts()
-    .0;
-    let orders = crate::catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders")
+    let mut engine =
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::with_storage(catalog(), path.clone())
+            .expect("open store")
+            .into_parts()
+            .0;
+    let orders = crate::catalog_helpers::table_id::<Postgres>(&catalog(), "orders")
         .expect("orders table exists");
     let registered = engine
         .register(crate::SubscriptionRequest::new(
@@ -138,9 +133,8 @@ fn an_adopted_in_process_filter_reads_when_the_stream_cannot_answer() {
     engine.snapshot_table(orders).expect("snapshot the table");
     drop(engine);
 
-    let restored =
-        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(catalog(), path)
-            .expect("reopen store");
+    let restored = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::with_storage(catalog(), path)
+        .expect("reopen store");
     assert_eq!(
         restored.reads().in_process.len(),
         1,
@@ -172,7 +166,16 @@ fn an_adopted_in_process_filter_reads_when_the_stream_cannot_answer() {
         .with_changed_columns([1u16]);
 
     let settled = engine.apply(&event).unwrap().resolve_collect();
-    settled.reads.expect("the fallback read resolves");
+    let delivered = settled.reads.expect("the fallback read resolves");
+    assert_eq!(delivered.rows_updates.len(), 1);
+    assert_eq!(
+        delivered.rows_updates[0].subscription_id,
+        registered.subscription_id
+    );
+    assert_eq!(
+        delivered.rows_updates[0].rows,
+        vec![vec![Value::Int(1), Value::String("paid".into())]]
+    );
 }
 
 /// An adopted answer remembers which session it belongs to.
@@ -186,14 +189,12 @@ fn adoption_keeps_the_session_an_answer_belongs_to() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_path_buf();
 
-    let mut engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(
-        catalog(),
-        path.clone(),
-    )
-    .expect("open store")
-    .into_parts()
-    .0;
-    let orders = crate::catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders")
+    let mut engine =
+        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::with_storage(catalog(), path.clone())
+            .expect("open store")
+            .into_parts()
+            .0;
+    let orders = crate::catalog_helpers::table_id::<Postgres>(&catalog(), "orders")
         .expect("orders table exists");
     // One of each kind, both bound to the same session: an answer a read
     // serves, and one the engine maintains itself.
@@ -212,9 +213,8 @@ fn adoption_keeps_the_session_an_answer_belongs_to() {
     engine.snapshot_table(orders).expect("snapshot the table");
     drop(engine);
 
-    let restored =
-        SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::with_storage(catalog(), path)
-            .expect("reopen store");
+    let restored = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::with_storage(catalog(), path)
+        .expect("reopen store");
     assert_eq!(
         restored.reads().restored.len(),
         1,
@@ -232,13 +232,18 @@ fn adoption_keeps_the_session_an_answer_belongs_to() {
         |_| (),
         |_| (),
     );
-    assert_eq!(engine.contexts.len(), 2, "both answers are adopted");
-
+    engine
+        .apply_leaving_reads_queued(&delete_event(orders, 1, 5.0))
+        .unwrap();
+    assert!(engine.pending_read_count() > 0);
     engine.unregister_session(7);
-    assert_eq!(
-        engine.contexts.len(),
-        0,
-        "ending the session reaches both, which it can only do if each \
-         context remembers the session it was adopted under"
-    );
+    assert_eq!(engine.pending_read_count(), 0);
+    let deliveries = engine.resolve_collect().unwrap();
+    assert!(deliveries.scalar_updates.is_empty());
+    assert!(deliveries.rows_updates.is_empty());
+    let applied = engine
+        .apply_leaving_reads_queued(&insert_event(orders, 2, 6.0))
+        .unwrap();
+    assert_eq!(applied.engine.inserted(), [] as [u64; 0]);
+    assert_eq!(engine.pending_read_count(), 0);
 }

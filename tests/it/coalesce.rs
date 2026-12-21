@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
@@ -15,8 +13,8 @@ fn not_served<V>(ddl: &str, predicate: &str) -> Option<NotServed<V>>
 where
     V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+    let database = crate::common::catalog(ddl);
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> =
         SubscriptionEngine::new(database);
     engine
         .register(SubscriptionRequest::new(
@@ -54,6 +52,8 @@ fn a_coalesce_the_engines_type_differently_is_routed() {
         "COALESCE(n, 0) = '1'",
         "COALESCE(n, 0) IN ('1')",
         "COALESCE(n, 0) IS NOT DISTINCT FROM '1'",
+        "COALESCE(n, label) LIKE 'a%'",
+        "COALESCE(label, strict) LIKE 'a%'",
     ] {
         routed_everywhere(predicate);
     }
@@ -64,9 +64,9 @@ fn a_coalesce_the_engines_type_differently_is_routed() {
 #[test]
 fn a_missing_cell_before_the_answer_leaves_it_unanswered() {
     let dispatch = |predicate: &str, row: Vec<Value<Postgres>>| {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).unwrap();
-        let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        let database = crate::common::catalog(PG_DDL);
+        let table = catalog_helpers::table_id::<Postgres>(&database, "t").unwrap();
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
             SubscriptionEngine::new(database);
         engine
             .register(SubscriptionRequest::new(

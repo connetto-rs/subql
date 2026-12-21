@@ -1,6 +1,6 @@
 //! Install and dispatch plumbing shared by both modes.
 
-use super::{AutoResolvingEngine, CdcEvent, DatabaseLike, IdTypes, ResolverMode, SubscriptionId};
+use super::{AutoResolvingEngine, CdcEvent, IdTypes, ResolverMode, SubscriptionId};
 use crate::backend::PgVersion;
 
 /// Exposes the tier transitions an install produced, so the facade can apply
@@ -46,18 +46,17 @@ impl<I: IdTypes, V: PgVersion + 'static, C: crate::Checkpoint> InstallOutputTran
 {
 }
 
-impl<E, I, DB, M, T> crate::Install<T> for AutoResolvingEngine<E, I, DB, M>
+impl<E, I, M, T> crate::Install<T> for AutoResolvingEngine<E, I, M>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
     M: ResolverMode<E::Version>,
-    crate::SubscriptionEngine<E, I, DB>: crate::Install<T>,
-    <crate::SubscriptionEngine<E, I, DB> as crate::Install<T>>::Output:
+    crate::SubscriptionEngine<E, I>: crate::Install<T>,
+    <crate::SubscriptionEngine<E, I> as crate::Install<T>>::Output:
         InstallOutputTransitions<E::Version>,
 {
-    type Output = <crate::SubscriptionEngine<E, I, DB> as crate::Install<T>>::Output;
-    type Error = <crate::SubscriptionEngine<E, I, DB> as crate::Install<T>>::Error;
+    type Output = <crate::SubscriptionEngine<E, I> as crate::Install<T>>::Output;
+    type Error = <crate::SubscriptionEngine<E, I> as crate::Install<T>>::Error;
 
     fn install(
         &mut self,
@@ -70,16 +69,15 @@ where
     }
 }
 
-impl<E, I, DB, M> crate::SubscriptionDispatch<I, E> for AutoResolvingEngine<E, I, DB, M>
+impl<E, I, M> crate::SubscriptionDispatch<I, E> for AutoResolvingEngine<E, I, M>
 where
     E: CdcEvent + Send,
     I: IdTypes,
-    DB: DatabaseLike + Send + 'static,
     M: ResolverMode<E::Version> + Send,
     M::AuthContext: Send,
 {
     type Notifications<'engine>
-        = crate::reexec::Dispatch<'engine, E, I, DB, M>
+        = crate::reexec::Dispatch<'engine, E, I, M>
     where
         Self: 'engine;
     type Error = crate::DispatchError;

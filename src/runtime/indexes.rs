@@ -622,12 +622,10 @@ mod tests {
         assert!(indexes.query_equality(5, &IndexableCell::Int(42)).is_none());
     }
 
-    /// An unbounded upper admits everything above the lower bound, so it is
-    /// the wider one whichever order the two arrive in.
     #[test]
     fn an_unbounded_range_survives_a_bounded_twin() {
         let mut indexes = HybridIndexes::new();
-        let pred_id = PredicateId::from_slab_index(0);
+        let predicate_id = PredicateId::from_slab_index(0);
         let atoms = vec![
             IndexableAtom::Range {
                 column_id: 3,
@@ -641,12 +639,12 @@ mod tests {
             },
         ];
 
-        indexes.add_predicate(pred_id, &atoms, &[3], ROWS);
+        indexes.add_predicate(predicate_id, &atoms, &[3], ROWS);
 
         assert!(
             indexes
                 .query_range(3, &IndexableCell::Int(1_000))
-                .contains(pred_id.as_u32()),
+                .contains(predicate_id.as_u32()),
             "the unbounded range still answers"
         );
     }

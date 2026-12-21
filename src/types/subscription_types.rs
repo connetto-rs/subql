@@ -292,32 +292,6 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
 
     /// Report an UPDATE of any of these columns, named as the database stores them, as a change
     /// of a column subset whose projected cells did not move (default: none).
-    ///
-    /// ```
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
-    /// )
-    /// .expect("the schema parses");
-    /// let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").expect("orders");
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database);
-    /// engine
-    ///     .register(
-    ///         SubscriptionRequest::new(1u64, "SELECT id, status FROM orders")
-    ///             .tracked_columns(["quantity"]),
-    ///     )
-    ///     .expect("registers");
-    ///
-    /// let row = |quantity| vec![Value::Int(2), Value::Int(quantity), Value::String("open".into())];
-    /// let event = TestEvent::update(orders, row(2), row(0));
-    /// assert_eq!(engine.consumers(&event).expect("dispatches").updated(), [1]);
-    /// ```
     #[must_use]
     pub fn tracked_columns<C: Into<String>>(
         mut self,
@@ -387,75 +361,10 @@ impl<I: IdTypes, V: PgVersion + 'static> RegistrationRequest<I, V>
 /// counters), use
 /// [`SubscriptionEngine::with_custom_eviction`](crate::SubscriptionEngine::with_custom_eviction)
 /// instead of this enum.
-///
-/// ```
-///
-/// use sql_traits::structs::ParserDB;
-/// use sqlparser::dialect::PostgreSqlDialect;
-/// use subql::backend::{Pg18, Postgres, Value};
-/// use subql::testing::TestEvent;
-/// use subql::{DefaultIds, EvictionPolicy, SubscriptionEngine, SubscriptionRequest};
-///
-/// let database = ParserDB::parse(&PostgreSqlDialect {},
-///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-/// )?;
-///
-/// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-///     SubscriptionEngine::new(database)
-///         .with_max_subscriptions(1, EvictionPolicy::EvictOldest);
-///
-/// let first = engine.register(SubscriptionRequest::new(
-///     1u64,
-///     "SELECT * FROM orders WHERE amount > 1",
-/// ))?;
-/// let second = engine.register(SubscriptionRequest::new(
-///     2u64,
-///     "SELECT * FROM orders WHERE amount > 2",
-/// ))?;
-///
-/// // The cap was already at 1 when `second` was registered, so the
-/// // oldest subscription got evicted to make room.
-/// assert_eq!(second.evicted, vec![first.subscription_id]);
-/// assert_eq!(engine.subscription_count(), 1);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EvictionPolicy {
     /// Hard cap: reject the registration when the registry is full.
-    ///
-    /// ```
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     DefaultIds, EvictionPolicy, RegisterError, SubscriptionEngine,
-    ///     SubscriptionRequest,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-    /// )?;
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database)
-    ///         .with_max_subscriptions(1, EvictionPolicy::Reject);
-    ///
-    /// engine.register(SubscriptionRequest::new(
-    ///     1u64,
-    ///     "SELECT * FROM orders WHERE amount > 1",
-    /// ))?;
-    ///
-    /// match engine.register(SubscriptionRequest::new(
-    ///     2u64,
-    ///     "SELECT * FROM orders WHERE amount > 2",
-    /// )) {
-    ///     Err(RegisterError::RegistryFull { cap }) => assert_eq!(cap, 1),
-    ///     other => panic!("expected RegistryFull, got {other:?}"),
-    /// }
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     #[default]
     Reject,
     /// Evict the oldest subscription (lowest `SubscriptionId`) and proceed.
@@ -472,202 +381,22 @@ pub enum EvictionPolicy {
     /// Requires activity stamping: configuring this policy makes
     /// [`SubscriptionEngine::consumers`](crate::SubscriptionEngine::consumers)
     /// record the subscriptions that contributed to each match.
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    /// use std::time::Duration;
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     catalog_helpers, ClockHandle, DefaultIds, EvictionPolicy, ManualClock,
-    ///     SubscriptionEngine, SubscriptionRequest,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-    /// )?;
-    /// let orders_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    /// let clock = Arc::new(ManualClock::new(0));
-    /// let handle: ClockHandle = clock.clone();
-    ///
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database)
-    ///         .with_max_subscriptions(2, EvictionPolicy::EvictLeastActive)
-    ///         .with_activity_clock(handle);
-    ///
-    /// let make_event = |id: i64, amount: i64| -> TestEvent<Pg18> {
-    ///     TestEvent::<Pg18>::insert(
-    ///         orders_id,
-    ///         vec![Value::Int(id), Value::Int(amount)],
-    ///     )
-    ///     .with_pk_columns([0u16])
-    /// };
-    ///
-    /// // Register and stamp `first` early. Predicate matches amount = 5.
-    /// let first = engine.register(SubscriptionRequest::new(
-    ///     1u64,
-    ///     "SELECT * FROM orders WHERE amount = 5",
-    /// ))?;
-    /// clock.advance(Duration::from_micros(10));
-    /// engine.consumers(&make_event(1, 5))?;
-    ///
-    /// // Register `second` and stamp it later. Predicate matches amount = 10
-    /// // exclusively, so `first` is not re-stamped.
-    /// let _second = engine.register(SubscriptionRequest::new(
-    ///     2u64,
-    ///     "SELECT * FROM orders WHERE amount = 10",
-    /// ))?;
-    /// clock.advance(Duration::from_micros(20));
-    /// engine.consumers(&make_event(2, 10))?;
-    ///
-    /// // Third registration hits the cap. `first` was stamped at t=10
-    /// // and `_second` at t=30. `first` is the least active and is
-    /// // evicted to make room.
-    /// let third = engine.register(SubscriptionRequest::new(
-    ///     3u64,
-    ///     "SELECT * FROM orders WHERE amount = 999",
-    /// ))?;
-    /// assert_eq!(third.evicted, vec![first.subscription_id]);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     EvictLeastActive,
     /// Evict the subscription with the lowest `dispatch_count` (the
     /// "coldest" subscription, with the fewest matches over its
     /// lifetime). Ties resolve by oldest `SubscriptionId`.
     ///
     /// Requires activity stamping (see [`EvictLeastActive`](Self::EvictLeastActive)).
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     catalog_helpers, DefaultIds, EvictionPolicy,
-    ///     SubscriptionEngine, SubscriptionRequest,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-    /// )?;
-    /// let orders_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    ///
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database)
-    ///         .with_max_subscriptions(2, EvictionPolicy::EvictColdest);
-    ///
-    /// let _hot = engine.register(SubscriptionRequest::new(
-    ///     1u64,
-    ///     "SELECT * FROM orders WHERE amount = 5",
-    /// ))?;
-    /// let cold = engine.register(SubscriptionRequest::new(
-    ///     2u64,
-    ///     "SELECT * FROM orders WHERE amount = 9999",
-    /// ))?;
-    /// for i in 0..3 {
-    ///     let event = TestEvent::<Pg18>::insert(
-    ///         orders_id,
-    ///         vec![Value::Int(i), Value::Int(5)],
-    ///     )
-    ///     .with_pk_columns([0u16]);
-    ///     engine.consumers(&event)?;
-    /// }
-    /// let third = engine.register(SubscriptionRequest::new(
-    ///     3u64,
-    ///     "SELECT * FROM orders WHERE amount = 7",
-    /// ))?;
-    /// assert_eq!(third.evicted, vec![cold.subscription_id]);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     EvictColdest,
     /// Prefer evicting session-scoped subscriptions before durable ones.
     /// Among session subscriptions, the oldest `SubscriptionId` is
     /// evicted first. If no session subscriptions exist, falls back to
     /// [`EvictOldest`](Self::EvictOldest).
-    ///
-    /// ```
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     DefaultIds, EvictionPolicy, SubscriptionEngine, SubscriptionRequest,
-    ///     SubscriptionScope,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-    /// )?;
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database)
-    ///         .with_max_subscriptions(2, EvictionPolicy::EvictBySession);
-    ///
-    /// let _durable = engine.register(SubscriptionRequest::new(
-    ///     1u64,
-    ///     "SELECT * FROM orders WHERE amount > 1",
-    /// ))?;
-    /// let session = engine.register(
-    ///     SubscriptionRequest::new(2u64, "SELECT * FROM orders WHERE amount > 2")
-    ///         .scope(SubscriptionScope::Session(7_777)),
-    /// )?;
-    ///
-    /// let third = engine.register(SubscriptionRequest::new(
-    ///     3u64,
-    ///     "SELECT * FROM orders WHERE amount > 3",
-    /// ))?;
-    /// assert_eq!(third.evicted, vec![session.subscription_id]);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     EvictBySession,
     /// Evict from the consumer currently holding the most live
     /// subscriptions ("the biggest hog"). Among that consumer's
     /// subscriptions, the oldest `SubscriptionId` is evicted first.
     /// Ties between consumers (same count) resolve by lowest consumer id.
-    ///
-    /// ```
-    ///
-    /// use sql_traits::structs::ParserDB;
-    /// use sqlparser::dialect::PostgreSqlDialect;
-    /// use subql::backend::{Pg18, Postgres, Value};
-    /// use subql::testing::TestEvent;
-    /// use subql::{
-    ///     DefaultIds, EvictionPolicy, SubscriptionEngine, SubscriptionRequest,
-    /// };
-    ///
-    /// let database = ParserDB::parse(&PostgreSqlDialect {},
-    ///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);",
-    /// )?;
-    /// let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-    ///     SubscriptionEngine::new(database)
-    ///         .with_max_subscriptions(3, EvictionPolicy::EvictByConsumer);
-    ///
-    /// let hog_a = engine.register(SubscriptionRequest::new(
-    ///     1u64,
-    ///     "SELECT * FROM orders WHERE amount > 1",
-    /// ))?;
-    /// let _hog_b = engine.register(SubscriptionRequest::new(
-    ///     1u64,
-    ///     "SELECT * FROM orders WHERE amount > 2",
-    /// ))?;
-    /// let _other = engine.register(SubscriptionRequest::new(
-    ///     2u64,
-    ///     "SELECT * FROM orders WHERE amount > 3",
-    /// ))?;
-    /// let fourth = engine.register(SubscriptionRequest::new(
-    ///     3u64,
-    ///     "SELECT * FROM orders WHERE amount > 4",
-    /// ))?;
-    /// // Consumer 1 was the biggest hog (2 subs). The oldest of its
-    /// // subscriptions is evicted.
-    /// assert_eq!(fourth.evicted, vec![hog_a.subscription_id]);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     EvictByConsumer,
 }
 
@@ -1011,12 +740,10 @@ pub struct Registered<V: PgVersion + 'static = Pg18> {
     /// registry is below cap. Populated when an eviction policy freed space, so
     /// a caller can tell the affected clients.
     pub evicted: Vec<SubscriptionId>,
-    /// Why this answer needs a database read, in the compiler's own words.
+    /// Why this answer needs a database read, or `None` for [`Tier::InProcess`].
     ///
-    /// `None` for [`Tier::InProcess`], which needs no read. For every other
-    /// tier this is what the in-process evaluator said it could not do, which
-    /// is the only thing telling a caller why its query costs a read per
-    /// change rather than being answered from memory.
+    /// Column types come from the PostgreSQL catalog, and `SUM` or `AVG` over a non-numeric column registers for database re-reading with the refusal recorded here.
+    /// Diesel rejects `sum` over a `Text` column at compile time when using typed registration.
     pub not_served_because: Option<NotServed<V>>,
     /// The columns of each table the statement references, whichever tier
     /// maintains it. A caller whose readers hold column privileges answers
@@ -1222,11 +949,11 @@ pub struct Served<V: PgVersion + 'static = Pg18> {
     pub read_rule_folded: bool,
     /// Projection kind for this subscription
     pub projection: crate::compiler::sql_shape::QueryProjection,
-    /// Component-seed query for the aggregate, for bootstrap or reset.
-    /// `None` for a row subscription. Run [`AggregateBootstrap::query`]
-    /// (typing each column by [`AggregateBootstrap::kinds`]) and pass the
-    /// decoded row to
-    /// [`Install::install`](crate::Install::install) with [`AggregateSeedInstall`](crate::AggregateSeedInstall).
+    /// Component-seed query for aggregate bootstrap or reset, or `None` for a row subscription.
+    ///
+    /// Run [`AggregateBootstrap::query`], decode columns with [`AggregateBootstrap::kinds`], and pass the row to [`Install::install`](crate::Install::install) with [`AggregateSeedInstall`](crate::AggregateSeedInstall).
+    /// The shipped PostgreSQL connectors obtain the fence from the read's snapshot, allowing the engine to discard changes the read already saw even when delivered after installation.
+    /// Until seeded, the aggregate reports nothing, and a read that cannot be reconciled with folded changes returns [`AggregateInstallError`](crate::AggregateInstallError), requiring [`SubscriptionEngine::reset_aggregate_value`](crate::SubscriptionEngine::reset_aggregate_value) and another read.
     pub aggregate_bootstrap: Option<AggregateBootstrap<V>>,
 }
 

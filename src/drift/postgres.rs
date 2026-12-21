@@ -84,7 +84,6 @@ impl PgLiveCatalog {
 
 impl LiveCatalog for PgLiveCatalog {
     type Version = Pg18;
-    type Database = PgDieselDatabase;
     type Error = PgShapeError;
 
     /// Load the named tables with pg_diesel. A name with a schema is looked
@@ -154,7 +153,7 @@ impl LiveCatalog for PgLiveCatalog {
             table.schema(),
             table.table_name(),
         )?;
-        TableShape::from_table::<Pg18, _>(table, database)
+        TableShape::from_table::<Pg18>(table, database)
             .map_err(PgShapeError::Lookup)
             .and_then(|shape| facts.apply_to(shape))
     }

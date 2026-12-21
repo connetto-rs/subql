@@ -13,7 +13,7 @@ fn the_drain_is_send_before_the_connector_is_chosen() {
     use crate::AsyncSubscriptionDispatch;
 
     async fn dispatch<X>(
-        engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, AsyncMode<X>>,
+        engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, AsyncMode<X>>,
         event: &TestEvent<Pg18>,
     ) -> crate::reexec::Settled<DefaultIds, Pg18, NoCheckpoint, X::Error>
     where
@@ -28,7 +28,7 @@ fn the_drain_is_send_before_the_connector_is_chosen() {
     }
 
     async fn deliver<X>(
-        engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, AsyncMode<X>>,
+        engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, AsyncMode<X>>,
         event: &TestEvent<Pg18>,
     ) -> crate::reexec::Settled<DefaultIds, Pg18, NoCheckpoint, X::Error, ()>
     where
@@ -45,7 +45,7 @@ fn the_drain_is_send_before_the_connector_is_chosen() {
     fn assert_send<T: Send>(_: &T) {}
 
     fn probe<X>(
-        engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, AsyncMode<X>>,
+        engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, AsyncMode<X>>,
         event: &TestEvent<Pg18>,
     ) where
         X: AsyncConnector<Version = Pg18>,

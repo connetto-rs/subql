@@ -1,109 +1,145 @@
-//! Bootstrap and reset path for in-process delta aggregators.
-//!
-//! `Served::aggregate_bootstrap` bundles a runnable component seed
-//! query per `AggSpec` with its decode kinds, and
-//! `Install<AggregateSeedInstall>` decodes the returned component
-//! row into the running total the engine holds. Together they let a caller
-//! start an in-process aggregate and start it over after the resets subql
-//! mandates (a permission change, through `reset_aggregate_value`), the same
-//! courtesy `Tier::Scalar` already gives `MIN`/`MAX`.
+//! Generated aggregate seeds install PostgreSQL results.
 
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{Pg18, Postgres, Value};
+use diesel::{QueryableByName, RunQueryDsl};
+use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::testing::TestEvent;
 use subql::{AggValue, DefaultIds, NumericValue, SubscriptionEngine, SubscriptionRequest};
 
-const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, amount INT, status TEXT, \
-                   big BIGINT);";
+const DDL: &str =
+    "CREATE TABLE t (id INT PRIMARY KEY, amount INT, status TEXT, big BIGINT, \"a\"\"b\" TEXT)";
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
-
-fn engine() -> Engine {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    SubscriptionEngine::new(db)
+#[derive(QueryableByName)]
+struct SeedRow {
+    #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>)]
+    cells: Vec<Option<String>>,
 }
 
-/// Register `sql`, hand it `row` as its starting numbers, and answer with the
-/// value it then holds. Nothing has been folded against it, so the read cannot
-/// have raced a change and needs no stream position.
-fn seeded_value(sql: &str, row: &[Value<Postgres>]) -> AggValue {
-    let mut engine = engine();
+fn install_server_seed(
+    statement: &str,
+    inserted: &str,
+) -> Vec<subql::AggregateValueUpdate<DefaultIds>> {
+    let database = crate::common::pg_database();
+    database.apply(DDL);
+    if !inserted.is_empty() {
+        database.apply(inserted);
+    }
+    let mut engine: Engine = SubscriptionEngine::new(database.read());
     let registered = engine
-        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql))
+        .register(SubscriptionRequest::new(1, statement).binds(vec![Value::Int(0)]))
         .unwrap();
-    let updates = subql::Install::install(
+    let bootstrap = registered
+        .served()
+        .unwrap()
+        .aggregate_bootstrap
+        .as_ref()
+        .unwrap();
+    assert_eq!(bootstrap.query.binds(), &[Value::Int(0)]);
+    // The generated projection has a runtime-defined shape.
+    let rows = diesel::sql_query(format!(
+        "SELECT ARRAY(SELECT value FROM json_each_text(row_to_json(seed))) AS cells FROM ({}) seed",
+        bootstrap.query.sql(),
+    ))
+    .bind::<diesel::sql_types::Integer, _>(0)
+    .load::<SeedRow>(&mut database.connect())
+    .unwrap();
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            assert_eq!(row.cells.len(), bootstrap.kinds.len());
+            row.cells
+                .into_iter()
+                .zip(&bootstrap.kinds)
+                .map(|(cell, kind)| {
+                    let Some(cell) = cell else {
+                        return Value::<Postgres>::Null;
+                    };
+                    match kind {
+                        ScalarFamily::Int => Value::Int(cell.parse().unwrap()),
+                        ScalarFamily::Float => Value::Float(cell.parse().unwrap()),
+                        ScalarFamily::Decimal => Value::Decimal(crate::common::decimal(&cell)),
+                        ScalarFamily::String => Value::String(cell),
+                        other => panic!("unexpected seed kind {other:?}"),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    subql::Install::install(
         &mut engine,
         registered.subscription_id,
-        subql::AggregateSeedInstall {
-            rows: vec![row.to_vec()],
-            fence: None,
-        },
+        subql::AggregateSeedInstall { rows, fence: None },
     )
-    .expect("the starting numbers land");
-    assert_eq!(updates.len(), 1);
-    updates[0]
-        .folded_value()
-        .expect("ungrouped install sets a value")
+    .unwrap()
+    .updates
 }
 
 #[test]
 fn a_seed_row_decodes_into_the_value_it_describes() {
-    // COUNT family: single `c` component.
-    assert_eq!(
-        seeded_value("SELECT COUNT(*) FROM t", &[Value::Int(5)]),
-        AggValue::CountStar(5),
-    );
-    assert_eq!(
-        seeded_value("SELECT COUNT(amount) FROM t", &[Value::Int(3)]),
-        AggValue::CountColumn(3),
-    );
-    // SUM: `(s, c)` components. The total decodes in the type the engine
-    // sums into, which for this `INT` column is a `bigint`.
-    assert_eq!(
-        seeded_value(
-            "SELECT SUM(amount) FROM t",
-            &[Value::Int(10), Value::Int(1)]
+    for (projection, inserted, expected) in [
+        (
+            "COUNT(*)",
+            "INSERT INTO t (id, amount) VALUES (1,2),(2,4),(3,6),(4,NULL),(5,NULL)",
+            AggValue::CountStar(5),
         ),
-        AggValue::Sum(Some(NumericValue::Integer(10))),
+        (
+            "COUNT(amount)",
+            "INSERT INTO t (id, amount) VALUES (1,2),(2,4),(3,6),(4,NULL),(5,NULL)",
+            AggValue::CountColumn(3),
+        ),
+        (
+            "SUM(amount)",
+            "INSERT INTO t (id, amount) VALUES (1,10)",
+            AggValue::Sum(Some(NumericValue::Integer(10))),
+        ),
+        (
+            "SUM(amount)",
+            "INSERT INTO t (id, amount) VALUES (1,-1),(2,-3)",
+            AggValue::Sum(Some(NumericValue::Integer(-4))),
+        ),
+        (
+            "AVG(amount)",
+            "INSERT INTO t (id, amount) VALUES (1,1),(2,2),(3,3),(4,4)",
+            AggValue::Avg(Some(NumericValue::Decimal(
+                "2.5000000000000000".parse().expect("decimal result"),
+            ))),
+        ),
+        (
+            "VAR_POP(amount)",
+            "INSERT INTO t (id, amount) VALUES (1,2),(2,4),(3,6)",
+            AggValue::VarPop(Some(8.0 / 3.0)),
+        ),
+        (
+            "STDDEV_POP(amount)",
+            "INSERT INTO t (id, amount) VALUES (1,2),(2,4),(3,6)",
+            AggValue::StddevPop(Some((8.0f64 / 3.0).sqrt())),
+        ),
+        ("COUNT(*)", "", AggValue::CountStar(0)),
+        ("SUM(amount)", "", AggValue::Sum(None)),
+        ("AVG(amount)", "", AggValue::Avg(None)),
+    ] {
+        let updates = install_server_seed(
+            &format!("SELECT {projection} FROM t WHERE id > $1"),
+            inserted,
+        );
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].folded_value(), Some(expected));
+    }
+    let updates = install_server_seed(
+        "SELECT \"a\"\"b\", SUM(big) FROM t WHERE id > $1 GROUP BY \"a\"\"b\" HAVING SUM(big) > 9007199254740992",
+        "INSERT INTO t (id, big, \"a\"\"b\") VALUES (1,9007199254740993,'north'),(2,1,'south')",
+    );
+    assert_eq!(updates.len(), 1);
+    assert_eq!(
+        updates[0].group.as_ref().unwrap().values,
+        vec![Value::String("north".into())]
     );
     assert_eq!(
-        seeded_value(
-            "SELECT SUM(amount) FROM t",
-            &[Value::Int(-4), Value::Int(2)]
-        ),
-        AggValue::Sum(Some(NumericValue::Integer(-4))),
-    );
-    // AVG: `(s, c)` components.
-    assert_eq!(
-        seeded_value(
-            "SELECT AVG(amount) FROM t",
-            &[Value::Int(10), Value::Int(4)],
-        ),
-        // A mean is PostgreSQL's own numeric division of the total by the
-        // count: sixteen significant digits.
-        AggValue::Avg(Some(NumericValue::Decimal(crate::common::decimal(
-            "2.5000000000000000"
-        )))),
-    );
-    // VAR_POP: `(sum, squared_deviations, count)`. Amounts [2, 4, 6] give
-    // sum 12, deviations 8 (4 + 0 + 4) and n 3, which is what the server
-    // hands back as `var_pop(x) * count(x)`.
-    assert_eq!(
-        seeded_value(
-            "SELECT VAR_POP(amount) FROM t",
-            &[Value::Float(12.0), Value::Float(8.0), Value::Int(3)],
-        ),
-        AggValue::VarPop(Some(8.0 / 3.0)),
-    );
-    // STDDEV_POP over the same components is its square root.
-    assert_eq!(
-        seeded_value(
-            "SELECT STDDEV_POP(amount) FROM t",
-            &[Value::Float(12.0), Value::Float(8.0), Value::Int(3)],
-        ),
-        AggValue::StddevPop(Some((8.0f64 / 3.0).sqrt())),
+        updates[0].folded_value(),
+        Some(AggValue::Sum(Some(NumericValue::Decimal(
+            "9007199254740993".parse().expect("decimal result")
+        ))))
     );
 }

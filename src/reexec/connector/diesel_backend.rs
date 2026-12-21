@@ -318,76 +318,63 @@ pub fn boxed_postgres_read_query_owned(
     Ok(boxed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "executor-diesel-postgres"))]
 mod tests {
-    use crate::backend::Pg18;
-
-    use super::{boxed_read_query, ReadQuery, Value};
+    use crate::backend::{Interval, Pg18, Postgres, Value};
+    use crate::reexec::{Connector, DieselConnector, ReadQuery};
     use diesel::result::Error;
 
-    /// A one-bind PostgreSQL read of the `numeric` `text` spells.
     fn numeric_read(text: &str) -> ReadQuery<'static, Pg18> {
-        ReadQuery::<Pg18>::owned(
-            String::from("SELECT 1"),
+        ReadQuery::owned(
+            String::from("SELECT $1::numeric"),
             vec![Value::Decimal(
-                sql_values::postgres::PgNumeric::parse(text)
-                    .expect("PostgreSQL reads this numeric"),
+                sql_values::postgres::PgNumeric::parse(text).expect("numeric"),
             )],
         )
     }
 
-    /// The generic read binds a PostgreSQL `numeric` as the `BigDecimal` it
-    /// holds, and refuses one no `BigDecimal` holds at the bind rather than
-    /// at the connection.
     #[test]
     fn the_generic_read_binds_a_finite_numeric_and_refuses_a_non_finite_one() {
-        let finite = numeric_read("12.50");
-        let boxed =
-            boxed_read_query::<diesel::pg::Pg, Pg18>(&finite).expect("a finite numeric binds");
-        let rendered = diesel::debug_query::<diesel::pg::Pg, _>(&boxed).to_string();
-        let expected = format!(
-            "{:?}",
-            "12.50"
-                .parse::<bigdecimal::BigDecimal>()
-                .expect("a fixed decimal")
-        );
-        assert!(rendered.contains(&expected), "{rendered}");
+        let database = crate::testdb::live_database("");
+        let connector = DieselConnector::<_, Pg18>::new(database.connect());
+        let query = numeric_read("12.50");
+        let page = connector
+            .read_page(&query, usize::MAX, &())
+            .expect("finite read");
+        assert_eq!(page.value.rows, vec![query.binds().to_vec()]);
         for text in ["NaN", "Infinity", "-Infinity"] {
+            assert!(matches!(
+                connector.read_page(&numeric_read(text), usize::MAX, &()),
+                Err(Error::QueryBuilderError(_))
+            ));
+        }
+        let query = ReadQuery::owned(
+            String::from("SELECT $1::interval"),
+            vec![Value::<Postgres>::Interval(
+                Interval::parse("2 months 3 days 4 microseconds").expect("interval"),
+            )],
+        );
+        assert!(matches!(
+            connector.read_page(&query, usize::MAX, &()),
+            Err(Error::QueryBuilderError(_))
+        ));
+    }
+
+    #[test]
+    fn the_postgres_page_reads_bind_nan_and_refuse_an_infinite_numeric() {
+        let nan = format!("{:?}", diesel::pg::data_types::PgNumeric::NaN);
+        let query = numeric_read("NaN");
+        let boxed = super::boxed_postgres_read_query(&query).expect("NaN binds");
+        let rendered = diesel::debug_query::<diesel::pg::Pg, _>(&boxed).to_string();
+        assert!(rendered.contains(&nan), "{rendered}");
+        for text in ["Infinity", "-Infinity"] {
             assert!(
                 matches!(
-                    boxed_read_query::<diesel::pg::Pg, Pg18>(&numeric_read(text)),
+                    super::boxed_postgres_read_query(&numeric_read(text)),
                     Err(Error::QueryBuilderError(_))
                 ),
                 "{text}"
             );
-        }
-    }
-
-    /// The PostgreSQL page reads bind `NaN` as diesel's `numeric` `NaN`, and
-    /// refuse an infinity, which diesel's binary `numeric` does not carry, at
-    /// construction.
-    #[cfg(any(
-        feature = "executor-diesel-postgres",
-        feature = "executor-diesel-async-postgres"
-    ))]
-    #[test]
-    fn the_postgres_page_reads_bind_nan_and_refuse_an_infinite_numeric() {
-        let nan = format!("{:?}", diesel::pg::data_types::PgNumeric::NaN);
-        #[cfg(feature = "executor-diesel-postgres")]
-        {
-            let query = numeric_read("NaN");
-            let boxed = super::boxed_postgres_read_query(&query).expect("NaN binds");
-            let rendered = diesel::debug_query::<diesel::pg::Pg, _>(&boxed).to_string();
-            assert!(rendered.contains(&nan), "{rendered}");
-            for text in ["Infinity", "-Infinity"] {
-                assert!(
-                    matches!(
-                        super::boxed_postgres_read_query(&numeric_read(text)),
-                        Err(Error::QueryBuilderError(_))
-                    ),
-                    "{text}"
-                );
-            }
         }
         #[cfg(feature = "executor-diesel-async-postgres")]
         {

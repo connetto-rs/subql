@@ -1,11 +1,10 @@
 //! Split out of the former single `backend.rs`; the module boundary is now real
 //! rather than a banner comment.
 
-use crate::backend::{
-    Backend, Checkpoint, ColumnId, CustomScalars, DatabaseLike, EventKind, PgVersion, Postgres,
-    RowKind, ScalarKindOf, TableId, Value,
-};
+use crate::backend::{Backend, CustomScalars, PgVersion, Postgres, RowKind, ScalarKindOf, Value};
+use crate::{Checkpoint, ColumnId, EventKind, TableId};
 use core::cell::OnceCell;
+use pg_diesel::PgDieselDatabase;
 use std::borrow::Cow;
 
 /// What a row image says about one cell.
@@ -101,7 +100,7 @@ pub trait CdcEvent {
     /// `db` is the catalog for the observed database. A raw ecosystem
     /// event knows only the table name, so resolving it to a subql
     /// [`TableId`] needs the catalog.
-    fn table_id<DB: DatabaseLike>(&self, db: &DB) -> TableId;
+    fn table_id(&self, db: &PgDieselDatabase) -> TableId;
 
     /// Checkpoint (position in the source stream) when the source carries one.
     ///
@@ -122,49 +121,41 @@ pub trait CdcEvent {
     /// no subql [`ColumnId`] ordinals to borrow. PK arity is small, so
     /// the per-call allocation is cheap. A fill-into-buffer variant can
     /// replace this later if profiling shows it matters.
-    fn pk_columns<DB: DatabaseLike>(&self, db: &DB) -> Vec<ColumnId>;
+    fn pk_columns(&self, db: &PgDieselDatabase) -> Vec<ColumnId>;
 
     #[doc(hidden)]
-    fn pk_columns_resolved<DB: DatabaseLike>(&self, db: &DB, table_id: TableId) -> Vec<ColumnId> {
+    fn pk_columns_resolved(&self, db: &PgDieselDatabase, table_id: TableId) -> Vec<ColumnId> {
         let _ = table_id;
         self.pk_columns(db)
     }
 
     #[doc(hidden)]
-    fn with_pk_columns<DB: DatabaseLike, R>(
-        &self,
-        db: &DB,
-        read: impl FnOnce(&[ColumnId]) -> R,
-    ) -> R {
+    fn with_pk_columns<R>(&self, db: &PgDieselDatabase, read: impl FnOnce(&[ColumnId]) -> R) -> R {
         let columns = self.pk_columns(db);
         read(&columns)
     }
 
-    fn changed_columns<DB: DatabaseLike>(&self, db: &DB) -> Vec<ColumnId>;
+    fn changed_columns(&self, db: &PgDieselDatabase) -> Vec<ColumnId>;
 
     #[doc(hidden)]
-    fn changed_columns_resolved<DB: DatabaseLike>(
-        &self,
-        db: &DB,
-        table_id: TableId,
-    ) -> Vec<ColumnId> {
+    fn changed_columns_resolved(&self, db: &PgDieselDatabase, table_id: TableId) -> Vec<ColumnId> {
         let _ = table_id;
         self.changed_columns(db)
     }
 
     #[doc(hidden)]
-    fn with_changed_columns<DB: DatabaseLike, R>(
+    fn with_changed_columns<R>(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         read: impl FnOnce(&[ColumnId]) -> R,
     ) -> R {
         let columns = self.changed_columns(db);
         read(&columns)
     }
 
-    fn value_at<DB: DatabaseLike>(
+    fn value_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError>;
@@ -179,9 +170,9 @@ pub trait CdcEvent {
     /// A borrowed answer must stay borrowed on every later call for the same
     /// cell, which is what lets the VM refer back to it.
     #[doc(hidden)]
-    fn cell_at<DB: DatabaseLike>(
+    fn cell_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<Cow<'_, Value<Postgres<Self::Version>>>, crate::ValueError> {
@@ -196,7 +187,7 @@ pub trait CdcEvent {
     /// predicate reading it cannot be answered from the event at all.
     ///
     /// No caller acts on this yet; the prefilter still classifies inline.
-    fn presence_at<DB: DatabaseLike>(&self, db: &DB, row: RowKind, col: ColumnId) -> CellPresence {
+    fn presence_at(&self, db: &PgDieselDatabase, row: RowKind, col: ColumnId) -> CellPresence {
         match self.value_at(db, row, col) {
             Ok(Value::Missing) => CellPresence::Missing,
             Ok(Value::Null) => CellPresence::Null,
@@ -206,9 +197,9 @@ pub trait CdcEvent {
     }
 
     #[doc(hidden)]
-    fn value_at_resolved<DB: DatabaseLike>(
+    fn value_at_resolved(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
@@ -218,18 +209,18 @@ pub trait CdcEvent {
     }
 
     #[doc(hidden)]
-    fn value_at_known_pk<DB: DatabaseLike>(
+    fn value_at_known_pk(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         col: ColumnId,
     ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
         self.value_at(db, RowKind::Pk, col)
     }
 
     #[doc(hidden)]
-    fn value_at_known_pk_resolved<DB: DatabaseLike>(
+    fn value_at_known_pk_resolved(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         table_id: TableId,
         col: ColumnId,
     ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
@@ -250,24 +241,24 @@ pub trait CdcEvent {
     ///
     /// [`RowKind::Pk`] answers `Ok(ArrayCell::Missing)` for a column outside
     /// the key, as [`value_at`](Self::value_at) does.
-    fn list_at<DB: DatabaseLike>(
+    fn list_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<ArrayCell<Self::Version>, crate::ValueError>;
 }
 
 /// One row image of an event, read through the catalog its table is in.
-pub struct EventRow<'a, E, DB> {
+pub struct EventRow<'a, E> {
     event: &'a E,
-    database: &'a DB,
+    database: &'a PgDieselDatabase,
     image: RowKind,
 }
 
-impl<'a, E, DB> EventRow<'a, E, DB> {
+impl<'a, E> EventRow<'a, E> {
     /// The `image` of `event`, whose cells `database` types.
-    pub const fn new(event: &'a E, database: &'a DB, image: RowKind) -> Self {
+    pub const fn new(event: &'a E, database: &'a PgDieselDatabase, image: RowKind) -> Self {
         Self {
             event,
             database,
@@ -276,9 +267,7 @@ impl<'a, E, DB> EventRow<'a, E, DB> {
     }
 }
 
-impl<E: CdcEvent, DB: DatabaseLike> sql_predicate_vm::Row<Postgres<E::Version>>
-    for EventRow<'_, E, DB>
-{
+impl<E: CdcEvent> sql_predicate_vm::Row<Postgres<E::Version>> for EventRow<'_, E> {
     type Error = crate::ValueError;
 
     fn cell(&self, column: ColumnId) -> Result<Cow<'_, Value<Postgres<E::Version>>>, Self::Error> {
@@ -305,7 +294,7 @@ pub struct ResolvedEvent<'a, E: CdcEvent> {
 }
 
 impl<'a, E: CdcEvent> ResolvedEvent<'a, E> {
-    pub(crate) fn new<DB: DatabaseLike>(event: &'a E, database: &DB) -> Self {
+    pub(crate) fn new(event: &'a E, database: &PgDieselDatabase) -> Self {
         Self {
             event,
             table_id: event.table_id(database),
@@ -316,9 +305,9 @@ impl<'a, E: CdcEvent> ResolvedEvent<'a, E> {
     }
 
     /// The cache slot for one cell, or `None` for a column past the table's arity.
-    fn cell_slot<DB: DatabaseLike>(
+    fn cell_slot(
         &self,
-        database: &DB,
+        database: &PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Option<&DecodedCell<E::Version>> {
@@ -340,13 +329,13 @@ impl<'a, E: CdcEvent> ResolvedEvent<'a, E> {
         self.table_id
     }
 
-    pub(crate) fn pk_columns<DB: DatabaseLike>(&self, database: &DB) -> &[ColumnId] {
+    pub(crate) fn pk_columns(&self, database: &PgDieselDatabase) -> &[ColumnId] {
         self.pk_columns
             .get_or_init(|| self.event.pk_columns_resolved(database, self.table_id))
             .as_slice()
     }
 
-    pub(crate) fn changed_columns<DB: DatabaseLike>(&self, database: &DB) -> &[ColumnId] {
+    pub(crate) fn changed_columns(&self, database: &PgDieselDatabase) -> &[ColumnId] {
         self.changed_columns
             .get_or_init(|| self.event.changed_columns_resolved(database, self.table_id))
             .as_slice()
@@ -354,15 +343,15 @@ impl<'a, E: CdcEvent> ResolvedEvent<'a, E> {
 
     /// Whether the event names the columns that changed and `col` is not one.
     /// An event naming none says nothing about any column.
-    fn unchanged<DB: DatabaseLike>(&self, database: &DB, col: ColumnId) -> bool {
+    fn unchanged(&self, database: &PgDieselDatabase, col: ColumnId) -> bool {
         let changed = self.changed_columns(database);
         !changed.is_empty() && !changed.contains(&col)
     }
 
     /// The cell as the event carries it, decoded once per row image.
-    fn carried_cell<DB: DatabaseLike>(
+    fn carried_cell(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<Cow<'_, Value<Postgres<E::Version>>>, crate::ValueError> {
@@ -388,7 +377,7 @@ impl<E: CdcEvent> CdcEvent for ResolvedEvent<'_, E> {
         self.event.kind()
     }
 
-    fn table_id<DB: DatabaseLike>(&self, _db: &DB) -> TableId {
+    fn table_id(&self, _db: &PgDieselDatabase) -> TableId {
         self.table_id
     }
 
@@ -396,42 +385,38 @@ impl<E: CdcEvent> CdcEvent for ResolvedEvent<'_, E> {
         self.event.checkpoint()
     }
 
-    fn pk_columns<DB: DatabaseLike>(&self, db: &DB) -> Vec<ColumnId> {
+    fn pk_columns(&self, db: &PgDieselDatabase) -> Vec<ColumnId> {
         ResolvedEvent::pk_columns(self, db).to_vec()
     }
 
-    fn with_pk_columns<DB: DatabaseLike, R>(
-        &self,
-        db: &DB,
-        read: impl FnOnce(&[ColumnId]) -> R,
-    ) -> R {
+    fn with_pk_columns<R>(&self, db: &PgDieselDatabase, read: impl FnOnce(&[ColumnId]) -> R) -> R {
         read(ResolvedEvent::pk_columns(self, db))
     }
 
-    fn changed_columns<DB: DatabaseLike>(&self, db: &DB) -> Vec<ColumnId> {
+    fn changed_columns(&self, db: &PgDieselDatabase) -> Vec<ColumnId> {
         ResolvedEvent::changed_columns(self, db).to_vec()
     }
 
-    fn with_changed_columns<DB: DatabaseLike, R>(
+    fn with_changed_columns<R>(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         read: impl FnOnce(&[ColumnId]) -> R,
     ) -> R {
         read(ResolvedEvent::changed_columns(self, db))
     }
 
-    fn value_at<DB: DatabaseLike>(
+    fn value_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
         self.cell_at(db, row, col).map(Cow::into_owned)
     }
 
-    fn cell_at<DB: DatabaseLike>(
+    fn cell_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<Cow<'_, Value<Postgres<Self::Version>>>, crate::ValueError> {
@@ -446,18 +431,18 @@ impl<E: CdcEvent> CdcEvent for ResolvedEvent<'_, E> {
         Ok(cell)
     }
 
-    fn value_at_known_pk<DB: DatabaseLike>(
+    fn value_at_known_pk(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         col: ColumnId,
     ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
         self.event
             .value_at_known_pk_resolved(db, self.table_id, col)
     }
 
-    fn list_at<DB: DatabaseLike>(
+    fn list_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         row: RowKind,
         col: ColumnId,
     ) -> Result<ArrayCell<Self::Version>, crate::ValueError> {
@@ -552,18 +537,14 @@ pub fn encode_value_key<V: PgVersion + 'static>(values: &[Value<Postgres<V>>]) -
 mod cell_presence_tests {
     use crate::backend::{CdcEvent, CellPresence, Pg18, Postgres, RowKind, Value};
     use crate::testing::TestEvent;
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
+    use pg_diesel::PgDieselDatabase;
 
     #[test]
     fn presence_distinguishes_missing_from_null() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let db = crate::testdb::database(
             "CREATE TABLE t (id INT PRIMARY KEY, absent TEXT, nulled TEXT);",
-        )
-        .expect("the DDL parses");
-        let table =
-            crate::catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is cataloged");
+        );
+        let table = crate::catalog_helpers::table_id::<Postgres>(&db, "t").expect("t is cataloged");
         let event =
             TestEvent::<Pg18>::insert(table, vec![Value::Int(1), Value::Missing, Value::Null])
                 .with_pk_columns([0u16]);
@@ -592,7 +573,7 @@ mod cell_presence_tests {
                 crate::EventKind::Insert
             }
 
-            fn table_id<DB: sql_traits::prelude::DatabaseLike>(&self, _db: &DB) -> crate::TableId {
+            fn table_id(&self, _db: &PgDieselDatabase) -> crate::TableId {
                 self.0
             }
 
@@ -600,23 +581,17 @@ mod cell_presence_tests {
                 None
             }
 
-            fn pk_columns<DB: sql_traits::prelude::DatabaseLike>(
-                &self,
-                _db: &DB,
-            ) -> Vec<crate::ColumnId> {
+            fn pk_columns(&self, _db: &PgDieselDatabase) -> Vec<crate::ColumnId> {
                 vec![0]
             }
 
-            fn changed_columns<DB: sql_traits::prelude::DatabaseLike>(
-                &self,
-                _db: &DB,
-            ) -> Vec<crate::ColumnId> {
+            fn changed_columns(&self, _db: &PgDieselDatabase) -> Vec<crate::ColumnId> {
                 Vec::new()
             }
 
-            fn value_at<DB: sql_traits::prelude::DatabaseLike>(
+            fn value_at(
                 &self,
-                _db: &DB,
+                _db: &PgDieselDatabase,
                 _row: RowKind,
                 col: crate::ColumnId,
             ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
@@ -626,9 +601,9 @@ mod cell_presence_tests {
                 })
             }
 
-            fn list_at<DB: sql_traits::prelude::DatabaseLike>(
+            fn list_at(
                 &self,
-                _db: &DB,
+                _db: &PgDieselDatabase,
                 _row: RowKind,
                 col: crate::ColumnId,
             ) -> Result<super::ArrayCell<Self::Version>, crate::ValueError> {
@@ -636,13 +611,8 @@ mod cell_presence_tests {
             }
         }
 
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE t (id INT PRIMARY KEY);",
-        )
-        .expect("the DDL parses");
-        let table =
-            crate::catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is cataloged");
+        let db = crate::testdb::database("CREATE TABLE t (id INT PRIMARY KEY);");
+        let table = crate::catalog_helpers::table_id::<Postgres>(&db, "t").expect("t is cataloged");
         assert_eq!(
             Corrupt(table).presence_at(&db, RowKind::New, 0),
             CellPresence::Undecodable
@@ -719,10 +689,8 @@ mod value_key_tests {
 #[allow(clippy::unwrap_used)]
 mod canonical_group_key_tests {
     use crate::backend::{
-        Backend, ColumnCollation, ColumnComparison, NamedColumnCollation, NoCustom, Pg18, Postgres,
-        ScalarFamily, Value,
+        Backend, ColumnCollation, ColumnComparison, NoCustom, Pg18, Postgres, ScalarFamily, Value,
     };
-    use sql_traits::structs::TargetName;
     use sql_values::postgres::PgJsonb;
 
     fn column(kind: ScalarFamily) -> ColumnComparison<NoCustom> {
@@ -739,17 +707,6 @@ mod canonical_group_key_tests {
             collation,
             labels: None,
         }
-    }
-
-    fn named_collation(
-        name: &str,
-        postgres_deterministic: Option<bool>,
-    ) -> ColumnCollation<'static> {
-        ColumnCollation::Named(
-            NamedColumnCollation::new(TargetName::new(name, false))
-                .with_postgres_deterministic(postgres_deterministic),
-        )
-        .into_owned()
     }
 
     #[test]
@@ -802,24 +759,21 @@ mod canonical_group_key_tests {
 
     #[test]
     fn postgres_text_requires_deterministic_comparison() {
-        assert!(
-            Postgres::<Pg18>::group_key_encoder(vec![column(ScalarFamily::String)]).is_some(),
-            "the database default is deterministic"
+        let database = crate::testdb::database(
+            "CREATE COLLATION deterministic (provider = icu, locale = 'und', deterministic = true);
+             CREATE COLLATION nondeterministic (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+             CREATE TABLE labels (plain TEXT, exact TEXT COLLATE deterministic, folded TEXT COLLATE nondeterministic);",
         );
-        assert!(
-            Postgres::<Pg18>::group_key_encoder(vec![column_with_collation(
-                ScalarFamily::String,
-                named_collation("unicode", Some(true)),
-            )])
-            .is_some()
-        );
-        assert!(
-            Postgres::<Pg18>::group_key_encoder(vec![column_with_collation(
-                ScalarFamily::String,
-                named_collation("ci", Some(false)),
-            )])
-            .is_none()
-        );
+        let table = crate::catalog_helpers::table_id::<Postgres>(&database, "labels").unwrap();
+        for (ordinal, admitted) in [(0, true), (1, true), (2, false)] {
+            let comparison =
+                crate::catalog_helpers::column_comparison::<Postgres>(&database, table, ordinal)
+                    .unwrap();
+            assert_eq!(
+                Postgres::<Pg18>::group_key_encoder(vec![comparison]).is_some(),
+                admitted
+            );
+        }
         assert!(
             Postgres::<Pg18>::group_key_encoder(vec![column_with_collation(
                 ScalarFamily::String,

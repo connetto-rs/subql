@@ -7,6 +7,11 @@ use crate::backend::{Pg18, Postgres};
 pub(super) struct MockAsyncConnector {
     pub(super) values: Mutex<Vec<Value<Postgres>>>,
     pub(super) scalar_failures: Mutex<Vec<Option<MockError>>>,
+    pub(super) page_failures: Mutex<Vec<Option<MockError>>>,
+    pub(super) cursor_failure: Mutex<Option<MockError>>,
+    pub(super) suspend_scalar: bool,
+    pub(super) active_reads: std::sync::atomic::AtomicUsize,
+    pub(super) peak_reads: std::sync::atomic::AtomicUsize,
     pub(super) call_count: Mutex<usize>,
     pub(super) scalar_queries: Mutex<Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
     pub(super) page_queries: Mutex<Vec<crate::reexec::ReadQuery<'static, Pg18>>>,
@@ -34,6 +39,11 @@ impl MockAsyncConnector {
         Self {
             values: Mutex::new(values),
             scalar_failures: Mutex::new(Vec::new()),
+            page_failures: Mutex::new(Vec::new()),
+            cursor_failure: Mutex::new(None),
+            suspend_scalar: false,
+            active_reads: std::sync::atomic::AtomicUsize::new(0),
+            peak_reads: std::sync::atomic::AtomicUsize::new(0),
             call_count: Mutex::new(0),
             scalar_queries: Mutex::new(Vec::new()),
             page_queries: Mutex::new(Vec::new()),
@@ -90,6 +100,17 @@ impl AsyncConnector for MockAsyncConnector {
         >,
     > + Send {
         async move {
+            if self.suspend_scalar {
+                let active = self
+                    .active_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                self.peak_reads
+                    .fetch_max(active, std::sync::atomic::Ordering::Relaxed);
+                YieldOnce(false).await;
+                self.active_reads
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if core::mem::take(&mut *self.pend_next_read.lock()) {
                 YieldOnce(false).await;
             }
@@ -118,6 +139,11 @@ impl AsyncConnector for MockAsyncConnector {
     > + Send {
         async move {
             self.page_queries.lock().push(query.clone().into_owned());
+            let failure = self.page_failures.lock().pop();
+            YieldOnce(false).await;
+            if let Some(Some(error)) = failure {
+                return Err(error);
+            }
             let popped = self.pages.lock().pop();
             let Some(page) = popped else {
                 return Err(MockError::Unstaged(
@@ -138,6 +164,10 @@ impl AsyncConnector for MockAsyncConnector {
     ) -> impl Future<Output = Result<crate::reexec::CursorId, crate::reexec::CursorError<Self::Error>>>
            + Send {
         self.cursor_queries.lock().push(query.clone().into_owned());
+        let failure = self.cursor_failure.lock().take();
+        if let Some(error) = failure {
+            return std::future::ready(Err(crate::reexec::CursorError::Connector(error)));
+        }
         if self.cursor_pages.lock().is_empty() {
             return core::future::ready(Err(crate::reexec::CursorError::Unsupported));
         }
@@ -186,13 +216,13 @@ impl AsyncConnector for MockAsyncConnector {
 pub(super) fn engine_with_values(
     values: Vec<Value<Postgres>>,
 ) -> (
-    AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, AsyncMode<MockAsyncConnector>>,
+    AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, AsyncMode<MockAsyncConnector>>,
     TableId,
 ) {
     let database = catalog();
-    let orders_id = crate::catalog_helpers::table_id::<Postgres, _>(&database, "orders")
+    let orders_id = crate::catalog_helpers::table_id::<Postgres>(&database, "orders")
         .expect("orders table exists");
-    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(database);
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(database);
     (
         AutoResolvingEngine::new(inner, AsyncMode::new(MockAsyncConnector::new(values))),
         orders_id,

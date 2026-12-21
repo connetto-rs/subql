@@ -1,21 +1,15 @@
 //! PostgreSQL `Value::Bytes` binds match inline hex literals.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
-type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn pg_engine() -> (PgEngine, TableId) {
-    let db = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE t (id INT PRIMARY KEY, payload BYTEA);",
-    )
-    .expect("parse DDL");
-    let table_id = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("table t exists");
+    let db = crate::common::catalog("CREATE TABLE t (id INT PRIMARY KEY, payload BYTEA);");
+    let table_id = catalog_helpers::table_id::<Postgres>(&db, "t").expect("table t exists");
     (SubscriptionEngine::new(db), table_id)
 }
 
@@ -32,37 +26,73 @@ fn matched(engine: &mut PgEngine, event: &TestEvent<Pg18>) -> Vec<u64> {
         .to_vec()
 }
 
-/// The bind path and the inline hex-literal path converge: a subscription
-/// written as `payload = X'DEADBEEF'` and one written as `payload = $1`
-/// bound to the same bytes both fire on the same row and both stay silent
-/// on a non-match. This also guards the prefilter fix behaviorally, since
-/// the inline literal was silently unmatchable before bytes comparisons
-/// were routed to the scan set.
+/// Byte binds and literals select the same rows.
 #[test]
 fn inline_hex_literal_and_bind_match_identically() {
-    let (mut engine, table_id) = pg_engine();
-    let payload = vec![0xde, 0xad, 0xbe, 0xef];
-    engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM t WHERE payload = X'DEADBEEF'",
-        ))
-        .expect("inline literal registers");
-    engine
-        .register(
-            SubscriptionRequest::new(2u64, "SELECT * FROM t WHERE payload = $1")
-                .binds(vec![Value::Bytes(payload.clone())]),
-        )
-        .expect("bind registers");
-
-    let mut hit = matched(&mut engine, &pg_row(table_id, 1, payload));
-    hit.sort_unstable();
-    assert_eq!(hit, vec![1u64, 2u64]);
-
-    assert!(
-        matched(&mut engine, &pg_row(table_id, 2, vec![0x00])).is_empty(),
-        "payload 0x00 matches neither the literal nor the bind",
-    );
+    for (literal, bound, binds, expected) in [
+        (
+            "payload = X'DEADBEEF'",
+            "payload = $1",
+            vec![Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef])],
+            [false, false, false, true],
+        ),
+        (
+            "payload = X''",
+            "payload = $1",
+            vec![Value::Bytes(vec![])],
+            [true, false, false, false],
+        ),
+        (
+            "payload > X'00'",
+            "payload > $1",
+            vec![Value::Bytes(vec![0])],
+            [false, false, true, true],
+        ),
+        (
+            "payload IN (X'', X'01')",
+            "payload IN ($1, $2)",
+            vec![Value::Bytes(vec![]), Value::Bytes(vec![1])],
+            [true, false, true, false],
+        ),
+        (
+            "payload <> X'00'",
+            "payload <> $1",
+            vec![Value::Bytes(vec![0])],
+            [true, false, true, true],
+        ),
+        (
+            "id > 0 AND payload = X'01'",
+            "id > $1 AND payload = $2",
+            vec![Value::Int(0), Value::Bytes(vec![1])],
+            [false, false, true, false],
+        ),
+    ] {
+        let (mut engine, table_id) = pg_engine();
+        engine
+            .register(SubscriptionRequest::new(
+                1u64,
+                format!("SELECT * FROM t WHERE {literal}"),
+            ))
+            .expect("literal registers");
+        engine
+            .register(
+                SubscriptionRequest::new(2u64, format!("SELECT * FROM t WHERE {bound}"))
+                    .binds(binds),
+            )
+            .expect("bind registers");
+        for (payload, matches) in [vec![], vec![0], vec![1], vec![0xde, 0xad, 0xbe, 0xef]]
+            .into_iter()
+            .zip(expected)
+        {
+            let mut heard = matched(&mut engine, &pg_row(table_id, 1, payload));
+            heard.sort_unstable();
+            assert_eq!(
+                heard,
+                if matches { vec![1, 2] } else { vec![] },
+                "{literal}"
+            );
+        }
+    }
 }
 
 /// An unbound PostgreSQL placeholder is refused by name.
@@ -72,9 +102,8 @@ fn a_placeholder_without_a_bind_is_refused_by_name() {
     where
         V: PgVersion + 'static,
     {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("DDL parses");
-        let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(db);
+        let db = crate::common::catalog(ddl);
+        let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> = SubscriptionEngine::new(db);
         match engine.register(SubscriptionRequest::new(1u64, sql).binds(binds)) {
             Ok(_) => panic!("{sql} registered with an unbound placeholder"),
             Err(error) => error,
@@ -108,13 +137,8 @@ fn a_placeholder_without_a_bind_is_refused_by_name() {
 /// names no predicate the resolved registration hashed to, and ends nothing.
 #[test]
 fn ending_by_a_statement_with_placeholders_is_not_refused() {
-    let db = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE t (id INT PRIMARY KEY, qty INT)",
-    )
-    .expect("DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+    let db = crate::common::catalog("CREATE TABLE t (id INT PRIMARY KEY, qty INT)");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> = SubscriptionEngine::new(db);
     let sql = "SELECT * FROM t WHERE qty = $1";
     engine
         .register(SubscriptionRequest::new(1u64, sql).binds(vec![Value::Int(3)]))

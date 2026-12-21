@@ -16,7 +16,7 @@ use crate::compiler::{BytecodeProgram, Possible, Tri, Vm};
 use crate::{Checkpoint, ColumnId, EventKind};
 use core::cmp::Ordering;
 use hashbrown::HashMap;
-use sql_traits::prelude::DatabaseLike;
+
 use std::sync::Arc;
 
 /// Outcome of feeding one CDC event to a maintained query.
@@ -40,10 +40,14 @@ pub enum Maintenance<V: PgVersion + 'static> {
 /// the Subscription Materializer, which re-runs the SQL.
 pub trait MaintainedQuery<V: PgVersion + 'static> {
     /// Feed a CDC event. `vm` is lent for WHERE-membership evaluation.
-    fn on_event<E, DB>(&mut self, event: &E, vm: &mut Vm<Postgres<V>>, db: &DB) -> Maintenance<V>
+    fn on_event<E>(
+        &mut self,
+        event: &E,
+        vm: &mut Vm<Postgres<V>>,
+        db: &crate::PgDieselDatabase,
+    ) -> Maintenance<V>
     where
-        E: CdcEvent<Version = V>,
-        DB: DatabaseLike;
+        E: CdcEvent<Version = V>;
 
     /// Columns whose change can affect the result.
     fn dependency_columns(&self) -> &[ColumnId];
@@ -179,16 +183,15 @@ impl<V: PgVersion + 'static, C: Checkpoint> MinMaxQuery<V, C> {
     /// as SQL does. The row is unknown when the filter is refused, when an
     /// unknown verdict read a cell the event omits, or when the aggregated
     /// cell is omitted, since a read answers each of them.
-    fn membership<E, DB>(
+    fn membership<E>(
         &self,
         event: &E,
         row: RowKind,
         vm: &mut Vm<Postgres<V>>,
-        db: &DB,
+        db: &crate::PgDieselDatabase,
     ) -> Option<Membership<V>>
     where
         E: CdcEvent<Version = V>,
-        DB: DatabaseLike,
     {
         match vm
             .eval(&self.where_program, &EventRow::new(event, db, row))
@@ -209,20 +212,28 @@ impl<V: PgVersion + 'static, C: Checkpoint> MinMaxQuery<V, C> {
     }
 
     /// The aggregated column's value from the `row` view of `event`.
-    fn agg_value<E, DB>(&self, event: &E, row: RowKind, db: &DB) -> Value<Postgres<V>>
+    fn agg_value<E>(
+        &self,
+        event: &E,
+        row: RowKind,
+        db: &crate::PgDieselDatabase,
+    ) -> Value<Postgres<V>>
     where
         E: CdcEvent<Version = V>,
-        DB: DatabaseLike,
     {
         event
             .value_at(db, row, self.agg_column)
             .unwrap_or(Value::Missing)
     }
 
-    fn change<E, DB>(&self, event: &E, vm: &mut Vm<Postgres<V>>, db: &DB) -> ExtremeChange<V>
+    fn change<E>(
+        &self,
+        event: &E,
+        vm: &mut Vm<Postgres<V>>,
+        db: &crate::PgDieselDatabase,
+    ) -> ExtremeChange<V>
     where
         E: CdcEvent<Version = V>,
-        DB: DatabaseLike,
     {
         let kind = event.kind();
         let removed = matches!(kind, EventKind::Delete | EventKind::Update)
@@ -312,17 +323,16 @@ impl<V: PgVersion + 'static, C: Checkpoint> MinMaxQuery<V, C> {
 
     /// Feed one change. A change the last read already holds is dropped, and
     /// every other positioned one is kept until a fence shows it held.
-    pub fn on_event<E, DB>(
+    pub fn on_event<E>(
         &mut self,
         event: &E,
         vm: &mut Vm<Postgres<V>>,
-        db: &DB,
+        db: &crate::PgDieselDatabase,
         cap: usize,
         latest: &LatestFence<C>,
     ) -> Maintenance<V>
     where
         E: CdcEvent<Version = V, Checkpoint = C>,
-        DB: DatabaseLike,
     {
         let at = event.checkpoint();
         if !self.fence.admits(at.as_ref()) {
@@ -603,16 +613,15 @@ impl<V: PgVersion + 'static, C: Checkpoint> GroupedMinMaxQuery<V, C> {
         &self.plan.dependency_columns
     }
 
-    fn observe<E, DB>(
+    fn observe<E>(
         &self,
         event: &E,
         row: RowKind,
         vm: &mut Vm<Postgres<V>>,
-        db: &DB,
+        db: &crate::PgDieselDatabase,
     ) -> Result<ObservedRow<V>, crate::ValueError>
     where
         E: CdcEvent<Version = V>,
-        DB: DatabaseLike,
     {
         let values = self
             .plan
@@ -646,15 +655,14 @@ impl<V: PgVersion + 'static, C: Checkpoint> GroupedMinMaxQuery<V, C> {
         Ok(ObservedRow::Included(ExtremeRow { key, values, value }))
     }
 
-    fn event_changes<E, DB>(
+    fn event_changes<E>(
         &self,
         event: &E,
         vm: &mut Vm<Postgres<V>>,
-        db: &DB,
+        db: &crate::PgDieselDatabase,
     ) -> Result<PendingGroupedEvent<V>, crate::ValueError>
     where
         E: CdcEvent<Version = V>,
-        DB: DatabaseLike,
     {
         if event.kind() == EventKind::Truncate {
             return Ok(PendingGroupedEvent::Truncate);
@@ -1022,19 +1030,18 @@ impl<V: PgVersion + 'static, C: Checkpoint> GroupedMinMaxQuery<V, C> {
         clippy::too_many_arguments,
         reason = "one maintenance pass takes the event, database and tuning caps together"
     )]
-    pub fn on_event<E, DB>(
+    pub fn on_event<E>(
         &mut self,
         subscription: crate::SubscriptionId,
         event: &E,
         vm: &mut Vm<Postgres<V>>,
-        db: &DB,
+        db: &crate::PgDieselDatabase,
         pending_cap: usize,
         group_limit: usize,
         latest: &LatestFence<C>,
     ) -> Result<GroupedMaintenance<V, C>, crate::DispatchError>
     where
         E: CdcEvent<Version = V, Checkpoint = C>,
-        DB: DatabaseLike,
     {
         let at = event.checkpoint();
         if self.pending.is_some() {
@@ -1387,17 +1394,16 @@ pub enum QueryRuntime<V: PgVersion + 'static, C: Checkpoint = crate::NoCheckpoin
 }
 
 impl<V: PgVersion + 'static, C: Checkpoint> QueryRuntime<V, C> {
-    pub fn on_event<E, DB>(
+    pub fn on_event<E>(
         &mut self,
         event: &E,
         vm: &mut Vm<Postgres<V>>,
-        db: &DB,
+        db: &crate::PgDieselDatabase,
         cap: usize,
         latest: &LatestFence<C>,
     ) -> Maintenance<V>
     where
         E: CdcEvent<Version = V, Checkpoint = C>,
-        DB: DatabaseLike,
     {
         match self {
             Self::Partial(query) => query.on_event(event, vm, db, cap, latest),
@@ -1485,11 +1491,11 @@ impl TotalQuery {
 }
 
 impl<V: PgVersion + 'static> MaintainedQuery<V> for TotalQuery {
-    fn on_event<E: crate::backend::CdcEvent<Version = V>, DB: DatabaseLike>(
+    fn on_event<E: crate::backend::CdcEvent<Version = V>>(
         &mut self,
         _event: &E,
         _vm: &mut crate::compiler::Vm<Postgres<V>>,
-        _database: &DB,
+        _database: &crate::PgDieselDatabase,
     ) -> Maintenance<V> {
         Maintenance::NeedsReexecution
     }
@@ -1592,11 +1598,11 @@ impl<V: PgVersion + 'static> KeyedQuery<V> {
 }
 
 impl<V: PgVersion + 'static> MaintainedQuery<V> for KeyedQuery<V> {
-    fn on_event<E: crate::backend::CdcEvent<Version = V>, DB: DatabaseLike>(
+    fn on_event<E: crate::backend::CdcEvent<Version = V>>(
         &mut self,
         event: &E,
         _vm: &mut crate::compiler::Vm<Postgres<V>>,
-        database: &DB,
+        database: &crate::PgDieselDatabase,
     ) -> Maintenance<V> {
         // The primary-key projection is always populated for a row-level event,
         // which is what lets this tier ask about the changed row by name

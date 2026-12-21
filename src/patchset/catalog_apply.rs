@@ -7,7 +7,7 @@ use diesel::backend::Backend;
 use diesel::result::QueryResult;
 use diesel::serialize::ToSql;
 use diesel::sql_types::{BigInt, Binary, Double, HasSqlType, Text};
-use sql_traits::prelude::DatabaseLike;
+
 use sqlite_diff_rs::{
     Adapter, ApplyOps, ChangeDelete, ChangeSet, ChangesetFormat, ChangesetOp, DiffOps, DiffSet,
     Insert, ParsedDiffSet, PatchDelete, PatchSet, PatchsetFormat, PatchsetOp, SchemaWithPK,
@@ -33,8 +33,8 @@ enum ReconstructedDiff {
 /// The `refusals` view is consulted over the parsed ops before any
 /// reconstruction or application: an upload naming a refused table is
 /// refused as a whole, with the typed reason.
-fn reconstruct_diff<V: PgVersion + 'static, DB: DatabaseLike, R: RefusalView>(
-    catalog: &DB,
+fn reconstruct_diff<V: PgVersion + 'static, R: RefusalView>(
+    catalog: &crate::PgDieselDatabase,
     bytes: &[u8],
     refusals: &R,
 ) -> Result<ReconstructedDiff, ApplyError> {
@@ -45,13 +45,13 @@ fn reconstruct_diff<V: PgVersion + 'static, DB: DatabaseLike, R: RefusalView>(
     })? {
         ParsedDiffSet::Patchset(diff) => {
             check_refusals(refusals, diff.iter().map(|op| op.table().name().as_str()))?;
-            reconstruct_patchset::<V, DB>(catalog, &diff)
+            reconstruct_patchset::<V>(catalog, &diff)
                 .map(ReconstructedDiff::Patchset)
                 .map_err(ApplyError::from)
         }
         ParsedDiffSet::Changeset(diff) => {
             check_refusals(refusals, diff.iter().map(|op| op.table().name().as_str()))?;
-            reconstruct_changeset::<V, DB>(catalog, &diff)
+            reconstruct_changeset::<V>(catalog, &diff)
                 .map(ReconstructedDiff::Changeset)
                 .map_err(ApplyError::from)
         }
@@ -83,8 +83,8 @@ fn reconstruct_diff<V: PgVersion + 'static, DB: DatabaseLike, R: RefusalView>(
 /// [`QueryBuilderError`](diesel::result::Error::QueryBuilderError) when
 /// the bytes fail to parse or name an unknown table, or the first bind or
 /// execution error, rolling back the transaction.
-pub fn apply_diffset_bytes_with_catalog<V, DB, DBend, Conn, A, R>(
-    catalog: &DB,
+pub fn apply_diffset_bytes_with_catalog<V, DBend, Conn, A, R>(
+    catalog: &crate::PgDieselDatabase,
     bytes: &[u8],
     refusals: &R,
     conn: &mut Conn,
@@ -92,7 +92,6 @@ pub fn apply_diffset_bytes_with_catalog<V, DB, DBend, Conn, A, R>(
 ) -> Result<usize, ApplyError>
 where
     V: PgVersion + 'static,
-    DB: DatabaseLike,
     DBend:
         Backend + HasSqlType<BigInt> + HasSqlType<Double> + HasSqlType<Text> + HasSqlType<Binary>,
     Conn: diesel::Connection<Backend = DBend>,
@@ -103,7 +102,7 @@ where
     str: ToSql<Text, DBend>,
     [u8]: ToSql<Binary, DBend>,
 {
-    let reconstructed = reconstruct_diff::<V, DB, R>(catalog, bytes, refusals)?;
+    let reconstructed = reconstruct_diff::<V, R>(catalog, bytes, refusals)?;
     let applied = match reconstructed {
         ReconstructedDiff::Patchset(patchset) => patchset
             .iter()
@@ -130,8 +129,8 @@ where
 ///
 /// As [`apply_diffset_bytes_with_catalog`].
 #[cfg(feature = "apply-patchset-postgres-async")]
-pub fn apply_diffset_bytes_async_with_catalog<'a, V, DB, DBend, Conn, A, R>(
-    catalog: &DB,
+pub fn apply_diffset_bytes_async_with_catalog<'a, V, DBend, Conn, A, R>(
+    catalog: &crate::PgDieselDatabase,
     bytes: &[u8],
     refusals: &R,
     conn: &'a mut Conn,
@@ -139,7 +138,6 @@ pub fn apply_diffset_bytes_async_with_catalog<'a, V, DB, DBend, Conn, A, R>(
 ) -> impl core::future::Future<Output = Result<usize, ApplyError>> + Send + 'a
 where
     V: PgVersion + 'static,
-    DB: DatabaseLike,
     DBend:
         Backend + HasSqlType<BigInt> + HasSqlType<Double> + HasSqlType<Text> + HasSqlType<Binary>,
     Conn: diesel_async::AsyncConnection<Backend = DBend>,
@@ -152,7 +150,7 @@ where
 {
     // Reconstruct synchronously up front so the future owns its batch and
     // never borrows `catalog` or the refused view.
-    let reconstructed = reconstruct_diff::<V, DB, R>(catalog, bytes, refusals);
+    let reconstructed = reconstruct_diff::<V, R>(catalog, bytes, refusals);
     async move {
         let applied = match reconstructed? {
             ReconstructedDiff::Patchset(patchset) => {
@@ -179,13 +177,13 @@ where
 ///
 /// A patchset stores one value per primary-key column, so it cannot
 /// express a primary-key change (a changeset can).
-fn reconstruct_patchset<V: PgVersion + 'static, DB: DatabaseLike>(
-    catalog: &DB,
+fn reconstruct_patchset<V: PgVersion + 'static>(
+    catalog: &crate::PgDieselDatabase,
     diff: &DiffSet<PatchsetFormat, TableSchema<String>, String, Vec<u8>>,
 ) -> QueryResult<PatchSet<SimpleTable, String, Vec<u8>>> {
     let mut builder = PatchSet::<SimpleTable, String, Vec<u8>>::new();
     for op in diff.iter() {
-        let table = catalog_table::<V, DB>(catalog, op.table().name())?;
+        let table = catalog_table::<V>(catalog, op.table().name())?;
         match op {
             PatchsetOp::Insert { values, .. } => {
                 let mut insert = Insert::from(table);
@@ -233,13 +231,13 @@ fn reconstruct_patchset<V: PgVersion + 'static, DB: DatabaseLike>(
 /// every column, so a primary-key change renders the old key in the WHERE
 /// and the new key in the SET. An unchanged pk column (old present, no
 /// new) becomes old equal to new, staying in the WHERE and out of the SET.
-fn reconstruct_changeset<V: PgVersion + 'static, DB: DatabaseLike>(
-    catalog: &DB,
+fn reconstruct_changeset<V: PgVersion + 'static>(
+    catalog: &crate::PgDieselDatabase,
     diff: &DiffSet<ChangesetFormat, TableSchema<String>, String, Vec<u8>>,
 ) -> QueryResult<ChangeSet<SimpleTable, String, Vec<u8>>> {
     let mut builder = ChangeSet::<SimpleTable, String, Vec<u8>>::new();
     for op in diff.iter() {
-        let table = catalog_table::<V, DB>(catalog, op.table().name())?;
+        let table = catalog_table::<V>(catalog, op.table().name())?;
         match op {
             ChangesetOp::Insert { values, .. } => {
                 let mut insert = Insert::from(table);
@@ -283,8 +281,8 @@ fn reconstruct_changeset<V: PgVersion + 'static, DB: DatabaseLike>(
 
 /// Resolve the table an op names into a [`SimpleTable`] named as the
 /// PostgreSQL stores it, comparing the name as SQLite compares names.
-fn catalog_table<V: PgVersion + 'static, DB: DatabaseLike>(
-    catalog: &DB,
+fn catalog_table<V: PgVersion + 'static>(
+    catalog: &crate::PgDieselDatabase,
     name: &str,
 ) -> QueryResult<SimpleTable> {
     let table_id = crate::catalog_helpers::table_id_by_diffset_name(catalog, name)
@@ -298,7 +296,7 @@ fn catalog_table<V: PgVersion + 'static, DB: DatabaseLike>(
                 "uploaded patchset names table `{name}`, which is absent from the catalog"
             ))
         })?;
-    crate::catalog_helpers::simple_table::<V, DB>(catalog, table_id).map_err(|error| {
+    crate::catalog_helpers::simple_table::<V>(catalog, table_id).map_err(|error| {
         ingest_error(format!(
             "catalog table `{name}` could not be resolved to a schema: {error}"
         ))

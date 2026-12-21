@@ -10,23 +10,19 @@
 //! required.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
 use sql_values::postgres::{parse_timestamp_tz, PgDate, PgTimestampTz};
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
-type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn pg_engine() -> (PgEngine, TableId) {
-    let db = ParserDB::parse(
-        &PostgreSqlDialect {},
+    let db = crate::common::catalog(
         "CREATE TABLE readings (id INT PRIMARY KEY, taken_at TIMESTAMPTZ, seen_on DATE);",
-    )
-    .expect("parse DDL");
+    );
     let table_id =
-        catalog_helpers::table_id::<Postgres, _>(&db, "readings").expect("table readings exists");
+        catalog_helpers::table_id::<Postgres>(&db, "readings").expect("table readings exists");
     (SubscriptionEngine::new(db), table_id)
 }
 

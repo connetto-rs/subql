@@ -9,8 +9,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-
 use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
@@ -33,8 +31,8 @@ fn postgres_refuses_a_constant_it_raises_on_with_its_sqlstate() {
             "CAST(40000 AS SMALLINT)",
         ),
     ] {
-        let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL).unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        let db = crate::common::catalog(DDL);
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
             SubscriptionEngine::new(db);
         match engine.register(SubscriptionRequest::new(
             1u64,

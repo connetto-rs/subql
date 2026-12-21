@@ -2,6 +2,7 @@
 //! judging PostgreSQL row-level security through `rlsish`.
 
 use core::ops::ControlFlow;
+use pg_diesel::PgDieselDatabase;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -82,8 +83,8 @@ impl Reach {
     /// relation the schema does not hold. A gate raising on every row for the
     /// request holding no caller, under a statement the role may run, is
     /// refused as [`rlsish::Error::AbsentCallerRaises`].
-    pub(crate) fn new<DB: DatabaseLike>(
-        database: &DB,
+    pub(crate) fn new(
+        database: &PgDieselDatabase,
         deployment: &Deployment,
         served: &ServedIds,
     ) -> Result<Self, JudgeError> {
@@ -226,15 +227,15 @@ fn insert_once(tables: &mut Vec<TableId>, table: TableId) {
 /// An identifier inside a subquery may name a column of another table that
 /// shares a name with one of `judged_id`'s, which counts that column too. A
 /// judged column the served table lacks carries no cell and is left out.
-fn own_columns<DB: DatabaseLike>(
-    database: &DB,
+fn own_columns(
+    database: &PgDieselDatabase,
     judged_id: TableId,
     served_table: &ServedTable,
     condition: &Expr,
 ) -> Arc<[ColumnId]> {
     let mut columns: Vec<ColumnId> = Vec::new();
     let mut name = |ident: &Ident| {
-        let served = catalog_helpers::column_id_for_name::<Postgres, DB>(
+        let served = catalog_helpers::column_id_for_name::<Postgres>(
             database,
             judged_id,
             &ident.value,
@@ -267,18 +268,15 @@ fn own_columns<DB: DatabaseLike>(
 #[allow(clippy::unwrap_used)]
 mod tests {
 
-    use sql_traits::structs::{Deployment, ParserDB, SessionSetting, SettingValue};
-    use sqlparser::ast::DataType;
-    use sqlparser::dialect::PostgreSqlDialect;
-
-    use super::Reach;
     use crate::backend::{Pg18, Postgres, Value};
     use crate::rlsish::Request;
     use crate::testing::TestEvent;
     use crate::visibility::judging::JudgeError;
-    use crate::visibility::served::ServedIds;
     use crate::visibility::{EventRow, LocalPolicy, PolicyReach};
+    use crate::PgDieselDatabase;
     use crate::{catalog_helpers, ColumnId, TableId};
+    use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
+    use sqlparser::ast::DataType;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -299,34 +297,33 @@ mod tests {
         Deployment::new("app", ["app"], vec![caller]).unwrap()
     }
 
-    fn table(database: &ParserDB, name: &str) -> TableId {
-        catalog_helpers::table_id::<Postgres, _>(database, name).unwrap()
+    fn table(database: &PgDieselDatabase, name: &str) -> TableId {
+        catalog_helpers::table_id::<Postgres>(database, name).unwrap()
     }
 
-    fn column(database: &ParserDB, table: TableId, name: &str) -> ColumnId {
-        catalog_helpers::column_id::<Postgres, _>(database, table, name).unwrap()
-    }
-
-    /// The index of `database` under its own ids.
-    fn reach_of(database: &ParserDB) -> Result<Reach, JudgeError> {
-        Reach::new(database, &deployment(), &ServedIds::identity(database)?)
+    fn column(database: &PgDieselDatabase, table: TableId, name: &str) -> ColumnId {
+        catalog_helpers::column_id::<Postgres>(database, table, name).unwrap()
     }
 
     #[test]
     fn policy_columns_include_a_column_the_role_may_not_select() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let database = crate::testdb::database(
             "CREATE ROLE app;
              CREATE TABLE orders (id INT PRIMARY KEY, owner TEXT, status TEXT, quantity INT);
+             CREATE TABLE unrestricted (id INT PRIMARY KEY);
+             GRANT SELECT ON unrestricted TO app;
              GRANT SELECT (id, owner, status) ON orders TO app;
              ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
              CREATE POLICY mine ON orders USING (
                  owner = current_setting('app.user_id', true) AND quantity > 0);",
-        )
-        .unwrap();
-        let reach = reach_of(&database).unwrap();
+        );
+        let database = Arc::new(database);
+        let policy = LocalPolicy::<Request>::new(Arc::clone(&database), deployment()).unwrap();
         let orders = table(&database, "orders");
-        let mut named: Vec<ColumnId> = reach.policy_columns(orders, "app").unwrap().to_vec();
+        let mut named: Vec<ColumnId> = policy
+            .policy_columns(orders, &reading_as("app", "alice"))
+            .unwrap()
+            .to_vec();
         named.sort_unstable();
         let mut expected = vec![
             column(&database, orders, "owner"),
@@ -334,6 +331,16 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(named, expected);
+        assert!(policy
+            .policy_columns(orders, &reading_as("unknown", "alice"))
+            .is_none());
+        assert!(policy
+            .policy_columns(
+                table(&database, "unrestricted"),
+                &reading_as("app", "alice")
+            )
+            .unwrap()
+            .is_empty());
     }
 
     fn reading_as(role: &str, user: &str) -> Request {
@@ -350,11 +357,11 @@ mod tests {
         cells: Vec<Value<Postgres>>,
         watchers: &[Request],
     ) -> Vec<bool> {
-        let database = Arc::new(ParserDB::parse(&PostgreSqlDialect {}, schema).unwrap());
-        let policy: LocalPolicy<ParserDB, Request> =
+        let database = Arc::new(crate::testdb::database(schema));
+        let policy: LocalPolicy<Request> =
             LocalPolicy::new(Arc::clone(&database), deployment()).unwrap();
         let event = TestEvent::<Pg18>::insert(table(&database, "members"), cells);
-        let row = EventRow::current(&event, &*database).unwrap();
+        let row = EventRow::current(&event, &database).unwrap();
         let mut concerned = vec![false; watchers.len()];
         policy
             .concerned(
@@ -376,6 +383,68 @@ mod tests {
             &[reading_as("app", "alice"), reading_as("app", "bob")],
         );
         assert_eq!(concerned, [true, false]);
+        let database = Arc::new(crate::testdb::database(SCHEMA));
+        let policy = LocalPolicy::<Request>::new(Arc::clone(&database), deployment()).unwrap();
+        let watchers = [reading_as("app", "alice"), reading_as("unknown", "bob")];
+        let event = TestEvent::<Pg18>::insert(
+            table(&database, "members"),
+            vec![Value::Int(1), Value::String("alice".into())],
+        );
+        let row = EventRow::current(&event, &database).unwrap();
+        let mut concerned = [false; 2];
+        policy
+            .concerned(
+                None,
+                Some(&row),
+                table(&database, "docs"),
+                &watchers,
+                &mut concerned,
+            )
+            .unwrap();
+        assert_eq!(concerned, [true, true]);
+        let unrestricted =
+            SCHEMA.replace(" AND m.member = current_setting('app.user_id', true)", "");
+        assert_eq!(
+            concerned_by_insert(
+                &unrestricted,
+                vec![Value::Int(1), Value::String("alice".into())],
+                &[reading_as("app", "alice"), reading_as("app", "bob")],
+            ),
+            [true, true]
+        );
+        let unrelated = TestEvent::<Pg18>::insert(
+            table(&database, "notes"),
+            vec![Value::Int(1), Value::String("body".into())],
+        );
+        let row = EventRow::current(&unrelated, &database).unwrap();
+        concerned.fill(false);
+        policy
+            .concerned(
+                None,
+                Some(&row),
+                table(&database, "docs"),
+                &watchers[..1],
+                &mut concerned[..1],
+            )
+            .unwrap();
+        assert!(!concerned[0]);
+        assert_eq!(
+            policy.depending("app.user_id", &watchers[0]).as_ref(),
+            [table(&database, "docs")]
+        );
+        assert!(policy.depending("app.unrelated", &watchers[0]).is_empty());
+        assert_eq!(
+            policy.depending("app.unrelated", &watchers[1]).as_ref(),
+            [table(&database, "docs")]
+        );
+        assert_eq!(
+            policy.read_by(table(&database, "docs")).as_ref(),
+            [table(&database, "members")]
+        );
+        assert_eq!(
+            policy.reaching(table(&database, "members")).as_ref(),
+            [table(&database, "docs")]
+        );
     }
 
     const ABSENT: &str = "connetto:absent:9a3c1f0e7b2d4c11";
@@ -386,25 +455,19 @@ mod tests {
     /// `LocalPolicy::new` over `docs`, `app` granted `grant` and
     /// `app.user_id` a `uuid` caller a request holding none sets to `absent`.
     fn built(grant: &str, policies: &str, absent: &str) -> Result<(), JudgeError> {
-        let database = Arc::new(
-            ParserDB::parse(
-                &PostgreSqlDialect {},
-                &format!(
-                    "CREATE ROLE app;
+        let database = Arc::new(crate::testdb::database(&format!(
+            "CREATE ROLE app;
                  CREATE TABLE docs (id INT PRIMARY KEY, owner UUID);
                  GRANT {grant} TO app;
                  ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
                  {policies}"
-                ),
-            )
-            .unwrap(),
-        );
+        )));
         let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
             .unwrap()
             .may_be_unset()
             .with_absent_value(absent);
         let deployment = Deployment::new("app", ["app"], vec![caller]).unwrap();
-        LocalPolicy::<ParserDB, Request>::new(database, deployment).map(drop)
+        LocalPolicy::<Request>::new(database, deployment).map(drop)
     }
 
     /// Whether `result` refuses the policy for the caller holding no
@@ -425,11 +488,26 @@ mod tests {
                 &refused,
                 Err(JudgeError::Judge(rlsish::Error::AbsentCallerRaises { setting, clause }))
                     if setting == "app.user_id"
-                        && clause == "owner = NULLIF(current_setting('app.user_id', true), '')::UUID"
+                        && clause == "owner = (NULLIF(current_setting('app.user_id'::TEXT, true), ''::TEXT))::UUID"
             ),
             "{refused:?}"
         );
         built("SELECT ON docs", OWN, "").unwrap();
+        for (grant, policy) in [
+            ("INSERT ON docs", "CREATE POLICY own ON docs FOR INSERT WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);"),
+            ("UPDATE ON docs", "CREATE POLICY own ON docs FOR UPDATE USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);"),
+            ("UPDATE ON docs", "CREATE POLICY own ON docs FOR UPDATE USING (true) WITH CHECK (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);"),
+            ("DELETE ON docs", "CREATE POLICY own ON docs FOR DELETE USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);"),
+        ] {
+            assert!(refused_absent(&built(grant, policy, ABSENT)), "{grant}");
+            built(grant, policy, "").unwrap();
+            built("SELECT ON docs", policy, ABSENT).unwrap();
+        }
+        built(
+            "INSERT ON docs",
+            "CREATE POLICY own ON docs FOR SELECT USING (owner = NULLIF(current_setting('app.user_id', true), '')::uuid);",
+            ABSENT,
+        ).unwrap();
         let partly_granted = built("SELECT (id) ON docs", OWN, ABSENT);
         assert!(
             refused_absent(&partly_granted),

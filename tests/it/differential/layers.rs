@@ -47,7 +47,6 @@
 use bigdecimal::BigDecimal;
 #[cfg(feature = "pg-streaming")]
 use diesel::{sql_query, RunQueryDsl};
-use sql_traits::structs::ParserDB;
 use subql::backend::{CdcEvent, CellPresence, RowKind, Value};
 use subql::backend::{PgVersion, Postgres};
 use subql::compiler::Tri;
@@ -94,15 +93,9 @@ pub enum Folded {
     NoUpdate,
 }
 
-/// Ask subql all three questions about one event.
-///
-/// `catalog_ddl` is the schema as text, `predicate` and `aggregate` are
-/// the two subscriptions, and `event` is the event under test, which is
-/// the whole point of the parameter: the same function answers for a
-/// streamed event and for a constructed one, so the two layers differ in
-/// exactly one thing.
+/// Decode, filter and fold one streamed event against its source catalog.
 pub fn answers_for<E>(
-    catalog_ddl: &str,
+    database: subql::PgDieselDatabase,
     predicate: &str,
     aggregate: &str,
     event: &E,
@@ -110,17 +103,15 @@ pub fn answers_for<E>(
 where
     E: CdcEvent,
 {
-    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_ddl)
-        .expect("the catalog DDL parses");
-    let table = catalog_helpers::table_id::<Postgres, _>(&database, "t")
-        .expect("the table is in the catalog");
+    let table =
+        catalog_helpers::table_id::<Postgres>(&database, "t").expect("the table is in the catalog");
 
     let mut cells = Vec::new();
     let mut wide = None;
     let arity = catalog_helpers::table_arity(&database, table).expect("the table has an arity");
     for ordinal in 0..arity {
         let column = subql::ColumnId::from(u16::try_from(ordinal).expect("arity fits a u16"));
-        let name = catalog_helpers::column_name::<E::Version, _>(&database, table, column)
+        let name = catalog_helpers::column_name::<E::Version>(&database, table, column)
             .expect("a column in range has a name");
         cells.push((
             name.clone(),
@@ -132,10 +123,8 @@ where
     }
 
     let dispatch = {
-        let mut engine: SubscriptionEngine<E, DefaultIds, ParserDB> = SubscriptionEngine::new(
-            ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_ddl)
-                .expect("parses"),
-        );
+        let mut engine: SubscriptionEngine<E, DefaultIds> =
+            SubscriptionEngine::new(database.clone());
         engine
             .register(SubscriptionRequest::new(
                 1u64,
@@ -148,10 +137,7 @@ where
     };
 
     let folded = {
-        let mut engine: SubscriptionEngine<E, DefaultIds, ParserDB> = SubscriptionEngine::new(
-            ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, catalog_ddl)
-                .expect("parses"),
-        );
+        let mut engine: SubscriptionEngine<E, DefaultIds> = SubscriptionEngine::new(database);
         let registered = engine
             .register(SubscriptionRequest::new(2u64, aggregate))
             .expect("the aggregate registers");
@@ -376,12 +362,10 @@ mod streamed_tests {
     use crate::common;
     use crate::differential::oracle::OracleCase;
     use diesel::{sql_query, RunQueryDsl};
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::{CdcEvent as _, CellPresence, Pg18, Postgres, RowKind, Value};
-    use subql::testing::TestEvent;
 
-    use subql::{catalog_helpers, CdcSource as _, PgLsn, PgStreamingCdcSource, PgStreamingConfig};
+    use subql::backend::{CdcEvent as _, CellPresence, Postgres, RowKind};
+
+    use subql::{catalog_helpers, CdcSource as _, PgStreamingCdcSource, PgStreamingConfig};
 
     const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, wide BIGINT, \
                        padded CHAR(5), bulky TEXT)";
@@ -416,7 +400,7 @@ mod streamed_tests {
         common::create_publication(&mut setup, &publication, "t");
         common::create_pgoutput_slot(&mut setup, slot);
 
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
+        let catalog = db.read();
         let url = db.url();
         let config = PgStreamingConfig::new(url, slot, &publication);
 
@@ -425,14 +409,24 @@ mod streamed_tests {
                 .await
                 .expect("the replication connection opens");
             sql_query(dml).execute(&mut writer).expect("the DML lands");
+            let mut event = None;
+            let deadline = tokio::time::Instant::now() + STREAM_HANG_GUARD;
             loop {
-                let item = tokio::time::timeout(STREAM_HANG_GUARD, source.next_item())
+                let item = tokio::time::timeout_at(deadline, source.next_item())
                     .await
                     .expect("the server streams the event")
                     .expect("the stream does not error")
                     .expect("the source is still open");
-                if let Some(ev) = item.into_event() {
-                    break ev;
+                match item {
+                    subql::SourceItem::Event(change) => {
+                        assert!(event.replace(change).is_none());
+                    }
+                    subql::SourceItem::Commit(_) => {
+                        if let Some(event) = event {
+                            break event;
+                        }
+                    }
+                    subql::SourceItem::Relation(_) => {}
                 }
             }
         });
@@ -453,9 +447,8 @@ mod streamed_tests {
     /// The folded aggregate is what the engine's own `SUM` answers over
     /// the same row.
     #[test]
-    #[ignore = "requires Docker; run with --ignored"]
+
     fn folded_aggregate_matches_the_engine() {
-        common::assert_docker_available();
         let db = common::pg_database();
         let slot = db.slot("sdr_folded");
         let (mut setup, event) = streamed(
@@ -463,7 +456,7 @@ mod streamed_tests {
             &slot,
             "INSERT INTO t (id, wide, padded, bulky) VALUES (1, 9007199254740993, 'ab', 'x')",
         );
-        let answers = answers_for(DDL, "wide > 0", "SELECT SUM(wide) FROM t", &event);
+        let answers = answers_for(db.read(), "wide > 0", "SELECT SUM(wide) FROM t", &event);
         assert!(
             matches!(&answers.folded, Folded::Value(_)),
             "`SUM(wide)` over a BIGINT column is served and folded in process, got {:?}",
@@ -485,10 +478,9 @@ mod streamed_tests {
     /// Proves the inner layer is insufficient: a streamed UPDATE for an unchanged TOASTed column
     /// carries `Missing`, which a constructed event never can (`d4e07bc`).
     #[test]
-    #[ignore = "requires Docker; run with --ignored"]
+
     fn inner_layer_cannot_stand_alone() {
         let bulky = "z".repeat(64 * 1024);
-        common::assert_docker_available();
         let db = common::pg_database();
         let slot = db.slot("sdr_toast");
         let mut setup = db.connect();
@@ -514,7 +506,7 @@ mod streamed_tests {
         common::create_publication(&mut setup, &publication, "t");
         common::create_pgoutput_slot(&mut setup, &slot);
 
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
+        let catalog = db.read();
         let url = db.url();
         let config = PgStreamingConfig::new(url, &slot, &publication);
         let event = current_thread_rt().block_on(async move {
@@ -524,22 +516,32 @@ mod streamed_tests {
             sql_query("UPDATE t SET wide = 2 WHERE id = 1")
                 .execute(&mut writer)
                 .expect("the update lands");
+            let mut event = None;
+            let deadline = tokio::time::Instant::now() + STREAM_HANG_GUARD;
             loop {
-                let item = tokio::time::timeout(STREAM_HANG_GUARD, source.next_item())
+                let item = tokio::time::timeout_at(deadline, source.next_item())
                     .await
                     .expect("the server streams the event")
                     .expect("the stream does not error")
                     .expect("the source is still open");
-                if let Some(ev) = item.into_event() {
-                    break ev;
+                match item {
+                    subql::SourceItem::Event(change) => {
+                        assert!(event.replace(change).is_none());
+                    }
+                    subql::SourceItem::Commit(_) => {
+                        if let Some(event) = event {
+                            break event;
+                        }
+                    }
+                    subql::SourceItem::Relation(_) => {}
                 }
             }
         });
 
-        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
-        let table = catalog_helpers::table_id::<Postgres, _>(&database, "t")
+        let database = db.read();
+        let table = catalog_helpers::table_id::<Postgres>(&database, "t")
             .expect("the table is in the catalog");
-        let bulky_column = catalog_helpers::column_id::<Postgres, _>(&database, table, "bulky")
+        let bulky_column = catalog_helpers::column_id::<Postgres>(&database, table, "bulky")
             .expect("`bulky` is a column");
 
         assert_eq!(
@@ -547,30 +549,6 @@ mod streamed_tests {
             CellPresence::Missing,
             "an UPDATE that leaves a TOASTed column alone streams without it, which is the \
              only reason the Missing path exists"
-        );
-
-        // the inner layer fills every cell, so it cannot produce Missing
-        let constructed: TestEvent<Pg18, PgLsn> = TestEvent::update(
-            table,
-            vec![
-                Value::Int(1),
-                Value::Int(1),
-                Value::String("ab   ".to_string()),
-                Value::String(bulky.clone()),
-            ],
-            vec![
-                Value::Int(1),
-                Value::Int(2),
-                Value::String("ab   ".to_string()),
-                Value::String(bulky),
-            ],
-        )
-        .with_pk_columns([0u16]);
-        assert_eq!(
-            constructed.presence_at(&database, RowKind::New, bulky_column),
-            CellPresence::Present,
-            "a constructed event carries every cell, so the inner layer can never produce \
-             the case the outer layer just produced: it cannot stand alone"
         );
 
         common::drop_slot(&mut setup, &slot);

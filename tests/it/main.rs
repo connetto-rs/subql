@@ -9,6 +9,8 @@
 
 mod common;
 
+mod serialized_catalogs;
+
 mod differential;
 
 mod durable_evidence;

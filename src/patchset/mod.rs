@@ -6,7 +6,7 @@ use diesel::backend::Backend;
 use diesel::query_builder::{QueryFragment, QueryId};
 use diesel::serialize::ToSql;
 use diesel::sql_types::{BigInt, Binary, Double, HasSqlType, Text};
-use sql_traits::prelude::DatabaseLike;
+
 use sqlite_diff_rs::{Adapter, ApplyOps, ChangeSet, ColumnNames, PatchSet, SchemaWithPK};
 
 use crate::drift::RefusalView;
@@ -132,11 +132,10 @@ macro_rules! apply_batch {
 
 // Engine entry point (generic over any diesel Backend)
 
-impl<E, I, DB> crate::SubscriptionEngine<E, I, DB>
+impl<E, I> crate::SubscriptionEngine<E, I>
 where
     E: crate::backend::CdcEvent,
     I: crate::IdTypes,
-    DB: DatabaseLike + 'static,
 {
     /// Apply a client-uploaded SQLite session patchset against `conn`
     /// using `adapter` for native diesel bind dispatch. The batch runs
@@ -282,7 +281,7 @@ where
         str: ToSql<Text, DBend>,
         [u8]: ToSql<Binary, DBend>,
     {
-        apply_diffset_bytes_with_catalog::<E::Version, _, _, _, _, _>(
+        apply_diffset_bytes_with_catalog::<E::Version, _, _, _, _>(
             self.database(),
             bytes,
             refusals,
@@ -411,7 +410,7 @@ where
         str: ToSql<Text, DBend>,
         [u8]: ToSql<Binary, DBend>,
     {
-        apply_diffset_bytes_async_with_catalog::<E::Version, _, _, _, _, _>(
+        apply_diffset_bytes_async_with_catalog::<E::Version, _, _, _, _>(
             self.database(),
             bytes,
             refusals,
@@ -426,12 +425,11 @@ where
 mod tests {
     use crate::backend::Pg18;
     use diesel::{sql_query, Connection, QueryableByName, RunQueryDsl, SqliteConnection};
-    use sql_traits::structs::ParserDB;
+    use pg_diesel::PgDieselDatabase;
     use sqlite_diff_rs::{
         ChangeDelete, ChangeSet, ChangesetFormat, DiffOps, Insert, PatchDelete, PatchSet,
         PatchsetFormat, SimpleTable, Update, Value,
     };
-    use sqlparser::dialect::PostgreSqlDialect;
 
     use super::{ApplyError, SqliteAdapter};
     use crate::drift::{Incompatibility, NoRefusals};
@@ -440,7 +438,7 @@ mod tests {
 
     const DDL: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER);";
 
-    type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+    type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
     #[derive(QueryableByName, Debug, PartialEq)]
     struct Item {
@@ -500,7 +498,7 @@ mod tests {
     fn fixture() -> (Engine, SqliteConnection) {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let catalog = crate::testdb::database(DDL);
         let engine = Engine::new(catalog);
         (engine, conn)
     }
@@ -579,6 +577,21 @@ mod tests {
             err.to_string().contains("failed to parse"),
             "error explains the parse failure, got: {err}"
         );
+        assert!(matches!(
+            err,
+            ApplyError::Diesel(diesel::result::Error::QueryBuilderError(_))
+        ));
+        let ghost = SimpleTable::new("ghosts", &[("id", "")], &[0]);
+        let unknown = PatchSet::<SimpleTable, String, Vec<u8>>::new()
+            .insert(Insert::from(ghost).set(0, 1_i64).unwrap())
+            .build();
+        let error = engine
+            .apply_diffset_bytes(&unknown, &NoRefusals, &mut conn, &adapter)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ApplyError::Diesel(diesel::result::Error::QueryBuilderError(_))
+        ));
         assert!(items(&mut conn).is_empty(), "nothing applied on rejection");
     }
 
@@ -630,7 +643,7 @@ mod tests {
     fn composite_fixture() -> (Engine, SqliteConnection) {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(COMPOSITE_DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, COMPOSITE_DDL).unwrap();
+        let catalog = crate::testdb::database(COMPOSITE_DDL);
         let engine = Engine::new(catalog);
         (engine, conn)
     }
@@ -888,13 +901,13 @@ mod tests {
         );
     }
 
-    /// Build a fresh `(ParserDB, SqliteConnection)` pair with no
+    /// Build a fresh `(PgDieselDatabase, SqliteConnection)` pair with no
     /// `SubscriptionEngine` in scope, so a test can apply through the
     /// catalog-only entry point holding only the catalog.
-    fn catalog_fixture() -> (ParserDB, SqliteConnection) {
+    fn catalog_fixture() -> (PgDieselDatabase, SqliteConnection) {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         sql_query(DDL).execute(&mut conn).unwrap();
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let catalog = crate::testdb::database(DDL);
         (catalog, conn)
     }
 
@@ -903,15 +916,13 @@ mod tests {
     #[test]
     fn an_upload_name_two_catalog_tables_answer_is_refused() {
         let (_, mut conn) = catalog_fixture();
-        let catalog = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
+        let catalog = crate::testdb::database(
             "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT, qty BIGINT); \
              CREATE TABLE \"Items\" (id BIGINT PRIMARY KEY, name TEXT, qty BIGINT);",
-        )
-        .unwrap();
+        );
         let adapter = SqliteAdapter::new(&catalog).expect("the catalog indexes");
 
-        let err = super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _, _>(
+        let err = super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _>(
             &catalog,
             &insert_bytes(1, "a", 10),
             &NoRefusals,
@@ -953,7 +964,7 @@ mod tests {
         sql_query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
             .execute(&mut conn)
             .unwrap();
-        let catalog = ParserDB::parse(&PostgreSqlDialect {}, TWO_TABLE_DDL).unwrap();
+        let catalog = crate::testdb::database(TWO_TABLE_DDL);
         let engine = Engine::new(catalog);
         (engine, conn)
     }
@@ -1018,29 +1029,34 @@ mod tests {
         let (engine, mut conn) = two_table_fixture();
         let adapter = SqliteAdapter::new(engine.database()).unwrap();
         let refusals = refusals_naming("notes");
-        let batch = ChangeSet::<SimpleTable, String, Vec<u8>>::new()
-            .insert(
-                Insert::<_, String, Vec<u8>>::from(table())
-                    .set(0, Value::Integer(1))
-                    .unwrap()
-                    .set(1, Value::Text("a".into()))
-                    .unwrap()
-                    .set(2, Value::Integer(10))
-                    .unwrap(),
-            )
-            .insert(
-                Insert::<_, String, Vec<u8>>::from(notes_table())
-                    .set(0, Value::Integer(1))
-                    .unwrap()
-                    .set(1, Value::Text("b".into()))
-                    .unwrap(),
-            );
-
-        let error = engine
-            .apply_changeset(&batch, &refusals, &mut conn, &adapter)
-            .unwrap_err();
-        assert!(matches!(error, ApplyError::RefusedTable { table, .. } if table == "notes"));
-        assert_eq!(items(&mut conn), [] as [Item; 0]);
-        assert_eq!(notes(&mut conn), [] as [Note; 0]);
+        let item = Insert::<_, String, Vec<u8>>::from(table())
+            .set(0, Value::Integer(1))
+            .unwrap()
+            .set(1, Value::Text("a".into()))
+            .unwrap()
+            .set(2, Value::Integer(10))
+            .unwrap();
+        let note = Insert::<_, String, Vec<u8>>::from(notes_table())
+            .set(0, Value::Integer(1))
+            .unwrap()
+            .set(1, Value::Text("b".into()))
+            .unwrap();
+        let changeset = ChangeSet::<SimpleTable, String, Vec<u8>>::new()
+            .insert(item.clone())
+            .insert(note.clone())
+            .build();
+        let patchset = PatchSet::<SimpleTable, String, Vec<u8>>::new()
+            .insert(item)
+            .insert(note)
+            .build();
+        for bytes in [changeset, patchset] {
+            let error = engine
+                .apply_diffset_bytes(&bytes, &refusals, &mut conn, &adapter)
+                .unwrap_err();
+            assert!(matches!(error, ApplyError::RefusedTable { table, reasons }
+                if table == "notes" && reasons == vec![Incompatibility::ColumnDropped { column: "amount".into() }]));
+            assert_eq!(items(&mut conn), [] as [Item; 0]);
+            assert_eq!(notes(&mut conn), [] as [Note; 0]);
+        }
     }
 }

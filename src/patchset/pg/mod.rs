@@ -97,12 +97,12 @@ pub use custom_type::{bind_as, CustomTypePgAdapter, PgCustomBinder};
 ///
 /// See the module docs for the full dispatch table.
 #[derive(Debug)]
-pub struct PgAdapter<'db, DB: DatabaseLike> {
-    catalog: &'db DB,
-    columns: ColumnIndex<'db, DB>,
+pub struct PgAdapter<'db> {
+    catalog: &'db crate::PgDieselDatabase,
+    columns: ColumnIndex<'db>,
 }
 
-impl<'db, DB: DatabaseLike> PgAdapter<'db, DB> {
+impl<'db> PgAdapter<'db> {
     /// Index the catalog once and build the adapter over the index. The
     /// catalog handle is kept only for per-column type classification,
     /// which never walks the schema.
@@ -110,21 +110,28 @@ impl<'db, DB: DatabaseLike> PgAdapter<'db, DB> {
     /// # Errors
     /// [`CatalogError`](crate::CatalogError) when the catalog fails to
     /// yield a table's columns.
-    pub fn new(catalog: &'db DB) -> Result<Self, crate::CatalogError> {
+    pub fn new(catalog: &'db crate::PgDieselDatabase) -> Result<Self, crate::CatalogError> {
         Ok(Self {
             catalog,
             columns: ColumnIndex::new::<Pg18>(catalog)?,
         })
     }
 
-    fn column_at(&self, table_name: &str, index: usize) -> Option<&'db DB::Column> {
+    fn column_at(
+        &self,
+        table_name: &str,
+        index: usize,
+    ) -> Option<&'db pg_diesel::model_metadata::PgColumn> {
         self.columns.column_at(table_name, index)
     }
 
     /// The scalar family of the target column, the dispatch key for
     /// families Postgres will not assignment-cast from a text bind, or
     /// `None` for a declared type that maps to no supported scalar.
-    fn scalar_family_of(&self, column: &DB::Column) -> Option<ScalarFamily> {
+    fn scalar_family_of(
+        &self,
+        column: &pg_diesel::model_metadata::PgColumn,
+    ) -> Option<ScalarFamily> {
         crate::catalog_helpers::classify_scalar_kind::<Postgres>(
             &column.data_type(self.catalog).name(self.catalog),
         )
@@ -158,7 +165,7 @@ impl<'db, DB: DatabaseLike> PgAdapter<'db, DB> {
     /// neither.
     fn collection_bind<'a, S, B>(
         &self,
-        col: &DB::Column,
+        col: &pg_diesel::model_metadata::PgColumn,
         value: &'a Value<S, B>,
     ) -> Option<Result<Box<dyn Binder<Pg> + Send + 'a>, DieselError>>
     where
@@ -208,9 +215,8 @@ impl<'db, DB: DatabaseLike> PgAdapter<'db, DB> {
     }
 }
 
-impl<DB, S, B> Adapter<Pg, S, B> for PgAdapter<'_, DB>
+impl<S, B> Adapter<Pg, S, B> for PgAdapter<'_>
 where
-    DB: DatabaseLike,
     S: AsRef<str> + Sync,
     B: AsRef<[u8]> + Sync,
 {
@@ -398,18 +404,26 @@ where
 mod tests {
 
     use diesel::pg::Pg;
-    use sql_traits::structs::ParserDB;
-    use sqlite_diff_rs::{Adapter, Value};
-    use sqlparser::dialect::PostgreSqlDialect;
+    use diesel::prelude::*;
+    use pg_diesel::PgDieselDatabase;
+    use sqlite_diff_rs::{Adapter, DiffOps, Insert, PatchSet, SimpleTable, Value};
 
     use super::PgAdapter;
+    use crate::drift::NoRefusals;
+    use crate::{DefaultIds, PgChangeEvent, SubscriptionEngine};
 
-    fn catalog() -> ParserDB {
-        ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE things (id BIGINT PRIMARY KEY, active BOOLEAN);",
-        )
-        .unwrap()
+    diesel::define_sql_function! {
+        fn array_to_json(value: diesel::sql_types::Nullable<diesel::sql_types::Array<diesel::sql_types::Integer>>)
+            -> diesel::sql_types::Nullable<diesel::sql_types::Json>;
+    }
+
+    diesel::define_sql_function! {
+        fn vector_send(value: diesel::sql_types::Nullable<crate::patchset::pg::array::VectorType>)
+            -> diesel::sql_types::Nullable<diesel::sql_types::Binary>;
+    }
+
+    fn catalog() -> PgDieselDatabase {
+        crate::testdb::database("CREATE TABLE things (id BIGINT PRIMARY KEY, active BOOLEAN);")
     }
 
     /// A column or table the catalog does not know is refused at bind time
@@ -443,11 +457,9 @@ mod tests {
     /// naming the column, rather than binding a value off by `10^s`.
     #[test]
     fn a_scaled_numeric_binds_minor_units_and_refuses_text() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let db = crate::testdb::database(
             "CREATE TABLE ledger (id BIGINT PRIMARY KEY, price NUMERIC(10,2), bare NUMERIC);",
-        )
-        .unwrap();
+        );
         let adapter = PgAdapter::new(&db).expect("the catalog indexes");
         let bind = |column: usize, value: &Value<String, Vec<u8>>| {
             Adapter::<Pg, String, Vec<u8>>::bind(&adapter, "ledger", column, value)
@@ -478,25 +490,87 @@ mod tests {
     /// element type, and a `vector(n)` column only a float32 BLOB of `n`
     /// elements, each refusal naming the column.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one contract checked across its cases"
+    )]
     fn array_and_vector_columns_take_only_their_replica_forms() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        diesel::table! {
+            use diesel::sql_types::*;
+            use crate::patchset::pg::array::VectorType;
+            t (id) {
+                id -> Integer,
+                nums -> Nullable<Array<Integer>>,
+                emb -> Nullable<VectorType>,
+            }
+        }
+        let database = crate::testdb::live_database(
             "CREATE EXTENSION vector; CREATE TYPE mood AS ENUM ('happy'); \
              CREATE TABLE t (id INT PRIMARY KEY, nums INT[], moods mood[], emb vector(2), \
              half halfvec(2));",
-        )
-        .unwrap();
-        let adapter = PgAdapter::new(&db).expect("the catalog indexes");
+        );
+        let mut connection = database.connect();
+        let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> =
+            SubscriptionEngine::new(database.read());
+        let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
+        let table = SimpleTable::new(
+            "t",
+            &[
+                ("id", ""),
+                ("nums", ""),
+                ("moods", ""),
+                ("emb", ""),
+                ("half", ""),
+            ],
+            &[0],
+        );
+        let text = |text: &str| Value::Text(text.to_string());
+        let floats = |count: usize| Value::Blob(1.0_f32.to_le_bytes().repeat(count));
+        let inserts = PatchSet::<SimpleTable, String, Vec<u8>>::new()
+            .insert(
+                Insert::from(table.clone())
+                    .set(0, 1_i64)
+                    .unwrap()
+                    .set(1, text("[[1,2],[3,null]]"))
+                    .unwrap()
+                    .set(3, floats(2))
+                    .unwrap(),
+            )
+            .insert(
+                Insert::from(table)
+                    .set(0, 2_i64)
+                    .unwrap()
+                    .set(1, Value::Null)
+                    .unwrap()
+                    .set(3, Value::Null)
+                    .unwrap(),
+            );
+        assert_eq!(
+            engine
+                .apply_patchset(&inserts, &NoRefusals, &mut connection, &adapter)
+                .unwrap(),
+            2
+        );
+        let rows = t::table
+            .order(t::id)
+            .select((array_to_json(t::nums), vector_send(t::emb)))
+            .load::<(Option<serde_json::Value>, Option<Vec<u8>>)>(&mut connection)
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    Some(serde_json::json!([[1, 2], [3, null]])),
+                    Some(vec![0, 2, 0, 0, 63, 128, 0, 0, 63, 128, 0, 0]),
+                ),
+                (None, None),
+            ]
+        );
         let bind = |column: usize, value: Value<String, Vec<u8>>| {
             Adapter::<Pg, String, Vec<u8>>::bind(&adapter, "t", column, &value)
                 .map(drop)
-                .map_err(|err| err.to_string())
+                .map_err(|error| error.to_string())
         };
-        let text = |text: &str| Value::Text(text.to_string());
-        let floats = |count: usize| Value::Blob(1.0_f32.to_le_bytes().repeat(count));
-
-        assert_eq!(bind(1, text("[[1,2],[3,null]]")), Ok(()));
-        assert_eq!(bind(1, Value::Null), Ok(()));
         assert_eq!(
             bind(1, text("[\"one\"]")),
             Err(
@@ -513,8 +587,6 @@ mod tests {
             "an enum array needs a registered binder"
         );
 
-        assert_eq!(bind(3, floats(2)), Ok(()));
-        assert_eq!(bind(3, Value::Null), Ok(()));
         assert_eq!(
             bind(3, floats(3)),
             Err(
@@ -527,29 +599,83 @@ mod tests {
             Err("column `emb` expects a float32 BLOB or NULL, got TEXT".to_string())
         );
         assert!(bind(4, floats(2)).is_err(), "a halfvec has no replica form");
+        assert_eq!(
+            t::table.count().get_result::<i64>(&mut connection).unwrap(),
+            2
+        );
     }
 
     /// An interval column takes the text PostgreSQL prints for it, including
     /// a restricted interval type, and refuses text that is no interval.
     #[test]
     fn an_interval_column_binds_its_printed_text() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        diesel::table! {
+            t (id) {
+                id -> Integer,
+                span -> Nullable<Interval>,
+                clock -> Nullable<Interval>,
+            }
+        }
+        let database = crate::testdb::live_database(
             "CREATE TABLE t (id INT PRIMARY KEY, span INTERVAL, clock INTERVAL HOUR TO MINUTE);",
-        )
-        .unwrap();
-        let adapter = PgAdapter::new(&db).expect("the catalog indexes");
+        );
+        let mut connection = database.connect();
+        let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> =
+            SubscriptionEngine::new(database.read());
+        let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
+        let table = SimpleTable::new("t", &[("id", ""), ("span", ""), ("clock", "")], &[0]);
+        let inserts = PatchSet::<SimpleTable, String, Vec<u8>>::new()
+            .insert(
+                Insert::from(table.clone())
+                    .set(0, 1_i64)
+                    .unwrap()
+                    .set(1, "1 year -3 days +04:05:06.789")
+                    .unwrap()
+                    .set(2, "01:30:00")
+                    .unwrap(),
+            )
+            .insert(
+                Insert::from(table)
+                    .set(0, 2_i64)
+                    .unwrap()
+                    .set(1, Value::Null)
+                    .unwrap()
+                    .set(2, Value::Null)
+                    .unwrap(),
+            );
+        assert_eq!(
+            engine
+                .apply_patchset(&inserts, &NoRefusals, &mut connection, &adapter)
+                .unwrap(),
+            2
+        );
+        let rows = t::table
+            .order(t::id)
+            .select((t::span, t::clock))
+            .load::<(
+                Option<diesel::pg::data_types::PgInterval>,
+                Option<diesel::pg::data_types::PgInterval>,
+            )>(&mut connection)
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    Some(diesel::pg::data_types::PgInterval::new(
+                        14_706_789_000,
+                        -3,
+                        12
+                    )),
+                    Some(diesel::pg::data_types::PgInterval::new(5_400_000_000, 0, 0)),
+                ),
+                (None, None),
+            ]
+        );
         let bind = |column: usize, value: Value<String, Vec<u8>>| {
             Adapter::<Pg, String, Vec<u8>>::bind(&adapter, "t", column, &value)
                 .map(drop)
-                .map_err(|err| err.to_string())
+                .map_err(|error| error.to_string())
         };
-        assert_eq!(
-            bind(1, Value::Text("1 year -3 days +04:05:06.789".to_string())),
-            Ok(())
-        );
-        assert_eq!(bind(2, Value::Text("01:30:00".to_string())), Ok(()));
-        assert_eq!(bind(1, Value::Null), Ok(()));
         assert_eq!(
             bind(1, Value::Text("1 fortnight".to_string())),
             Err("column `span` expects interval TEXT or NULL, got unparseable TEXT".to_string())
@@ -557,6 +683,10 @@ mod tests {
         assert_eq!(
             bind(1, Value::Integer(60)),
             Err("column `span` expects interval TEXT or NULL, got INTEGER".to_string())
+        );
+        assert_eq!(
+            t::table.count().get_result::<i64>(&mut connection).unwrap(),
+            2
         );
     }
 }

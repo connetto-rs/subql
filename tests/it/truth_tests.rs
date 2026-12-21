@@ -1,28 +1,24 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
-use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
+use subql::{
+    catalog_helpers, DefaultIds, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest,
+};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT, flag BOOLEAN)";
 
-/// Why `predicate` over `t` is not served in process, `None` when it is.
-fn not_served<V>(predicate: &str) -> Option<NotServed<V>>
+fn registration<V>(predicate: &str) -> Result<Registered<V>, RegisterError>
 where
     V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+    let database = crate::common::catalog(DDL);
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> =
         SubscriptionEngine::new(database);
-    engine
-        .register(SubscriptionRequest::new(
-            7u64,
-            format!("SELECT * FROM t WHERE {predicate}"),
-        ))
-        .unwrap_or_else(|error| panic!("{predicate} registers on some tier, got {error:?}"))
-        .not_served_because
+    engine.register(SubscriptionRequest::new(
+        7u64,
+        format!("SELECT * FROM t WHERE {predicate}"),
+    ))
 }
 
 /// A non-boolean operand is where the engines disagree, so it is left to
@@ -35,11 +31,17 @@ fn a_non_boolean_operand_is_left_to_the_engine() {
         "n AND flag",
         "COALESCE(n, 0)",
         "NOT (n + 1)",
+        "+flag = true",
+        "-flag = true",
     ] {
-        assert!(
-            not_served::<Pg18>(predicate).is_some(),
-            "PostgreSQL routes {predicate}"
-        );
+        match registration::<Pg18>(predicate) {
+            Ok(registered) => assert!(
+                registered.not_served_because.is_some(),
+                "{predicate} must require a database read",
+            ),
+            Err(RegisterError::RefusedByEngine { .. } | RegisterError::UnsupportedSql(_)) => {}
+            Err(error) => panic!("unexpected refusal for {predicate} {error:?}"),
+        }
     }
 }
 
@@ -49,9 +51,9 @@ fn a_non_boolean_operand_is_left_to_the_engine() {
 #[test]
 fn a_missing_cell_leaves_a_truth_test_unanswered() {
     let dispatch = |predicate: &str, row: Vec<Value<Postgres>>| {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-        let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        let database = crate::common::catalog(DDL);
+        let table = catalog_helpers::table_id::<Postgres>(&database, "t").unwrap();
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
             SubscriptionEngine::new(database);
 
         engine

@@ -2,9 +2,10 @@
 //! and the readers that turn it into the guard's [`LiveShapeReader`].
 
 use crate::backend::PgVersion;
+use pg_diesel::model_metadata::PgTable;
+use pg_diesel::PgDieselDatabase;
 
 use sql_traits::errors::LookupError;
-use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::TargetName;
 
 use super::guard::{LiveLoad, LiveShapeReader};
@@ -25,8 +26,6 @@ use super::shape::TableShape;
 pub trait LiveCatalog {
     /// The backend whose rules name the live shape's columns.
     type Version: PgVersion + 'static;
-    /// The catalog a load answers.
-    type Database: DatabaseLike;
     /// The error a load or a shape can surface.
     type Error: core::error::Error + From<LookupError> + Send + Sync + 'static;
 
@@ -36,7 +35,7 @@ pub trait LiveCatalog {
     /// # Errors
     ///
     /// The backend's error when the read fails or its answer does not load.
-    fn load_tables(&mut self, tables: &[TargetName<'_>]) -> Result<Self::Database, Self::Error>;
+    fn load_tables(&mut self, tables: &[TargetName<'_>]) -> Result<PgDieselDatabase, Self::Error>;
 
     /// The table `table` names in a `database` this connection loaded, or
     /// `None` when the database lacks it.
@@ -46,9 +45,9 @@ pub trait LiveCatalog {
     /// The backend's error when the name does not resolve, as when it
     /// matches more than one table.
     fn find_table<'d>(
-        database: &'d Self::Database,
+        database: &'d PgDieselDatabase,
         table: TargetName<'_>,
-    ) -> Result<Option<&'d <Self::Database as DatabaseLike>::Table>, Self::Error>;
+    ) -> Result<Option<&'d PgTable>, Self::Error>;
 
     /// The shape of `table` in a `database` this connection loaded. A
     /// backend whose live shape holds facts its catalog does not model
@@ -60,10 +59,10 @@ pub trait LiveCatalog {
     /// facts fails.
     fn table_shape(
         &mut self,
-        database: &Self::Database,
-        table: &<Self::Database as DatabaseLike>::Table,
+        database: &PgDieselDatabase,
+        table: &PgTable,
     ) -> Result<TableShape, Self::Error> {
-        TableShape::from_table::<Self::Version, _>(table, database).map_err(Into::into)
+        TableShape::from_table::<Self::Version>(table, database).map_err(Into::into)
     }
 }
 
@@ -72,7 +71,7 @@ pub trait LiveCatalog {
 fn read_load<C: LiveCatalog>(
     connection: &mut C,
     tables: &[TargetName<'static>],
-) -> Result<LiveLoad<C::Database>, C::Error> {
+) -> Result<LiveLoad, C::Error> {
     let database = connection.load_tables(tables)?;
     let live = tables
         .iter()
@@ -113,13 +112,11 @@ impl<C> InlineLiveReader<C> {
 
 impl<C: LiveCatalog + Send> LiveShapeReader for InlineLiveReader<C> {
     type Error = C::Error;
-    type Database = C::Database;
 
     fn load(
         &mut self,
         tables: Vec<TargetName<'static>>,
-    ) -> impl core::future::Future<Output = Result<LiveLoad<Self::Database>, Self::Error>> + Send + '_
-    {
+    ) -> impl core::future::Future<Output = Result<LiveLoad, Self::Error>> + Send + '_ {
         core::future::ready(read_load(&mut self.connection, &tables))
     }
 }
@@ -192,16 +189,13 @@ where
 impl<C> LiveShapeReader for BlockingLiveReader<C>
 where
     C: LiveCatalog + Send + 'static,
-    C::Database: Send + 'static,
 {
     type Error = BlockingReadError<C::Error>;
-    type Database = C::Database;
 
     fn load(
         &mut self,
         tables: Vec<TargetName<'static>>,
-    ) -> impl core::future::Future<Output = Result<LiveLoad<Self::Database>, Self::Error>> + Send + '_
-    {
+    ) -> impl core::future::Future<Output = Result<LiveLoad, Self::Error>> + Send + '_ {
         self.on_blocking_pool(move |connection| read_load(connection, &tables))
     }
 }
@@ -211,8 +205,9 @@ where
 mod tests {
     use super::*;
     use crate::backend::Pg18;
-    use sql_traits::structs::{IdentifierCase, ParserDB};
-    use sqlparser::dialect::PostgreSqlDialect;
+    use pg_diesel::PgDieselDatabase;
+    use sql_traits::prelude::DatabaseLike;
+    use sql_traits::structs::IdentifierCase;
     use std::collections::VecDeque;
 
     use crate::testing::block_on;
@@ -256,10 +251,13 @@ mod tests {
 
     impl LiveCatalog for FakeCatalog {
         type Version = Pg18;
-        type Database = ParserDB;
+
         type Error = FakeError;
 
-        fn load_tables(&mut self, tables: &[TargetName<'_>]) -> Result<ParserDB, FakeError> {
+        fn load_tables(
+            &mut self,
+            tables: &[TargetName<'_>],
+        ) -> Result<PgDieselDatabase, FakeError> {
             self.loads
                 .push(tables.iter().map(ToString::to_string).collect());
             match self.script.pop_front().unwrap_or(Next::Answer) {
@@ -271,15 +269,15 @@ mod tests {
                 #[cfg(feature = "pg-streaming")]
                 Next::WaitFor(release) => release.recv().unwrap(),
             }
-            Ok(ParserDB::parse(&PostgreSqlDialect {}, self.ddl).unwrap())
+            Ok(crate::testdb::database(self.ddl))
         }
 
         /// Compares names without case.
         fn find_table<'d>(
-            database: &'d ParserDB,
+            database: &'d PgDieselDatabase,
             table: TargetName<'_>,
-        ) -> Result<Option<&'d <ParserDB as DatabaseLike>::Table>, FakeError> {
-            Ok(database.table_by_target(table, IdentifierCase::Folded)?)
+        ) -> Result<Option<&'d <PgDieselDatabase as DatabaseLike>::Table>, FakeError> {
+            Ok(database.table_by_target(table, IdentifierCase::AsWritten)?)
         }
     }
 

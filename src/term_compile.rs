@@ -9,6 +9,7 @@
 //! Switched by the `membership-term` feature. The bounded form itself is
 //! recognised in every build, both wasm targets included.
 
+use pg_diesel::{model_metadata::PgTable, models::PgRole, PgDieselDatabase};
 use rlsish::{Request, Rule};
 use sql_traits::prelude::{ColumnLike, DatabaseLike, TableLike};
 use sql_traits::structs::{ComparisonOperands, Deployment, SettingComparison};
@@ -56,10 +57,10 @@ pub enum TermShape {
 /// read a table the catalog does not number, or, when they read no other
 /// table, the member rows are filtered by more than that comparison once
 /// `request` settles what reads only the session.
-pub fn describe<DB: DatabaseLike>(
-    database: &DB,
+pub fn describe(
+    database: &PgDieselDatabase,
     deployment: &Deployment,
-    table: &DB::Table,
+    table: &PgTable,
     expr: &Expr,
     request: Option<&Request>,
 ) -> Result<TermShape, RegisterError> {
@@ -157,8 +158,8 @@ pub fn describe<DB: DatabaseLike>(
 }
 
 /// The ids of the tables `reads` name, each once, in the order first read.
-fn dependency_tables<DB: DatabaseLike>(
-    database: &DB,
+fn dependency_tables(
+    database: &PgDieselDatabase,
     reads: &[rlsish::Read],
 ) -> Result<Vec<TableId>, RegisterError> {
     let mut tables = Vec::new();
@@ -185,11 +186,11 @@ fn dependency_tables<DB: DatabaseLike>(
 /// comparison with the caller or a set of subjects names, once `request`
 /// settles each clause reading only the session, and what else filters
 /// them when not.
-fn member_rows_unfiltered<DB: DatabaseLike>(
-    database: &DB,
+fn member_rows_unfiltered(
+    database: &PgDieselDatabase,
     deployment: &Deployment,
-    member: &DB::Table,
-    role: &DB::Role,
+    member: &PgTable,
+    role: &PgRole,
     relevance: &str,
     request: Option<&Request>,
 ) -> Result<(), String> {
@@ -252,8 +253,8 @@ fn member_rows_unfiltered<DB: DatabaseLike>(
 }
 
 /// The column `comparison` compares and which of the caller's values it reads.
-fn subject<DB: DatabaseLike>(
-    comparison: &SettingComparison<'_, DB>,
+fn subject(
+    comparison: &SettingComparison<'_, PgDieselDatabase>,
 ) -> Result<(String, TermCaller), RegisterError> {
     let setting = comparison.setting().name();
     if let Some(normalization) = comparison.normalization() {
@@ -285,18 +286,18 @@ fn subject<DB: DatabaseLike>(
 ///
 /// [`RegisterError::MembershipTermRefused`] when the rules do not describe the
 /// term, or describe it reading something a changed row cannot answer.
-pub fn plan_term<V: PgVersion + 'static, DB: DatabaseLike>(
+pub fn plan_term<V: PgVersion + 'static>(
     term: &CompiledTerm,
     table: TableId,
-    database: &DB,
-    rules: &AccessRules<'_, DB>,
+    database: &PgDieselDatabase,
+    rules: &AccessRules<'_>,
     deployment: &Deployment,
     request: Option<&Request>,
     dialect: &dyn sqlparser::dialect::Dialect,
 ) -> Result<TermPlan, RegisterError> {
     match rules.describe_term(deployment, table, &term.expr, request)? {
         TermShape::Caller { column, caller } => {
-            if catalog_helpers::stored_column_id::<V, _>(database, table, &column)
+            if catalog_helpers::stored_column_id::<V>(database, table, &column)
                 != Some(term.columns[0])
             {
                 return Err(RegisterError::MembershipTermRefused(format!(
@@ -320,26 +321,24 @@ pub fn plan_term<V: PgVersion + 'static, DB: DatabaseLike>(
             reads_clock,
         } => {
             let mut movement =
-                movement::<V, DB>(term, table, database, member_table, &pairs, &subject)?;
+                movement::<V>(term, table, database, member_table, &pairs, &subject)?;
             if !dependencies.is_empty() || reads_clock {
                 movement.restated = Some(TermRestatement {
                     dependencies,
                     reads_clock,
-                    seed_sql: crate::term::seed_sql::<V, DB>(
-                        term, table, database, &subject, dialect,
-                    )?,
+                    seed_sql: crate::term::seed_sql::<V>(term, table, database, &subject, dialect)?,
                 });
             }
             // Each value the term compares has to be the value the membership
             // row keys its object on at the same position, or the lookup
             // stores under one key and reads under another.
             for (compared_column, member_key) in term.columns.iter().zip(&movement.member_keys) {
-                let compared = catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(
+                let compared = catalog_helpers::column_scalar_kind::<Postgres<V>>(
                     database,
                     table,
                     *compared_column,
                 );
-                let keyed = catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(
+                let keyed = catalog_helpers::column_scalar_kind::<Postgres<V>>(
                     database,
                     movement.member_table,
                     *member_key,
@@ -364,10 +363,10 @@ pub fn plan_term<V: PgVersion + 'static, DB: DatabaseLike>(
 
 /// The member table's columns `pairs` key the term on, aligned with the
 /// term's compared columns, and the column naming the subscriber.
-fn movement<V: PgVersion + 'static, DB: DatabaseLike>(
+fn movement<V: PgVersion + 'static>(
     term: &CompiledTerm,
     table: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     member_table: TableId,
     pairs: &[(String, String)],
     subject: &str,
@@ -388,16 +387,16 @@ fn movement<V: PgVersion + 'static, DB: DatabaseLike>(
         .iter()
         .zip(pairs)
         .map(|(&compared, (outer, member))| {
-            (catalog_helpers::stored_column_id::<V, _>(database, table, outer) == Some(compared))
-                .then(|| catalog_helpers::stored_column_id::<V, _>(database, member_table, member))
+            (catalog_helpers::stored_column_id::<V>(database, table, outer) == Some(compared))
+                .then(|| catalog_helpers::stored_column_id::<V>(database, member_table, member))
                 .flatten()
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| refuse("pairs its columns differently than the filter compares them"))?;
-    let member_subject = catalog_helpers::stored_column_id::<V, _>(database, member_table, subject)
+    let member_subject = catalog_helpers::stored_column_id::<V>(database, member_table, subject)
         .ok_or_else(|| refuse("names the subscriber by a column the catalog does not hold"))?;
     if let Expr::Exists { subquery, .. } = &term.expr {
-        let parts = crate::compiler::sql_shape::membership_exists_parts::<Postgres<V>, DB>(
+        let parts = crate::compiler::sql_shape::membership_exists_parts::<Postgres<V>>(
             subquery, table, database,
         )
         .map_err(|_| refuse("lost the shape SubQL recognized"))?;
@@ -430,12 +429,13 @@ fn movement<V: PgVersion + 'static, DB: DatabaseLike>(
 mod tests {
     use std::collections::BTreeMap;
 
+    use crate::PgDieselDatabase;
     use rlsish::Request;
-    use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
-    use super::{describe, TermShape};
+    use super::TermShape;
+    use crate::access_rules::AccessRules;
     use crate::backend::Postgres;
     use crate::term::TermCaller;
     use crate::testing::deployment;
@@ -450,8 +450,8 @@ mod tests {
 
     /// The fixture with the member rows the deployment role reads filtered by
     /// `policy`.
-    fn guarded(policy: &str) -> ParserDB {
-        deployment::db(&format!(
+    fn guarded(policy: &str) -> PgDieselDatabase {
+        crate::testdb::deployment_database(&format!(
             "CREATE TABLE project_members(project_id INTEGER, user_id TEXT, reviewer TEXT, \
              PRIMARY KEY(project_id, user_id));
              ALTER TABLE project_members ENABLE ROW LEVEL SECURITY;
@@ -480,23 +480,22 @@ mod tests {
     }
 
     fn described(
-        database: &ParserDB,
+        database: &PgDieselDatabase,
         filter: &str,
         request: Option<&Request>,
     ) -> Result<TermShape, RegisterError> {
-        let notes = catalog_helpers::table_id::<Postgres, _>(database, "notes").unwrap();
+        let notes = catalog_helpers::table_id::<Postgres>(database, "notes").unwrap();
         let expr = expression(filter);
-        describe(
-            database,
+        AccessRules::Served(database).describe_term(
             &deployment::with_settings([deployment::scalar("app.tenant")]),
-            catalog_helpers::lookup_table(database, notes).unwrap(),
+            notes,
             &expr,
             request,
         )
     }
 
     /// Why `filter` is refused, or a panic naming what happened instead.
-    fn refusal(database: &ParserDB, filter: &str, request: Option<&Request>) -> String {
+    fn refusal(database: &PgDieselDatabase, filter: &str, request: Option<&Request>) -> String {
         match described(database, filter, request) {
             Err(RegisterError::MembershipTermRefused(reason)) => reason,
             other => panic!("expected a term refusal, got {other:?}"),
@@ -507,9 +506,8 @@ mod tests {
     /// where the same term comparing the caller is served.
     #[test]
     fn only_the_caller_or_a_set_of_subjects_names_the_subscriber() {
-        let database = deployment::db(DDL);
-        let members =
-            catalog_helpers::table_id::<Postgres, _>(&database, "project_members").unwrap();
+        let database = crate::testdb::deployment_database(DDL);
+        let members = catalog_helpers::table_id::<Postgres>(&database, "project_members").unwrap();
         let membership = |setting: &str| {
             described(
                 &database,
@@ -555,6 +553,24 @@ mod tests {
             ),
             Err(RegisterError::MembershipTermRefused(_))
         ));
+        for filter in [
+            "owner = lower(current_setting('app.user_id', true))",
+            "project_id IN (SELECT project_id FROM project_members WHERE user_id = lower(current_setting('app.user_id', true)))",
+        ] {
+            assert!(matches!(
+                described(&database, filter, None),
+                Err(RegisterError::MembershipTermRefused(_))
+            ), "{filter}");
+        }
+        let multiple = guarded("true");
+        assert!(matches!(
+            described(
+                &multiple,
+                "project_id IN (SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true) AND reviewer = current_setting('app.user_id', true))",
+                None,
+            ),
+            Err(RegisterError::MembershipTermRefused(_))
+        ));
     }
 
     /// A member policy reading a setting besides the caller's filters the
@@ -585,5 +601,9 @@ mod tests {
             Some(&request(deployment::ROLE, "globex")),
         );
         assert!(elsewhere.contains("admit no member row"), "{elsewhere}");
+        assert!(matches!(
+            described(&database, MEMBERSHIP, Some(&request("undeclared", "acme"))),
+            Err(RegisterError::MembershipTermRefused(_))
+        ));
     }
 }

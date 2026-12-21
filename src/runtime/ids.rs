@@ -126,13 +126,28 @@ mod tests {
 
     #[test]
     fn test_predicate_id_try_from_u32() {
+        for raw in [1, 7, u32::MAX] {
+            let index = usize::try_from(raw - 1).expect("the index fits");
+            let expected = PredicateId::from_u32(raw);
+            assert_eq!(PredicateId::try_from_u32(raw), Some(expected));
+            assert_eq!(PredicateId::try_from(raw), Ok(expected));
+            assert_eq!(PredicateId::try_from_slab_index(index), Ok(expected));
+            assert_eq!(PredicateId::try_from(index), Ok(expected));
+            assert_eq!(PredicateId::from_slab_index(index), expected);
+            assert_eq!(expected.as_u32(), raw);
+            assert_eq!(expected.to_slab_index(), index);
+        }
         assert!(PredicateId::try_from_u32(0).is_none());
-        assert_eq!(
-            PredicateId::try_from_u32(7)
-                .expect("non-zero raw id should construct")
-                .as_u32(),
-            7
-        );
+        assert!(PredicateId::try_from(0_u32).is_err());
+        assert!(std::panic::catch_unwind(|| PredicateId::from_u32(0)).is_err());
+        for index in [
+            usize::try_from(u32::MAX).expect("the index fits"),
+            usize::MAX,
+        ] {
+            assert!(PredicateId::try_from_slab_index(index).is_err());
+            assert!(PredicateId::try_from(index).is_err());
+            assert!(std::panic::catch_unwind(|| PredicateId::from_slab_index(index)).is_err());
+        }
     }
 
     #[test]

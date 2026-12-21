@@ -7,7 +7,7 @@ use diesel::query_builder::AstPass;
 use diesel::result::QueryResult;
 use diesel::serialize::ToSql;
 use diesel::sql_types::HasSqlType;
-use sql_traits::prelude::DatabaseLike;
+
 use sqlite_diff_rs::{Adapter, Binder, DefaultBinder, Value};
 
 use super::{PgAdapter, PgArray};
@@ -106,78 +106,19 @@ where
 /// folding), dispatches the column to it. Every other column, and
 /// `Value::Null` on a registered column, delegates to the inner
 /// [`PgAdapter`].
-///
-/// ```
-/// use diesel::pg::Pg;
-/// use diesel::result::QueryResult;
-/// use diesel::serialize::{self, IsNull, Output, ToSql};
-/// use std::io::Write;
-/// use sql_traits::structs::ParserDB;
-/// use sqlparser::dialect::PostgreSqlDialect;
-/// use sqlite_diff_rs::{Adapter, Binder, Value};
-/// use subql::patchset::{bind_as, CustomTypePgAdapter, PgCustomBinder};
-///
-/// // A diesel SqlType naming the Postgres enum, so diesel resolves its
-/// // OID and binds natively.
-/// #[derive(diesel::sql_types::SqlType)]
-/// #[diesel(postgres_type(name = "mood"))]
-/// struct MoodType;
-///
-/// // A local value type carrying the enum label, serialized as the raw
-/// // bytes Postgres expects for the enum.
-/// #[derive(Debug)]
-/// struct Mood(String);
-/// impl ToSql<MoodType, Pg> for Mood {
-///     fn to_sql<'b>(&'b self, out: &mut Output<'b, '_, Pg>) -> serialize::Result {
-///         out.write_all(self.0.as_bytes())?;
-///         Ok(IsNull::No)
-///     }
-/// }
-///
-/// // The registered rule: a mood column's wire text becomes a native bind.
-/// struct MoodBinder;
-/// impl PgCustomBinder<String, Vec<u8>> for MoodBinder {
-///     fn bind<'a>(
-///         &self,
-///         value: &'a Value<String, Vec<u8>>,
-///     ) -> QueryResult<Box<dyn Binder<Pg> + Send + 'a>> {
-///         match value {
-///             Value::Text(label) => Ok(bind_as::<MoodType, Mood>(Mood(label.clone()))),
-///             _ => Err(diesel::result::Error::QueryBuilderError(
-///                 "mood column expects TEXT".into(),
-///             )),
-///         }
-///     }
-/// }
-///
-/// let catalog = ParserDB::parse(&PostgreSqlDialect {},
-///     "CREATE TABLE t (id INT PRIMARY KEY, feeling mood);",
-/// )
-/// .expect("valid DDL");
-/// let adapter = CustomTypePgAdapter::new(&catalog)
-///     .expect("the catalog indexes")
-///     .register("mood", MoodBinder);
-///
-/// // The `feeling` column (index 1) routes to the registered binder.
-/// assert!(adapter.bind("t", 1, &Value::Text("happy".to_owned())).is_ok());
-/// // A non-text wire shape on the enum column is refused.
-/// assert!(adapter
-///     .bind("t", 1, &Value::<String, Vec<u8>>::Integer(1))
-///     .is_err());
-/// ```
-pub struct CustomTypePgAdapter<'db, DB: DatabaseLike, S, B> {
-    inner: PgAdapter<'db, DB>,
+pub struct CustomTypePgAdapter<'db, S, B> {
+    inner: PgAdapter<'db>,
     binders: Vec<(String, Box<dyn PgCustomBinder<S, B>>)>,
 }
 
-impl<'db, DB: DatabaseLike, S, B> CustomTypePgAdapter<'db, DB, S, B> {
+impl<'db, S, B> CustomTypePgAdapter<'db, S, B> {
     /// Build a wrapper around a fresh [`PgAdapter`] indexing `catalog`,
     /// with no custom types registered yet.
     ///
     /// # Errors
     /// [`CatalogError`](crate::CatalogError) when the catalog fails to
     /// yield a table's columns.
-    pub fn new(catalog: &'db DB) -> Result<Self, crate::CatalogError> {
+    pub fn new(catalog: &'db crate::PgDieselDatabase) -> Result<Self, crate::CatalogError> {
         Ok(Self {
             inner: PgAdapter::new(catalog)?,
             binders: Vec::new(),
@@ -197,14 +138,13 @@ impl<'db, DB: DatabaseLike, S, B> CustomTypePgAdapter<'db, DB, S, B> {
     }
 }
 
-impl<DB, S, B> Adapter<Pg, S, B> for CustomTypePgAdapter<'_, DB, S, B>
+impl<S, B> Adapter<Pg, S, B> for CustomTypePgAdapter<'_, S, B>
 where
-    DB: DatabaseLike,
     S: AsRef<str> + Sync,
     B: AsRef<[u8]> + Sync,
 {
     fn column_name(&self, table_name: &str, column_index: usize) -> &str {
-        <PgAdapter<'_, DB> as Adapter<Pg, S, B>>::column_name(&self.inner, table_name, column_index)
+        <PgAdapter<'_> as Adapter<Pg, S, B>>::column_name(&self.inner, table_name, column_index)
     }
 
     fn bind<'a>(
@@ -213,7 +153,7 @@ where
         column_index: usize,
         value: &'a Value<S, B>,
     ) -> QueryResult<Box<dyn Binder<Pg> + Send + 'a>> {
-        let column = <PgAdapter<'_, DB> as Adapter<Pg, S, B>>::column_name(
+        let column = <PgAdapter<'_> as Adapter<Pg, S, B>>::column_name(
             &self.inner,
             table_name,
             column_index,
@@ -262,9 +202,8 @@ mod tests {
     use diesel::pg::Pg;
     use diesel::result::{Error as DieselError, QueryResult};
     use diesel::serialize::{self, IsNull, Output, ToSql};
-    use sql_traits::structs::ParserDB;
+    use pg_diesel::PgDieselDatabase;
     use sqlite_diff_rs::{Adapter, Binder, Value};
-    use sqlparser::dialect::PostgreSqlDialect;
     use std::io::Write;
 
     #[derive(diesel::sql_types::SqlType)]
@@ -301,15 +240,14 @@ mod tests {
         }
     }
 
-    fn catalog() -> ParserDB {
-        ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, active BOOLEAN, feeling mood);",
+    fn catalog() -> PgDieselDatabase {
+        crate::testdb::database(
+            "CREATE TYPE mood AS ENUM ('happy');
+             CREATE TABLE orders (id INT PRIMARY KEY, active BOOLEAN, feeling mood);",
         )
-        .unwrap()
     }
 
-    fn adapter(db: &ParserDB) -> CustomTypePgAdapter<'_, ParserDB, String, Vec<u8>> {
+    fn adapter(db: &PgDieselDatabase) -> CustomTypePgAdapter<'_, String, Vec<u8>> {
         CustomTypePgAdapter::new(db)
             .expect("the catalog indexes")
             .register("mood", MoodBinder)
@@ -322,6 +260,12 @@ mod tests {
         assert!(a
             .bind("orders", 2, &Value::Text("elated".to_owned()))
             .is_err());
+        assert!(a
+            .bind("orders", 2, &Value::Text("happy".to_owned()))
+            .is_ok());
+        assert!(a.bind("orders", 2, &Value::Null).is_ok());
+        assert!(a.bind("orders", 0, &Value::Integer(1)).is_ok());
+        assert!(a.bind("orders", 1, &Value::Integer(1)).is_ok());
     }
 
     /// An array of a registered type routes to the binder's `bind_array`,
@@ -329,11 +273,10 @@ mod tests {
     /// replica's JSON array text or NULL reaches the binder.
     #[test]
     fn an_array_of_a_registered_type_routes_to_bind_array() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, feelings mood[]);",
-        )
-        .unwrap();
+        let db = crate::testdb::database(
+            "CREATE TYPE mood AS ENUM ('happy');
+             CREATE TABLE orders (id INT PRIMARY KEY, feelings mood[]);",
+        );
         let a = adapter(&db);
         let bind = |value: Value<String, Vec<u8>>| {
             a.bind("orders", 1, &value)

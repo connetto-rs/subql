@@ -1,12 +1,11 @@
 use diesel::connection::SimpleConnection;
 use diesel::{ExpressionMethods, PgConnection, RunQueryDsl};
 use pg_walstream::{ChangeEvent, EventType, Lsn, ReplicaIdentity, RowData};
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Value};
 use subql::reexec::{AutoResolvingEngine, CursorError, ReExecError, ResolvedReads, ResolverMode};
 #[cfg(feature = "executor-diesel-postgres")]
 use subql::reexec::{Connector, SyncMode};
+use subql::PgDieselDatabase;
 #[cfg(feature = "executor-diesel-postgres")]
 use subql::SubscriptionEngine;
 use subql::{DefaultIds, PgChangeEvent, PgCommitPosition, PgLsn, PgXid, SubscriptionRequest};
@@ -21,17 +20,17 @@ diesel::table! {
     }
 }
 
-pub fn prepare(connection: &mut PgConnection) -> ParserDB {
+pub fn prepare(connection: &mut PgConnection) -> PgDieselDatabase {
     connection.batch_execute(CATALOG).expect("create tables");
     diesel::insert_into(orders::table)
         .values((orders::id.eq(1), orders::status.eq("paid")))
         .execute(connection)
         .expect("insert order");
-    ParserDB::parse(&PostgreSqlDialect {}, CATALOG).expect("parse catalog")
+    crate::common::read_catalog(connection)
 }
 
 pub fn register_and_queue<Mode>(
-    engine: &mut AutoResolvingEngine<PgChangeEvent, DefaultIds, ParserDB, Mode>,
+    engine: &mut AutoResolvingEngine<PgChangeEvent, DefaultIds, Mode>,
 ) -> (u64, u64)
 where
     Mode: ResolverMode<Pg18, AuthContext = ()>,
@@ -60,9 +59,8 @@ where
     (stopped_subscription, healthy_subscription)
 }
 
-pub fn queue_reads<Mode>(
-    engine: &mut AutoResolvingEngine<PgChangeEvent, DefaultIds, ParserDB, Mode>,
-) where
+pub fn queue_reads<Mode>(engine: &mut AutoResolvingEngine<PgChangeEvent, DefaultIds, Mode>)
+where
     Mode: ResolverMode<Pg18, AuthContext = ()>,
 {
     for table in ["dropped", "orders"] {
@@ -129,7 +127,7 @@ pub fn dropped_table<Connection>(
     Connection::Error: core::fmt::Debug,
 {
     let catalog = prepare(&mut connection);
-    let inner = SubscriptionEngine::<PgChangeEvent, DefaultIds, ParserDB>::new(catalog);
+    let inner = SubscriptionEngine::<PgChangeEvent, DefaultIds>::new(catalog);
     let mut engine = AutoResolvingEngine::new(inner, SyncMode(connector));
     let (stopped_subscription, healthy_subscription) = register_and_queue(&mut engine);
     assert_eq!(engine.pending_read_count(), 2);

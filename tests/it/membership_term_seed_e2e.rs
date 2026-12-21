@@ -1,19 +1,4 @@
-//! The seed a membership term needs, read from a real Postgres with the query
-//! subql itself handed over.
-//!
-//! Two things only a database can settle. First, that
-//! [`TermDescription::seed_sql`] is runnable at all: it is emitted from the
-//! parsed filter, so nothing inside subql proves Postgres accepts it. Second,
-//! that reading the membership table is what makes a seed complete. A seed
-//! derived from the snapshot rows omits every value whose rows do not exist yet,
-//! and no later membership event repairs that, because the membership did not
-//! change, so rows inserted under such a value are silently never delivered.
-//!
-//! Docker-backed. Run with:
-//!
-//! ```sh
-//! cargo test --test it membership_term_seed_e2e:: --features membership-term -- --ignored
-//! ```
+//! Membership seed reads admit childless parents for held subjects.
 
 #![allow(clippy::unwrap_used)]
 
@@ -22,11 +7,10 @@ use crate::common;
 use diesel::prelude::*;
 use diesel::sql_types::{Integer, Text};
 use diesel::{sql_query, PgConnection, QueryableByName};
-use sql_traits::structs::ParserDB;
 
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 
-use subql::term::{MembershipTermDescription, TermDescription};
+use subql::term::{MembershipTermDescription, TermCaller, TermDescription};
 use subql::testing::{deployment, TestEvent};
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
@@ -81,11 +65,11 @@ struct SeedValue {
     project_id: i32,
 }
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
-fn engine() -> (Engine, TableId) {
-    let db = deployment::db(SCHEMA);
-    let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
+fn engine(database: &common::PgDatabase) -> (Engine, TableId) {
+    let db = database.read();
+    let docs = catalog_helpers::table_id::<Postgres>(&db, "docs").unwrap();
 
     (
         SubscriptionEngine::new(db).with_deployment(deployment::callers()),
@@ -95,6 +79,7 @@ fn engine() -> (Engine, TableId) {
 
 /// DDL, which the query DSL does not express.
 fn create_schema(conn: &mut PgConnection) {
+    diesel::connection::SimpleConnection::batch_execute(conn, deployment::ROLES).unwrap();
     for statement in SCHEMA.split(';').filter(|s| !s.trim().is_empty()) {
         sql_query(statement).execute(conn).expect(statement);
     }
@@ -181,8 +166,8 @@ fn snapshot_seed(conn: &mut PgConnection) -> Vec<(String, i64)> {
 
 /// Register `TERM` for `CALLER` with `values`, then report whether a document
 /// inserted under `project` reaches it.
-fn delivers(granted: &[(String, i64)], project: i64) -> bool {
-    let (mut engine, docs_id) = engine();
+fn delivers(database: &common::PgDatabase, granted: &[(String, i64)], project: i64) -> bool {
+    let (mut engine, docs_id) = engine(database);
     let mut request = SubscriptionRequest::new(1u64, TERM).subscriber(Value::String(CALLER.into()));
     let TermDescription::Membership(description) =
         engine.describe_terms(&request).unwrap().remove(0)
@@ -217,61 +202,112 @@ fn delivers(granted: &[(String, i64)], project: i64) -> bool {
 }
 
 #[test]
-#[ignore = "requires Docker"]
 fn the_described_seed_read_runs_and_admits_a_parent_with_no_rows_yet() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut pg = db.connect();
+    {
+        let db = common::pg_database();
+        let mut pg = db.connect();
 
-    create_schema(&mut pg);
-    seed_data(&mut pg);
-    become_caller(&mut pg);
+        create_schema(&mut pg);
+        seed_data(&mut pg);
+        become_caller(&mut pg);
 
-    let (engine, _) = engine();
-    let described = engine
-        .describe_terms(&SubscriptionRequest::new(1u64, TERM))
-        .unwrap();
-    let [TermDescription::Membership(description)] = described.as_slice() else {
-        panic!("one membership subquery, got {described:?}");
-    };
-    assert_eq!(
-        description.pairs[0].member_key, "project_id",
-        "the bound column name"
-    );
-    assert_eq!(
-        description.pairs[0].kind,
-        ScalarFamily::Int,
-        "the decode kind"
-    );
-
-    // Runnable, and it reads the membership table rather than the snapshot.
-    let from_membership = run_seed(&mut pg, description);
-    assert_eq!(
-        from_membership,
-        [(CALLER.to_string(), 1), (CALLER.to_string(), 2)],
-        "the caller belongs to both projects, whether or not either has documents, and each \
+        let (engine, _) = engine(&db);
+        let described = engine
+            .describe_terms(&SubscriptionRequest::new(1u64, TERM))
+            .unwrap();
+        let [TermDescription::Membership(description)] = described.as_slice() else {
+            panic!("one membership subquery, got {described:?}");
+        };
+        assert_eq!(
+            description.pairs[0].member_key, "project_id",
+            "the bound column name"
+        );
+        assert_eq!(
+            description.pairs[0].kind,
+            ScalarFamily::Int,
+            "the decode kind"
+        );
+        let from_membership = run_seed(&mut pg, description);
+        assert_eq!(
+            from_membership,
+            [(CALLER.to_string(), 1), (CALLER.to_string(), 2)],
+            "the caller belongs to both projects, whether or not either has documents, and each \
          row names the subject granting it"
-    );
+        );
 
-    let from_snapshot = snapshot_seed(&mut pg);
-    assert_eq!(
-        from_snapshot,
-        [(CALLER.to_string(), 1)],
-        "project 2 has no documents, so the snapshot never names it"
-    );
+        let from_snapshot = snapshot_seed(&mut pg);
+        assert_eq!(
+            from_snapshot,
+            [(CALLER.to_string(), 1)],
+            "project 2 has no documents, so the snapshot never names it"
+        );
+        assert!(
+            delivers(&db, &from_membership, 2),
+            "the described seed must deliver a document inserted under project 2"
+        );
+        assert!(
+            !delivers(&db, &from_snapshot, 2),
+            "the snapshot-derived seed must be shown to lose it, or this proves nothing"
+        );
+        assert!(
+            delivers(&db, &from_snapshot, 1),
+            "and it loses only the value it omitted, not the filter altogether"
+        );
+    }
 
-    // The two seeds differ, and the difference is a subscriber that stops
-    // receiving rows under a project it is a member of.
-    assert!(
-        delivers(&from_membership, 2),
-        "the described seed must deliver a document inserted under project 2"
-    );
-    assert!(
-        !delivers(&from_snapshot, 2),
-        "the snapshot-derived seed must be shown to lose it, or this proves nothing"
-    );
-    assert!(
-        delivers(&from_snapshot, 1),
-        "and it loses only the value it omitted, not the filter altogether"
-    );
+    {
+        const SET_TERM: &str = "SELECT * FROM docs WHERE project_id IN \
+         (SELECT project_id FROM project_members \
+          WHERE user_id = ANY(string_to_array(current_setting('app.subjects', true), ',')))";
+
+        let db = common::pg_database();
+        let mut pg = db.connect();
+
+        create_schema(&mut pg);
+        seed_data(&mut pg);
+        diesel::insert_into(projects::table)
+            .values([
+                (projects::id.eq(3), projects::name.eq("shared")),
+                (projects::id.eq(4), projects::name.eq("elsewhere")),
+            ])
+            .execute(&mut pg)
+            .unwrap();
+        diesel::insert_into(project_members::table)
+            .values([
+                (
+                    project_members::project_id.eq(3),
+                    project_members::user_id.eq("key:b"),
+                ),
+                (
+                    project_members::project_id.eq(4),
+                    project_members::user_id.eq("key:c"),
+                ),
+            ])
+            .execute(&mut pg)
+            .unwrap();
+        sql_query(format!("SET app.subjects = '{CALLER},key:b'"))
+            .execute(&mut pg)
+            .unwrap();
+
+        let catalog = db.read();
+        let engine: Engine = SubscriptionEngine::new(catalog)
+            .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
+        let described = engine
+            .describe_terms(&SubscriptionRequest::new(1u64, SET_TERM))
+            .unwrap();
+        let [TermDescription::Membership(description)] = described.as_slice() else {
+            panic!("one membership subquery, got {described:?}");
+        };
+        assert_eq!(description.caller, TermCaller::Subjects);
+
+        assert_eq!(
+            run_seed(&mut pg, description),
+            [
+                (CALLER.to_string(), 1),
+                (CALLER.to_string(), 2),
+                ("key:b".to_string(), 3),
+            ],
+            "each held subject's grants come back under that subject, and key:c's do not"
+        );
+    }
 }

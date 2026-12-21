@@ -1,8 +1,10 @@
 //! One version of a row as `rlsish` reads it, each column as PostgreSQL's text
 //! input reads it back.
 
+use pg_diesel::model_metadata::PgTable;
+use pg_diesel::PgDieselDatabase;
 use rlsish::Image;
-use sql_traits::prelude::{ColumnLike, DataTypeLike, DatabaseLike, TableLike};
+use sql_traits::prelude::{ColumnLike, DataTypeLike, TableLike};
 
 use super::judging::JudgeError;
 use super::RowView;
@@ -23,15 +25,14 @@ use crate::{CatalogError, ColumnId, TableId};
 ///
 /// [`JudgeError::Catalog`] when the catalog cannot list the table's columns,
 /// [`JudgeError::Cell`] when a carried cell does not decode.
-pub fn image_of<DB, R, V>(
-    database: &DB,
+pub fn image_of<R, V>(
+    database: &PgDieselDatabase,
     table_id: TableId,
-    table: &DB::Table,
+    table: &PgTable,
     carried: &[Option<ColumnId>],
     row: &R,
 ) -> Result<Image, JudgeError>
 where
-    DB: DatabaseLike,
     R: RowView<Version = V> + ?Sized,
     V: PgVersion + 'static,
 {
@@ -72,23 +73,23 @@ fn array_cell<V: PgVersion + 'static>(cell: &ArrayCell<V>) -> Option<CellText> {
 #[cfg(test)]
 mod tests {
 
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
-
-    use super::image_of;
     use crate::backend::{Pg18, Postgres, Value};
     use crate::catalog_helpers;
+    use crate::testing::block_on;
+    use crate::visibility::{LocalPolicy, Verdict, VisibilityPolicy};
+    use rlsish::Request;
+    use sql_traits::structs::Deployment;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
-    /// An array cell is spelled as the literal `array_in` reads back, a
-    /// `NULL` array as `NULL`, and an array cell the row did not carry is
-    /// left out of the image.
+    /// Policies distinguish array values, null arrays and absent cells.
     #[test]
     fn an_image_spells_each_array_cell_or_leaves_it_out() {
         use crate::backend::ArrayCell;
         use crate::visibility::RowView;
         use crate::{ColumnId, TableId, ValueError};
 
-        struct Arrays(TableId);
+        struct Arrays(TableId, ArrayCell<Pg18>);
         impl RowView for Arrays {
             type Version = Pg18;
             fn table_id(&self) -> TableId {
@@ -97,28 +98,45 @@ mod tests {
             fn value_at(&self, _: ColumnId) -> Result<Value<Postgres>, ValueError> {
                 Ok(Value::Int(4))
             }
-            fn list_at(&self, column: ColumnId) -> Result<ArrayCell<Pg18>, ValueError> {
-                Ok(match column {
-                    1 => ArrayCell::Elements(vec![Value::String("a\"b".into()), Value::Null]),
-                    2 => ArrayCell::Null,
-                    _ => ArrayCell::Missing,
+            fn list_at(&self, _: ColumnId) -> Result<ArrayCell<Pg18>, ValueError> {
+                Ok(match &self.1 {
+                    ArrayCell::Elements(elements) => ArrayCell::Elements(elements.clone()),
+                    ArrayCell::Null => ArrayCell::Null,
+                    ArrayCell::Missing => ArrayCell::Missing,
                 })
             }
         }
 
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE docs (id INT PRIMARY KEY, tags TEXT[], scores INT[], extra INT[]);",
-        )
-        .expect("the schema parses");
-        let docs = catalog_helpers::table_id::<Postgres, _>(&database, "docs").expect("docs");
-        let table = catalog_helpers::lookup_table(&database, docs).expect("docs");
-        let carried = [Some(0), Some(1), Some(2), Some(3)];
-        let image = image_of(&database, docs, table, &carried, &Arrays(docs))
-            .expect("the row has an image");
-        assert_eq!(image.value("id"), Some(Some("4")));
-        assert_eq!(image.value("tags"), Some(Some(r#"{"a\"b",NULL}"#)));
-        assert_eq!(image.value("scores"), Some(None));
-        assert_eq!(image.value("extra"), None);
+        let database = Arc::new(crate::testdb::database(
+            r#"CREATE ROLE app;
+               CREATE ROLE array_reader;
+               CREATE ROLE null_reader;
+               CREATE TABLE docs (id INT PRIMARY KEY, tags TEXT[]);
+               GRANT SELECT ON docs TO array_reader, null_reader;
+               ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+               CREATE POLICY arrays ON docs TO array_reader USING (tags = ARRAY['a"b', NULL]::text[]);
+               CREATE POLICY nulls ON docs TO null_reader USING (tags IS NULL);"#,
+        ));
+        let docs = catalog_helpers::table_id::<Postgres>(&database, "docs").expect("docs");
+        let deployment =
+            Deployment::new("app", ["array_reader", "null_reader"], vec![]).expect("deployment");
+        let policy = LocalPolicy::<Request>::new(database, deployment).expect("policy");
+        let watchers = ["array_reader", "null_reader"].map(|role| Request {
+            role: role.into(),
+            settings: BTreeMap::new(),
+        });
+        for (cell, expected) in [
+            (
+                ArrayCell::Elements(vec![Value::String("a\"b".into()), Value::Null]),
+                [Verdict::Allow, Verdict::Deny],
+            ),
+            (ArrayCell::Null, [Verdict::Deny, Verdict::Allow]),
+            (ArrayCell::Missing, [Verdict::Deny, Verdict::Deny]),
+        ] {
+            let mut verdicts = [Verdict::Deny; 2];
+            block_on(policy.may_see(&Arrays(docs, cell), &watchers, &mut verdicts))
+                .expect("array policy verdict");
+            assert_eq!(verdicts, expected);
+        }
     }
 }

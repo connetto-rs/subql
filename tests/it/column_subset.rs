@@ -14,8 +14,6 @@
 //! identity, whose old image is the key alone.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -27,11 +25,11 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT, amount 
                    CREATE TABLE other (id INT PRIMARY KEY, status TEXT); \
                    CREATE TABLE bag (a INT, b INT)";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn engine() -> (Engine, subql::TableId) {
-    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let table = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
+    let database = crate::common::catalog(DDL);
+    let table = catalog_helpers::table_id::<Postgres>(&database, "orders").unwrap();
     (SubscriptionEngine::new(database), table)
 }
 
@@ -88,6 +86,12 @@ fn an_update_of_unprojected_columns_only_is_not_reported() {
             "SELECT * FROM orders WHERE amount > 3",
         ))
         .unwrap();
+    let QueryProjection::Columns { columns, .. } =
+        projection_of("SELECT status, id FROM orders WHERE amount > 3").unwrap()
+    else {
+        panic!("column projection");
+    };
+    assert_eq!(columns, vec![1u16, 0u16]);
     let mut changes = |event: TestEvent<Pg18>| {
         let notifications = engine.consumers(&event).unwrap();
         (
@@ -149,11 +153,22 @@ fn an_update_of_unprojected_columns_only_is_not_reported() {
         changes(TestEvent::delete(table, row(1, "a", 5, "x"))),
         (vec![], vec![], vec![1, 2])
     );
+    assert_eq!(
+        engine
+            .consumers(&TestEvent::truncate(table))
+            .unwrap()
+            .deleted(),
+        &[1, 2]
+    );
 }
 
 /// What a subset reports for each image, `(updated, deleted, unanswered)`.
-fn image_outcomes(sql: &str, events: &[TestEvent<Pg18>]) -> Vec<(Vec<u64>, Vec<u64>, Vec<u16>)> {
-    let (mut engine, _) = engine();
+fn image_outcomes(
+    database: subql::PgDieselDatabase,
+    sql: &str,
+    events: &[TestEvent<Pg18>],
+) -> Vec<(Vec<u64>, Vec<u64>, Vec<u16>)> {
+    let mut engine: Engine = SubscriptionEngine::new(database);
     engine
         .register(SubscriptionRequest::new(1u64, sql))
         .unwrap();
@@ -188,10 +203,11 @@ fn without(mut cells: Vec<Value<Postgres>>, missing: &[usize]) -> Vec<Value<Post
 /// is the only one deciding. The same keyless subset is unanswered.
 #[test]
 fn a_keyed_subset_is_reported_from_an_old_image_that_is_the_key_alone() {
-    let (_, table) = engine();
+    let (source, table) = engine();
     let key_only = without(row(1, "a", 5, "x"), &[1, 2, 3]);
     assert_eq!(
         image_outcomes(
+            source.database().clone(),
             "SELECT id, status FROM orders WHERE id > 0",
             &[
                 TestEvent::update(table, key_only.clone(), row(1, "a", 5, "y")),
@@ -202,6 +218,7 @@ fn a_keyed_subset_is_reported_from_an_old_image_that_is_the_key_alone() {
     );
     assert_eq!(
         image_outcomes(
+            source.database().clone(),
             "SELECT status FROM orders WHERE id > 0",
             &[TestEvent::delete(
                 table,
@@ -209,5 +226,17 @@ fn a_keyed_subset_is_reported_from_an_old_image_that_is_the_key_alone() {
             )],
         ),
         vec![(vec![], vec![], vec![1])]
+    );
+    assert_eq!(
+        image_outcomes(
+            source.database().clone(),
+            "SELECT status FROM orders WHERE id > 0",
+            &[TestEvent::update(
+                table,
+                without(row(1, "a", 5, "x"), &[2, 3]),
+                without(row(1, "b", 5, "y"), &[2, 3]),
+            )],
+        ),
+        vec![(vec![1], vec![], vec![])]
     );
 }

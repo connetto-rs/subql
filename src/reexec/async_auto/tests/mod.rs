@@ -12,7 +12,6 @@ use core::future::Future;
 use core::pin::pin;
 use core::task::Context;
 use parking_lot::Mutex;
-use sql_traits::structs::ParserDB;
 
 mod binds;
 mod fixtures;

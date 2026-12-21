@@ -6,8 +6,6 @@
 //! the answer `NULL`, so the subscription is refused rather than answered.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::compiler::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 use subql::testing::TestEvent;
@@ -24,15 +22,10 @@ fn dispatch<V>(
 where
     V: PgVersion + 'static,
 {
-    let db = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT, d NUMERIC)",
-    )
-    .expect("DDL parses");
-    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
+    let db = crate::common::catalog("CREATE TABLE t (id INT PRIMARY KEY, n BIGINT, d NUMERIC)");
+    let table = catalog_helpers::table_id::<Postgres>(&db, "t").expect("t is in the catalog");
 
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> = SubscriptionEngine::new(db);
     let registered = engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -111,13 +104,8 @@ fn a_cell_of_the_wrong_kind_is_refused_under_every_operator() {
 /// mismatched pair sits on.
 #[test]
 fn an_arithmetic_naming_two_literal_kinds_is_refused() {
-    let db = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT)",
-    )
-    .expect("DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+    let db = crate::common::catalog("CREATE TABLE t (id INT PRIMARY KEY, n BIGINT)");
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> = SubscriptionEngine::new(db);
 
     for predicate in ["id = (1 + 'x') + 2", "id = 2 + (1 + 'x')"] {
         let registered = engine

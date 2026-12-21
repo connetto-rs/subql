@@ -9,9 +9,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::PgDieselDatabase;
 use arbitrary::{Arbitrary, Unstructured};
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::backend::{Pg18, Postgres, Value};
 use crate::runtime::aggregate::AggAccumulator;
@@ -83,15 +82,9 @@ pub fn agg_row_values(id: i64, row: &VirtRow) -> Vec<Value<Postgres>> {
     ]
 }
 
-/// Build the `agg_catalog()` `ParserDB` once: three columns, single-
-/// column INT PK. Distinct from `fuzz_catalog()` so the column-id
-/// mapping is predictable (id=0, amount=1, status=2).
-pub fn agg_catalog() -> ParserDB {
-    ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
-    )
-    .expect("agg fuzz fixture DDL parses")
+/// The aggregate orders catalog.
+pub fn agg_catalog() -> PgDieselDatabase {
+    crate::testing::catalogs::aggregate_orders()
 }
 
 /// Pre-built engine + table metadata shared across every iteration of
@@ -106,7 +99,7 @@ pub fn agg_catalog() -> ParserDB {
 /// shared by every iteration on the only worker thread. Re-entrancy is
 /// not possible.
 struct AggEngineCell {
-    engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
+    engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds>,
     table_id: crate::TableId,
     pk_col: crate::ColumnId,
     /// Every registered aggregate in consumer order, with the id the engine
@@ -117,11 +110,11 @@ struct AggEngineCell {
 impl AggEngineCell {
     fn new() -> Self {
         let database = agg_catalog();
-        let table_id = catalog_helpers::table_id::<Postgres, _>(&database, "orders")
+        let table_id = catalog_helpers::table_id::<Postgres>(&database, "orders")
             .expect("agg_catalog must expose an `orders` table");
-        let pk_col = catalog_helpers::column_id::<Postgres, _>(&database, table_id, "id")
+        let pk_col = catalog_helpers::column_id::<Postgres>(&database, table_id, "id")
             .expect("agg_catalog `orders` must expose an `id` column");
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
             SubscriptionEngine::new(database);
         // One consumer per flavor. The four VAR/STDDEV flavors share one
         // kernel and hold identical running numbers, so registering all four
@@ -181,13 +174,8 @@ const RLS_GUARD_FLAVORS: &[&str] = &[
 
 /// `agg_catalog()`'s `orders` table with row-level security enabled, so
 /// [`catalog_helpers::table_has_rls`] returns true for it.
-fn rls_agg_catalog() -> ParserDB {
-    ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT); \
-         ALTER TABLE orders ENABLE ROW LEVEL SECURITY;",
-    )
-    .expect("rls agg fuzz fixture DDL parses")
+fn rls_agg_catalog() -> PgDieselDatabase {
+    crate::testing::catalogs::rls_aggregate_orders()
 }
 
 /// Pre-built reexec wrappers over an RLS and a non-RLS `orders` catalog,
@@ -195,15 +183,15 @@ fn rls_agg_catalog() -> ParserDB {
 /// invariant check adds no per-call engine allocation (same reasoning as
 /// [`AggEngineCell`]).
 struct RlsGuardCell {
-    rls_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
-    plain_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>,
+    rls_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds>,
+    plain_engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds>,
     rls_table_id: crate::TableId,
 }
 
 impl RlsGuardCell {
     fn new() -> Self {
         let rls_db = rls_agg_catalog();
-        let rls_table_id = catalog_helpers::table_id::<Postgres, _>(&rls_db, "orders")
+        let rls_table_id = catalog_helpers::table_id::<Postgres>(&rls_db, "orders")
             .expect("rls_agg_catalog must expose an `orders` table");
         let rls_engine = SubscriptionEngine::new(rls_db);
         let plain_engine = SubscriptionEngine::new(agg_catalog());
@@ -331,11 +319,6 @@ fn agg_components(virt: &BTreeMap<i64, VirtRow>) -> AggComponents {
 /// declared setting.
 const FOLD_RULE: crate::runtime::aggregate::FoldRule = crate::runtime::aggregate::FoldRule {
     total: crate::backend::SumRule::Integer,
-    mean: crate::backend::MeanRule::Exact,
-    quotient: crate::compiler::bytecode::Quotient::FromTheOperands,
-    variance_seed: crate::backend::VarianceSeed::EnginesOwn,
-    // The harness stands in for PostgreSQL, which raises.
-    float_overflow: crate::backend::FloatSumOverflow::Raises,
 };
 
 /// The oracle's exact total, in the type that rule answers.
@@ -359,11 +342,11 @@ fn oracle_agg_value(spec: &AggSpec, c: &AggComponents) -> AggValue {
         AggSpec::Sum { .. } => AggValue::Sum((c.numeric > 0).then(|| exact_total(c.sum))),
         // Postgres divides the exact total by the count as `numeric`.
         AggSpec::Avg { .. } => AggValue::Avg((c.numeric > 0).then(|| {
+            let dividend = sql_values::postgres::PgNumeric::from(c.sum);
+            let divisor = sql_values::postgres::PgNumeric::from(c.numeric);
+            let quotient = dividend.checked_div(&divisor).expect("a nonzero count");
             crate::NumericValue::Decimal(
-                crate::compiler::vm::arithmetic::quotient_at_significant_digits(
-                    &bigdecimal::BigDecimal::from(c.sum),
-                    &bigdecimal::BigDecimal::from(c.numeric),
-                ),
+                bigdecimal::BigDecimal::try_from(&quotient).expect("a finite mean"),
             )
         })),
         AggSpec::VarPop { .. } => AggValue::VarPop(var_pop),

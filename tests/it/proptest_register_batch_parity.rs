@@ -37,8 +37,6 @@
 
 use proptest::collection::vec;
 use proptest::prelude::*;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 
 use subql::backend::Pg18;
 use subql::testing::TestEvent;
@@ -48,10 +46,10 @@ use subql::{
 
 const CATALOG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn fresh(cap: Option<usize>, policy: Option<EvictionPolicy>) -> Engine {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).unwrap();
+    let catalog = crate::common::catalog(CATALOG_DDL);
     let mut engine = SubscriptionEngine::new(catalog);
     if let (Some(cap), Some(policy)) = (cap, policy) {
         engine = engine.with_max_subscriptions(cap, policy);
@@ -193,12 +191,44 @@ proptest! {
     /// Default config (no cap): batch and sequential agree per index
     /// and on final state.
     #[test]
-    fn parity_default_config(pairs in arb_spec_pairs()) {
-        let mut engine_batch = fresh(None, None);
-        let mut engine_seq = fresh(None, None);
-
-        let batch_results = engine_batch.register_batch(materialise(&pairs));
-        let seq_results = run_sequential(&mut engine_seq, materialise(&pairs));
+    fn parity_default_config(
+        pairs in arb_spec_pairs(),
+        cap in proptest::option::of(1usize..16),
+        policy_index in 0usize..7,
+        scopes in proptest::collection::vec(proptest::option::of(0u64..4), 1..16),
+    ) {
+        let policies = [
+            EvictionPolicy::Reject,
+            EvictionPolicy::EvictOldest,
+            EvictionPolicy::EvictLeastActive,
+            EvictionPolicy::EvictColdest,
+            EvictionPolicy::EvictBySession,
+            EvictionPolicy::EvictByConsumer,
+        ];
+        let policy = policies[policy_index % policies.len()];
+        let mut engine_batch = fresh(cap, Some(policy));
+        let mut engine_seq = fresh(cap, Some(policy));
+        if policy_index == 6 {
+            let choose = |view: &subql::SubscriptionsView<'_, DefaultIds>| {
+                view.iter()
+                    .min_by_key(|metadata| (metadata.consumer_id, metadata.subscription_id))
+                    .map(|metadata| metadata.subscription_id)
+            };
+            engine_batch = engine_batch.with_custom_eviction(cap.unwrap_or(4), choose);
+            engine_seq = engine_seq.with_custom_eviction(cap.unwrap_or(4), choose);
+        }
+        let scoped = || {
+            materialise(&pairs).into_iter().enumerate().map(|(index, request)| {
+                request.scope(
+                    scopes[index % scopes.len()].map_or(
+                        subql::SubscriptionScope::Durable,
+                        subql::SubscriptionScope::Session,
+                    ),
+                )
+            }).collect()
+        };
+        let batch_results = engine_batch.register_batch(scoped());
+        let seq_results = run_sequential(&mut engine_seq, scoped());
 
         assert_results_match(&batch_results, &seq_results)?;
         assert_engine_state_match(&engine_batch, &engine_seq)?;

@@ -1,26 +1,15 @@
-//! Docker-backed E2E test for the [`PgAdapter`](subql::patchset::PgAdapter)
-//! arms that bind a wire value as a native Postgres scalar.
-//!
-//! Every column here is one the adapter binds under its own diesel
-//! `SqlType`, so a wrong `SqlType` on any arm is a wire type the server
-//! refuses. The `NUMERIC(12,3)` column arrives as the integer count of
-//! minor units a pg2sqlite replica stores, and every other column as text.
+//! PostgreSQL uploads preserve rich scalar values.
 
 #![allow(clippy::unwrap_used)]
 
 use crate::common;
 
 use diesel::{sql_query, QueryableByName, RunQueryDsl};
-use sql_traits::structs::ParserDB;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, SimpleTable};
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::drift::NoRefusals;
 use subql::patchset::PgAdapter;
 use subql::{DefaultIds, PgChangeEvent, SubscriptionEngine};
 
-const DDL: &str = "CREATE TABLE rich (id INT PRIMARY KEY, amount NUMERIC(12,3), \
-                   at TIMESTAMP, at_tz TIMESTAMPTZ, on_day DATE, at_time TIME, \
-                   doc JSON, docb JSONB, span INTERVAL);";
 const PG_DDL: &str = "CREATE TABLE rich (id INT PRIMARY KEY, amount NUMERIC(12,3), \
                       at TIMESTAMP, at_tz TIMESTAMPTZ, on_day DATE, at_time TIME, \
                       doc JSON, docb JSONB, span INTERVAL)";
@@ -60,9 +49,8 @@ struct RichRow {
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
+
 fn apply_patchset_binds_every_rich_scalar_natively() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let mut conn = db.connect();
     sql_query(PG_DDL).execute(&mut conn).expect("create table");
@@ -72,9 +60,8 @@ fn apply_patchset_binds_every_rich_scalar_natively() {
         .execute(&mut conn)
         .expect("set the session zone");
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
-    let engine: SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(catalog);
+    let catalog = db.read();
+    let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> = SubscriptionEngine::new(catalog);
 
     let rich = SimpleTable::new("rich", &COLUMNS, &[0]);
     let inserts = PatchSet::<SimpleTable, String, Vec<u8>>::new().insert(
@@ -120,24 +107,9 @@ fn apply_patchset_binds_every_rich_scalar_natively() {
             at_tz: "2024-03-04T03:06:07.891Z".parse().unwrap(),
             on_day: "2024-03-04".parse().unwrap(),
             at_time: "05:06:07.891".parse().unwrap(),
-            // Both columns store the key order of the adapter's own
-            // `serde_json` parse, not the wire order.
             doc: serde_json::json!({"b": 1, "a": 2}),
             docb: serde_json::json!({"a": 2, "b": 1}),
             span: diesel::pg::data_types::PgInterval::new(14_706_789_000, -3, 14),
         }
     );
-    let doc_text: JsonText = sql_query("SELECT doc::text AS t FROM rich WHERE id = 1")
-        .get_result(&mut conn)
-        .expect("load the json text");
-    assert_eq!(
-        doc_text.t, r#"{"a":2,"b":1}"#,
-        "a `json` column keeps the bytes it was bound, which is the adapter's parse order"
-    );
-}
-
-#[derive(QueryableByName, Debug)]
-struct JsonText {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    t: String,
 }

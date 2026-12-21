@@ -404,35 +404,53 @@ mod registry {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "pg-streaming"))]
     mod tests {
-        use super::PgTypeRegistry;
-
-        #[cfg(feature = "pg-streaming")]
-        const ACLITEM: u32 = 1033;
-        #[cfg(feature = "pg-streaming")]
-        const ACLITEM_ARRAY: u32 = 1034;
-        #[cfg(feature = "pg-streaming")]
-        const INT4: u32 = 23;
-
-        /// Ranges, composite fields and domain bases nest the same way.
         #[test]
-        #[cfg(feature = "pg-streaming")]
         fn every_nesting_reaches_the_type_without_send() {
-            let range = 16_500;
-            let composite = 16_600;
-            let domain = 16_700;
-            let registry = PgTypeRegistry::builtin()
-                .with_type(ACLITEM, false, None, [])
-                .with_type(ACLITEM_ARRAY, true, None, [ACLITEM])
-                .with_type(range, true, None, [ACLITEM])
-                .with_type(composite, true, None, [INT4, ACLITEM_ARRAY])
-                .with_type(domain, true, Some(ACLITEM_ARRAY), []);
-            for oid in [range, composite, domain] {
-                assert_eq!(registry.unsendable_within(oid), Some(ACLITEM), "type {oid}");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            for (definition, column_type) in [
+                ("", "aclitem[]"),
+                ("CREATE TYPE nested_record AS (identity INT, permissions aclitem[]);", "nested_record"),
+                ("CREATE DOMAIN nested_domain AS aclitem[];", "nested_domain"),
+                (
+                    "CREATE FUNCTION compare_aclitem(aclitem, aclitem) RETURNS INT
+                     LANGUAGE SQL IMMUTABLE STRICT AS
+                     'SELECT CASE WHEN $1::text < $2::text THEN -1 WHEN $1::text = $2::text THEN 0 ELSE 1 END';
+                     CREATE OPERATOR CLASS aclitem_order DEFAULT FOR TYPE aclitem USING btree AS
+                     FUNCTION 1 compare_aclitem(aclitem, aclitem);
+                     CREATE TYPE nested_range AS RANGE (subtype = aclitem);",
+                    "nested_range",
+                ),
+            ] {
+                let database = crate::testdb::live_database(&format!(
+                    "{definition} CREATE TABLE items (id INT PRIMARY KEY, payload {column_type});
+                     CREATE PUBLICATION format_test FOR TABLE items;"
+                ));
+                database.apply("SELECT pg_create_logical_replication_slot('format_test', 'pgoutput')");
+                runtime.block_on(async {
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        crate::PgStreamingCdcSource::connect(
+                            crate::PgStreamingConfig::new(database.url(), "format_test", "format_test").binary(true),
+                            database.read(),
+                        ),
+                    ).await.expect("connection deadline");
+                    match result {
+                        Err(crate::PgStreamingError::BinaryUnavailable(super::BinaryUnavailable::AtConnect(column))) => {
+                            assert_eq!(column.schema(), "public");
+                            assert_eq!(column.table(), "items");
+                            assert_eq!(column.column(), "payload");
+                            assert_eq!(column.unsendable_type_oid(), 1033);
+                        }
+                        Err(error) => panic!("unexpected source error {error}"),
+                        Ok(_) => panic!("nested unsendable column accepted"),
+                    }
+                });
             }
-            let sendable = PgTypeRegistry::builtin().with_type(composite, true, None, [INT4, 25]);
-            assert_eq!(sendable.unsendable_within(composite), None);
         }
     }
 }

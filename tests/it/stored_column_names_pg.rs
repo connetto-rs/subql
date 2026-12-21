@@ -8,8 +8,6 @@ use diesel::sql_types::BigInt;
 #[cfg(feature = "membership-term")]
 use diesel::QueryableByName;
 use diesel::{sql_query, PgConnection, RunQueryDsl};
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Value};
 use subql::reexec::{AutoResolvingEngine, PgDieselConnector, SnapshotResult, SyncMode};
 use subql::{
@@ -20,7 +18,7 @@ use subql::{
 const LEDGER: &str = "CREATE TABLE ledger (Id INT PRIMARY KEY, Region TEXT NOT NULL, \
                       Amount INT NOT NULL);";
 
-type Engine = AutoResolvingEngine<PgChangeEvent, DefaultIds, ParserDB, SyncMode<PgDieselConnector>>;
+type Engine = AutoResolvingEngine<PgChangeEvent, DefaultIds, SyncMode<PgDieselConnector>>;
 
 fn ledger(db: &common::pg::PgDatabase) -> (PgConnection, Engine) {
     let mut conn = db.connect();
@@ -31,8 +29,8 @@ fn ledger(db: &common::pg::PgDatabase) -> (PgConnection, Engine) {
     ] {
         sql_query(statement).execute(&mut conn).expect(statement);
     }
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, LEDGER).expect("catalog");
-    let inner = SubscriptionEngine::<PgChangeEvent, DefaultIds, ParserDB>::new(catalog);
+    let catalog = db.read();
+    let inner = SubscriptionEngine::<PgChangeEvent, DefaultIds>::new(catalog);
     let engine = AutoResolvingEngine::new(inner, SyncMode(PgDieselConnector::new(db.connect())));
     (conn, engine)
 }
@@ -70,9 +68,7 @@ fn register(engine: &mut Engine, sql: &str, expected: fn(&Tier) -> bool) -> Regi
 /// A grouped `MIN` is re-read by the database, and its seed names the group
 /// and the aggregated column.
 #[test]
-#[ignore = "requires Docker"]
 fn a_grouped_reread_seed_names_each_column_as_postgres_stores_it() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let (_conn, mut engine) = ledger(&db);
     let subscription = register(
@@ -105,7 +101,6 @@ mod membership {
     use crate::common;
 
     use diesel::{sql_query, RunQueryDsl};
-    use sql_traits::structs::ParserDB;
 
     use subql::backend::{Pg18, Value};
 
@@ -124,11 +119,10 @@ mod membership {
     /// The seed read subql hands the caller selects the membership's subject
     /// by its stored name, so the server answers it.
     #[test]
-    #[ignore = "requires Docker"]
     fn a_membership_seed_names_each_column_as_postgres_stores_it() {
-        common::assert_docker_available();
         let db = common::pg_database();
         let mut conn = db.connect();
+        db.apply(deployment::ROLES);
         for statement in SCHEMA.split(';').filter(|s| !s.trim().is_empty()) {
             sql_query(statement).execute(&mut conn).expect(statement);
         }
@@ -139,10 +133,8 @@ mod membership {
         ] {
             sql_query(statement).execute(&mut conn).expect(statement);
         }
-        let engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(
-            deployment::db(SCHEMA),
-        )
-        .with_deployment(deployment::callers());
+        let engine = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(db.read())
+            .with_deployment(deployment::callers());
         let request =
             SubscriptionRequest::new(1u64, TERM).subscriber(Value::String("alice".into()));
         let TermDescription::Membership(description) =

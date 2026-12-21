@@ -1,5 +1,6 @@
 use core::future::Future;
 use core::marker::PhantomData;
+use pg_diesel::PgDieselDatabase;
 use std::sync::Arc;
 
 use diesel::sql_types::{Array, Bool, Nullable, Text};
@@ -9,7 +10,6 @@ use futures_util::future::{try_join, try_join_all};
 use hashbrown::HashMap;
 use parking_lot::Mutex;
 use rlsish::{Answer, Request, Residual, ResidualGate, SetResidual};
-use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::Deployment;
 
 use super::judging::{JudgeError, Question, Rules, WriteJudgement};
@@ -79,8 +79,8 @@ impl From<diesel::result::Error> for PostgresPolicyError {
 ///
 /// The pool's connections log in as the deployment's login role, which has
 /// to be a member of every role a watcher acts as.
-pub struct PostgresPolicy<DB, W, V = Pg18> {
-    rules: Rules<DB>,
+pub struct PostgresPolicy<W, V = Pg18> {
+    rules: Rules,
     pool: Pool<AsyncPgConnection>,
     residuals: Mutex<HashMap<ResidualKey, Arc<Residual>>>,
     set_residuals: Mutex<HashMap<ResidualKey, Arc<SetResidual>>>,
@@ -148,7 +148,7 @@ fn record(verdicts: &mut [Verdict], position: usize, answer: &Answer) {
     }
 }
 
-impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
+impl<W, V> PostgresPolicy<W, V> {
     /// Judge rows of `database` for the roles and settings `deployment`
     /// declares, asking `pool` what the rows alone leave undecided.
     ///
@@ -159,7 +159,7 @@ impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
     /// when a gate raises on every row for the request holding no caller, as
     /// [`rlsish::Error::AbsentCallerRaises`].
     pub fn new(
-        database: Arc<DB>,
+        database: Arc<PgDieselDatabase>,
         deployment: Deployment,
         pool: Pool<AsyncPgConnection>,
     ) -> Result<Self, JudgeError> {
@@ -180,9 +180,9 @@ impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
     /// [`JudgeError`] when the catalogs cannot list a table or its columns,
     /// `rlsish` cannot walk a table's `SELECT` policies, or a gate raises on
     /// every row for the request holding no caller.
-    pub fn following<S: DatabaseLike>(
-        served: &S,
-        live: Arc<DB>,
+    pub fn following(
+        served: &PgDieselDatabase,
+        live: Arc<PgDieselDatabase>,
         deployment: Deployment,
         pool: Pool<AsyncPgConnection>,
     ) -> Result<Self, JudgeError> {
@@ -194,7 +194,7 @@ impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
 
     /// Judge rows by `rules`, asking `pool` what the rows alone leave
     /// undecided.
-    fn judging(rules: Rules<DB>, pool: Pool<AsyncPgConnection>) -> Self {
+    fn judging(rules: Rules, pool: Pool<AsyncPgConnection>) -> Self {
         Self {
             rules,
             pool,
@@ -530,9 +530,8 @@ async fn ask(
     Ok(residual.answer(Ok(()), &clauses))
 }
 
-impl<DB, W, V> VisibilityPolicy for PostgresPolicy<DB, W, V>
+impl<W, V> VisibilityPolicy for PostgresPolicy<W, V>
 where
-    DB: DatabaseLike + Send + Sync,
     W: Reader + Send + Sync,
     V: PgVersion + 'static,
 {
@@ -639,9 +638,8 @@ where
     }
 }
 
-impl<DB, W, V> PolicyReach for PostgresPolicy<DB, W, V>
+impl<W, V> PolicyReach for PostgresPolicy<W, V>
 where
-    DB: DatabaseLike + Send + Sync,
     W: Reader + Send + Sync,
     V: PgVersion + 'static,
 {

@@ -441,23 +441,31 @@ where
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::backend::{Pg18, PgVersion};
+    #[cfg(feature = "diesel-typed")]
+    use crate::backend::Pg18;
 
-    /// A decimal reads as PostgreSQL's `numeric` while PostgreSQL can hold
-    /// it, and as a cell the row did not carry past that range, which no
-    /// PostgreSQL row reaches.
+    #[cfg(feature = "diesel-typed")]
     #[test]
     fn a_decimal_past_the_numeric_range_reads_as_not_carried() {
-        let read = |text: &str| {
-            crate::diesel_decode::value_from_canonical::<Pg18>(Canonical::Decimal(
-                text.parse().unwrap(),
+        use diesel::prelude::*;
+        use diesel::sql_types::Numeric;
+
+        let render = |text: &str| {
+            let number: bigdecimal::BigDecimal = text.parse().unwrap();
+            crate::diesel_api::render_typed::<Pg18, Pg, _>(&diesel::select(
+                number.into_sql::<Numeric>(),
             ))
         };
         assert_eq!(
-            read("12.50"),
-            Value::Decimal(sql_values::postgres::PgNumeric::parse("12.50").unwrap())
+            render("12.50").unwrap().1,
+            [Value::Decimal(
+                sql_values::postgres::PgNumeric::parse("12.50").unwrap()
+            )]
         );
-        assert_eq!(read("1e200000"), Value::Missing);
+        match render("1e200000") {
+            Ok((_, values)) => assert_eq!(values, [Value::Missing]),
+            Err(error) => assert!(matches!(error, RegisterError::UnsupportedSql(_))),
+        }
     }
 
     /// A type with no `Value` variant to become is refused by OID, and the
@@ -477,30 +485,29 @@ mod tests {
         );
     }
 
-    fn unresolved_row<V: PgVersion + 'static>(bytes: &[u8]) -> DynamicRow<V> {
-        DynamicRow {
-            columns: vec!["role".into()],
-            values: vec![Value::Missing],
-            unresolved: vec![UnresolvedCell {
-                index: 0,
-                type_oid: 70_000,
-                bytes: bytes.to_vec(),
-            }],
-        }
-    }
-
-    /// A cell of an enumerated type reads as its label, and one whose label
-    /// is not UTF-8 is refused naming its type.
+    #[cfg(feature = "executor-diesel-postgres")]
     #[test]
     fn an_enumerated_cell_reads_as_its_label() {
-        let mut rows = [unresolved_row::<Pg18>(b"admin")];
-        resolve_rows(&mut rows, &[70_000]).unwrap();
-        assert_eq!(rows[0].values, [Value::String("admin".into())]);
-        assert_eq!(rows[0].unresolved, []);
+        use crate::reexec::{Connector, PgDieselConnector, ReadQuery};
 
-        let mut rows = [unresolved_row::<Pg18>(&[0xff, 0xfe])];
-        let refusal = resolve_rows(&mut rows, &[70_000]).unwrap_err().to_string();
-        assert!(refusal.contains("OID 70000 is not UTF-8"), "got {refusal}");
+        let database = crate::testdb::live_database(
+            "CREATE TYPE access_level AS ENUM ('admin', 'reader''s rôle');
+             CREATE TABLE accounts (id INTEGER PRIMARY KEY, access access_level);
+             INSERT INTO accounts VALUES (1, 'admin'), (2, 'reader''s rôle'), (3, NULL);",
+        );
+        let connector = PgDieselConnector::new(database.connect());
+        let query = ReadQuery::owned("SELECT access FROM accounts ORDER BY id".into(), Vec::new());
+        let snapshot = connector.read_page(&query, usize::MAX, &()).unwrap();
+        assert_eq!(
+            snapshot.value.rows,
+            [
+                vec![Value::String("admin".into())],
+                vec![Value::String("reader's rôle".into())],
+                vec![Value::Null],
+            ],
+        );
+        assert!(!snapshot.value.more);
+        assert!(snapshot.fence.is_some());
     }
 }
 

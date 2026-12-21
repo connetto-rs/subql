@@ -10,8 +10,7 @@
 //! move the dhat profile numbers, so the arity split is pinned by the tests
 //! below rather than assumed.
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+use crate::PgDieselDatabase;
 
 use super::TestEvent;
 use crate::backend::{Pg18, Postgres, Value};
@@ -184,10 +183,10 @@ pub const fn realistic_workload_seed(subscription_ix: u64) -> u64 {
 ///
 /// # Panics
 ///
-/// Panics when the fixture DDL stops parsing.
+/// Panics if the committed catalog cannot be decoded or assembled.
 #[must_use]
-pub fn bench_catalog() -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, BASE_ORDERS_DDL).expect("bench fixture DDL parses")
+pub fn bench_catalog() -> PgDieselDatabase {
+    super::catalogs::dispatch_orders()
 }
 
 /// The `dispatch` benchmark catalog: [`bench_catalog`] plus the `folded`
@@ -198,25 +197,11 @@ pub fn bench_catalog() -> ParserDB {
 ///
 /// # Panics
 ///
-/// Panics when the fixture DDL stops parsing.
+/// Panics if the committed catalog cannot be decoded or assembled.
 #[must_use]
-pub fn bench_catalog_folded() -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, FOLDED_ORDERS_DDL).expect("bench fixture DDL parses")
+pub fn bench_catalog_folded() -> PgDieselDatabase {
+    super::catalogs::dispatch_orders_folded()
 }
-
-const BASE_ORDERS_DDL: &str = "CREATE TABLE _bench_pad (id INT);\n\
-     CREATE TABLE orders (\
-         id INT PRIMARY KEY, user_id INT, amount INT, status TEXT, \
-         priority INT, quantity INT, discount INT, tax INT, shipping INT, \
-         created_at INT\
-     );";
-
-const FOLDED_ORDERS_DDL: &str = "CREATE TABLE _bench_pad (id INT);\n\
-     CREATE TABLE orders (\
-         id INT PRIMARY KEY, user_id INT, amount INT, status TEXT, \
-         priority INT, quantity INT, discount INT, tax INT, shipping INT, \
-         created_at INT, folded TEXT COLLATE \"C\"\
-     );";
 
 /// The ten base values one seeded `orders` row carries, shared by the
 /// insert, update and delete builders so every event shape derives the

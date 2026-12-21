@@ -459,20 +459,32 @@ mod tests {
     #[test]
     fn a_file_from_another_format_is_refused() {
         let mut bytes = serialize(&payload()).expect("serialize");
-        bytes[5..7].copy_from_slice(&99u16.to_be_bytes());
-        let refused = deserialize::<DefaultIds, Pg18>(&bytes).expect_err("version is checked");
-        assert!(
-            format!("{refused}").contains("version 99"),
-            "the refusal names the version it found, got {refused}"
-        );
+        for version in [VERSION - 1, 99] {
+            bytes[5..7].copy_from_slice(&version.to_be_bytes());
+            let refused = deserialize::<DefaultIds, Pg18>(&bytes).expect_err("version is checked");
+            assert!(matches!(&refused, StorageError::Corrupt(message)
+                if message.contains(&format!("version {version}"))
+                    && message.contains(&format!("writes {VERSION}"))));
+        }
     }
 
     #[test]
     fn a_truncated_file_is_refused() {
         let bytes = serialize(&payload()).expect("serialize");
-        let refused = deserialize::<DefaultIds, Pg18>(&bytes[..bytes.len() - 3])
-            .expect_err("length is checked");
-        assert!(format!("{refused}").contains("length"), "{refused}");
+        for length in [
+            0,
+            HEADER_LEN - 1,
+            HEADER_LEN,
+            HEADER_LEN + 1,
+            bytes.len() - 3,
+        ] {
+            let refused = deserialize::<DefaultIds, Pg18>(&bytes[..length])
+                .expect_err("truncation is refused");
+            assert!(matches!(refused, StorageError::Corrupt(_)), "{refused}");
+            if length >= HEADER_LEN {
+                assert!(refused.to_string().contains("length"), "{refused}");
+            }
+        }
     }
 
     /// The payload ceiling refuses what is past it and admits what is on it.

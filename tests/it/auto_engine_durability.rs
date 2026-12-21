@@ -5,32 +5,29 @@
 //! its shards again, by a threshold or on demand.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot, SyncMode};
 use subql::testing::TestEvent;
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionId, SubscriptionRequest};
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
-type Auto = AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, ParserDB, SyncMode<NoReads>>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
+type Auto = AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, SyncMode<NoReads>>;
 
 const DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
 
 /// A store directory removed when the test ends.
-struct Store(tempfile::TempDir);
+struct Store(tempfile::TempDir, subql::PgDieselDatabase);
 
 impl Store {
     fn new() -> Self {
-        Self(tempfile::tempdir().expect("temp dir"))
+        Self(
+            tempfile::tempdir().expect("temp dir"),
+            crate::common::catalog(DDL),
+        )
     }
 
-    fn open(&self) -> subql::Restored<TestEvent<Pg18>, DefaultIds, ParserDB> {
-        Engine::with_storage(
-            ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
-            self.0.path().to_path_buf(),
-        )
-        .unwrap()
+    fn open(&self) -> subql::Restored<TestEvent<Pg18>, DefaultIds> {
+        Engine::with_storage(self.1.clone(), self.0.path().to_path_buf()).unwrap()
     }
 
     /// Reopen and wrap, and name the subscriptions the shards brought back.
@@ -103,6 +100,13 @@ fn a_threshold_set_after_a_restart_writes_every_later_registration() {
     let second = register(&mut engine, "SELECT * FROM t WHERE a > 2");
     drop(engine);
 
-    let (_, back) = store.restart();
+    let (mut engine, back) = store.restart();
     assert_eq!(back, vec![first, second]);
+    engine.set_rotation_threshold(usize::MAX);
+    let third = register(&mut engine, "SELECT * FROM t WHERE a > 3");
+    let table = subql::catalog_helpers::table_id::<Postgres>(&store.1, "t").unwrap();
+    engine.snapshot_table(table).unwrap();
+    drop(engine);
+    let (_, back) = store.restart();
+    assert_eq!(back, vec![first, second, third]);
 }

@@ -18,22 +18,17 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use parking_lot::Mutex;
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{AsyncConnector, AsyncMode, AutoResolvingEngine, RowPage, Snapshot};
 use subql::testing::TestEvent;
+use subql::PgDieselDatabase;
 use subql::{
     catalog_helpers, DefaultIds, NoCheckpoint, Registered, SubscriptionEngine, SubscriptionRequest,
     TableId, Tier,
 };
 
-pub type Engine = AutoResolvingEngine<
-    TestEvent<Pg18>,
-    DefaultIds,
-    ParserDB,
-    AsyncMode<ConcurrencyProbingConnector>,
->;
+pub type Engine =
+    AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, AsyncMode<ConcurrencyProbingConnector>>;
 
 /// Async connector that delays every `execute_scalar` and exposes
 /// peak-inflight + total-call counters.
@@ -128,16 +123,14 @@ impl AsyncConnector for ConcurrencyProbingConnector {
     }
 }
 
-fn catalog() -> ParserDB {
-    ParserDB::parse(
-        &PostgreSqlDialect {},
+fn catalog() -> PgDieselDatabase {
+    crate::common::catalog(
         "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, quantity INT, status TEXT);",
     )
-    .unwrap()
 }
 
-fn orders_id(database: &ParserDB) -> TableId {
-    catalog_helpers::table_id::<Postgres, _>(database, "orders").expect("orders table")
+fn orders_id(database: &PgDieselDatabase) -> TableId {
+    catalog_helpers::table_id::<Postgres>(database, "orders").expect("orders table")
 }
 
 fn row(id: i64, price: f64, quantity: i64) -> Vec<Value<Postgres>> {
@@ -176,7 +169,7 @@ pub fn engine_with_first_n_queries(n: usize, cap: usize, delay: Duration) -> (En
     let connector = ConcurrencyProbingConnector::new(seeded_values, delay);
     let database = catalog();
     let tid = orders_id(&database);
-    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(database);
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(database);
     let mut engine = AutoResolvingEngine::new(inner, AsyncMode::new(connector))
         .with_max_concurrent_reexecutions(cap);
 

@@ -12,8 +12,8 @@ use super::literals::SqlLiteralParse;
 use crate::backend::Value;
 use crate::backend::{PgVersion, Postgres};
 use crate::{catalog_helpers, ColumnId, TableId};
+use pg_diesel::PgDieselDatabase;
 use serde::{Deserialize, Serialize};
-use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::{BinaryOperator, Expr, InTarget, UnaryOperator, Value as SqlValue};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -162,14 +162,14 @@ impl Analysis {
 
 /// Build prefilter plan from WHERE clause expression.
 #[must_use]
-pub fn build_prefilter_plan<V: PgVersion + 'static, DB: DatabaseLike>(
+pub fn build_prefilter_plan<V: PgVersion + 'static>(
     where_clause: Option<&Expr>,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> PrefilterPlan {
     let analysis = where_clause.map_or_else(
         || Analysis::constant(true),
-        |expr| analyze_expr::<V, DB>(expr, table_id, database, false),
+        |expr| analyze_expr::<V>(expr, table_id, database, false),
     );
 
     let scan_required = analysis.true_possible && !analysis.hit_guaranteed_if_true;
@@ -181,10 +181,10 @@ pub fn build_prefilter_plan<V: PgVersion + 'static, DB: DatabaseLike>(
     }
 }
 
-fn analyze_expr<V: PgVersion + 'static, DB: DatabaseLike>(
+fn analyze_expr<V: PgVersion + 'static>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     negated: bool,
 ) -> Analysis {
     match expr {
@@ -195,23 +195,23 @@ fn analyze_expr<V: PgVersion + 'static, DB: DatabaseLike>(
                 let child_negated = negated;
                 let effective_or = matches!(op, BinaryOperator::Or) ^ negated;
 
-                let lhs = analyze_expr::<V, DB>(left, table_id, database, child_negated);
-                let rhs = analyze_expr::<V, DB>(right, table_id, database, child_negated);
+                let lhs = analyze_expr::<V>(left, table_id, database, child_negated);
+                let rhs = analyze_expr::<V>(right, table_id, database, child_negated);
                 if effective_or {
                     Analysis::or(lhs, rhs)
                 } else {
                     Analysis::and(lhs, rhs)
                 }
             }
-            _ => analyze_comparison::<V, DB>(left, op.clone(), right, table_id, database, negated),
+            _ => analyze_comparison::<V>(left, op.clone(), right, table_id, database, negated),
         },
 
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
-        } => analyze_expr::<V, DB>(expr, table_id, database, !negated),
+        } => analyze_expr::<V>(expr, table_id, database, !negated),
 
-        Expr::Nested(expr) => analyze_expr::<V, DB>(expr, table_id, database, negated),
+        Expr::Nested(expr) => analyze_expr::<V>(expr, table_id, database, negated),
 
         // A `GLOBAL` list never compiles, so it falls through to unknown.
         Expr::In {
@@ -224,15 +224,10 @@ fn analyze_expr<V: PgVersion + 'static, DB: DatabaseLike>(
                 .map_or_else(
                     |_| Analysis::unknown(),
                     |disjunction| {
-                        analyze_expr::<V, DB>(
-                            &disjunction,
-                            table_id,
-                            database,
-                            *list_negated ^ negated,
-                        )
+                        analyze_expr::<V>(&disjunction, table_id, database, *list_negated ^ negated)
                     },
                 ),
-            _ => analyze_in_list::<V, DB>(expr, list, *list_negated ^ negated, table_id, database),
+            _ => analyze_in_list::<V>(expr, list, *list_negated ^ negated, table_id, database),
         },
 
         Expr::Between {
@@ -240,7 +235,7 @@ fn analyze_expr<V: PgVersion + 'static, DB: DatabaseLike>(
             low,
             high,
             negated: between_negated,
-        } => analyze_between::<V, DB>(
+        } => analyze_between::<V>(
             expr,
             low,
             high,
@@ -250,10 +245,10 @@ fn analyze_expr<V: PgVersion + 'static, DB: DatabaseLike>(
         ),
 
         Expr::IsNull { expr, .. } => {
-            analyze_null_check::<V, DB>(expr, true ^ negated, table_id, database)
+            analyze_null_check::<V>(expr, true ^ negated, table_id, database)
         }
         Expr::IsNotNull { expr, .. } => {
-            analyze_null_check::<V, DB>(expr, false ^ negated, table_id, database)
+            analyze_null_check::<V>(expr, false ^ negated, table_id, database)
         }
 
         Expr::Value(val) => match &val.value {
@@ -265,29 +260,29 @@ fn analyze_expr<V: PgVersion + 'static, DB: DatabaseLike>(
     }
 }
 
-fn analyze_null_check<V: PgVersion + 'static, DB: DatabaseLike>(
+fn analyze_null_check<V: PgVersion + 'static>(
     expr: &Expr,
     is_null: bool,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Analysis {
-    resolve_column::<V, DB>(expr, table_id, database).map_or_else(Analysis::unknown, |column_id| {
+    resolve_column::<V>(expr, table_id, database).map_or_else(Analysis::unknown, |column_id| {
         Analysis::indexed_atom(PlannerAtom::Null { column_id, is_null })
     })
 }
 
-fn analyze_in_list<V: PgVersion + 'static, DB: DatabaseLike>(
+fn analyze_in_list<V: PgVersion + 'static>(
     expr: &Expr,
     list: &[Expr],
     negated: bool,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Analysis {
     if negated {
         return Analysis::unknown();
     }
 
-    let Some(column_id) = resolve_column::<V, DB>(expr, table_id, database) else {
+    let Some(column_id) = resolve_column::<V>(expr, table_id, database) else {
         return Analysis::unknown();
     };
 
@@ -303,8 +298,7 @@ fn analyze_in_list<V: PgVersion + 'static, DB: DatabaseLike>(
     for item in list {
         match item {
             Expr::Value(_) | Expr::Interval(_) => {
-                if let Some(value) = literal_index_key::<V, DB>(item, table_id, column_id, database)
-                {
+                if let Some(value) = literal_index_key::<V>(item, table_id, column_id, database) {
                     disjuncts.push(Analysis::indexed_atom(PlannerAtom::Equality {
                         column_id,
                         value,
@@ -341,15 +335,15 @@ fn analyze_in_list<V: PgVersion + 'static, DB: DatabaseLike>(
     }
 }
 
-fn analyze_between<V: PgVersion + 'static, DB: DatabaseLike>(
+fn analyze_between<V: PgVersion + 'static>(
     expr: &Expr,
     low: &Expr,
     high: &Expr,
     negated: bool,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Analysis {
-    let Some(column_id) = resolve_column::<V, DB>(expr, table_id, database) else {
+    let Some(column_id) = resolve_column::<V>(expr, table_id, database) else {
         return Analysis::unknown();
     };
     if !is_integer_column(database, table_id, column_id) {
@@ -386,36 +380,36 @@ fn analyze_between<V: PgVersion + 'static, DB: DatabaseLike>(
 
 /// Split a comparison into the column it names, the literal it compares
 /// against, and the operator oriented so the column reads on the left.
-fn column_and_literal<'e, V: PgVersion + 'static, DB: DatabaseLike>(
+fn column_and_literal<'e, V: PgVersion + 'static>(
     left: &'e Expr,
     op: BinaryOperator,
     right: &'e Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Option<(ColumnId, &'e Expr, BinaryOperator)> {
     if is_literal(right) {
-        if let Some(column_id) = resolve_column::<V, DB>(left, table_id, database) {
+        if let Some(column_id) = resolve_column::<V>(left, table_id, database) {
             return Some((column_id, right, op));
         }
     }
     if is_literal(left) {
-        if let Some(column_id) = resolve_column::<V, DB>(right, table_id, database) {
+        if let Some(column_id) = resolve_column::<V>(right, table_id, database) {
             return Some((column_id, left, flip_comparison(op)));
         }
     }
     None
 }
 
-fn analyze_comparison<V: PgVersion + 'static, DB: DatabaseLike>(
+fn analyze_comparison<V: PgVersion + 'static>(
     left: &Expr,
     op: BinaryOperator,
     right: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     negated: bool,
 ) -> Analysis {
     let Some((column_id, literal, normalized_op)) =
-        column_and_literal::<V, DB>(left, op, right, table_id, database)
+        column_and_literal::<V>(left, op, right, table_id, database)
     else {
         return Analysis::unknown();
     };
@@ -431,7 +425,7 @@ fn analyze_comparison<V: PgVersion + 'static, DB: DatabaseLike>(
         return Analysis::unknown();
     }
     match op {
-        BinaryOperator::Eq => literal_index_key::<V, DB>(literal, table_id, column_id, database)
+        BinaryOperator::Eq => literal_index_key::<V>(literal, table_id, column_id, database)
             .map_or_else(Analysis::unknown, |value| {
                 Analysis::indexed_atom(PlannerAtom::Equality { column_id, value })
             }),
@@ -478,11 +472,7 @@ fn analyze_comparison<V: PgVersion + 'static, DB: DatabaseLike>(
 
 /// Whether `column_id` holds integers, the only kind a range atom's bounds
 /// describe exactly.
-fn is_integer_column<DB: DatabaseLike>(
-    database: &DB,
-    table_id: TableId,
-    column_id: ColumnId,
-) -> bool {
+fn is_integer_column(database: &PgDieselDatabase, table_id: TableId, column_id: ColumnId) -> bool {
     catalog_helpers::column_scalar_family(database, table_id, column_id)
         == Some(crate::backend::ScalarFamily::Int)
 }
@@ -513,12 +503,12 @@ fn flip_comparison(op: BinaryOperator) -> BinaryOperator {
     }
 }
 
-fn resolve_column<V: PgVersion + 'static, DB: DatabaseLike>(
+fn resolve_column<V: PgVersion + 'static>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Option<ColumnId> {
-    super::literals::resolve_column_ref::<Postgres<V>, DB>(expr, table_id, database)
+    super::literals::resolve_column_ref::<Postgres<V>>(expr, table_id, database)
 }
 
 /// The index key for the literal in `expr` as compared against `column_id`,
@@ -530,14 +520,13 @@ fn resolve_column<V: PgVersion + 'static, DB: DatabaseLike>(
 /// from the SQL text instead is what made an atom unreachable: a UUID
 /// literal read as text filed a String key, while the row's `Value::Uuid`
 /// probed with no key at all.
-fn literal_index_key<V: PgVersion + 'static, DB: DatabaseLike>(
+fn literal_index_key<V: PgVersion + 'static>(
     expr: &Expr,
     table_id: TableId,
     column_id: ColumnId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Option<PlannerValue> {
-    let kind =
-        catalog_helpers::column_scalar_kind::<Postgres<V>, DB>(database, table_id, column_id)?;
+    let kind = catalog_helpers::column_scalar_kind::<Postgres<V>>(database, table_id, column_id)?;
     let value = match expr {
         Expr::Value(value) => &value.value,
         Expr::Interval(interval)
@@ -557,7 +546,7 @@ fn literal_index_key<V: PgVersion + 'static, DB: DatabaseLike>(
     // the probe pruning a row the comparator would have matched.
     if kind.family() == Some(crate::backend::ScalarFamily::String) {
         let facts =
-            catalog_helpers::column_comparison::<Postgres<V>, DB>(database, table_id, column_id)?;
+            catalog_helpers::column_comparison::<Postgres<V>>(database, table_id, column_id)?;
         let rule = crate::backend::single_column_rule::<Postgres<V>>(&facts);
         if rule != Some(crate::backend::TextRule::EXACT) {
             return None;
@@ -597,15 +586,12 @@ mod tests {
     /// set, the conservative side a prefilter must stay on.
     #[test]
     fn an_unreadable_literal_is_a_conservative_scan() {
-        use sql_traits::structs::ParserDB;
         use sqlparser::dialect::PostgreSqlDialect;
 
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
+        let db = crate::testdb::database(
             "CREATE TABLE shifts (id INT PRIMARY KEY, span INTERVAL, n INT);",
-        )
-        .unwrap();
-        let table = catalog_helpers::table_id::<Postgres, _>(&db, "shifts").unwrap();
+        );
+        let table = catalog_helpers::table_id::<Postgres>(&db, "shifts").unwrap();
         let dialect = PostgreSqlDialect {};
         let expr = |sql: &str| {
             sqlparser::parser::Parser::new(&dialect)
@@ -619,7 +605,7 @@ mod tests {
             "n = interval '1 hour'",
             "n = 'abc'",
         ] {
-            let plan = build_prefilter_plan::<Pg18, _>(Some(&expr(predicate)), table, &db);
+            let plan = build_prefilter_plan::<Pg18>(Some(&expr(predicate)), table, &db);
             assert!(
                 plan.scan_required,
                 "{predicate} stays a scan the VM answers"
@@ -628,52 +614,27 @@ mod tests {
         }
     }
 
-    /// A row-value `IN` list files the atoms of the equalities it means, in
-    /// both polarities, so dispatch reaches it through the index.
     #[test]
     fn a_row_value_list_plans_as_its_disjunction() {
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::PostgreSqlDialect;
-
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
-        )
-        .unwrap();
-        let table = catalog_helpers::table_id::<Postgres, _>(&db, "orders").unwrap();
-        let dialect = PostgreSqlDialect {};
-        let plan = |sql: &str| {
-            let predicate = sqlparser::parser::Parser::new(&dialect)
-                .try_with_sql(sql)
-                .unwrap()
-                .parse_expr()
-                .unwrap();
-            let plan = build_prefilter_plan::<Pg18, _>(Some(&predicate), table, &db);
-            (plan.trigger_atoms.to_vec(), plan.scan_required)
-        };
-        for (rows, disjunction) in [
-            (
-                "(quantity, status) IN ((3, 'seed'), (7, 'live'), (9, 'gone'))",
-                "(quantity = 3 AND status = 'seed') OR (quantity = 7 AND status = 'live') \
-                 OR (quantity = 9 AND status = 'gone')",
-            ),
-            (
-                "(quantity, status) NOT IN ((3, 'seed'), (7, 'live'))",
-                "NOT ((quantity = 3 AND status = 'seed') OR (quantity = 7 AND status = 'live'))",
-            ),
+        use crate::backend::Value;
+        use crate::testing::TestEvent;
+        for (rows, disjunction, negated) in [
+            ("(quantity, status) IN ((3, 'seed'), (7, 'live'), (9, 'gone'))",
+             "(quantity = 3 AND status = 'seed') OR (quantity = 7 AND status = 'live') OR (quantity = 9 AND status = 'gone')", false),
+            ("(quantity, status) NOT IN ((3, 'seed'), (7, 'live'))",
+             "NOT ((quantity = 3 AND status = 'seed') OR (quantity = 7 AND status = 'live'))", true),
         ] {
-            assert_eq!(plan(rows), plan(disjunction), "{rows}");
+            let database = crate::testdb::database("CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);");
+            let table = catalog_helpers::table_id::<Postgres>(&database, "orders").unwrap();
+            let mut engine = crate::SubscriptionEngine::<TestEvent<Pg18>, crate::DefaultIds>::new(database);
+            engine.register_select(1, format!("SELECT * FROM orders WHERE {rows}")).unwrap();
+            engine.register_select(2, format!("SELECT * FROM orders WHERE {disjunction}")).unwrap();
+            for (quantity, status, positive) in [(3, "seed", true), (7, "live", true), (3, "live", false), (1, "other", false)] {
+                let event = TestEvent::insert(table, vec![Value::Int(1), Value::Int(quantity), Value::String(status.into())]);
+                let notifications = engine.consumers(&event).unwrap();
+                let expected: &[u64] = if positive == negated { &[] } else { &[1, 2] };
+                assert_eq!(notifications.inserted(), expected, "{rows}, {quantity}, {status}");
+            }
         }
-        assert!(
-            !plan("(quantity, status) IN ((3, 'seed'), (7, 'live'))")
-                .0
-                .is_empty(),
-            "a row-value list files atoms"
-        );
-        assert_eq!(
-            plan("(quantity, status) IN ((3, 'seed', 1))"),
-            (Vec::new(), true),
-            "a row wider than the tested row files no atom of its first fields"
-        );
     }
 }

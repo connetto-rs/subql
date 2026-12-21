@@ -8,7 +8,6 @@ use super::engine::{Dispatched, ReadDelivery, ResolvedReads};
 use crate::backend::CdcEvent;
 use crate::backend::PgVersion;
 use crate::{Checkpoint, IdTypes};
-use sql_traits::prelude::DatabaseLike;
 
 /// One applied event, holding its notifications back until its reads run.
 ///
@@ -34,16 +33,15 @@ use sql_traits::prelude::DatabaseLike;
 /// ```
 /// use subql::backend::CdcEvent;
 /// use subql::reexec::{AutoResolvingEngine, ResolverMode};
-/// use subql::{DatabaseLike, IdTypes};
+/// use subql::IdTypes;
 ///
-/// fn queue_depth<E, I, DB, M>(
-///     engine: &mut AutoResolvingEngine<E, I, DB, M>,
+/// fn queue_depth<E, I, M>(
+///     engine: &mut AutoResolvingEngine<E, I, M>,
 ///     event: &E,
 /// ) -> usize
 /// where
 ///     E: CdcEvent,
 ///     I: IdTypes,
-///     DB: DatabaseLike + 'static,
 ///     M: ResolverMode<E::Version>,
 /// {
 ///     engine.apply(event).expect("the event applies").outstanding()
@@ -56,15 +54,14 @@ use sql_traits::prelude::DatabaseLike;
 /// ```compile_fail
 /// use subql::backend::CdcEvent;
 /// use subql::reexec::{AutoResolvingEngine, ResolverMode};
-/// use subql::{DatabaseLike, IdTypes};
+/// use subql::IdTypes;
 ///
-/// fn read_without_draining<E, I, DB, M>(
-///     engine: &mut AutoResolvingEngine<E, I, DB, M>,
+/// fn read_without_draining<E, I, M>(
+///     engine: &mut AutoResolvingEngine<E, I, M>,
 ///     event: &E,
 /// ) where
 ///     E: CdcEvent,
 ///     I: IdTypes,
-///     DB: DatabaseLike + 'static,
 ///     M: ResolverMode<E::Version>,
 /// {
 ///     let dispatch = engine.apply(event).expect("the event applies");
@@ -79,41 +76,38 @@ use sql_traits::prelude::DatabaseLike;
 /// #![deny(unused_must_use)]
 /// use subql::backend::CdcEvent;
 /// use subql::reexec::{AutoResolvingEngine, ResolverMode};
-/// use subql::{DatabaseLike, IdTypes};
+/// use subql::IdTypes;
 ///
-/// fn drop_unread<E, I, DB, M>(
-///     engine: &mut AutoResolvingEngine<E, I, DB, M>,
+/// fn drop_unread<E, I, M>(
+///     engine: &mut AutoResolvingEngine<E, I, M>,
 ///     event: &E,
 /// ) where
 ///     E: CdcEvent,
 ///     I: IdTypes,
-///     DB: DatabaseLike + 'static,
 ///     M: ResolverMode<E::Version>,
 /// {
 ///     engine.apply(event).expect("the event applies");
 /// }
 /// ```
 #[must_use = "the reads this event queued run only when this value is drained"]
-pub struct Dispatch<'engine, E, I, DB, M>
+pub struct Dispatch<'engine, E, I, M>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike,
     M: ResolverMode<E::Version>,
 {
-    engine: &'engine mut AutoResolvingEngine<E, I, DB, M>,
+    engine: &'engine mut AutoResolvingEngine<E, I, M>,
     notifications: Dispatched<I, E::Version, E::Checkpoint>,
 }
 
-impl<'engine, E, I, DB, M> Dispatch<'engine, E, I, DB, M>
+impl<'engine, E, I, M> Dispatch<'engine, E, I, M>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike,
     M: ResolverMode<E::Version>,
 {
     pub(super) const fn new(
-        engine: &'engine mut AutoResolvingEngine<E, I, DB, M>,
+        engine: &'engine mut AutoResolvingEngine<E, I, M>,
         notifications: Dispatched<I, E::Version, E::Checkpoint>,
     ) -> Self {
         Self {
@@ -135,11 +129,10 @@ where
     }
 }
 
-impl<E, I, DB, X> Dispatch<'_, E, I, DB, SyncMode<X>>
+impl<E, I, X> Dispatch<'_, E, I, SyncMode<X>>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
     X: Connector<Version = E::Version>,
 {
     /// Execute every read this event queued, delivering each installed answer
@@ -183,14 +176,13 @@ where
 
 /// Drains spelled `+ Send` like `consumers`, since a leaked auto trait does
 /// not reach a caller through the trait's associated type.
-impl<'engine, E, I, DB, X> Dispatch<'engine, E, I, DB, AsyncMode<X>>
+impl<'engine, E, I, X> Dispatch<'engine, E, I, AsyncMode<X>>
 where
     E: CdcEvent + Send + Sync,
     E::Checkpoint: Send + Sync,
     I: IdTypes,
     I::ConsumerId: Send,
     I::SessionId: Send,
-    DB: DatabaseLike + Send + Sync + 'static,
     X: AsyncConnector<Version = E::Version>,
 {
     /// Async twin of the synchronous `resolve`, with the concurrency the

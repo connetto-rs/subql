@@ -7,7 +7,6 @@ use crate::testing::TestEvent;
 use crate::TableId;
 use crate::{DefaultIds, SubscriptionEngine};
 use core::cell::RefCell;
-use sql_traits::structs::ParserDB;
 
 mod aggregates;
 mod binds;

@@ -1,8 +1,7 @@
 //! A background merge is reachable for as long as it is outstanding.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+use subql::PgDieselDatabase;
 
 use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
@@ -13,10 +12,10 @@ const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, price FLOAT, status 
 
 use crate::common::store::TempStore;
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
-fn catalog() -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL")
+fn catalog() -> PgDieselDatabase {
+    crate::common::catalog(DDL)
 }
 
 /// An engine with one shard file on disk, and the path to it.
@@ -24,7 +23,7 @@ fn engine_with_a_shard() -> (TempStore, Engine, std::path::PathBuf) {
     let store = TempStore::new();
     let path = store.path();
     let mut engine = store.open(catalog());
-    let orders = catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders").expect("orders");
+    let orders = catalog_helpers::table_id::<Postgres>(&catalog(), "orders").expect("orders");
     engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -44,38 +43,67 @@ fn engine_with_a_shard() -> (TempStore, Engine, std::path::PathBuf) {
 /// failure is lost for good.
 #[test]
 fn a_failed_merge_keeps_the_reports_of_the_merges_already_applied() {
-    let (dir, mut engine, shard) = engine_with_a_shard();
-    let orders = catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders").expect("orders");
+    {
+        let (dir, mut engine, shard) = engine_with_a_shard();
+        let orders = catalog_helpers::table_id::<Postgres>(&catalog(), "orders").expect("orders");
 
-    let corrupt = dir.path().join("corrupt.shard");
-    std::fs::write(&corrupt, b"not a shard at all").expect("write the corrupt shard");
+        let corrupt = dir.path().join("corrupt.shard");
+        std::fs::write(&corrupt, b"not a shard at all").expect("write the corrupt shard");
 
-    let good = engine
-        .merge_shards_background(orders, &[shard])
-        .expect("the first merge starts");
-    let bad = engine
-        .merge_shards_background(orders, &[corrupt])
-        .expect("the second merge starts");
-    assert!(good < bad, "the drain runs in job order");
+        let good = engine
+            .merge_shards_background(orders, &[shard])
+            .expect("the first merge starts");
+        let bad = engine
+            .merge_shards_background(orders, &[corrupt])
+            .expect("the second merge starts");
+        assert!(good < bad, "the drain runs in job order");
+        for job in [good, bad] {
+            assert!(engine
+                .wait_for_merge(job, std::time::Duration::from_secs(10))
+                .unwrap());
+        }
+        let error = engine
+            .complete_ready_merges()
+            .expect_err("both merges are ready by now, and the corrupt one fails");
+        assert_eq!(
+            error.applied.len(),
+            1,
+            "the merge applied before the failure is still reported"
+        );
+        assert!(
+            engine.pending_merges().is_empty(),
+            "both jobs are done with, one applied and one failed"
+        );
+    }
 
-    // One drain, after both workers have certainly finished. Polling would
-    // decide nothing: the corrupt job is the cheaper worker and can finish
-    // first, and a poll that catches only the healthy one consumes it, so
-    // either way the failing drain would carry nothing through no fault of
-    // the code under test.
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let error = engine
-        .complete_ready_merges()
-        .expect_err("both merges are ready by now, and the corrupt one fails");
-    assert_eq!(
-        error.applied.len(),
-        1,
-        "the merge applied before the failure is still reported"
-    );
-    assert!(
-        engine.pending_merges().is_empty(),
-        "both jobs are done with, one applied and one failed"
-    );
+    {
+        let (_dir, mut engine, shard) = engine_with_a_shard();
+
+        let _ = engine
+            .merge_shards_background(
+                catalog_helpers::table_id::<Postgres>(&catalog(), "orders").expect("orders"),
+                &[shard],
+            )
+            .expect("the merge starts");
+        assert_eq!(
+            engine.pending_merges().len(),
+            1,
+            "the merge is outstanding and nameable"
+        );
+
+        for job in engine.pending_merges() {
+            assert!(engine
+                .wait_for_merge(job, std::time::Duration::from_secs(10))
+                .unwrap());
+        }
+        let reports = engine.complete_ready_merges().expect("the drain runs");
+
+        assert_eq!(reports.len(), 1, "the dropped merge is swapped in");
+        assert!(
+            engine.pending_merges().is_empty(),
+            "nothing is left outstanding"
+        );
+    }
 }
 
 /// A merge that would drop a live answer is refused, not applied.
@@ -88,7 +116,7 @@ fn a_failed_merge_keeps_the_reports_of_the_merges_already_applied() {
 #[test]
 fn a_merge_missing_a_live_answer_is_refused() {
     let (_store, mut engine, shard) = engine_with_a_shard();
-    let orders = catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders").expect("orders");
+    let orders = catalog_helpers::table_id::<Postgres>(&catalog(), "orders").expect("orders");
 
     let _ = engine
         .merge_shards_background(orders, &[shard])
@@ -103,20 +131,12 @@ fn a_merge_missing_a_live_answer_is_refused() {
         ))
         .expect("the late answer registers");
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let outcome = loop {
-        let outcome = engine.complete_ready_merges();
-        match outcome {
-            Ok(ref reports) if reports.is_empty() => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the merge never finished"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            other => break other,
-        }
-    };
+    for job in engine.pending_merges() {
+        assert!(engine
+            .wait_for_merge(job, std::time::Duration::from_secs(10))
+            .unwrap());
+    }
+    let outcome = engine.complete_ready_merges();
 
     let Err(error) = outcome else {
         panic!("the merge was applied, dropping a live answer: {outcome:?}");
@@ -143,9 +163,9 @@ fn a_merge_missing_a_live_answer_is_refused() {
 #[test]
 fn a_merge_on_one_table_keeps_the_answers_on_another() {
     let (store, mut engine, shard) = engine_with_a_shard();
-    let orders = catalog_helpers::table_id::<Postgres, _>(&catalog(), "orders").expect("orders");
+    let orders = catalog_helpers::table_id::<Postgres>(&catalog(), "orders").expect("orders");
     let customers =
-        catalog_helpers::table_id::<Postgres, _>(&catalog(), "customers").expect("customers");
+        catalog_helpers::table_id::<Postgres>(&catalog(), "customers").expect("customers");
 
     let elsewhere = engine
         .register(SubscriptionRequest::new(
@@ -161,18 +181,13 @@ fn a_merge_on_one_table_keeps_the_answers_on_another() {
     let _ = engine
         .merge_shards_background(orders, &[shard])
         .expect("the merge starts");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let reports = engine.complete_ready_merges().expect("the drain runs");
-        if !reports.is_empty() {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the merge never finished"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    for job in engine.pending_merges() {
+        assert!(engine
+            .wait_for_merge(job, std::time::Duration::from_secs(10))
+            .unwrap());
     }
+    let reports = engine.complete_ready_merges().expect("the drain runs");
+    assert_ne!(reports, []);
 
     assert!(
         engine.unregister_subscription(elsewhere),

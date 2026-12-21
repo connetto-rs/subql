@@ -9,15 +9,13 @@
 
 use std::sync::LazyLock;
 
+use crate::PgDieselDatabase;
 use arbitrary::{Arbitrary, Unstructured};
-use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use crate::backend::{FloatWidth, IntWidth, NumericWidth, Pg18, Postgres, Value};
-use crate::compiler::bytecode::{
-    BytecodeProgram, ComparisonRef, Instruction, Quotient, ResultWidth,
-};
+use crate::compiler::bytecode::{BytecodeProgram, ComparisonRef, Instruction, ResultWidth};
 use crate::compiler::canonicalize::normalize_sql;
 use crate::compiler::parser::{compile_filter, parse_and_compile};
 use crate::compiler::vm::Vm;
@@ -25,25 +23,11 @@ use crate::persistence::codec;
 use crate::persistence::shard::{deserialize_shard, ShardPayload};
 use crate::DefaultIds;
 
-/// The permissive fuzz schema as a [`ParserDB`], parsed once per process.
-///
-/// Declares an `orders` table with column names the SQL fuzzer commonly
-/// produces (`amount`, `status`, `id`, plus generic `c0`-`c15`). SQL
-/// referencing columns or tables absent from this fixture fails SQL
-/// resolution, which is fine for crash testing.
+/// The permissive orders catalog.
 #[must_use]
-pub fn fuzz_catalog() -> &'static ParserDB {
-    static CATALOG: LazyLock<ParserDB> = LazyLock::new(|| {
-        ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (\
-                 id INT PRIMARY KEY, amount INT, status TEXT, \
-                 c0 INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, \
-                 c8 INT, c9 INT, c10 INT, c11 INT, c12 INT, c13 INT, c14 INT, c15 INT \
-             );",
-        )
-        .expect("fuzz fixture DDL parses")
-    });
+pub fn fuzz_catalog() -> &'static PgDieselDatabase {
+    static CATALOG: LazyLock<PgDieselDatabase> =
+        LazyLock::new(crate::testing::catalogs::fuzz_orders);
     &CATALOG
 }
 
@@ -119,10 +103,7 @@ pub fn arb_instruction(u: &mut Unstructured<'_>) -> arbitrary::Result<Instructio
         13 => Ok(Instruction::Add(arb_result_width(u)?)),
         14 => Ok(Instruction::Subtract(arb_result_width(u)?)),
         15 => Ok(Instruction::Multiply(arb_result_width(u)?)),
-        16 => Ok(Instruction::Divide(
-            arb_result_width(u)?,
-            Quotient::FromTheOperands,
-        )),
+        16 => Ok(Instruction::Divide(arb_result_width(u)?)),
         17 => Ok(Instruction::Modulo(arb_result_width(u)?)),
         18 => Ok(Instruction::Negate(arb_result_width(u)?)),
         19 => {
@@ -185,7 +166,7 @@ pub fn harness_parse_sql(data: &[u8]) {
         return;
     };
 
-    let _ = parse_and_compile::<Pg18, _>(sql, fuzz_catalog());
+    let _ = parse_and_compile::<Pg18>(sql, fuzz_catalog());
 }
 
 /// Generate random bytecode, a row and membership term truths, and evaluate
@@ -242,7 +223,7 @@ pub fn harness_vm_eval(data: &[u8]) {
 
 /// Feed raw bytes to shard deserialization.
 pub fn harness_deserialize_shard(data: &[u8]) {
-    let _ = deserialize_shard::<DefaultIds, _>(data, fuzz_catalog());
+    let _ = deserialize_shard::<DefaultIds>(data, fuzz_catalog());
 }
 
 /// Two spellings with one canonical form share one compiled program, so a
@@ -263,7 +244,7 @@ pub fn harness_canonicalize(data: &[u8]) {
     let Ok(canonical) = normalize_sql(&sql, &dialect) else {
         return;
     };
-    let Ok((table, written)) = parse_and_compile::<Pg18, _>(&sql, fuzz_catalog()) else {
+    let Ok((table, written)) = parse_and_compile::<Pg18>(&sql, fuzz_catalog()) else {
         return;
     };
     let restated = Parser::new(&dialect)
@@ -272,8 +253,8 @@ pub fn harness_canonicalize(data: &[u8]) {
         .unwrap_or_else(|e| {
             panic!("{canonical}, the canonical form of {sql}, does not parse: {e}")
         });
-    let restated_program = compile_filter::<Pg18, _>(&restated, table, fuzz_catalog())
-        .unwrap_or_else(|e| {
+    let restated_program =
+        compile_filter::<Pg18>(&restated, table, fuzz_catalog()).unwrap_or_else(|e| {
             panic!("{canonical}, the canonical form of {sql}, does not compile: {e}")
         });
 

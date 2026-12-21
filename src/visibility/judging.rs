@@ -1,10 +1,11 @@
 //! What [`LocalPolicy`](super::LocalPolicy) and `PostgresPolicy` share: the
 //! schema and deployment they judge by, and the statement each question is.
 
+use pg_diesel::model_metadata::PgTable;
+use pg_diesel::PgDieselDatabase;
 use std::sync::Arc;
 
 use rlsish::{Answer, Image, Request, Statement};
-use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::Deployment;
 
 use super::reach::Reach;
@@ -68,14 +69,14 @@ impl Question {
 /// The schema and deployment the policies judge rows by, with what their
 /// read answers depend on, every table and column named by the served
 /// catalog's ids.
-pub struct Rules<DB> {
-    database: Arc<DB>,
+pub struct Rules {
+    database: Arc<PgDieselDatabase>,
     deployment: Deployment,
     served: ServedIds,
     reach: Reach,
 }
 
-impl<DB: DatabaseLike> Rules<DB> {
+impl Rules {
     /// The rules of `database` under `deployment`, its policies walked once,
     /// `database` being the served catalog itself.
     ///
@@ -83,8 +84,11 @@ impl<DB: DatabaseLike> Rules<DB> {
     ///
     /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies,
     /// or a gate raises on every row for the request holding no caller.
-    pub(crate) fn new(database: Arc<DB>, deployment: Deployment) -> Result<Self, JudgeError> {
-        let served = ServedIds::identity(&*database)?;
+    pub(crate) fn new(
+        database: Arc<PgDieselDatabase>,
+        deployment: Deployment,
+    ) -> Result<Self, JudgeError> {
+        let served = ServedIds::identity(&database)?;
         Self::judging(database, deployment, served)
     }
 
@@ -95,22 +99,22 @@ impl<DB: DatabaseLike> Rules<DB> {
     ///
     /// [`JudgeError`] when `rlsish` cannot walk a table's `SELECT` policies,
     /// or a gate raises on every row for the request holding no caller.
-    pub(crate) fn following<S: DatabaseLike>(
-        served: &S,
-        live: Arc<DB>,
+    pub(crate) fn following(
+        served: &PgDieselDatabase,
+        live: Arc<PgDieselDatabase>,
         deployment: Deployment,
     ) -> Result<Self, JudgeError> {
-        let served = ServedIds::matched(served, &*live)?;
+        let served = ServedIds::matched(served, &live)?;
         Self::judging(live, deployment, served)
     }
 
     /// The rules of `database` under `deployment`, answering under `served`.
     fn judging(
-        database: Arc<DB>,
+        database: Arc<PgDieselDatabase>,
         deployment: Deployment,
         served: ServedIds,
     ) -> Result<Self, JudgeError> {
-        let reach = Reach::new(&*database, &deployment, &served)?;
+        let reach = Reach::new(&database, &deployment, &served)?;
         Ok(Self {
             database,
             deployment,
@@ -189,7 +193,7 @@ impl<DB: DatabaseLike> Rules<DB> {
                             image.as_ref().is_none_or(|image| {
                                 reading
                                     .read
-                                    .concerns(&*self.database, &self.deployment, request, image)
+                                    .concerns(&self.database, &self.deployment, request, image)
                                     .unwrap_or(true)
                             })
                         })
@@ -198,8 +202,8 @@ impl<DB: DatabaseLike> Rules<DB> {
     }
 
     /// The judged table the served `table_id` names.
-    pub(crate) fn table(&self, table_id: TableId) -> Result<&DB::Table, CatalogError> {
-        catalog_helpers::lookup_table(&*self.database, self.served.table(table_id)?.judged)
+    pub(crate) fn table(&self, table_id: TableId) -> Result<&PgTable, CatalogError> {
+        catalog_helpers::lookup_table(&self.database, self.served.table(table_id)?.judged)
     }
 
     /// `row` of the served `table_id` as `rlsish` reads it in `table`, the
@@ -207,7 +211,7 @@ impl<DB: DatabaseLike> Rules<DB> {
     pub(crate) fn image<R, V>(
         &self,
         table_id: TableId,
-        table: &DB::Table,
+        table: &PgTable,
         row: &R,
     ) -> Result<Image, JudgeError>
     where
@@ -215,7 +219,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         V: PgVersion + 'static,
     {
         let carried = &self.served.table(table_id)?.carried;
-        row_image::image_of(&*self.database, table_id, table, carried, row)
+        row_image::image_of(&self.database, table_id, table, carried, row)
     }
 
     /// The names `rlsish` looks the served `columns` of `table_id` up by,
@@ -235,7 +239,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         row: &R,
         watchers: &[W],
         verdicts: &mut [Verdict],
-    ) -> Result<UndecidedReads<'_, DB::Table>, JudgeError>
+    ) -> Result<UndecidedReads<'_>, JudgeError>
     where
         R: RowView<Version = V> + ?Sized,
         V: PgVersion + 'static,
@@ -280,7 +284,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         &self,
         write: RowWrite<'_, R>,
         watcher: &W,
-    ) -> Result<WriteJudgement<'_, DB::Table>, JudgeError>
+    ) -> Result<WriteJudgement<'_>, JudgeError>
     where
         R: RowView<Version = V> + ?Sized,
         V: PgVersion + 'static,
@@ -350,14 +354,14 @@ impl<DB: DatabaseLike> Rules<DB> {
     #[cfg(feature = "visibility-postgres")]
     pub(crate) fn residual(
         &self,
-        table: &DB::Table,
+        table: &PgTable,
         question: &Question,
         role: &str,
     ) -> Result<rlsish::Residual, rlsish::Error> {
         let reads: Vec<&str> = question.reads.iter().map(String::as_str).collect();
         let sets: Vec<&str> = question.sets.iter().map(String::as_str).collect();
         rlsish::residual(
-            &*self.database,
+            &self.database,
             table,
             question.statement(&reads, &sets),
             role,
@@ -369,14 +373,14 @@ impl<DB: DatabaseLike> Rules<DB> {
     #[cfg(feature = "visibility-postgres")]
     pub(crate) fn set_residual(
         &self,
-        table: &DB::Table,
+        table: &PgTable,
         question: &Question,
         role: &str,
     ) -> Result<rlsish::SetResidual, rlsish::Error> {
         let reads: Vec<&str> = question.reads.iter().map(String::as_str).collect();
         let sets: Vec<&str> = question.sets.iter().map(String::as_str).collect();
         rlsish::set_residual(
-            &*self.database,
+            &self.database,
             table,
             question.statement(&reads, &sets),
             role,
@@ -389,17 +393,17 @@ impl<DB: DatabaseLike> Rules<DB> {
     #[cfg(feature = "visibility-postgres")]
     pub(crate) fn row_literal(
         &self,
-        table: &DB::Table,
+        table: &PgTable,
         image: &Image,
         written: Option<&Question>,
     ) -> Result<String, rlsish::Error> {
         let Some(question) = written else {
-            return rlsish::ResidualGate::row(&*self.database, table, image, None);
+            return rlsish::ResidualGate::row(&self.database, table, image, None);
         };
         let reads: Vec<&str> = question.reads.iter().map(String::as_str).collect();
         let sets: Vec<&str> = question.sets.iter().map(String::as_str).collect();
         rlsish::ResidualGate::row(
-            &*self.database,
+            &self.database,
             table,
             image,
             Some(question.statement(&reads, &sets)),
@@ -410,7 +414,7 @@ impl<DB: DatabaseLike> Rules<DB> {
     /// `resulting` when `request` runs it.
     fn judge(
         &self,
-        table: &DB::Table,
+        table: &PgTable,
         question: &Question,
         request: &Request,
         existing: Option<&Image>,
@@ -419,7 +423,7 @@ impl<DB: DatabaseLike> Rules<DB> {
         let reads: Vec<&str> = question.reads.iter().map(String::as_str).collect();
         let sets: Vec<&str> = question.sets.iter().map(String::as_str).collect();
         rlsish::judge(
-            &*self.database,
+            &self.database,
             &self.deployment,
             table,
             question.statement(&reads, &sets),
@@ -439,9 +443,9 @@ impl<DB: DatabaseLike> Rules<DB> {
         reason = "only the PostgreSQL seam asks PostgreSQL about undecided rows"
     )
 )]
-pub struct UndecidedReads<'r, T> {
+pub struct UndecidedReads<'r> {
     pub(crate) table_id: TableId,
-    pub(crate) table: &'r T,
+    pub(crate) table: &'r PgTable,
     pub(crate) image: Image,
     pub(crate) questions: Vec<(usize, Question)>,
 }
@@ -454,11 +458,11 @@ pub struct UndecidedReads<'r, T> {
         reason = "only the PostgreSQL seam asks PostgreSQL about undecided writes"
     )
 )]
-pub enum WriteJudgement<'r, T> {
+pub enum WriteJudgement<'r> {
     /// `rlsish` settled it.
     Decided(Verdict),
     /// Only PostgreSQL can settle it.
-    Undecided(UndecidedWrite<'r, T>),
+    Undecided(UndecidedWrite<'r>),
 }
 
 /// A write to `table` `rlsish` left undecided, with the row versions it
@@ -470,9 +474,9 @@ pub enum WriteJudgement<'r, T> {
         reason = "only the PostgreSQL seam asks PostgreSQL about undecided writes"
     )
 )]
-pub struct UndecidedWrite<'r, T> {
+pub struct UndecidedWrite<'r> {
     pub(crate) table_id: TableId,
-    pub(crate) table: &'r T,
+    pub(crate) table: &'r PgTable,
     pub(crate) question: Question,
     pub(crate) existing: Option<Image>,
     pub(crate) resulting: Option<Image>,

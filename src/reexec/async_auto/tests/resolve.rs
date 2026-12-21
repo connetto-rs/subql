@@ -75,57 +75,77 @@ fn async_engine_unrelated_column_update_skips_connector() {
 
 #[test]
 fn permanent_read_failure_stops_only_its_subscription() {
-    let (mut engine, table_id) = engine_with_values(vec![Value::Float(9.0)]);
-    for consumer_id in [11, 22] {
-        crate::reexec::test_fixtures::bootstrap_scalar_query(
+    for cursor_failure in [false, true] {
+        let (mut engine, table) = engine_with_values(vec![Value::Float(9.0)]);
+        let healthy = crate::reexec::test_fixtures::bootstrap_scalar_query(
             &mut engine,
-            consumer_id,
+            22,
             "SELECT MIN(price) FROM orders",
             5.0,
         );
-    }
-    engine
-        .connector()
-        .scalar_failures
-        .lock()
-        .extend([None, Some(MockError::Permanent)]);
-    engine
-        .apply_leaving_reads_queued(&delete_event(table_id, 1, 5.0))
-        .unwrap();
-    let triggers = engine.pending_reads.snapshot();
-    let deliveries = block_on(engine.resolve_collect()).unwrap();
-    assert_eq!(deliveries.stopped.len(), 1);
-    assert_eq!(deliveries.scalar_updates.len(), 1);
-    let stopped = &deliveries.stopped[0];
-    assert!(matches!(
-        stopped.error,
-        ReExecError::Connector {
-            error: MockError::Permanent,
-            ..
+        let failed = if cursor_failure {
+            let registered = engine
+                .register(
+                    SubscriptionRequest::new(11u64, "SELECT DISTINCT status FROM orders"),
+                    (),
+                )
+                .unwrap();
+            *engine.connector().cursor_failure.lock() = Some(MockError::Permanent);
+            registered.subscription_id
+        } else {
+            engine
+                .connector()
+                .scalar_failures
+                .lock()
+                .extend([None, Some(MockError::Permanent)]);
+            crate::reexec::test_fixtures::bootstrap_scalar_query(
+                &mut engine,
+                11,
+                "SELECT MAX(price) FROM orders",
+                5.0,
+            )
+        };
+        engine
+            .apply_leaving_reads_queued(&delete_event(table, 1, 5.0))
+            .unwrap();
+        let deliveries = block_on(engine.resolve_collect()).unwrap();
+        assert_eq!(deliveries.stopped.len(), 1);
+        assert_eq!(deliveries.scalar_updates.len(), 1);
+        let stopped = &deliveries.stopped[0];
+        assert!(matches!(
+            stopped.error,
+            ReExecError::Connector {
+                error: MockError::Permanent,
+                ..
+            } | ReExecError::Cursor {
+                error: crate::reexec::CursorError::Connector(MockError::Permanent),
+                ..
+            }
+        ));
+        if cursor_failure {
+            assert_eq!(stopped.subscription_id, failed);
+            assert_eq!(deliveries.scalar_updates[0].subscription_id, healthy);
         }
-    ));
-    assert!(triggers.iter().any(|trigger| {
-        trigger.subscription_id == stopped.subscription_id
-            && trigger.consumer_id == stopped.consumer_id
-    }));
-    assert_ne!(
-        deliveries.scalar_updates[0].subscription_id,
-        stopped.subscription_id
-    );
-    assert!(!engine.contexts.contains_key(&stopped.subscription_id));
-    assert_eq!(engine.pending_read_count(), 0);
-    assert!(!engine.unregister_subscription(stopped.subscription_id));
-    assert!(block_on(engine.snapshot(stopped.subscription_id))
-        .unwrap()
-        .is_none());
-    engine
-        .apply_leaving_reads_queued(&delete_event(table_id, 2, 9.0))
-        .unwrap();
-    assert!(engine
-        .pending_reads
-        .snapshot()
-        .iter()
-        .all(|trigger| { trigger.subscription_id != stopped.subscription_id }));
+        assert_ne!(
+            deliveries.scalar_updates[0].subscription_id,
+            stopped.subscription_id
+        );
+        assert_eq!(engine.pending_read_count(), 0);
+        assert!(!engine.unregister_subscription(stopped.subscription_id));
+        assert!(block_on(engine.snapshot(stopped.subscription_id))
+            .unwrap()
+            .is_none());
+        engine.connector().values.lock().push(Value::Float(12.0));
+        engine
+            .apply_leaving_reads_queued(&delete_event(table, 2, 9.0))
+            .unwrap();
+        let next = block_on(engine.resolve_collect()).unwrap();
+        assert_eq!(next.scalar_updates.len(), 1);
+        assert_ne!(
+            next.scalar_updates[0].subscription_id,
+            stopped.subscription_id
+        );
+    }
 }
 
 #[test]
@@ -167,72 +187,70 @@ fn transient_read_failure_keeps_subscription_and_delivers_healthy_answer() {
 #[test]
 fn permanent_outcome_discards_same_subscription_answers_in_either_order() {
     for permanent_first in [false, true] {
-        let (mut engine, table_id) = engine_with_values(vec![]);
-        crate::reexec::test_fixtures::bootstrap_scalar_query(
-            &mut engine,
-            11,
-            "SELECT MIN(price) FROM orders",
-            5.0,
-        );
-        engine
-            .apply_leaving_reads_queued(&delete_event(table_id, 1, 5.0))
+        let (mut engine, table) = engine_with_values(vec![]);
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(
+                    11u64,
+                    "SELECT status, MIN(price) FROM orders GROUP BY status",
+                ),
+                (),
+            )
             .unwrap();
-        let trigger = engine.pending_reads.snapshot().pop().unwrap();
-        let subscription_id = trigger.subscription_id;
-        let success = Ok((
-            trigger.clone(),
-            Resolved::Scalar {
-                value: Value::Float(9.0),
+        crate::Install::install(
+            &mut engine,
+            registered.subscription_id,
+            crate::GroupedScalarSeedInstall {
+                rows: ["paid", "open"]
+                    .into_iter()
+                    .map(|status| {
+                        vec![
+                            Value::String(status.into()),
+                            Value::Float(5.0),
+                            Value::Int(2),
+                        ]
+                    })
+                    .collect(),
                 fence: None,
             },
-        ));
-        let failure = Err((
-            trigger.clone(),
-            ReExecError::Connector {
-                subscription: subscription_id,
-                error: MockError::Permanent,
-            },
-        ));
-        let mut outcomes = if permanent_first {
-            vec![failure, success]
-        } else {
-            vec![success, failure]
-        };
-        outcomes.push(Err((
-            trigger.clone(),
-            ReExecError::Connector {
-                subscription: subscription_id,
-                error: MockError::Permanent,
-            },
-        )));
-        outcomes.push(Err((
-            trigger,
-            ReExecError::Connector {
-                subscription: subscription_id,
-                error: MockError::Unstaged("temporary"),
-            },
-        )));
-        let mut deliveries = crate::reexec::ResolvedReads::default();
-        let pages = vec![crate::reexec::engine::RowsUpdate {
-            subscription_id,
-            consumer_id: 11,
-            generation: 1,
-            columns: vec!["price".into()],
-            rows: vec![vec![Value::Float(9.0)]],
-            more: false,
-            checkpoint: None,
-        }];
+        )
+        .unwrap();
         engine
-            .apply_outcomes(outcomes, pages, &mut |delivery| {
-                deliveries.push(delivery);
-            })
-            .unwrap();
-        assert_eq!(deliveries.stopped.len(), 1);
-        assert_eq!(deliveries.stopped[0].subscription_id, subscription_id);
-        assert!(deliveries.scalar_updates.is_empty());
-        assert!(deliveries.rows_updates.is_empty());
+            .connector()
+            .pages
+            .lock()
+            .push(crate::reexec::RowPage {
+                columns: vec!["v".into(), "c1".into()],
+                rows: vec![vec![Value::Float(9.0), Value::Int(1)]],
+                more: false,
+            });
+        let failures = if permanent_first {
+            [None, Some(MockError::Permanent)]
+        } else {
+            [Some(MockError::Permanent), None]
+        };
+        engine.connector().page_failures.lock().extend(failures);
+        for (identifier, status) in [(1, "paid"), (2, "open")] {
+            let mut cells = row(identifier, 5.0);
+            cells[3] = Value::String(status.into());
+            engine
+                .apply_leaving_reads_queued(
+                    &TestEvent::<Pg18>::delete(table, cells).with_pk_columns([0u16]),
+                )
+                .unwrap();
+        }
+        assert_eq!(engine.pending_read_count(), 2);
+        let delivered = block_on(engine.resolve_collect()).unwrap();
+        assert_eq!(delivered.stopped.len(), 1);
+        assert_eq!(
+            delivered.stopped[0].subscription_id,
+            registered.subscription_id
+        );
+        assert!(delivered.aggregate_updates.is_empty());
+        assert!(delivered.scalar_updates.is_empty());
+        assert!(delivered.rows_updates.is_empty());
         assert_eq!(engine.pending_read_count(), 0);
-        assert!(!engine.unregister_subscription(subscription_id));
+        assert!(!engine.unregister_subscription(registered.subscription_id));
     }
 }
 

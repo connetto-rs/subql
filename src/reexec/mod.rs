@@ -17,28 +17,6 @@
 //! because viewers can see different rows. Such registrations return
 //! [`RegisterError::AggregatorOnRlsTable`](crate::RegisterError::AggregatorOnRlsTable)
 //! or [`RegisterError::RowCaptureOnRlsTable`](crate::RegisterError::RowCaptureOnRlsTable).
-//!
-//! ```
-//! use sql_traits::structs::ParserDB;
-//! use sqlparser::dialect::PostgreSqlDialect;
-//! use subql::backend::Pg18;
-//! use subql::testing::TestEvent;
-//! use subql::{DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest};
-//!
-//! let database = ParserDB::parse(&PostgreSqlDialect {},
-//!     "CREATE TABLE t (id INT PRIMARY KEY, amount INT); \
-//!      ALTER TABLE t ENABLE ROW LEVEL SECURITY;",
-//! )
-//! .expect("DDL parses");
-//! let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-//!     SubscriptionEngine::new(database);
-//!
-//! let count = engine.register(SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM t"));
-//! assert!(matches!(count, Err(RegisterError::AggregatorOnRlsTable { .. })));
-//!
-//! let min = engine.register(SubscriptionRequest::new(2u64, "SELECT MIN(amount) FROM t"));
-//! assert!(matches!(min, Err(RegisterError::AggregatorOnRlsTable { .. })));
-//! ```
 
 mod engine;
 pub(crate) mod maintain;

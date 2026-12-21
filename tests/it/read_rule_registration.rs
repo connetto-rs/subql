@@ -1,13 +1,18 @@
 //! Caller-bound query interest intersected with the table's read rule.
 
-use sql_traits::structs::Deployment;
-use sql_traits::structs::ParserDB;
+use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
+use sqlparser::ast::DataType;
+use std::time::Duration;
+use subql::PgDieselDatabase;
 
 use std::sync::Arc;
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::term::{TermCaller, TermDescription};
 use subql::testing::{deployment, TestEvent};
-use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
+use subql::{
+    catalog_helpers, DefaultIds, QueryProjection, SubscriptionEngine, SubscriptionRequest, TableId,
+    TierKind,
+};
 
 use crate::common::store::{StoredEngine, TempStore};
 
@@ -63,18 +68,18 @@ const QUERY: &str = "SELECT * FROM items";
 
 const MEMBERS_QUERY: &str = "SELECT * FROM docs";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn deployment() -> Deployment {
     deployment::with_settings([deployment::set("app.subjects")])
 }
 
-fn parse(ddl: &str) -> ParserDB {
-    deployment::db(ddl)
+fn parse(ddl: &str) -> PgDieselDatabase {
+    crate::common::deployment_catalog(ddl)
 }
 
-fn table_id(db: &ParserDB, name: &str) -> TableId {
-    catalog_helpers::table_id::<Postgres, _>(db, name).expect("the table is in the catalog")
+fn table_id(db: &PgDieselDatabase, name: &str) -> TableId {
+    catalog_helpers::table_id::<Postgres>(db, name).expect("the table is in the catalog")
 }
 
 fn engine_with(ddl: &str) -> (Engine, TableId) {
@@ -84,7 +89,7 @@ fn engine_with(ddl: &str) -> (Engine, TableId) {
     (engine, items)
 }
 
-fn stored_with(path: std::path::PathBuf, db: ParserDB) -> Engine {
+fn stored_with(path: std::path::PathBuf, db: PgDieselDatabase) -> Engine {
     StoredEngine::with_storage(db, path)
         .expect("the store opens")
         .into_parts()
@@ -124,54 +129,297 @@ fn item(id: i64, owner: &str, project: i64) -> Vec<Value<Postgres>> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn the_rule_admits_the_row_to_only_the_callers_it_names() {
-    let (mut engine, items) = engine_with(DDL);
-    let registered = engine
-        .register(for_user(1, "alice", &["team:a"]))
-        .expect("the rule folds into the registration");
-    assert!(
-        registered
-            .served()
-            .expect("an in-process answer")
-            .read_rule_folded,
-        "the rule is in the registered predicate"
-    );
-    engine
-        .register(for_user(2, "bob", &[]))
-        .expect("the second caller registers");
+    {
+        let (mut engine, items) = engine_with(DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &["team:a"]))
+            .expect("the rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "the rule is in the registered predicate"
+        );
+        engine
+            .register(for_user(2, "bob", &[]))
+            .expect("the second caller registers");
 
-    assert_eq!(
-        engine.predicate_count(items),
-        1,
-        "the rule is caller-independent, so every caller shares the one predicate"
-    );
+        assert_eq!(
+            engine.predicate_count(items),
+            1,
+            "the rule is caller-independent, so every caller shares the one predicate"
+        );
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
-        .expect("dispatch runs");
-    assert_eq!(notifs.inserted(), &[1], "the row names alice's identity");
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(notifs.inserted(), &[1], "the row names alice's identity");
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, item(2, "team:a", 7)))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1],
-        "the row names a subject only alice's session holds"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(2, "team:a", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the row names a subject only alice's session holds"
+        );
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, item(3, "bob", 7)))
-        .expect("dispatch runs");
-    assert_eq!(notifs.inserted(), &[2], "the row names bob's identity");
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(3, "bob", 7)))
+            .expect("dispatch runs");
+        assert_eq!(notifs.inserted(), &[2], "the row names bob's identity");
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, item(4, "carol", 7)))
-        .expect("dispatch runs");
-    assert!(
-        notifs.inserted().is_empty(),
-        "the row admits no registered caller and reaches nobody"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(4, "carol", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the row admits no registered caller and reaches nobody"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("an empty subject set is legal SQL");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "the rule is in the registered predicate"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(notifs.inserted(), &[1], "the identity admits its own row");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(2, "bob", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the empty set admits nobody and the row names no identity"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(DDL);
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1u64, SUBJECT_ONLY)
+                    .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &["bob"]))
+                    .subjects([Value::String("bob".into())]),
+            )
+            .expect("the interest registers");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "the rule is in the registered predicate"
+        );
+        engine
+            .register(
+                SubscriptionRequest::new(2u64, SUBJECT_ONLY)
+                    .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &["alice"]))
+                    .subjects([Value::String("alice".into())]),
+            )
+            .expect("the second caller registers");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "bob", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the interest names bob as the subject"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(2, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[2],
+            "the identity admits its row only where it is stated as a subject"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(DDL);
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1u64, BOUND)
+                    .binds(vec![Value::String("keep".into())])
+                    .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &[])),
+            )
+            .expect("the bound interest registers");
+        let served = registered.served().expect("an in-process answer");
+        assert!(
+            served.read_rule_folded,
+            "the rule is in the registered predicate"
+        );
+        assert!(
+            matches!(&served.projection, QueryProjection::Columns { columns, .. } if columns.as_slice() == [0u16, 3u16]),
+            "the interest's projection is preserved, got {served:?}"
+        );
+
+        let titled = |id: i64, owner: &str, title: &str| {
+            vec![
+                Value::Int(id),
+                Value::String(owner.into()),
+                Value::Int(7),
+                Value::String(title.into()),
+            ]
+        };
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, titled(1, "alice", "keep")))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the interest and the rule both admit the row"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, titled(2, "alice", "drop")))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the rule admits the caller and the interest refuses the row"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, titled(3, "bob", "keep")))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the interest admits the row and the rule names bob"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(TO_PUBLIC_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "a TO PUBLIC rule grants every role and folds in"
+        );
+        engine
+            .register(for_user(2, "bob", &[]))
+            .expect("the second caller registers");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(notifs.inserted(), &[1], "the row names alice's identity");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(2, "carol", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the row admits no registered caller and reaches nobody"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(DDL);
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1u64, SUBJECT_ONLY)
+                    .subscriber(Value::String("alice".into()))
+                    .subjects([]),
+            )
+            .expect("an empty subject set is legal SQL");
+        assert_eq!(
+            registered.tier.kind(),
+            TierKind::InProcess,
+            "the empty set is maintained in process"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the identity is a separate slot and the empty set admits nobody"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(2, "bob", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "a subject nobody states admits no row"
+        );
+    }
+
+    {
+        const ALICE: &str = "550e8400-e29b-41d4-a716-446655440000";
+        const BOB: &str = "550e8400-e29b-41d4-a716-446655440001";
+        let uuid = |text: &str| {
+            Value::<Postgres>::Uuid(sql_values::postgres::PgUuid::parse(text).expect("a uuid"))
+        };
+        for rule in [
+            "owner = NULLIF(current_setting('app.user_id', true), '')::uuid",
+            "(owner = (NULLIF(current_setting('app.user_id'::text, true), ''::text))::uuid)",
+            "owner = current_setting('app.user_id', true)::uuid",
+            "(owner = (current_setting('app.user_id'::text, true))::uuid)",
+        ] {
+            let db = parse(&format!(
+                "CREATE TABLE owned(id INTEGER PRIMARY KEY, owner UUID);
+                 ALTER TABLE owned ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY owned_p ON owned FOR ALL USING ({rule});"
+            ));
+            let owned = table_id(&db, "owned");
+            let mut engine: Engine =
+                SubscriptionEngine::new(db).with_deployment(deployment::with_settings([
+                    SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Uuid))
+                        .expect("a caller setting"),
+                    deployment::set("app.subjects"),
+                ]));
+            let registered = engine
+                .register(
+                    SubscriptionRequest::new(1u64, "SELECT * FROM owned")
+                        .subscriber(uuid(ALICE))
+                        .request(deployment::reading(ALICE, &[])),
+                )
+                .unwrap_or_else(|error| panic!("{rule}: {error:?}"));
+            assert!(
+                registered
+                    .served()
+                    .expect("an in-process answer")
+                    .read_rule_folded,
+                "{rule}"
+            );
+
+            for (id, owner, admitted) in [(1, ALICE, &[1u64][..]), (2, BOB, &[])] {
+                let notifs = engine
+                    .consumers(&TestEvent::insert(owned, vec![Value::Int(id), uuid(owner)]))
+                    .expect("dispatch runs");
+                assert_eq!(notifs.inserted(), admitted, "{owner} under {rule}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -239,307 +487,855 @@ fn a_key_only_transfer_leaves_every_caller_unanswered() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn a_restrictive_policy_intersects_the_union() {
-    let (mut engine, items) = engine_with(RESTRICTIVE_DDL);
-    let registered = engine
-        .register(for_user(1, "alice", &[]))
-        .expect("the rule folds into the registration");
-    assert!(
-        registered
-            .served()
-            .expect("an in-process answer")
-            .read_rule_folded,
-        "the barrier is in the registered predicate"
-    );
+    {
+        let (mut engine, items) = engine_with(RESTRICTIVE_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "the barrier is in the registered predicate"
+        );
 
-    let titled = |id: i64, owner: &str, title: &str| {
-        vec![
-            Value::Int(id),
-            Value::String(owner.into()),
-            Value::Int(7),
-            Value::String(title.into()),
-        ]
-    };
+        let titled = |id: i64, owner: &str, title: &str| {
+            vec![
+                Value::Int(id),
+                Value::String(owner.into()),
+                Value::Int(7),
+                Value::String(title.into()),
+            ]
+        };
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, titled(1, "alice", "shared")))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1],
-        "the deployment's arm and the barrier both admit the row"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, titled(1, "alice", "shared")))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the deployment's arm and the barrier both admit the row"
+        );
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, titled(2, "alice", "x")))
-        .expect("dispatch runs");
-    assert!(
-        notifs.inserted().is_empty(),
-        "the deployment's arm admits the row and the barrier refuses it"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, titled(2, "alice", "x")))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the deployment's arm admits the row and the barrier refuses it"
+        );
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, titled(3, "bob", "shared")))
-        .expect("dispatch runs");
-    assert!(
-        notifs.inserted().is_empty(),
-        "the barrier admits the row and the deployment's arm names bob"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, titled(3, "bob", "shared")))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the barrier admits the row and the deployment's arm names bob"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(UNION_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "both permissive arms are in the registered predicate"
+        );
+
+        let titled = |id: i64, owner: &str, title: &str| {
+            vec![
+                Value::Int(id),
+                Value::String(owner.into()),
+                Value::Int(7),
+                Value::String(title.into()),
+            ]
+        };
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, titled(1, "alice", "x")))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the deployment's arm admits the row"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, titled(2, "bob", "public")))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the public arm admits the row nobody owns"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, titled(3, "bob", "x")))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "no arm admits the row and it reaches nobody"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(ROLE_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "no policy grants the acting role, so PostgreSQL shows it no row"
+        );
+        engine
+            .register(for_user(2, "bob", &[]))
+            .expect("the second caller registers");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the auditor's policy grants neither caller"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(PUBLIC_PLUS_ROLE_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "the auditor's arm does not apply to the acting role"
+        );
+        engine
+            .register(for_user(2, "bob", &[]))
+            .expect("the second caller registers");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(notifs.inserted(), &[1], "the row names alice's identity");
+    }
+
+    {
+        let (mut engine, items) = engine_with(ROLE_WRITE_ONLY_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "the role-limited write arm does not reach the read fold"
+        );
+        engine
+            .register(for_user(2, "bob", &[]))
+            .expect("the second caller registers");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(notifs.inserted(), &[1], "the row names alice's identity");
+    }
+
+    {
+        let (mut engine, items) = engine_with(NO_READ_POLICY_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the deny-by-default rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "the closed read rule is in the registered predicate"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "row security with no permissive read admits nobody, even the owner"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(WRITE_ONLY_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the deny-by-default rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "a write-only policy grants no read and the closed rule folds in"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the write policy admits no read and the row reaches no caller"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(RESTRICTIVE_ONLY_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the closed rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "a barrier with no permissive grant is in the registered predicate"
+        );
+
+        let titled = |id: i64, owner: &str, title: &str| {
+            vec![
+                Value::Int(id),
+                Value::String(owner.into()),
+                Value::Int(7),
+                Value::String(title.into()),
+            ]
+        };
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, titled(1, "alice", "shared")))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the barrier admits the row but no permissive grant admits it"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(NO_RLS_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the plain interest registers");
+        assert!(
+            !registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "a policy on a table RLS does not guard folds nothing"
+        );
+        engine
+            .register(for_user(2, "bob", &[]))
+            .expect("the second caller registers");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1, 2],
+            "the query-only predicate admits the row to every caller"
+        );
+    }
 }
 
 #[test]
 fn role_keywords_read_the_acting_role_not_a_same_named_column() {
-    for keyword in [
-        "current_role",
-        "CURRENT_ROLE",
-        "current_user",
-        "user",
-        "session_user",
-    ] {
-        let cases: [(String, &[u64]); 2] = [
-            (format!("{keyword} = 'app_user'"), &[1, 2]),
-            (
-                format!(
-                    "owner = current_setting('app.user_id', true) AND ({keyword} = 'app_user')"
+    {
+        for keyword in [
+            "current_role",
+            "CURRENT_ROLE",
+            "current_user",
+            "user",
+            "session_user",
+        ] {
+            let cases: [(String, &[u64]); 2] = [
+                (format!("{keyword} = 'app_user'"), &[1, 2]),
+                (
+                    format!(
+                        "owner = current_setting('app.user_id', true) AND ({keyword} = 'app_user')"
+                    ),
+                    &[1],
                 ),
-                &[1],
-            ),
-        ];
-        for (clause, admitted) in cases {
-            let ddl = format!(
+            ];
+            for (clause, admitted) in cases {
+                let ddl = format!(
                 "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, \"{}\" TEXT);
                  ALTER TABLE items ENABLE ROW LEVEL SECURITY;
                  CREATE POLICY items_p ON items FOR SELECT TO PUBLIC USING ({clause});",
                 keyword.to_ascii_lowercase(),
             );
+                let (mut engine, items) = engine_with(&ddl);
+                for (consumer, user) in [(1, "alice"), (2, "bob")] {
+                    let registered = engine
+                        .register(for_user(consumer, user, &[]))
+                        .expect("the rule folds into the registration");
+                    assert!(
+                        registered
+                            .served()
+                            .expect("an in-process answer")
+                            .read_rule_folded,
+                        "{clause}",
+                    );
+                }
+
+                let notifs = engine
+                    .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+                    .expect("dispatch runs");
+                assert_eq!(notifs.inserted(), admitted, "{clause}");
+            }
+        }
+    }
+
+    {
+        for keyword in ["current_role", "current_user", "user", "session_user"] {
+            let ddl = format!(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, \"{keyword}\" TEXT);
+                 ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY items_p ON items FOR SELECT TO PUBLIC USING (\"{keyword}\" = 'public');",
+            );
             let (mut engine, items) = engine_with(&ddl);
             for (consumer, user) in [(1, "alice"), (2, "bob")] {
                 let registered = engine
                     .register(for_user(consumer, user, &[]))
-                    .expect("the rule folds into the registration");
+                    .expect("the column rule folds");
                 assert!(
                     registered
                         .served()
                         .expect("an in-process answer")
                         .read_rule_folded,
-                    "{clause}",
+                    "{keyword}",
                 );
             }
 
             let notifs = engine
                 .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
                 .expect("dispatch runs");
-            assert_eq!(notifs.inserted(), admitted, "{clause}");
+            assert!(notifs.inserted().is_empty(), "{keyword}");
+
+            let mut public = item(2, "carol", 7);
+            public[3] = Value::String("public".into());
+            let notifs = engine
+                .consumers(&TestEvent::insert(items, public))
+                .expect("dispatch runs");
+            assert_eq!(notifs.inserted(), &[1, 2], "{keyword}");
         }
     }
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn a_membership_rule_describes_its_seed_and_moves_its_admissions() {
-    let db = parse(MEMBERSHIP_DDL);
-    let docs = table_id(&db, "docs");
-    let members = table_id(&db, "team_members");
-    let engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
+    {
+        let db = parse(MEMBERSHIP_DDL);
+        let docs = table_id(&db, "docs");
+        let members = table_id(&db, "team_members");
+        let engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
 
-    let described = engine
-        .describe_terms(
-            &SubscriptionRequest::new(1u64, MEMBERS_QUERY)
-                .subscriber(Value::String("alice".into()))
-                .request(deployment::reading("alice", &[])),
-        )
-        .expect("the plain query describes the rule's term");
-    let [TermDescription::Membership(membership)] = described.as_slice() else {
-        panic!("one membership seed read, got {described:?}")
-    };
-    assert_eq!(membership.pairs[0].column, "team_id");
-    assert_eq!(membership.member_table.name, "team_members");
-    assert_eq!(membership.member_subject, "user_id");
-    assert_eq!(membership.caller, TermCaller::Identity);
-    assert_eq!(membership.subject_kind, ScalarFamily::String);
+        let described = engine
+            .describe_terms(
+                &SubscriptionRequest::new(1u64, MEMBERS_QUERY)
+                    .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &[])),
+            )
+            .expect("the plain query describes the rule's term");
+        let [TermDescription::Membership(membership)] = described.as_slice() else {
+            panic!("one membership seed read, got {described:?}")
+        };
+        assert_eq!(membership.pairs[0].column, "team_id");
+        assert_eq!(membership.member_table.name, "team_members");
+        assert_eq!(membership.member_subject, "user_id");
+        assert_eq!(membership.caller, TermCaller::Identity);
+        assert_eq!(membership.subject_kind, ScalarFamily::String);
 
-    let mut engine = engine;
-    let registered = engine
-        .register(
-            SubscriptionRequest::new(1u64, MEMBERS_QUERY)
-                .subscriber(Value::String("alice".into()))
-                .request(deployment::reading("alice", &[]))
-                .term_values(vec!["team_id"], rows_of("alice", vec![Value::Int(7)])),
-        )
-        .expect("the seeded registration");
-    assert!(
-        registered
-            .served()
-            .expect("an in-process answer")
-            .read_rule_folded,
-        "the membership rule is in the registered predicate"
-    );
+        let mut engine = engine;
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1u64, MEMBERS_QUERY)
+                    .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &[]))
+                    .term_values(vec!["team_id"], rows_of("alice", vec![Value::Int(7)])),
+            )
+            .expect("the seeded registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "the membership rule is in the registered predicate"
+        );
 
-    let doc = |id: i64, team: i64| {
-        vec![
-            Value::Int(id),
-            Value::Int(team),
-            Value::String("title".into()),
-        ]
-    };
+        let doc = |id: i64, team: i64| {
+            vec![
+                Value::Int(id),
+                Value::Int(team),
+                Value::String("title".into()),
+            ]
+        };
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(docs, doc(1, 7)))
-        .expect("dispatch runs");
-    assert_eq!(notifs.inserted(), &[1], "the row is in a team alice holds");
+        let notifs = engine
+            .consumers(&TestEvent::insert(docs, doc(1, 7)))
+            .expect("dispatch runs");
+        assert_eq!(notifs.inserted(), &[1], "the row is in a team alice holds");
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(docs, doc(2, 9)))
-        .expect("dispatch runs");
-    assert!(notifs.inserted().is_empty(), "team 9 is not alice's yet");
+        let notifs = engine
+            .consumers(&TestEvent::insert(docs, doc(2, 9)))
+            .expect("dispatch runs");
+        assert!(notifs.inserted().is_empty(), "team 9 is not alice's yet");
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(
-            members,
-            vec![Value::Int(9), Value::String("alice".into())],
-        ))
-        .expect("dispatch runs");
-    let [narrowing] = notifs.narrowings() else {
-        panic!("the membership change narrows, got {notifs:?}")
-    };
-    assert_eq!(narrowing.subscription, registered.subscription_id);
-    assert_eq!(narrowing.table, docs);
-    assert_eq!(narrowing.columns, [1u16]);
-    assert_eq!(narrowing.values, [Value::Int(9)]);
-    assert!(narrowing.entered, "team 9 entered alice's set");
+        let notifs = engine
+            .consumers(&TestEvent::insert(
+                members,
+                vec![Value::Int(9), Value::String("alice".into())],
+            ))
+            .expect("dispatch runs");
+        let [narrowing] = notifs.narrowings() else {
+            panic!("the membership change narrows, got {notifs:?}")
+        };
+        assert_eq!(narrowing.subscription, registered.subscription_id);
+        assert_eq!(narrowing.table, docs);
+        assert_eq!(narrowing.columns, [1u16]);
+        assert_eq!(narrowing.values, [Value::Int(9)]);
+        assert!(narrowing.entered, "team 9 entered alice's set");
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(docs, doc(3, 9)))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1],
-        "the moved admission admits the row"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(docs, doc(3, 9)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the moved admission admits the row"
+        );
 
-    let notifs = engine
-        .consumers(&TestEvent::delete(
-            members,
-            vec![Value::Int(9), Value::String("alice".into())],
-        ))
-        .expect("dispatch runs");
-    let [narrowing] = notifs.narrowings() else {
-        panic!("the withdrawal narrows, got {notifs:?}")
-    };
-    assert!(!narrowing.entered, "team 9 left alice's set");
+        let notifs = engine
+            .consumers(&TestEvent::delete(
+                members,
+                vec![Value::Int(9), Value::String("alice".into())],
+            ))
+            .expect("dispatch runs");
+        let [narrowing] = notifs.narrowings() else {
+            panic!("the withdrawal narrows, got {notifs:?}")
+        };
+        assert!(!narrowing.entered, "team 9 left alice's set");
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(docs, doc(4, 9)))
-        .expect("dispatch runs");
-    assert!(
-        notifs.inserted().is_empty(),
-        "the withdrawn admission admits nobody"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(docs, doc(4, 9)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the withdrawn admission admits nobody"
+        );
+    }
+
+    {
+        let db = parse(PARENT_DDL);
+        let docs = table_id(&db, "docs");
+        let projects = table_id(&db, "projects");
+        let engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
+
+        let described = engine
+            .describe_terms(
+                &SubscriptionRequest::new(1u64, MEMBERS_QUERY)
+                    .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &[])),
+            )
+            .expect("the plain query describes the rule's term");
+        let [TermDescription::Membership(membership)] = described.as_slice() else {
+            panic!("one membership seed read, got {described:?}")
+        };
+        assert_eq!(
+            membership.pairs[0].column, "project_id",
+            "the term compares the child's foreign key"
+        );
+        assert_eq!(
+            membership.member_table.name, "projects",
+            "the admission moves through the parent table"
+        );
+        assert_eq!(
+            membership.member_subject, "owner",
+            "the parent row names the subscriber through its owner"
+        );
+        assert_eq!(membership.caller, TermCaller::Identity);
+        assert_eq!(membership.subject_kind, ScalarFamily::String);
+
+        let mut engine = engine;
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1u64, MEMBERS_QUERY)
+                    .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &[]))
+                    .term_values(vec!["project_id"], rows_of("alice", vec![Value::Int(7)])),
+            )
+            .expect("the seeded registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "the parent inheritance rule is in the registered predicate"
+        );
+
+        let doc = |id: i64, project: i64| {
+            vec![
+                Value::Int(id),
+                Value::Int(project),
+                Value::String("title".into()),
+            ]
+        };
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(docs, doc(1, 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the row sits under a project alice owns"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(docs, doc(2, 9)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "project 9 is not behind alice's gate yet"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(
+                projects,
+                vec![Value::Int(9), Value::String("alice".into())],
+            ))
+            .expect("dispatch runs");
+        let [narrowing] = notifs.narrowings() else {
+            panic!("the parent change narrows, got {notifs:?}")
+        };
+        assert_eq!(narrowing.subscription, registered.subscription_id);
+        assert_eq!(narrowing.table, docs);
+        assert_eq!(narrowing.columns, [1u16]);
+        assert_eq!(narrowing.values, [Value::Int(9)]);
+        assert!(narrowing.entered, "project 9 entered alice's gate");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(docs, doc(3, 9)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the moved admission admits the row"
+        );
+    }
 }
 
 #[test]
 fn followed_rules_judge_a_replacement_while_the_earlier_registration_keeps_its_fold() {
-    let db = parse(MEMBERSHIP_DDL);
-    let docs = table_id(&db, "docs");
-    let mut engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
-    engine
-        .register(
-            SubscriptionRequest::new(1u64, MEMBERS_QUERY)
-                .subscriber(Value::String("alice".into()))
-                .request(deployment::reading("alice", &[]))
-                .term_values(vec!["team_id"], rows_of("alice", vec![Value::Int(7)])),
-        )
-        .expect("alice registers under the membership rule");
-
-    engine.follow_access_rules(Arc::new(parse(OPEN_MEMBERSHIP_DDL)));
-
-    let bob = SubscriptionRequest::new(2u64, MEMBERS_QUERY)
-        .subscriber(Value::String("bob".into()))
-        .request(deployment::reading("bob", &[]));
-    assert!(
+    {
+        let db = parse(MEMBERSHIP_DDL);
+        let docs = table_id(&db, "docs");
+        let mut engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
         engine
-            .describe_terms(&bob)
-            .expect("the open rule describes")
-            .is_empty(),
-        "the followed rule names no membership"
-    );
-    engine
-        .register(bob)
-        .expect("bob registers under the followed rule");
+            .register(
+                SubscriptionRequest::new(1u64, MEMBERS_QUERY)
+                    .subscriber(Value::String("alice".into()))
+                    .request(deployment::reading("alice", &[]))
+                    .term_values(vec!["team_id"], rows_of("alice", vec![Value::Int(7)])),
+            )
+            .expect("alice registers under the membership rule");
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(
-            docs,
-            vec![Value::Int(1), Value::Int(9), Value::String("title".into())],
-        ))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[2],
-        "the followed rule admits team 9 to bob, and alice keeps the rule she was folded with"
-    );
+        engine.follow_access_rules(Arc::new(parse(OPEN_MEMBERSHIP_DDL)));
 
-    let report = engine
-        .unregister_query(1, MEMBERS_QUERY)
-        .expect("the original SQL reaches the earlier fold");
-    assert_eq!(
-        report.removed_bindings, 1,
-        "alice's registration is removed"
-    );
-    assert_eq!(engine.subscription_count(), 1, "bob's registration remains");
+        let bob = SubscriptionRequest::new(2u64, MEMBERS_QUERY)
+            .subscriber(Value::String("bob".into()))
+            .request(deployment::reading("bob", &[]));
+        assert!(
+            engine
+                .describe_terms(&bob)
+                .expect("the open rule describes")
+                .is_empty(),
+            "the followed rule names no membership"
+        );
+        engine
+            .register(bob)
+            .expect("bob registers under the followed rule");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(
+                docs,
+                vec![Value::Int(1), Value::Int(9), Value::String("title".into())],
+            ))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[2],
+            "the followed rule admits team 9 to bob, and alice keeps the rule she was folded with"
+        );
+
+        let report = engine
+            .unregister_query(1, MEMBERS_QUERY)
+            .expect("the original SQL reaches the earlier fold");
+        assert_eq!(
+            report.removed_bindings, 1,
+            "alice's registration is removed"
+        );
+        assert_eq!(engine.subscription_count(), 1, "bob's registration remains");
+    }
+
+    {
+        let (mut engine, items) = engine_with(DDL);
+        engine.follow_access_rules(Arc::new(parse(TITLE_DDL)));
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the followed rule folds into the registration");
+        assert!(
+            registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "the followed rule is in the registered predicate"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the followed rule reads the title, which does not name alice"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(
+                items,
+                vec![
+                    Value::Int(2),
+                    Value::String("bob".into()),
+                    Value::Int(7),
+                    Value::String("alice".into()),
+                ],
+            ))
+            .expect("dispatch runs");
+        assert_eq!(notifs.inserted(), &[1], "the title names alice");
+    }
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn unregistering_by_the_original_sql_after_a_restore() {
-    let store = TempStore::new();
-    let db = parse(DDL);
-    let items = table_id(&db, "items");
-    let mut engine = stored_with(store.path(), db);
-    engine
-        .register(for_user(1, "alice", &["team:a"]))
-        .expect("alice registers");
-    engine
-        .register(for_user(2, "bob", &[]))
-        .expect("bob registers");
-    engine
-        .snapshot_table(items)
-        .expect("the snapshot writes the shard");
-    drop(engine);
+    {
+        let store = TempStore::new();
+        let db = parse(DDL);
+        let items = table_id(&db, "items");
+        let mut engine = stored_with(store.path(), db);
+        engine
+            .register(for_user(1, "alice", &["team:a"]))
+            .expect("alice registers");
+        engine
+            .register(for_user(2, "bob", &[]))
+            .expect("bob registers");
+        engine
+            .snapshot_table(items)
+            .expect("the snapshot writes the shard");
+        drop(engine);
 
-    let mut restored = store.open(parse(DDL));
-    let notifs = restored
-        .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1],
-        "the restored fold admits its audience before the removal"
-    );
+        let mut restored = store.open(parse(DDL));
+        let notifs = restored
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the restored fold admits its audience before the removal"
+        );
 
-    let report = restored
-        .unregister_query(1, QUERY)
-        .expect("the original SQL reaches the restored fold");
-    assert_eq!(
-        report.removed_bindings, 1,
-        "the restored registration is removed"
-    );
-    assert_eq!(restored.subscription_count(), 1, "the other caller stays");
+        let report = restored
+            .unregister_query(1, QUERY)
+            .expect("the original SQL reaches the restored fold");
+        assert_eq!(
+            report.removed_bindings, 1,
+            "the restored registration is removed"
+        );
+        assert_eq!(restored.subscription_count(), 1, "the other caller stays");
 
-    let notifs = restored
-        .consumers(&TestEvent::insert(items, item(2, "alice", 7)))
-        .expect("dispatch runs");
-    assert!(
-        notifs.inserted().is_empty(),
-        "the removed caller receives nothing"
-    );
+        let notifs = restored
+            .consumers(&TestEvent::insert(items, item(2, "alice", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the removed caller receives nothing"
+        );
 
-    let notifs = restored
-        .consumers(&TestEvent::insert(items, item(3, "bob", 7)))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[2],
-        "the caller that stays keeps its audience"
-    );
+        let notifs = restored
+            .consumers(&TestEvent::insert(items, item(3, "bob", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[2],
+            "the caller that stays keeps its audience"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(DDL);
+        engine
+            .register(for_user(1, "alice", &["team:a"]))
+            .expect("the rule folds into the registration");
+
+        let report = engine
+            .unregister_query(1, QUERY)
+            .expect("the original SQL reaches the fold");
+        assert_eq!(report.removed_bindings, 1, "the registration is removed");
+        assert_eq!(engine.subscription_count(), 0, "nothing of it remains");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the removed registration receives nothing"
+        );
+    }
+
+    {
+        let store = TempStore::new();
+        let db = parse(DDL);
+        let items = table_id(&db, "items");
+        let mut engine = stored_with(store.path(), db);
+        engine
+            .register(for_user(1, "alice", &["team:a"]))
+            .expect("alice registers");
+        engine
+            .register(for_user(2, "bob", &[]))
+            .expect("bob registers");
+        engine
+            .snapshot_table(items)
+            .expect("the snapshot writes the shard");
+        drop(engine);
+
+        let mut restored = store.open(parse(DDL));
+        assert_eq!(
+            restored.subscription_count(),
+            2,
+            "both folds come back without a translator attached"
+        );
+
+        let notifs = restored
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the persisted identity admission survives the restore"
+        );
+
+        let notifs = restored
+            .consumers(&TestEvent::insert(items, item(2, "team:a", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the persisted subject admission survives the restore"
+        );
+
+        let notifs = restored
+            .consumers(&TestEvent::insert(items, item(3, "bob", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[2],
+            "the other caller's audience comes back too"
+        );
+
+        let notifs = restored
+            .consumers(&TestEvent::insert(items, item(4, "carol", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "a row no admission names reaches nobody"
+        );
+    }
+
+    {
+        let donor_store = TempStore::new();
+        let db = parse(DDL);
+        let items = table_id(&db, "items");
+        let mut donor = stored_with(donor_store.path(), db);
+        donor
+            .register(for_user(1, "alice", &["team:a"]))
+            .expect("alice registers");
+        donor
+            .snapshot_table(items)
+            .expect("the snapshot writes the shard");
+        let donor_shard = donor_store.path().join(format!("table_{items}.shard"));
+        drop(donor);
+
+        let live_store = TempStore::new();
+        let mut live = live_store.open(parse(DDL));
+        assert_eq!(
+            live.subscription_count(),
+            0,
+            "the live partition starts empty"
+        );
+        let job = live
+            .merge_shards_background(items, &[donor_shard])
+            .expect("the merge starts");
+        assert!(live
+            .wait_for_merge(job, Duration::from_secs(10))
+            .expect("the merge finishes"));
+        let reports = live.complete_ready_merges().expect("the drain runs");
+        assert_eq!(reports.len(), 1, "the merge is swapped in");
+        assert_eq!(live.subscription_count(), 1, "the fold's answer is live");
+
+        let notifs = live
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the merged shard carries the identity admission"
+        );
+
+        let notifs = live
+            .consumers(&TestEvent::insert(items, item(2, "team:a", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1],
+            "the merged shard carries the subject admission"
+        );
+
+        let notifs = live
+            .consumers(&TestEvent::insert(items, item(3, "bob", 7)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the merged audience admits nobody else"
+        );
+    }
 }
 
 #[test]
@@ -645,46 +1441,251 @@ fn restored_membership_watches_keep_current_grants_and_empty_claims() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn a_function_rule_the_compiler_cannot_serve_keeps_query_only_matching() {
-    const INTEREST: &str = "SELECT * FROM items WHERE project_id = $1";
-    let (mut engine, items) = engine_with(FUNCTION_DDL);
-    let registered = engine
-        .register(
-            SubscriptionRequest::new(1u64, INTEREST)
-                .subscriber(Value::String("alice".into()))
-                .binds(vec![Value::Int(7)]),
-        )
-        .expect("the registration falls back to the query");
-    assert!(
-        !registered
-            .served()
-            .expect("an in-process answer")
-            .read_rule_folded,
-        "a clause the indexed compiler cannot serve is not folded in"
-    );
-    engine
-        .register(
-            SubscriptionRequest::new(2u64, INTEREST)
-                .subscriber(Value::String("bob".into()))
-                .binds(vec![Value::Int(7)]),
-        )
-        .expect("the second caller registers");
+    {
+        const INTEREST: &str = "SELECT * FROM items WHERE project_id = $1";
+        let (mut engine, items) = engine_with(FUNCTION_DDL);
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1u64, INTEREST)
+                    .subscriber(Value::String("alice".into()))
+                    .binds(vec![Value::Int(7)]),
+            )
+            .expect("the registration falls back to the query");
+        assert!(
+            !registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "a clause the indexed compiler cannot serve is not folded in"
+        );
+        engine
+            .register(
+                SubscriptionRequest::new(2u64, INTEREST)
+                    .subscriber(Value::String("bob".into()))
+                    .binds(vec![Value::Int(7)]),
+            )
+            .expect("the second caller registers");
 
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
-        .expect("dispatch runs");
-    assert_eq!(
-        notifs.inserted(),
-        &[1, 2],
-        "the query-only predicate admits the row to every caller"
-    );
-    let notifs = engine
-        .consumers(&TestEvent::insert(items, item(2, "alice", 8)))
-        .expect("dispatch runs");
-    assert!(
-        notifs.inserted().is_empty(),
-        "the original bound interest excludes another project"
-    );
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1, 2],
+            "the query-only predicate admits the row to every caller"
+        );
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(2, "alice", 8)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the original bound interest excludes another project"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(DDL);
+        let registered = engine
+            .register(SubscriptionRequest::new(1u64, QUERY))
+            .expect("the plain interest registers");
+        assert_eq!(
+            registered.tier.kind(),
+            TierKind::InProcess,
+            "a plain interest is maintained in process"
+        );
+        assert!(
+            !registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "nothing the caller cannot state is folded in"
+        );
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(notifs.inserted(), &[1], "the interest admits the row");
+    }
+
+    {
+        let (mut engine, items) = engine_with(UNSUPPORTED_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the registration falls back to the query");
+        assert!(
+            !registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "nothing the translator cannot classify is folded in"
+        );
+        engine
+            .register(for_user(2, "bob", &[]))
+            .expect("the second caller registers");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1, 2],
+            "the query-only predicate admits the row to every caller"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(ROLE_KEYWORD_DDL);
+        let registered = engine
+            .register(for_user(1, "alice", &[]))
+            .expect("the registration falls back to the query");
+        assert!(
+            !registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "a role keyword has no person identity to answer for"
+        );
+        engine
+            .register(for_user(2, "bob", &[]))
+            .expect("the second caller registers");
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1, 2],
+            "the query-only predicate admits the row to every caller"
+        );
+    }
+
+    {
+        let (mut engine, items) = engine_with(DDL);
+        for (consumer, sql) in [(1u64, QUERY), (2u64, SUBJECT_ONLY)] {
+            let registered = engine
+                .register(
+                    SubscriptionRequest::new(consumer, sql)
+                        .subjects([Value::String("team:a".into())]),
+                )
+                .expect("unservable policy fold keeps the original interest");
+            assert!(
+                !registered
+                    .served()
+                    .expect("query is in process")
+                    .read_rule_folded
+            );
+        }
+        assert_eq!(
+            engine
+                .consumers(&TestEvent::insert(items, item(1, "alice", 7)))
+                .expect("identity row dispatches")
+                .inserted(),
+            &[1],
+        );
+        assert_eq!(
+            engine
+                .consumers(&TestEvent::insert(items, item(2, "team:a", 7)))
+                .expect("subject row dispatches")
+                .inserted(),
+            &[1, 2],
+        );
+    }
+
+    {
+        const INTEREST: &str = "SELECT * FROM docs WHERE project_id = $1";
+        let db = parse(&format!(
+            "{PARENT_DDL} ALTER TABLE projects ENABLE ROW LEVEL SECURITY;"
+        ));
+        let docs = table_id(&db, "docs");
+        let mut engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment());
+        for (consumer, owner) in [(1u64, "alice"), (2, "bob")] {
+            let registered = engine
+                .register(
+                    SubscriptionRequest::new(consumer, INTEREST)
+                        .subscriber(Value::String(owner.into()))
+                        .binds(vec![Value::Int(7)]),
+                )
+                .expect("the original interest remains serveable");
+            assert!(
+                !registered
+                    .served()
+                    .expect("the query is served in process")
+                    .read_rule_folded
+            );
+        }
+        let doc = |project| {
+            vec![
+                Value::Int(101),
+                Value::Int(project),
+                Value::String("title".into()),
+            ]
+        };
+        assert_eq!(
+            engine
+                .consumers(&TestEvent::insert(docs, doc(7)))
+                .expect("the original interest admits its project")
+                .inserted(),
+            &[1, 2]
+        );
+        assert_eq!(
+            engine
+                .consumers(&TestEvent::insert(docs, doc(9)))
+                .expect("the original interest rejects another project")
+                .inserted(),
+            &[] as &[u64]
+        );
+    }
+
+    {
+        const INTEREST: &str = "SELECT * FROM items WHERE id = $1";
+        let db = parse(FLOAT_RULE_DDL);
+        let items = table_id(&db, "items");
+        let mut engine: Engine = SubscriptionEngine::new(db)
+            .with_deployment(deployment::with_settings([deployment::scalar("app.score")]));
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1u64, INTEREST)
+                    .subscriber(Value::String("alice".into()))
+                    .binds(vec![Value::Int(1)]),
+            )
+            .expect("the registration falls back to the query");
+        assert!(
+            !registered
+                .served()
+                .expect("an in-process answer")
+                .read_rule_folded,
+            "a rule the planner cannot key a lookup on is not folded in"
+        );
+        engine
+            .register(
+                SubscriptionRequest::new(2u64, INTEREST)
+                    .subscriber(Value::String("bob".into()))
+                    .binds(vec![Value::Int(1)]),
+            )
+            .expect("the second caller registers");
+
+        let row = |id: i64, score: f64| vec![Value::Int(id), Value::Float(score)];
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, row(1, 3.5)))
+            .expect("dispatch runs");
+        assert_eq!(
+            notifs.inserted(),
+            &[1, 2],
+            "the query-only predicate admits the row to every caller"
+        );
+        let notifs = engine
+            .consumers(&TestEvent::insert(items, row(2, 7.25)))
+            .expect("dispatch runs");
+        assert!(
+            notifs.inserted().is_empty(),
+            "the original bound interest excludes another primary key"
+        );
+    }
 }
 
 /// The guard folds whichever pattern operator it is spelled with, since the
@@ -839,3 +1840,97 @@ fn a_batch_reregistration_of_a_live_caller_keeps_its_binding() {
         "the row admits nobody registered"
     );
 }
+
+const UNION_DDL: &str =
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_p ON items FOR ALL USING (
+       owner = current_setting('app.user_id', true)
+       OR owner = ANY(string_to_array(current_setting('app.subjects', true), ',')));
+     CREATE POLICY items_public ON items FOR ALL USING (title = 'public');";
+
+const UNSUPPORTED_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_p ON items FOR ALL USING (owner = current_setting('app.tenant_id', true));";
+
+const ROLE_DDL: &str = "CREATE ROLE auditor;
+     CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_p ON items FOR SELECT TO auditor USING (
+       owner = current_setting('app.user_id', true)
+       OR owner = ANY(string_to_array(current_setting('app.subjects', true), ',')));";
+
+const PUBLIC_PLUS_ROLE_DDL: &str = "CREATE ROLE auditor;
+     CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_p ON items FOR ALL USING (
+       owner = current_setting('app.user_id', true));
+     CREATE POLICY items_auditor ON items FOR ALL TO auditor USING (title = 'audit');";
+
+const TO_PUBLIC_DDL: &str =
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_p ON items FOR ALL TO PUBLIC USING (
+       owner = current_setting('app.user_id', true));";
+
+const ROLE_WRITE_ONLY_DDL: &str = "CREATE ROLE auditor;
+     CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_p ON items FOR ALL USING (
+       owner = current_setting('app.user_id', true));
+     CREATE POLICY items_ins ON items FOR INSERT TO auditor WITH CHECK (
+       owner = current_setting('app.user_id', true));";
+
+const ROLE_KEYWORD_DDL: &str =
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_p ON items FOR ALL USING (owner = current_user);";
+
+const NO_READ_POLICY_DDL: &str =
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;";
+
+const TITLE_DDL: &str =
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_p ON items FOR ALL USING (
+       title = current_setting('app.user_id', true)
+       OR title = ANY(string_to_array(current_setting('app.subjects', true), ',')));";
+
+const WRITE_ONLY_DDL: &str =
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_ins ON items FOR INSERT WITH CHECK (
+       owner = current_setting('app.user_id', true));";
+
+const RESTRICTIVE_ONLY_DDL: &str =
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_shared ON items AS RESTRICTIVE FOR ALL USING (title = 'shared');";
+
+const NO_RLS_DDL: &str =
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT, project_id INTEGER, title TEXT);
+     CREATE POLICY items_p ON items FOR ALL USING (
+       owner = current_setting('app.user_id', true)
+       OR owner = ANY(string_to_array(current_setting('app.subjects', true), ',')));";
+
+const PARENT_DDL: &str =
+    "CREATE TABLE projects(id INTEGER PRIMARY KEY, owner TEXT);
+     CREATE POLICY projects_p ON projects FOR ALL USING (
+       owner = current_setting('app.user_id', true));
+     CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id), title TEXT);
+     ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY docs_p ON docs FOR ALL USING (
+       EXISTS (SELECT 1 FROM projects
+               WHERE projects.id = docs.project_id
+                 AND projects.owner = current_setting('app.user_id', true)));";
+
+const FLOAT_RULE_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, score REAL);
+     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+     CREATE POLICY items_p ON items FOR ALL USING (
+       score = current_setting('app.score', true)::float8);";
+
+const SUBJECT_ONLY: &str = "SELECT * FROM items \
+     WHERE owner = ANY(string_to_array(current_setting('app.subjects', true), ','))";
+
+const BOUND: &str = "SELECT id, title FROM items WHERE title = $1";

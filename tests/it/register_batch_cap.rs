@@ -9,16 +9,13 @@
 
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
-
 use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{DefaultIds, EvictionPolicy, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 /// `EvictByConsumer` takes the seat from the consumer holding the most.
 ///
@@ -28,7 +25,7 @@ type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 /// consumer holding one seat pays for the one holding two.
 #[test]
 fn evicting_by_consumer_takes_a_seat_from_the_largest_holder() {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+    let catalog = crate::common::catalog(DDL);
     let mut engine: Engine =
         SubscriptionEngine::new(catalog).with_max_subscriptions(3, EvictionPolicy::EvictByConsumer);
 

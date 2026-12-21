@@ -13,6 +13,8 @@
 //! [`column_scalar_kind`], [`column_comparison`], [`table_has_rls`].
 
 use crate::backend::{Backend, PgVersion, Postgres};
+use pg_diesel::model_metadata::PgTable;
+use pg_diesel::PgDieselDatabase;
 use sql_traits::{
     prelude::{ColumnLike, DataTypeLike, DatabaseLike, TableLike},
     structs::{FingerprintError, SchemaFingerprint, TargetName},
@@ -36,8 +38,8 @@ fn parts_target<'a>(schema: Option<&'a str>, name: &'a str) -> TargetName<'a> {
     }
 }
 
-fn table_id_for_parts<DB: DatabaseLike>(
-    database: &DB,
+fn table_id_for_parts(
+    database: &PgDieselDatabase,
     schema: Option<&str>,
     table_name: &str,
     case: sql_traits::structs::IdentifierCase,
@@ -51,7 +53,7 @@ fn table_id_for_parts<DB: DatabaseLike>(
 
 /// The name a table is looked up by in another catalog of the same
 /// database, as `table`'s own catalog writes it.
-pub(crate) fn written_target<T: TableLike>(table: &T) -> TargetName<'_> {
+pub(crate) fn written_target(table: &PgTable) -> TargetName<'_> {
     let target = TargetName::new(table.table_name(), table.table_name_is_quoted());
     match table.table_schema() {
         Some(schema) => target.with_schema(schema, table.table_schema_is_quoted()),
@@ -64,8 +66,8 @@ pub(crate) fn written_target<T: TableLike>(table: &T) -> TargetName<'_> {
     feature = "apply-patchset-sqlite",
     feature = "apply-patchset-postgres-async",
 ))]
-pub(crate) fn table_id_by_diffset_name<DB: DatabaseLike>(
-    database: &DB,
+pub(crate) fn table_id_by_diffset_name(
+    database: &PgDieselDatabase,
     table_name: &str,
 ) -> Result<Option<TableId>, sql_traits::errors::LookupError> {
     let table = database.table_by_target(
@@ -79,8 +81,8 @@ pub(crate) fn table_id_by_diffset_name<DB: DatabaseLike>(
 
 /// Resolve separate schema and relation values under the engine's wire policy.
 #[must_use]
-pub(crate) fn table_id_in_schema<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub(crate) fn table_id_in_schema<V: PgVersion + 'static>(
+    database: &PgDieselDatabase,
     schema: Option<&str>,
     table_name: &str,
 ) -> Option<TableId> {
@@ -96,20 +98,20 @@ pub(crate) fn table_id_in_schema<V: PgVersion + 'static, DB: DatabaseLike>(
 /// quoted identifier names, so on PostgreSQL a stored `Owner` reaches the
 /// quoted `"Owner"` and never folds to `owner`.
 #[cfg(feature = "membership-term")]
-pub(crate) fn stored_column_id<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub(crate) fn stored_column_id<V: PgVersion + 'static>(
+    database: &PgDieselDatabase,
     table: TableId,
     column: &str,
 ) -> Option<ColumnId> {
-    column_id_for_name::<Postgres<V>, DB>(database, table, column, true)
+    column_id_for_name::<Postgres<V>>(database, table, column, true)
 }
 
 /// `columns` of `table` as the quoted stored names `rlsish` looks them up by,
 /// every column for [`None`].
-pub(crate) fn quoted_column_names<DB: DatabaseLike>(
-    database: &DB,
+pub(crate) fn quoted_column_names(
+    database: &PgDieselDatabase,
     table_id: TableId,
-    table: &DB::Table,
+    table: &PgTable,
     columns: Option<&[ColumnId]>,
 ) -> Result<Vec<String>, crate::CatalogError> {
     let lookup = |error| crate::CatalogError::Lookup {
@@ -155,11 +157,11 @@ fn quoted_name<C: ColumnLike>(column: &C) -> String {
 /// [`Backend::WRITTEN_TABLE_NAME_CASE`]
 /// ignores quoting is answered every name as written.
 #[must_use]
-pub fn table_name<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub fn table_name<V: PgVersion + 'static>(
+    database: &PgDieselDatabase,
     table_id: TableId,
 ) -> Option<String> {
-    stored_table_name::<V, DB>(database, table_id)
+    stored_table_name::<V>(database, table_id)
         .ok()
         .map(|stored| stored.name.into_owned())
 }
@@ -204,8 +206,8 @@ impl StoredTableName<'_> {
 /// comparison reaches more than one, or when the table's index exceeds
 /// `u32::MAX`.
 #[must_use]
-pub fn stored_table_id<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub fn stored_table_id<V: PgVersion + 'static>(
+    database: &PgDieselDatabase,
     stored: &StoredTableName<'_>,
 ) -> Option<TableId> {
     table_id_for_parts(
@@ -222,18 +224,16 @@ pub fn stored_table_id<V: PgVersion + 'static, DB: DatabaseLike>(
 ///
 /// [`CatalogError::UnknownTable`](crate::CatalogError::UnknownTable) when the
 /// catalog knows no such table.
-pub(crate) fn stored_table_name<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub(crate) fn stored_table_name<V: PgVersion + 'static>(
+    database: &PgDieselDatabase,
     table_id: TableId,
 ) -> Result<StoredTableName<'_>, crate::CatalogError> {
-    Ok(stored_name_of::<V, _>(lookup_table(database, table_id)?))
+    Ok(stored_name_of::<V>(lookup_table(database, table_id)?))
 }
 
 /// The schema and name the database stores for `table`, as
 /// [`stored_table_name`] answers them.
-pub(crate) fn stored_name_of<V: PgVersion + 'static, T: TableLike>(
-    table: &T,
-) -> StoredTableName<'_> {
+pub(crate) fn stored_name_of<V: PgVersion + 'static>(table: &PgTable) -> StoredTableName<'_> {
     use sql_traits::structs::IdentifierCase;
     use std::borrow::Cow;
 
@@ -251,10 +251,10 @@ pub(crate) fn stored_name_of<V: PgVersion + 'static, T: TableLike>(
 
 /// The catalog table for `table_id`, or the typed refusal every metadata
 /// helper shares.
-pub(crate) fn lookup_table<DB: DatabaseLike>(
-    database: &DB,
+pub(crate) fn lookup_table(
+    database: &PgDieselDatabase,
     table_id: TableId,
-) -> Result<&DB::Table, crate::CatalogError> {
+) -> Result<&PgTable, crate::CatalogError> {
     usize::try_from(table_id)
         .ok()
         .and_then(|index| database.table_by_id(index))
@@ -267,8 +267,8 @@ pub(crate) fn lookup_table<DB: DatabaseLike>(
 /// [`CatalogError::UnknownTable`](crate::CatalogError::UnknownTable) for an id
 /// the catalog does not know, [`CatalogError::Lookup`](crate::CatalogError::Lookup)
 /// when the catalog itself fails to answer.
-pub fn table_arity<DB: DatabaseLike>(
-    database: &DB,
+pub fn table_arity(
+    database: &PgDieselDatabase,
     table_id: TableId,
 ) -> Result<usize, crate::CatalogError> {
     let table = lookup_table(database, table_id)?;
@@ -294,8 +294,8 @@ pub fn table_arity<DB: DatabaseLike>(
 ///
 /// See above. Propagates the validation errors from
 /// [`compute_persistence_v1`](sql_traits::structs::canonical_bytes_v1).
-pub fn schema_fingerprint<DB: DatabaseLike>(
-    database: &DB,
+pub fn schema_fingerprint(
+    database: &PgDieselDatabase,
     table_id: TableId,
 ) -> Result<Option<SchemaFingerprint>, FingerprintError> {
     let Some(table) = database.table_by_id(table_id as usize) else {
@@ -319,8 +319,8 @@ pub fn schema_fingerprint<DB: DatabaseLike>(
 /// [`CatalogError`](crate::CatalogError) when the table is unknown, a lookup
 /// fails, or a key column has no resolvable ordinal or one too wide for
 /// [`ColumnId`].
-pub fn primary_key_columns<DB: DatabaseLike>(
-    database: &DB,
+pub fn primary_key_columns(
+    database: &PgDieselDatabase,
     table_id: TableId,
 ) -> Result<Vec<ColumnId>, crate::CatalogError> {
     let table = lookup_table(database, table_id)?;
@@ -351,8 +351,8 @@ pub fn primary_key_columns<DB: DatabaseLike>(
 /// ignores quoting stores every name as written. Returns `None` when the
 /// table or column id is unknown.
 #[must_use]
-pub fn column_name<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub fn column_name<V: PgVersion + 'static>(
+    database: &PgDieselDatabase,
     table_id: TableId,
     column_id: ColumnId,
 ) -> Option<String> {
@@ -392,8 +392,8 @@ pub(crate) fn stored_column_name<V: PgVersion + 'static, C: ColumnLike>(
 /// # Errors
 /// [`CatalogError`](crate::CatalogError) when the table id or any of its
 /// columns cannot be resolved.
-pub fn simple_table<V: PgVersion + 'static, DB: DatabaseLike>(
-    database: &DB,
+pub fn simple_table<V: PgVersion + 'static>(
+    database: &PgDieselDatabase,
     table_id: TableId,
 ) -> Result<SimpleTable, crate::CatalogError> {
     let table = lookup_table(database, table_id)?;
@@ -408,7 +408,7 @@ pub fn simple_table<V: PgVersion + 'static, DB: DatabaseLike>(
         names.push(stored_column_name::<V, _>(column));
     }
     let column_refs: Vec<(&str, &str)> = names.iter().map(|name| (name.as_ref(), "")).collect();
-    let table_name = stored_name_of::<V, _>(table).name.into_owned();
+    let table_name = stored_name_of::<V>(table).name.into_owned();
     let pk_indices: Vec<usize> = primary_key_columns(database, table_id)?
         .into_iter()
         .map(usize::from)
@@ -433,40 +433,20 @@ pub struct ResolvedTable {
 /// [`primary_key_columns`]. `Ok(None)` is a table or column name the catalog
 /// does not contain.
 ///
-/// ```
-/// use subql::backend::{Pg18};
-/// use sql_traits::structs::ParserDB;
-/// use sqlparser::dialect::PostgreSqlDialect;
-/// use subql::catalog_helpers;
-///
-/// let db = ParserDB::parse(&PostgreSqlDialect {},
-///     "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
-/// )?;
-/// let t = catalog_helpers::resolve_table::<Pg18, _, _>(
-///     &db,
-///     "orders",
-///     &["id", "amount", "status"],
-/// )?
-/// .unwrap();
-/// assert_eq!(t.column_ids, vec![0, 1, 2]);
-/// assert_eq!(t.primary_key, vec![0]);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-///
 /// # Errors
 /// [`CatalogError`](crate::CatalogError) when the catalog fails to answer a
 /// lookup about a table it does contain.
-pub fn resolve_table<V: PgVersion + 'static, DB: DatabaseLike, S: AsRef<str>>(
-    database: &DB,
+pub fn resolve_table<V: PgVersion + 'static, S: AsRef<str>>(
+    database: &PgDieselDatabase,
     table_name: &str,
     columns: &[S],
 ) -> Result<Option<ResolvedTable>, crate::CatalogError> {
-    let Some(table_id) = table_id::<Postgres<V>, DB>(database, table_name) else {
+    let Some(table_id) = table_id::<Postgres<V>>(database, table_name) else {
         return Ok(None);
     };
     let mut column_ids = Vec::with_capacity(columns.len());
     for name in columns {
-        let Some(column_id) = column_id::<Postgres<V>, _>(database, table_id, name.as_ref()) else {
+        let Some(column_id) = column_id::<Postgres<V>>(database, table_id, name.as_ref()) else {
             return Ok(None);
         };
         column_ids.push(column_id);
@@ -493,70 +473,61 @@ pub fn resolve_table<V: PgVersion + 'static, DB: DatabaseLike, S: AsRef<str>>(
 /// which is the same conservative reading `column_scalar_kind` gives every
 /// other caller.
 #[must_use]
-pub fn fold_rule<V: PgVersion + 'static, DB: DatabaseLike>(
+pub fn fold_rule<V: PgVersion + 'static>(
     spec: &crate::compiler::AggSpec,
-    database: &DB,
+    database: &PgDieselDatabase,
     table_id: crate::TableId,
 ) -> crate::runtime::aggregate::FoldRule {
-    fold_rule_with_total::<V>(total_rule::<V, DB>(spec, database, table_id))
+    fold_rule_with_total(total_rule::<V>(spec, database, table_id))
 }
 
-pub(crate) fn grouped_fold_rule<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(crate) fn grouped_fold_rule<V: PgVersion + 'static>(
     spec: &crate::compiler::AggSpec,
     having: Option<&crate::AggHaving>,
-    database: &DB,
+    database: &PgDieselDatabase,
     table_id: crate::TableId,
 ) -> crate::runtime::aggregate::FoldRule {
-    fold_rule_with_total::<V>(grouped_total_rule::<V, DB>(
-        spec, having, database, table_id,
-    ))
+    fold_rule_with_total(grouped_total_rule::<V>(spec, having, database, table_id))
 }
 
-fn fold_rule_with_total<V: PgVersion + 'static>(
+const fn fold_rule_with_total(
     total: crate::backend::SumRule,
 ) -> crate::runtime::aggregate::FoldRule {
-    crate::runtime::aggregate::FoldRule {
-        total,
-        mean: <Postgres<V> as Backend>::MEAN,
-        variance_seed: <Postgres<V> as Backend>::VARIANCE_SEED,
-        float_overflow: <Postgres<V> as Backend>::FLOAT_SUM_OVERFLOW,
-        quotient: crate::compiler::bytecode::Quotient::resolve::<Postgres<V>>(None)
-            .unwrap_or(crate::compiler::bytecode::Quotient::FromTheOperands),
-    }
+    crate::runtime::aggregate::FoldRule { total }
 }
 
-pub(crate) fn grouped_total_rule<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(crate) fn grouped_total_rule<V: PgVersion + 'static>(
     spec: &crate::compiler::AggSpec,
     having: Option<&crate::AggHaving>,
-    database: &DB,
+    database: &PgDieselDatabase,
     table_id: crate::TableId,
 ) -> crate::backend::SumRule {
     if having.is_some_and(|having| {
         having.subject == crate::HavingSubject::Aggregate(crate::HavingFunction::Sum)
     }) {
         if let Some(column) = spec.column() {
-            return total_rule::<V, DB>(
+            return total_rule::<V>(
                 &crate::compiler::AggSpec::Sum { column },
                 database,
                 table_id,
             );
         }
     }
-    total_rule::<V, DB>(spec, database, table_id)
+    total_rule::<V>(spec, database, table_id)
 }
 
 /// What a total over `spec`'s column accumulates in, which is the half of
 /// [`fold_rule`] a seed's decode kinds need.
 #[must_use]
-pub fn total_rule<V: PgVersion + 'static, DB: DatabaseLike>(
+pub fn total_rule<V: PgVersion + 'static>(
     spec: &crate::compiler::AggSpec,
-    database: &DB,
+    database: &PgDieselDatabase,
     table_id: crate::TableId,
 ) -> crate::backend::SumRule {
     let rule = spec
         .column()
         .map_or(crate::backend::SumRule::Double, |column| {
-            column_scalar_kind::<Postgres<V>, DB>(database, table_id, column)
+            column_scalar_kind::<Postgres<V>>(database, table_id, column)
                 .as_ref()
                 .and_then(crate::backend::ScalarKind::declared_type)
                 .map_or(
@@ -579,7 +550,10 @@ pub fn total_rule<V: PgVersion + 'static, DB: DatabaseLike>(
 }
 
 #[must_use]
-pub fn minor_unit_scale<DB: DatabaseLike>(database: &DB, data_type: &DB::DataType) -> Option<u32> {
+pub fn minor_unit_scale(
+    database: &PgDieselDatabase,
+    data_type: &<PgDieselDatabase as DatabaseLike>::DataType,
+) -> Option<u32> {
     u32::try_from(data_type.numeric_scale(database)?).ok()
 }
 
@@ -590,10 +564,11 @@ pub fn minor_unit_scale<DB: DatabaseLike>(database: &DB, data_type: &DB::DataTyp
 /// [`CatalogError::UnknownTable`](crate::CatalogError::UnknownTable) for an id
 /// the catalog does not know, [`CatalogError::Lookup`](crate::CatalogError::Lookup)
 /// when the catalog itself fails to answer.
-pub fn table_columns<DB: DatabaseLike>(
-    database: &DB,
+pub fn table_columns(
+    database: &PgDieselDatabase,
     table_id: TableId,
-) -> Result<impl Iterator<Item = &DB::Column>, crate::CatalogError> {
+) -> Result<impl Iterator<Item = &<PgDieselDatabase as DatabaseLike>::Column>, crate::CatalogError>
+{
     lookup_table(database, table_id)?
         .columns(database)
         .map_err(|error| crate::CatalogError::Lookup {
@@ -615,8 +590,8 @@ pub fn table_columns<DB: DatabaseLike>(
 /// # Errors
 /// [`CatalogError`](crate::CatalogError) when the table is unknown or the
 /// lookup fails.
-pub fn table_has_rls<DB: DatabaseLike>(
-    database: &DB,
+pub fn table_has_rls(
+    database: &PgDieselDatabase,
     table_id: TableId,
 ) -> Result<bool, crate::CatalogError> {
     rls_of(database, lookup_table(database, table_id)?, table_id)
@@ -624,9 +599,9 @@ pub fn table_has_rls<DB: DatabaseLike>(
 
 /// Whether `table` of `database` has row-level security, a failed lookup
 /// reported under `table_id`.
-pub(crate) fn rls_of<DB: DatabaseLike>(
-    database: &DB,
-    table: &DB::Table,
+pub(crate) fn rls_of(
+    database: &PgDieselDatabase,
+    table: &PgTable,
     table_id: TableId,
 ) -> Result<bool, crate::CatalogError> {
     table
@@ -642,15 +617,12 @@ pub(crate) fn rls_of<DB: DatabaseLike>(
 mod tests {
     use super::*;
     use crate::backend::{Pg18, Postgres, ScalarFamily};
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::GenericDialect;
+    use pg_diesel::PgDieselDatabase;
 
-    fn make_db() -> ParserDB {
-        ParserDB::parse(
-            &GenericDialect {},
+    fn make_db() -> PgDieselDatabase {
+        crate::testdb::database(
             "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);",
         )
-        .expect("DDL parses")
     }
 
     /// A table's columns come in declaration order, and an id past the last
@@ -658,7 +630,7 @@ mod tests {
     #[test]
     fn table_columns_answer_in_declaration_order() {
         let db = make_db();
-        let orders = table_id::<Postgres, _>(&db, "orders").unwrap();
+        let orders = table_id::<Postgres>(&db, "orders").unwrap();
         let names: Vec<&str> = table_columns(&db, orders)
             .unwrap()
             .map(ColumnLike::column_name)
@@ -677,11 +649,9 @@ mod tests {
     ))]
     #[test]
     fn a_diffset_name_two_tables_answer_is_refused() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
+        let db = crate::testdb::database(
             r#"CREATE TABLE "Docs" (id INT PRIMARY KEY); CREATE TABLE docs (id INT PRIMARY KEY);"#,
-        )
-        .unwrap();
+        );
 
         for spelling in ["Docs", "docs", "DOCS"] {
             assert!(
@@ -706,13 +676,9 @@ mod tests {
     fn an_emitted_and_an_uploaded_name_reach_the_table() {
         use sqlite_diff_rs::DynTable;
 
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            "CREATE TABLE Ledger (id INT PRIMARY KEY);",
-        )
-        .unwrap();
-        let ledger = table_id::<Postgres, _>(&db, "ledger").expect("ledger exists");
-        let emitted = simple_table::<Pg18, _>(&db, ledger).unwrap();
+        let db = crate::testdb::database("CREATE TABLE Ledger (id INT PRIMARY KEY);");
+        let ledger = table_id::<Postgres>(&db, "ledger").expect("ledger exists");
+        let emitted = simple_table::<Pg18>(&db, ledger).unwrap();
 
         assert_eq!(emitted.name(), "ledger");
         let resolve = |name: &str| table_id_by_diffset_name(&db, name).expect("one table at most");
@@ -725,11 +691,13 @@ mod tests {
     /// catalog resolves every other written target.
     #[test]
     fn table_id_resolves_through_the_search_path() {
-        let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {},
+        let database = crate::testdb::live_database(
             "CREATE SCHEMA app; SET search_path TO app; CREATE TABLE app.docs (id INT PRIMARY KEY);",
-        )
-        .unwrap();
-        assert_eq!(table_id::<Postgres, _>(&db, "docs"), Some(0));
+        );
+        database.set("search_path", "app");
+        let catalog = database.read_in(&["app"]);
+        let qualified = table_id::<Postgres>(&catalog, "app.docs").unwrap();
+        assert_eq!(table_id::<Postgres>(&catalog, "docs"), Some(qualified));
     }
 
     /// Text that does not spell one identifier, or a qualifier and a name,
@@ -749,13 +717,11 @@ mod tests {
     /// still reach these two.
     #[test]
     fn table_id_refuses_text_that_is_not_one_written_name() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
+        let db = crate::testdb::database(
             r#"CREATE TABLE orders (id INT PRIMARY KEY);
                CREATE TABLE "a.b.c" (id INT PRIMARY KEY);
                CREATE TABLE "we""ird" (id INT PRIMARY KEY);"#,
-        )
-        .unwrap();
+        );
         for text in [
             "",
             " ",
@@ -776,7 +742,7 @@ mod tests {
             "we\"ird",
         ] {
             assert_eq!(
-                table_id::<Postgres, _>(&db, text),
+                table_id::<Postgres>(&db, text),
                 None,
                 "`{text}` does not name one table"
             );
@@ -787,13 +753,16 @@ mod tests {
         // catalog orders its tables by name, not by the order the DDL
         // declared them.
         let dotted =
-            table_id::<Postgres, _>(&db, r#""a.b.c""#).expect("the quoted dotted name resolves");
-        let quoted =
-            table_id::<Postgres, _>(&db, r#""we""ird""#).expect("the doubled quote resolves");
-        let plain = table_id::<Postgres, _>(&db, "orders").expect("the bare name resolves");
+            table_id::<Postgres>(&db, r#""a.b.c""#).expect("the quoted dotted name resolves");
+        let quoted = table_id::<Postgres>(&db, r#""we""ird""#).expect("the doubled quote resolves");
+        let plain = table_id::<Postgres>(&db, "orders").expect("the bare name resolves");
         assert_ne!(dotted, quoted);
         assert_ne!(dotted, plain);
         assert_ne!(quoted, plain);
+        for spelling in ["public.orders", " orders ", "\"orders\"", "ORDERS"] {
+            assert_eq!(table_id::<Postgres>(&db, spelling), Some(plain));
+        }
+        assert_eq!(table_id::<Postgres>(&db, "\"Orders\""), None);
     }
 
     /// The identifier rule for a column lookup is upstream's, and it is not a
@@ -803,24 +772,22 @@ mod tests {
     /// declared quoted column beside it.
     #[test]
     fn column_id_reads_the_lookup_as_sql_would() {
-        let db = ParserDB::parse(
-            &GenericDialect {},
-            r#"CREATE TABLE mixed (id INT, "ID" INT, amount INT);"#,
-        )
-        .expect("DDL parses");
-        let tid = table_id::<Postgres, _>(&db, "mixed").expect("mixed exists");
+        let db = crate::testdb::database(r#"CREATE TABLE mixed (id INT, "ID" INT, amount INT);"#);
+        let tid = table_id::<Postgres>(&db, "mixed").expect("mixed exists");
 
-        assert_eq!(column_id::<Postgres, _>(&db, tid, "id"), Some(0));
-        assert_eq!(column_id::<Postgres, _>(&db, tid, "\"id\""), Some(0));
-        assert_eq!(column_id::<Postgres, _>(&db, tid, "\"ID\""), Some(1));
+        assert_eq!(column_id::<Postgres>(&db, tid, "id"), Some(0));
+        assert_eq!(column_id::<Postgres>(&db, tid, "\"id\""), Some(0));
+        assert_eq!(column_id::<Postgres>(&db, tid, "\"ID\""), Some(1));
         assert_eq!(
-            column_id::<Postgres, _>(&db, tid, "ID"),
+            column_id::<Postgres>(&db, tid, "ID"),
             Some(0),
             "an unquoted lookup folds, so it reaches the bare column"
         );
         // And the inverse answers the stored spelling of each.
-        assert_eq!(column_name::<Pg18, _>(&db, tid, 0).as_deref(), Some("id"));
-        assert_eq!(column_name::<Pg18, _>(&db, tid, 1).as_deref(), Some("ID"));
+        assert_eq!(column_name::<Pg18>(&db, tid, 0).as_deref(), Some("id"));
+        assert_eq!(column_name::<Pg18>(&db, tid, 1).as_deref(), Some("ID"));
+        assert_eq!(column_id::<Postgres>(&db, tid, "missing"), None);
+        assert_eq!(column_name::<Pg18>(&db, tid, u16::MAX), None);
     }
 
     /// A composite key declared in an order the columns do not follow comes
@@ -829,14 +796,15 @@ mod tests {
     /// column.
     #[test]
     fn primary_key_columns_keeps_the_declared_key_order() {
-        let db = ParserDB::parse(
-            &GenericDialect {},
-            "CREATE TABLE lots (id INT, amount INT, status TEXT, PRIMARY KEY (status, id));",
-        )
-        .expect("DDL parses");
-        let tid = table_id::<Postgres, _>(&db, "lots").expect("lots exists");
+        let db = crate::testdb::database(
+            "CREATE TABLE lots (id INT, amount INT, status TEXT, PRIMARY KEY (status, id));
+             CREATE TABLE unkeyed (id INT);",
+        );
+        let tid = table_id::<Postgres>(&db, "lots").expect("lots exists");
 
         assert_eq!(primary_key_columns(&db, tid), Ok(vec![2, 0]));
+        let unkeyed = table_id::<Postgres>(&db, "unkeyed").unwrap();
+        assert_eq!(primary_key_columns(&db, unkeyed), Ok(vec![]));
     }
     /// A table id the catalog does not know is a typed refusal on every
     /// metadata helper, never a silent empty or false answer.
@@ -857,55 +825,55 @@ mod tests {
             Err(crate::CatalogError::UnknownTable(missing))
         );
         assert_eq!(
-            simple_table::<Pg18, _>(&db, missing).unwrap_err(),
+            simple_table::<Pg18>(&db, missing).unwrap_err(),
             crate::CatalogError::UnknownTable(missing)
         );
         assert!(matches!(
-            stored_table_name::<Pg18, _>(&db, missing),
+            stored_table_name::<Pg18>(&db, missing),
             Err(crate::CatalogError::UnknownTable(id)) if id == missing
         ));
-        assert_eq!(table_name::<Pg18, _>(&db, missing), None);
+        assert_eq!(table_name::<Pg18>(&db, missing), None);
     }
 
     #[test]
     fn schema_fingerprint_differs_for_different_schemas() {
         let db_a = make_db();
-        let db_b = ParserDB::parse(
-            &GenericDialect {},
+        let db_b = crate::testdb::database(
             "CREATE TABLE orders (id INT PRIMARY KEY, total INT, status TEXT);",
-        )
-        .unwrap();
-        let tid_a = table_id::<Postgres, _>(&db_a, "orders").unwrap();
-        let tid_b = table_id::<Postgres, _>(&db_b, "orders").unwrap();
+        );
+        let tid_a = table_id::<Postgres>(&db_a, "orders").unwrap();
+        let tid_b = table_id::<Postgres>(&db_b, "orders").unwrap();
         let fp_a = schema_fingerprint(&db_a, tid_a).unwrap().unwrap();
         let fp_b = schema_fingerprint(&db_b, tid_b).unwrap().unwrap();
         assert_ne!(fp_a, fp_b);
+        let equal = make_db();
+        let equal_table = table_id::<Postgres>(&equal, "orders").unwrap();
+        assert_eq!(schema_fingerprint(&equal, equal_table).unwrap(), Some(fp_a));
+        assert_eq!(schema_fingerprint(&db_a, u32::MAX).unwrap(), None);
     }
 
     #[test]
     fn column_scalar_kind_classifies_temporal_columns_through_ddl() {
         // Postgres spellings must classify precisely, because `PgAdapter`
         // dispatches native temporal binds off the resolved `ScalarKind`.
-        let pg = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
+        let pg = crate::testdb::database(
             "CREATE TABLE e (id INT PRIMARY KEY, ts TIMESTAMP, tstz TIMESTAMPTZ, d DATE, t TIME);",
-        )
-        .unwrap();
-        let tid = table_id::<Postgres, _>(&pg, "e").unwrap();
+        );
+        let tid = table_id::<Postgres>(&pg, "e").unwrap();
         assert_eq!(
-            column_scalar_kind::<Postgres, _>(&pg, tid, 1),
+            column_scalar_kind::<Postgres>(&pg, tid, 1),
             Some(ScalarFamily::Timestamp.into())
         );
         assert_eq!(
-            column_scalar_kind::<Postgres, _>(&pg, tid, 2),
+            column_scalar_kind::<Postgres>(&pg, tid, 2),
             Some(ScalarFamily::TimestampTz.into())
         );
         assert_eq!(
-            column_scalar_kind::<Postgres, _>(&pg, tid, 3),
+            column_scalar_kind::<Postgres>(&pg, tid, 3),
             Some(ScalarFamily::Date.into())
         );
         assert_eq!(
-            column_scalar_kind::<Postgres, _>(&pg, tid, 4),
+            column_scalar_kind::<Postgres>(&pg, tid, 4),
             Some(ScalarFamily::Time.into())
         );
     }
@@ -914,27 +882,22 @@ mod tests {
     fn an_enumerated_column_classifies_as_its_labels_in_declared_order() {
         use crate::backend::{ColumnComparisonOf, DeclaredType, ScalarKind};
 
-        let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {},
-            "CREATE SCHEMA authz;
+        let db = crate::testdb::database("CREATE SCHEMA authz;
              CREATE TYPE authz.team_role AS ENUM ('member', 'admin');
              CREATE TABLE team_members (team_id INT, user_id INT, team_role authz.team_role NOT NULL, roles authz.team_role[], PRIMARY KEY (team_id, user_id));",
-        )
-        .unwrap();
-        let table = table_id::<Postgres, _>(&db, "team_members").unwrap();
-        let role = column_id::<Postgres, _>(&db, table, "team_role").unwrap();
-        let roles = column_id::<Postgres, _>(&db, table, "roles").unwrap();
+        );
+        let table = table_id::<Postgres>(&db, "team_members").unwrap();
+        let role = column_id::<Postgres>(&db, table, "team_role").unwrap();
+        let roles = column_id::<Postgres>(&db, table, "roles").unwrap();
 
         let enumerated = Some(ScalarKind::Builtin(DeclaredType::Enum));
+        assert_eq!(column_scalar_kind::<Postgres>(&db, table, role), enumerated);
         assert_eq!(
-            column_scalar_kind::<Postgres, _>(&db, table, role),
-            enumerated
-        );
-        assert_eq!(
-            column_array_element_kind::<Postgres, _>(&db, table, roles),
+            column_array_element_kind::<Postgres>(&db, table, roles),
             enumerated
         );
         let comparison: ColumnComparisonOf<Postgres> =
-            column_comparison::<Postgres, _>(&db, table, role).unwrap();
+            column_comparison::<Postgres>(&db, table, role).unwrap();
         assert_eq!(
             comparison.labels.as_deref(),
             Some(&["member".to_string(), "admin".to_string()][..])
@@ -945,17 +908,15 @@ mod tests {
     fn column_comparison_preserves_postgres_collation_facts() {
         use crate::backend::{ColumnCollation, ColumnComparisonOf};
 
-        let db = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {},
-            "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+        let db = crate::testdb::database("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
              CREATE TABLE labels (name TEXT COLLATE ci);",
-        )
-        .unwrap();
-        let table = table_id::<Postgres, _>(&db, "labels").unwrap();
+        );
+        let table = table_id::<Postgres>(&db, "labels").unwrap();
 
         let column: ColumnComparisonOf<Postgres> =
-            column_comparison::<Postgres, _>(&db, table, 0).unwrap();
+            column_comparison::<Postgres>(&db, table, 0).unwrap();
         assert_eq!(column.kind, ScalarFamily::String.into());
-        assert_eq!(column.declared_type, "TEXT");
+        assert_eq!(column.declared_type, "text");
         let ColumnCollation::Named(collation) = column.collation else {
             panic!("expected named collation")
         };

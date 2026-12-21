@@ -57,11 +57,12 @@ pub use clock::StdClock;
 #[cfg(feature = "pg-streaming")]
 pub use clock::TokioTimer;
 pub use clock::{Clock, ClockHandle, ManualClock, Timer};
+pub use pg_diesel::PgDieselDatabase;
 pub use rlsish;
 pub use row_set::{row_set_delta, Row, RowSetDelta};
 pub use sql_traits::{
     prelude::{ColumnLike, DatabaseLike, TableLike},
-    structs::{AlgorithmId, FingerprintError, ParserDB, SchemaFingerprint},
+    structs::{AlgorithmId, FingerprintError, SchemaFingerprint},
 };
 
 // Internal modules
@@ -78,6 +79,8 @@ pub mod compiler;
 pub mod config;
 pub mod drift;
 pub mod emit;
+#[cfg(test)]
+mod testdb;
 pub mod testing;
 // Memory profiling harness driven by the `dhat-heap` feature. Not part of
 // the shipping API surface.

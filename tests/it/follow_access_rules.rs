@@ -4,13 +4,13 @@
 
 use std::sync::Arc;
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
+use subql::PgDieselDatabase;
 
 use subql::backend::{Pg18, Postgres};
 use subql::testing::TestEvent;
 use subql::{
-    catalog_helpers, DefaultIds, RegisterError, SubscriptionEngine, SubscriptionRequest, TableId,
+    catalog_helpers, CatalogError, DefaultIds, RegisterError, SubscriptionEngine,
+    SubscriptionRequest, TableId,
 };
 
 const SERVED_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, amount INTEGER);
@@ -20,23 +20,23 @@ const SECURED_DDL: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, amount INT
      ALTER TABLE items ENABLE ROW LEVEL SECURITY;
      CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT);";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
-fn parse(ddl: &str) -> ParserDB {
-    ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap()
+fn parse(ddl: &str) -> PgDieselDatabase {
+    crate::common::catalog(ddl)
 }
 
 fn served() -> (Engine, TableId, TableId) {
     let db = parse(SERVED_DDL);
-    let items = catalog_helpers::table_id::<Postgres, _>(&db, "items").unwrap();
-    let notes = catalog_helpers::table_id::<Postgres, _>(&db, "notes").unwrap();
+    let items = catalog_helpers::table_id::<Postgres>(&db, "items").unwrap();
+    let notes = catalog_helpers::table_id::<Postgres>(&db, "notes").unwrap();
 
     (SubscriptionEngine::new(db), items, notes)
 }
 
 #[test]
 fn followed_row_security_refuses_a_shared_aggregate() {
-    let (mut engine, items, _) = served();
+    let (mut engine, items, notes) = served();
     engine
         .register(SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM items"))
         .expect("the served catalog leaves items without row security");
@@ -59,6 +59,16 @@ fn followed_row_security_refuses_a_shared_aggregate() {
         1,
         "the aggregate registered before the rules changed stays"
     );
+    engine.follow_access_rules(Arc::new(crate::common::catalog(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, amount INTEGER);",
+    )));
+    assert!(matches!(
+        engine.register(SubscriptionRequest::new(3u64, "SELECT * FROM notes")),
+        Err(RegisterError::Catalog(CatalogError::UnknownTable(table))) if table == notes
+    ));
+    engine
+        .register(SubscriptionRequest::new(3u64, "SELECT * FROM items"))
+        .expect("the followed rules name items");
 }
 
 /// A membership the followed rules describe names its member table as the
@@ -74,9 +84,11 @@ fn a_followed_membership_names_the_served_member_table() {
                            PRIMARY KEY(project_id, user_id));";
     const DOCS: &str = "CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER);";
     let described = |served: &str| {
-        let mut engine: Engine =
-            SubscriptionEngine::new(deployment::db(served)).with_deployment(deployment::callers());
-        engine.follow_access_rules(Arc::new(deployment::db(&format!("{MEMBERS} {DOCS}"))));
+        let mut engine: Engine = SubscriptionEngine::new(crate::common::deployment_catalog(served))
+            .with_deployment(deployment::callers());
+        engine.follow_access_rules(Arc::new(crate::common::deployment_catalog(&format!(
+            "{MEMBERS} {DOCS}"
+        ))));
         engine.describe_terms(&SubscriptionRequest::new(
             1u64,
             "SELECT * FROM docs WHERE project_id IN (SELECT project_id FROM project_members \

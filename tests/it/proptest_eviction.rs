@@ -28,8 +28,6 @@ use std::collections::HashSet;
 
 use proptest::collection::vec;
 use proptest::prelude::*;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 
 use subql::backend::Pg18;
 use subql::testing::TestEvent;
@@ -40,10 +38,10 @@ use subql::{
 
 const CATALOG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn fresh_engine(cap: usize, policy: EvictionPolicy) -> Engine {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).unwrap();
+    let catalog = crate::common::catalog(CATALOG_DDL);
     SubscriptionEngine::new(catalog).with_max_subscriptions(cap, policy)
 }
 

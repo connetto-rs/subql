@@ -47,10 +47,6 @@ fn ungrouped_aggregate_folds_across_an_applied_burst() {
 
 #[test]
 fn ungrouped_aggregate_demotion_resolves_through_the_wrapper() {
-    // A filtered count needs the old row to know whether it was matching;
-    // an UPDATE missing its old image demotes the aggregate to a whole
-    // re-read. The wrapper must resolve that with the caller's auth, not
-    // panic for want of a stored context.
     let (mut e, tid) = engine_with_values(vec![]);
     let count_id = match e
         .register(
@@ -78,37 +74,29 @@ fn ungrouped_aggregate_demotion_resolves_through_the_wrapper() {
     let missing_old = TestEvent::<Pg18>::update(tid, vec![], row(1, 5.0))
         .with_pk_columns([0u16])
         .with_changed_columns([3u16]);
-    // The mock connector holds no cursor, so the demoted whole re-read ends
-    // the aggregate's subscription with a Cursor error naming it.
+    e.connector()
+        .cursor_pages
+        .borrow_mut()
+        .push(crate::reexec::RowPage {
+            columns: vec!["count".into()],
+            rows: vec![vec![Value::Int(2)]],
+            more: false,
+        });
     let reads = e
         .apply(&missing_old)
         .unwrap()
         .resolve_collect()
         .reads
-        .expect("an unsupported cursor stops the subscription");
-    assert_eq!(reads.stopped.len(), 1);
-    assert_eq!(
-        reads.stopped[0].subscription_id, count_id,
-        "the demoted aggregate attempts its whole read"
-    );
-    assert!(matches!(
-        reads.stopped[0].error,
-        ReExecError::Cursor {
-            subscription,
-            error: crate::reexec::CursorError::Unsupported,
-        } if subscription == count_id
-    ));
+        .expect("the whole read resolves");
+    assert!(reads.stopped.is_empty());
+    assert_eq!(reads.rows_updates.len(), 1);
+    assert_eq!(reads.rows_updates[0].subscription_id, count_id);
+    assert_eq!(reads.rows_updates[0].rows, vec![vec![Value::Int(2)]]);
 }
 
 #[test]
 fn a_seed_that_demotes_at_install_serves_the_whole_read() {
-    // A grouped fold whose seed already exceeds the group budget demotes
-    // at install time. The demotion rides the install output as a
-    // transition, so the facade must apply it to its own context.
-    // Otherwise the context stays a still-folding aggregate and snapshot
-    // answers None instead of serving the whole read the demotion asked
-    // for.
-    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds, ParserDB>::new(catalog())
+    let inner = SubscriptionEngine::<TestEvent<Pg18>, DefaultIds>::new(catalog())
         .with_max_groups_per_aggregate(1);
     let mut e = AutoResolvingEngine::new(inner, SyncMode(MockConnector::new(vec![])));
     let grouped = match e
@@ -142,17 +130,24 @@ fn a_seed_that_demotes_at_install_serves_the_whole_read() {
         !seeded.transitions.is_empty(),
         "the install-time demotion carries a transition"
     );
-    // The mock connector holds no cursor, so a served whole read surfaces
-    // as a Cursor error naming the subscription. The bug returns Ok(None)
-    // instead, never reaching the connector.
-    match e.snapshot(grouped) {
-        Err(ReExecError::Cursor { subscription, .. }) => {
-            assert_eq!(
-                subscription, grouped,
-                "the demoted subscription attempts its whole read"
-            );
-        }
-        Ok(answer) => panic!("expected the whole read to be attempted, got {answer:?}"),
-        Err(other) => panic!("expected a Cursor error naming the subscription, got {other:?}"),
-    }
+    let expected = vec![
+        vec![Value::String("open".into()), Value::Int(2)],
+        vec![Value::String("done".into()), Value::Int(1)],
+    ];
+    e.connector()
+        .cursor_pages
+        .borrow_mut()
+        .push(crate::reexec::RowPage {
+            columns: vec!["status".into(), "count".into()],
+            rows: expected.clone(),
+            more: false,
+        });
+    let answer = e
+        .snapshot(grouped)
+        .unwrap()
+        .expect("the whole read answers");
+    let SnapshotResult::Rows { rows, .. } = answer else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows, expected);
 }

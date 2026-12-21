@@ -1,0 +1,1 @@
+CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT, c0 INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, c8 INT, c9 INT, c10 INT, c11 INT, c12 INT, c13 INT, c14 INT, c15 INT);

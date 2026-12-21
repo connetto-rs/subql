@@ -182,23 +182,45 @@ fn finish_page<V: PgVersion + 'static>(
 
 #[cfg(all(test, feature = "executor-diesel-async-postgres"))]
 mod shared_loader_helpers_tests {
-    use super::seed_row_values;
-    use crate::backend::Pg18;
     use crate::backend::{ScalarFamily, Value};
-    use crate::diesel_decode::DynamicRow;
+    use crate::reexec::{
+        AsyncConnector, DieselAsyncError, PgAsyncDieselConnector, ReadQuery, ScalarRowError,
+    };
+    use diesel_async::pooled_connection::{bb8::Pool, AsyncDieselConnectionManager};
+    use diesel_async::AsyncPgConnection;
 
     #[test]
     fn a_seed_row_of_wrong_arity_is_a_deserialization_error() {
-        let row = DynamicRow::<Pg18> {
-            columns: vec!["id".to_string()],
-            values: vec![Value::Int(7)],
-            unresolved: vec![],
-        };
-        let error = seed_row_values(row, &[ScalarFamily::Int, ScalarFamily::String])
-            .expect_err("one column cannot answer two kinds");
-        assert!(
-            error.to_string().contains("expected 2"),
-            "the message must survive: {error}"
-        );
+        let database = crate::testdb::live_database("");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let manager =
+                    AsyncDieselConnectionManager::<AsyncPgConnection>::new(database.url());
+                let pool = Pool::builder().build(manager).await.expect("pool");
+                let connector = PgAsyncDieselConnector::new(pool);
+                let kinds = [ScalarFamily::Int, ScalarFamily::String];
+                let (values, _) = connector
+                    .execute_scalar_row(
+                        &ReadQuery::without_binds("SELECT 7::bigint, 'seed'::text"),
+                        &kinds,
+                        &(),
+                    )
+                    .await
+                    .expect("matching seed");
+                assert_eq!(values, vec![Value::Int(7), Value::String("seed".into())]);
+                let error = connector
+                    .execute_scalar_row(&ReadQuery::without_binds("SELECT 7::bigint"), &kinds, &())
+                    .await
+                    .expect_err("mismatched seed");
+                assert!(matches!(
+                    error,
+                    ScalarRowError::Connector(DieselAsyncError::Diesel(
+                        diesel::result::Error::DeserializationError(_)
+                    ))
+                ));
+            });
     }
 }

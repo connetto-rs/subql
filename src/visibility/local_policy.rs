@@ -1,9 +1,9 @@
 use core::future::Future;
 use core::marker::PhantomData;
+use pg_diesel::PgDieselDatabase;
 use std::sync::Arc;
 
 use rlsish::Request;
-use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::Deployment;
 
 use super::judging::{JudgeError, Rules, WriteJudgement};
@@ -21,61 +21,12 @@ use crate::{ColumnId, TableId};
 /// is the policy for a caller with no database at hand. A caller holding one
 /// answers those rows on the database with `PostgresPolicy`, behind the
 /// `visibility-postgres` feature, instead.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::BTreeMap;
-/// use std::sync::Arc;
-///
-/// use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
-/// use sqlparser::{ast::DataType, dialect::PostgreSqlDialect};
-/// use subql::backend::{Pg18, Postgres, Value};
-/// use subql::rlsish::Request;
-/// use subql::testing::TestEvent;
-/// use subql::visibility::{EventRow, LocalPolicy, Verdict, VisibilityPolicy};
-/// use subql::{catalog_helpers, ParserDB};
-///
-/// let database = Arc::new(
-///     ParserDB::parse(&PostgreSqlDialect {},
-///         "CREATE ROLE app;
-///          CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT);
-///          GRANT SELECT ON docs TO app;
-///          ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-///          CREATE POLICY own ON docs USING (owner = current_setting('app.user_id', true));",
-///     )
-///     .expect("the schema parses"),
-/// );
-/// let caller = SessionSetting::value("app.user_id", SettingValue::Caller(DataType::Text))
-///     .expect("a caller setting");
-/// let deployment = Deployment::new("app", ["app"], vec![caller]).expect("a deployment");
-/// let policy: LocalPolicy<ParserDB, Request> =
-///     LocalPolicy::new(Arc::clone(&database), deployment).expect("the policies walk");
-///
-/// let docs = catalog_helpers::table_id::<Postgres, _>(&*database, "docs").expect("docs exists");
-/// let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(1), Value::String("alice".into())]);
-/// let row = EventRow::current(&event, &*database).expect("an insert carries a post-image");
-///
-/// let reading_as = |user: &str| Request {
-///     role: "app".into(),
-///     settings: BTreeMap::from([("app.user_id".into(), user.into())]),
-/// };
-/// let watchers = [reading_as("alice"), reading_as("bob")];
-/// let mut verdicts = Vec::new();
-/// Verdict::reset(&mut verdicts, watchers.len());
-///
-/// let runtime = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
-/// runtime
-///     .block_on(policy.may_see(&row, &watchers, &mut verdicts))
-///     .expect("the row is judged");
-/// assert_eq!(verdicts, [Verdict::Allow, Verdict::Deny]);
-/// ```
-pub struct LocalPolicy<DB, W, V = Pg18> {
-    rules: Rules<DB>,
+pub struct LocalPolicy<W, V = Pg18> {
+    rules: Rules,
     marker: PhantomData<fn() -> (W, V)>,
 }
 
-impl<DB: DatabaseLike, W, V> LocalPolicy<DB, W, V> {
+impl<W, V> LocalPolicy<W, V> {
     /// Judge rows of `database` for the roles and settings `deployment`
     /// declares.
     ///
@@ -85,7 +36,10 @@ impl<DB: DatabaseLike, W, V> LocalPolicy<DB, W, V> {
     /// such as for a policy reading a relation the schema does not hold, or
     /// when a gate raises on every row for the request holding no caller, as
     /// [`rlsish::Error::AbsentCallerRaises`].
-    pub fn new(database: Arc<DB>, deployment: Deployment) -> Result<Self, JudgeError> {
+    pub fn new(
+        database: Arc<PgDieselDatabase>,
+        deployment: Deployment,
+    ) -> Result<Self, JudgeError> {
         Ok(Self {
             rules: Rules::new(database, deployment)?,
             marker: PhantomData,
@@ -107,9 +61,9 @@ impl<DB: DatabaseLike, W, V> LocalPolicy<DB, W, V> {
     /// [`JudgeError`] when the catalogs cannot list a table or its columns,
     /// `rlsish` cannot walk a table's `SELECT` policies, or a gate raises on
     /// every row for the request holding no caller.
-    pub fn following<S: DatabaseLike>(
-        served: &S,
-        live: Arc<DB>,
+    pub fn following(
+        served: &PgDieselDatabase,
+        live: Arc<PgDieselDatabase>,
         deployment: Deployment,
     ) -> Result<Self, JudgeError> {
         Ok(Self {
@@ -119,9 +73,8 @@ impl<DB: DatabaseLike, W, V> LocalPolicy<DB, W, V> {
     }
 }
 
-impl<DB, W, V> VisibilityPolicy for LocalPolicy<DB, W, V>
+impl<W, V> VisibilityPolicy for LocalPolicy<W, V>
 where
-    DB: DatabaseLike + Send + Sync,
     W: Reader + Send + Sync,
     V: PgVersion + 'static,
 {
@@ -160,9 +113,8 @@ where
     }
 }
 
-impl<DB, W, V> PolicyReach for LocalPolicy<DB, W, V>
+impl<W, V> PolicyReach for LocalPolicy<W, V>
 where
-    DB: DatabaseLike + Send + Sync,
     W: Reader + Send + Sync,
     V: PgVersion + 'static,
 {

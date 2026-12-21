@@ -10,25 +10,24 @@
     reason = "a setup step that fails leaves nothing for the test to say"
 )]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
+use subql::PgDieselDatabase;
 use subql::{
     catalog_helpers, AggregateSeedInstall, DefaultIds, Install, MaintenanceStopReason,
     SubscriptionEngine, SubscriptionRequest, TableId,
 };
 
 type Event = TestEvent<Pg18>;
-type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<Event, DefaultIds>;
 
 const DDL: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
 const AGGREGATE_SQL: &str = "SELECT COUNT(*) FROM t WHERE a > 1";
 
 /// The parsed catalog and the table id its one table resolves to.
-fn catalog() -> (ParserDB, TableId) {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let table = catalog_helpers::table_id::<Postgres, _>(&catalog, "t").unwrap();
+fn catalog() -> (PgDieselDatabase, TableId) {
+    let catalog = crate::common::catalog(DDL);
+    let table = catalog_helpers::table_id::<Postgres>(&catalog, "t").unwrap();
 
     (catalog, table)
 }

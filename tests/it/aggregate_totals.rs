@@ -10,8 +10,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -22,11 +20,11 @@ use subql::{
 const DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
 
 type Event = TestEvent<Pg18, PgLsn>;
-type Engine = SubscriptionEngine<Event, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<Event, DefaultIds>;
 
 fn engine() -> (Engine, TableId) {
-    let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-    let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
+    let database = crate::common::catalog(DDL);
+    let orders = catalog_helpers::table_id::<Postgres>(&database, "orders").unwrap();
     (SubscriptionEngine::new(database), orders)
 }
 
@@ -185,6 +183,14 @@ fn a_truncate_during_the_read_supersedes_the_starting_numbers() {
         AggValue::CountStar(1),
         "the truncate wipes the starting numbers it followed, leaving only the row after it",
     );
+    assert_eq!(
+        installed_value(
+            &engine
+                .aggregate_updates(&TestEvent::truncate(orders).with_checkpoint(PgLsn(40)),)
+                .unwrap()
+        ),
+        AggValue::CountStar(0)
+    );
 }
 
 #[test]
@@ -237,6 +243,20 @@ fn unregistering_drops_the_total() {
 
 #[test]
 fn a_seeded_sum_follows_inserts_updates_and_deletes() {
+    {
+        let (mut probe, table) = engine();
+        probe
+            .register(SubscriptionRequest::new(
+                7,
+                "SELECT SUM(amount) FROM orders",
+            ))
+            .unwrap();
+        assert!(probe
+            .dispatch(&paid(table, 1, 100, 10))
+            .unwrap()
+            .aggregate_updates()
+            .is_empty());
+    }
     let (mut engine, orders) = engine();
     let sub = engine
         .register(SubscriptionRequest::new(
@@ -253,6 +273,18 @@ fn a_seeded_sum_follows_inserts_updates_and_deletes() {
         vec![(sub, 7, AggValue::Sum(Some(NumericValue::Integer(100))))],
     );
 
+    let unchanged = TestEvent::update(
+        orders,
+        vec![Value::Int(1), Value::Int(100), Value::String("paid".into())],
+        vec![Value::Int(1), Value::Int(100), Value::String("paid".into())],
+    )
+    .with_pk_columns([0u16])
+    .with_checkpoint(PgLsn(15));
+    assert!(engine
+        .dispatch(&unchanged)
+        .unwrap()
+        .aggregate_updates()
+        .is_empty());
     let raise = TestEvent::update(
         orders,
         vec![Value::Int(1), Value::Int(100), Value::String("paid".into())],

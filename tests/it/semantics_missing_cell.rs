@@ -6,8 +6,6 @@
 // container helpers and the event trait in scope.
 #[cfg(feature = "pg-streaming")]
 use crate::common;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 #[cfg(feature = "pg-streaming")]
 use subql::backend::CdcEvent;
 use subql::backend::{Pg18, Postgres, Value};
@@ -16,12 +14,11 @@ use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest
 
 const DDL: &str = "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, tag TEXT)";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn engine() -> (Engine, subql::TableId) {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table =
-        catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs is in the catalog");
+    let db = crate::common::catalog(DDL);
+    let table = catalog_helpers::table_id::<Postgres>(&db, "docs").expect("docs is in the catalog");
     (SubscriptionEngine::new(db), table)
 }
 
@@ -40,13 +37,9 @@ fn arithmetic_over_a_missing_cell_leaves_a_null_test_unanswered() {
         ("(NULL + n) IS NULL", Some(true)),
         ("(- (n - NULL)) IS NOT NULL", Some(false)),
     ] {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE nums (id INT PRIMARY KEY, n INT)",
-        )
-        .expect("DDL parses");
+        let db = crate::common::catalog("CREATE TABLE nums (id INT PRIMARY KEY, n INT)");
         let table =
-            catalog_helpers::table_id::<Postgres, _>(&db, "nums").expect("nums is in the catalog");
+            catalog_helpers::table_id::<Postgres>(&db, "nums").expect("nums is in the catalog");
         let mut engine: Engine = SubscriptionEngine::new(db);
         let registered = engine
             .register(SubscriptionRequest::new(
@@ -143,10 +136,10 @@ fn an_absent_membership_term_column_is_reported() {
          (SELECT project_id FROM project_members \
           WHERE user_id = current_setting('app.user_id', true))";
 
-    let db = deployment::db(DDL_TERM);
+    let db = crate::common::deployment_catalog(DDL_TERM);
     let notes =
-        catalog_helpers::table_id::<Postgres, _>(&db, "notes").expect("notes is in the catalog");
-    let project_id = catalog_helpers::column_id::<Postgres, _>(&db, notes, "project_id")
+        catalog_helpers::table_id::<Postgres>(&db, "notes").expect("notes is in the catalog");
+    let project_id = catalog_helpers::column_id::<Postgres>(&db, notes, "project_id")
         .expect("project_id resolves");
     let mut engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment::callers());
     let subscription = engine
@@ -193,12 +186,10 @@ fn an_absent_membership_term_column_is_reported() {
 // one that needs the streaming source compiled in.
 #[cfg(feature = "pg-streaming")]
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn unchanged_toast_does_not_drop_a_subscription() {
     use diesel::{sql_query, RunQueryDsl};
     use subql::{CdcSource, PgStreamingCdcSource, PgStreamingConfig};
 
-    common::assert_docker_available();
     let db = common::pg_database();
     let mut setup = db.connect();
     let mut dml = db.connect();
@@ -225,15 +216,13 @@ fn unchanged_toast_does_not_drop_a_subscription() {
         .execute(&mut dml)
         .expect("insert the toasted row");
 
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table =
-        catalog_helpers::table_id::<Postgres, _>(&catalog, "docs").expect("docs is cataloged");
-    let column = catalog_helpers::column_id::<Postgres, _>(&catalog, table, "body")
-        .expect("body is cataloged");
+    let catalog = db.read();
+    let table = catalog_helpers::table_id::<Postgres>(&catalog, "docs").expect("docs is cataloged");
+    let column =
+        catalog_helpers::column_id::<Postgres>(&catalog, table, "body").expect("body is cataloged");
     let config = PgStreamingConfig::new(db.url(), &slot, publication);
 
-    let mut engine: SubscriptionEngine<_, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap());
+    let mut engine: SubscriptionEngine<_, DefaultIds> = SubscriptionEngine::new(catalog.clone());
     let registered = engine
         .register(SubscriptionRequest::new(
             1u64,
@@ -261,13 +250,13 @@ fn unchanged_toast_does_not_drop_a_subscription() {
                 .expect("update the unrelated column");
 
             let mut update = None;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             while update.is_none() {
-                let item =
-                    tokio::time::timeout(core::time::Duration::from_secs(30), source.next_item())
-                        .await
-                        .expect("next_item timed out")
-                        .expect("next_item failed")
-                        .expect("the slot closed before the update arrived");
+                let item = tokio::time::timeout_at(deadline, source.next_item())
+                    .await
+                    .expect("next_item timed out")
+                    .expect("next_item failed")
+                    .expect("the slot closed before the update arrived");
                 if let Some(event) = item.into_event() {
                     if event.kind() == subql::EventKind::Update {
                         update = Some(event);

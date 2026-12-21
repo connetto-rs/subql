@@ -46,7 +46,7 @@ macro_rules! engine_selects {
 /// Run the generated cases against one engine and report how many subql
 /// served and compared.
 macro_rules! generated_filters_agree {
-    ($connection:expr, $engine:expr, $version:ty $(,)?) => {{
+    ($connection:expr, $database:expr, $engine:expr, $version:ty $(,)?) => {{
         let connection = &mut $connection;
         // DDL, which the typed DSL does not build.
         diesel::sql_query("DROP TABLE IF EXISTS t")
@@ -55,7 +55,7 @@ macro_rules! generated_filters_agree {
         diesel::sql_query(predicate_grammar::ddl($engine))
             .execute(connection)
             .expect("the case table is created");
-        let catalog = predicate_grammar::catalog($engine);
+        let catalog = $database.read();
         let mut runner = TestRunner::new(Config {
             cases: cases(),
             failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
@@ -92,11 +92,11 @@ macro_rules! generated_filters_agree {
 }
 
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
+
 fn generated_filters_agree_with_postgres() {
     let db = crate::common::pg_database();
     let mut connection = db.connect();
-    let compared = generated_filters_agree!(connection, Engine::Postgres, Pg18,);
+    let compared = generated_filters_agree!(connection, db, Engine::Postgres, Pg18,);
     assert!(
         compared.saturating_mul(5) >= cases(),
         "{compared} of {} generated filters were served and compared",
@@ -165,7 +165,7 @@ fn postgres_answers(
 /// with daylight saving so that serving a move the zone decides diverges.
 /// A filter PostgreSQL cannot resolve that subql serves diverges too.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
+
 fn generated_temporal_filters_agree_with_postgres() {
     let db = crate::common::pg_database();
     let mut connection = db.connect();
@@ -178,7 +178,7 @@ fn generated_temporal_filters_agree_with_postgres() {
             .execute(&mut connection)
             .expect("the session and case table are set up");
     }
-    let catalog = temporal_grammar::catalog();
+    let catalog = db.read();
     let mut runner = TestRunner::new(Config {
         cases: cases(),
         failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),

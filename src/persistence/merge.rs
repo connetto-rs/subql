@@ -8,10 +8,11 @@ use super::shard::{
 use crate::{IdTypes, MergeError, MergeJobId, MergeReport, SubscriptionId, TableId};
 use hashbrown::{HashMap, HashSet};
 use std::sync::{
-    mpsc::{self, Receiver, Sender, TryRecvError},
+    mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     Arc, Mutex,
 };
 use std::thread;
+use std::time::Duration;
 
 /// Fixed worker count for background merge tasks.
 const MERGE_WORKER_COUNT: usize = 4;
@@ -38,6 +39,8 @@ pub struct MergeStats {
 /// Background merge job
 struct MergeJob<I: IdTypes> {
     receiver: Receiver<Result<MergedShard<I>, String>>,
+    /// The result a wait received and nobody has taken yet.
+    finished: Option<Result<MergedShard<I>, String>>,
 }
 
 struct MergeTask<I: IdTypes> {
@@ -139,7 +142,13 @@ impl<I: IdTypes> MergeManager<I> {
             .send(task)
             .map_err(|_| MergeError::BuildFailed("Merge worker pool is unavailable".to_string()))?;
 
-        self.jobs.insert(job_id, MergeJob { receiver: rx });
+        self.jobs.insert(
+            job_id,
+            MergeJob {
+                receiver: rx,
+                finished: None,
+            },
+        );
 
         Ok(job_id)
     }
@@ -156,7 +165,11 @@ impl<I: IdTypes> MergeManager<I> {
             .get_mut(&job_id)
             .ok_or(MergeError::UnknownJob(job_id))?;
 
-        match job.receiver.try_recv() {
+        let received = match job.finished.take() {
+            Some(result) => Ok(result),
+            None => job.receiver.try_recv(),
+        };
+        match received {
             Ok(Ok(merged)) => {
                 // Job complete, clean up
                 self.jobs.remove(&job_id);
@@ -177,6 +190,31 @@ impl<I: IdTypes> MergeManager<I> {
                 Err(MergeError::BuildFailed("Thread panicked".to_string()))
             }
         }
+    }
+
+    /// Wait up to `timeout` for job `job_id` to finish, keeping its result
+    /// for [`Self::try_get_result`]. Answers whether it finished.
+    ///
+    /// # Errors
+    ///
+    /// [`MergeError::UnknownJob`] for a job this manager does not hold.
+    pub fn wait_for_result(
+        &mut self,
+        job_id: MergeJobId,
+        timeout: Duration,
+    ) -> Result<bool, MergeError> {
+        let job = self
+            .jobs
+            .get_mut(&job_id)
+            .ok_or(MergeError::UnknownJob(job_id))?;
+        if job.finished.is_none() {
+            job.finished = match job.receiver.recv_timeout(timeout) {
+                Ok(result) => Some(result),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(Err("Thread panicked".to_string())),
+            };
+        }
+        Ok(job.finished.is_some())
     }
 
     /// Every merge still outstanding, so one whose name was lost can be
@@ -381,8 +419,18 @@ mod tests {
     use super::super::test_support::make_catalog;
     use super::*;
     use crate::{DefaultIds, SubscriptionScope};
-    use sql_traits::structs::ParserDB;
-    use std::time::Instant;
+    fn merge(
+        table: crate::TableId,
+        shards: Vec<Vec<u8>>,
+        fingerprint: &ShardFingerprintEnvelope,
+    ) -> Result<MergedShard<DefaultIds>, MergeError> {
+        let mut manager = MergeManager::<DefaultIds>::new();
+        let job = manager.merge_shards_background(table, shards, *fingerprint)?;
+        assert!(manager.wait_for_result(job, std::time::Duration::from_secs(5))?);
+        manager
+            .try_get_result(job)
+            .map(|result| result.expect("the merge completed"))
+    }
 
     #[test]
     fn test_merge_manager_unknown_job() {
@@ -396,6 +444,9 @@ mod tests {
     #[test]
     fn test_merge_predicate_keeps_most_recent() {
         let catalog = make_catalog();
+        let table =
+            crate::catalog_helpers::table_id::<crate::backend::Postgres>(&catalog, "orders")
+                .unwrap();
 
         // Create two shards with same predicate but different timestamps
         let pred_old = PredicateData {
@@ -432,6 +483,7 @@ mod tests {
             created_at_unix_ms: 1000,
         };
 
+        let expected = codec::serialize(&pred_new).unwrap();
         let payload2: ShardPayload<DefaultIds> = ShardPayload {
             predicates: vec![pred_new],
             bindings: vec![],
@@ -442,15 +494,13 @@ mod tests {
             created_at_unix_ms: 2000,
         };
 
-        let shard1 = serialize_shard(1, &payload1, &catalog).unwrap();
-        let shard2 = serialize_shard(1, &payload2, &catalog).unwrap();
+        let shard1 = serialize_shard(table, &payload1, &catalog).unwrap();
+        let shard2 = serialize_shard(table, &payload2, &catalog).unwrap();
 
-        let start = std::time::Instant::now();
-        let result = merge_shards_impl::<DefaultIds>(
-            1,
-            &[shard1, shard2],
-            &expected_envelope(&catalog, 1).unwrap(),
-            start,
+        let result = merge(
+            table,
+            vec![shard1, shard2],
+            &expected_envelope(&catalog, table).unwrap(),
         );
 
         assert!(result.is_ok());
@@ -460,11 +510,18 @@ mod tests {
         assert_eq!(merged.payload.predicates.len(), 1);
         assert_eq!(merged.payload.predicates[0].updated_at_unix_ms, 2000);
         assert_eq!(merged.payload.predicates[0].normalized_sql, "age > 18");
+        assert_eq!(
+            codec::serialize(&merged.payload.predicates[0]).unwrap(),
+            expected
+        );
     }
 
     #[test]
     fn test_merge_rejects_non_equivalent_predicates_with_same_hash() {
         let catalog = make_catalog();
+        let table =
+            crate::catalog_helpers::table_id::<crate::backend::Postgres>(&catalog, "orders")
+                .unwrap();
 
         let pred_a = PredicateData {
             hash: 0x2222,
@@ -510,22 +567,25 @@ mod tests {
             created_at_unix_ms: 2000,
         };
 
-        let shard1 = serialize_shard(1, &payload1, &catalog).unwrap();
-        let shard2 = serialize_shard(1, &payload2, &catalog).unwrap();
+        let shard1 = serialize_shard(table, &payload1, &catalog).unwrap();
+        let shard2 = serialize_shard(table, &payload2, &catalog).unwrap();
 
-        let start = std::time::Instant::now();
-        let result = merge_shards_impl::<DefaultIds>(
-            1,
-            &[shard1, shard2],
-            &expected_envelope(&catalog, 1).unwrap(),
-            start,
+        let result = merge(
+            table,
+            vec![shard1, shard2],
+            &expected_envelope(&catalog, table).unwrap(),
         );
-        assert!(matches!(result, Err(msg) if msg.contains("hash collision")));
+        assert!(
+            matches!(result, Err(MergeError::BuildFailed(message)) if message.contains("hash collision"))
+        );
     }
 
     #[test]
     fn test_merge_bindings_keeps_most_recent() {
         let catalog = make_catalog();
+        let table =
+            crate::catalog_helpers::table_id::<crate::backend::Postgres>(&catalog, "orders")
+                .unwrap();
 
         // Create two shards with same binding but different timestamps
         let binding_old: BindingData<DefaultIds> = BindingData {
@@ -564,15 +624,13 @@ mod tests {
             created_at_unix_ms: 2000,
         };
 
-        let shard1 = serialize_shard(1, &payload1, &catalog).unwrap();
-        let shard2 = serialize_shard(1, &payload2, &catalog).unwrap();
+        let shard1 = serialize_shard(table, &payload1, &catalog).unwrap();
+        let shard2 = serialize_shard(table, &payload2, &catalog).unwrap();
 
-        let start = std::time::Instant::now();
-        let result = merge_shards_impl::<DefaultIds>(
-            1,
-            &[shard1, shard2],
-            &expected_envelope(&catalog, 1).unwrap(),
-            start,
+        let result = merge(
+            table,
+            vec![shard1, shard2],
+            &expected_envelope(&catalog, table).unwrap(),
         );
 
         assert!(result.is_ok());
@@ -591,29 +649,22 @@ mod tests {
     fn test_merge_with_invalid_shard_bytes() {
         let mut manager: MergeManager<DefaultIds> = MergeManager::new();
 
-        let fingerprint = expected_envelope(&make_catalog(), 1).unwrap();
+        let catalog = make_catalog();
+        let table =
+            crate::catalog_helpers::table_id::<crate::backend::Postgres>(&catalog, "orders")
+                .unwrap();
+        let fingerprint = expected_envelope(&catalog, table).unwrap();
         // Invalid shard bytes - will fail to deserialize
         let invalid_shard = vec![0u8, 1, 2, 3, 4, 5];
 
         let job_id = manager
-            .merge_shards_background(1, vec![invalid_shard], fingerprint)
+            .merge_shards_background(table, vec![invalid_shard], fingerprint)
             .unwrap();
 
-        // Poll for the failure outcome instead of a fixed sleep so the test
-        // is stable under instrumented runs (tarpaulin slows workers down).
-        let start = std::time::Instant::now();
-        let timeout = std::time::Duration::from_secs(5);
-        let result = loop {
-            let r = manager.try_get_result(job_id);
-            if !matches!(r, Ok(None)) {
-                break r;
-            }
-            assert!(
-                start.elapsed() < timeout,
-                "merge did not fail within {timeout:?}"
-            );
-            thread::sleep(std::time::Duration::from_millis(10));
-        };
+        assert!(manager
+            .wait_for_result(job_id, std::time::Duration::from_secs(5))
+            .unwrap());
+        let result = manager.try_get_result(job_id);
         assert!(matches!(result, Err(MergeError::BuildFailed(_))));
     }
 
@@ -621,11 +672,14 @@ mod tests {
     fn test_merge_rejects_shard_with_wrong_table_id() {
         // Build a catalog with two tables so we can serialize a shard for
         // table 1 and then attempt to merge it as table 0 (different ids).
-        let catalog = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
+        let catalog = crate::testdb::database(
             "CREATE TABLE a (id INT PRIMARY KEY); CREATE TABLE b (id INT PRIMARY KEY);",
-        )
-        .expect("two-table DDL parses");
+        );
+
+        let table =
+            crate::catalog_helpers::table_id::<crate::backend::Postgres>(&catalog, "b").unwrap();
+        let other =
+            crate::catalog_helpers::table_id::<crate::backend::Postgres>(&catalog, "a").unwrap();
 
         let payload: ShardPayload<DefaultIds> = ShardPayload {
             predicates: vec![],
@@ -637,16 +691,16 @@ mod tests {
             created_at_unix_ms: 1000,
         };
 
-        let shard_wrong_table = serialize_shard(1, &payload, &catalog).unwrap();
-        let start = std::time::Instant::now();
-        let result = merge_shards_impl::<DefaultIds>(
-            0,
-            &[shard_wrong_table],
-            &expected_envelope(&catalog, 1).unwrap(),
-            start,
+        let shard_wrong_table = serialize_shard(table, &payload, &catalog).unwrap();
+        let result = merge(
+            other,
+            vec![shard_wrong_table],
+            &expected_envelope(&catalog, table).unwrap(),
         );
 
-        assert!(matches!(result, Err(msg) if msg.contains("table_id mismatch")));
+        assert!(
+            matches!(result, Err(MergeError::BuildFailed(message)) if message.contains("table_id mismatch"))
+        );
     }
 
     // D3 merge determinism: equal-timestamp tie-breaking
@@ -656,6 +710,9 @@ mod tests {
         use super::super::shard::BindingData;
 
         let catalog = make_catalog();
+        let table =
+            crate::catalog_helpers::table_id::<crate::backend::Postgres>(&catalog, "orders")
+                .unwrap();
 
         let prefilter = codec::serialize(&crate::compiler::PrefilterPlan::default()).unwrap();
 
@@ -707,24 +764,20 @@ mod tests {
             created_at_unix_ms: 2000,
         };
 
-        let shard1 = serialize_shard(1, &payload1, &catalog).unwrap();
-        let shard2 = serialize_shard(1, &payload2, &catalog).unwrap();
-
-        let start = Instant::now();
+        let shard1 = serialize_shard(table, &payload1, &catalog).unwrap();
+        let shard2 = serialize_shard(table, &payload2, &catalog).unwrap();
 
         // Run merge twice in both shard orders: result must be identical
-        let result_fwd = merge_shards_impl::<DefaultIds>(
-            1,
-            &[shard1.clone(), shard2.clone()],
-            &expected_envelope(&catalog, 1).unwrap(),
-            start,
+        let result_fwd = merge(
+            table,
+            vec![shard1.clone(), shard2.clone()],
+            &expected_envelope(&catalog, table).unwrap(),
         )
         .unwrap();
-        let result_rev = merge_shards_impl::<DefaultIds>(
-            1,
-            &[shard2, shard1],
-            &expected_envelope(&catalog, 1).unwrap(),
-            start,
+        let result_rev = merge(
+            table,
+            vec![shard2, shard1],
+            &expected_envelope(&catalog, table).unwrap(),
         )
         .unwrap();
 
@@ -787,6 +840,9 @@ mod tests {
         use crate::backend::{Postgres, Value};
 
         let catalog = make_catalog();
+        let table =
+            crate::catalog_helpers::table_id::<crate::backend::Postgres>(&catalog, "orders")
+                .unwrap();
 
         let grant = (
             vec![Value::<Postgres>::Int(7)],
@@ -823,14 +879,13 @@ mod tests {
             vec![(7, empty_seed.clone()), (9, unbound_seed)],
         );
 
-        let shard_older = serialize_shard(1, &older, &catalog).unwrap();
-        let shard_newer = serialize_shard(1, &newer, &catalog).unwrap();
-        let envelope = expected_envelope(&catalog, 1).unwrap();
+        let shard_older = serialize_shard(table, &older, &catalog).unwrap();
+        let shard_newer = serialize_shard(table, &newer, &catalog).unwrap();
+        let envelope = expected_envelope(&catalog, table).unwrap();
 
         let mut shards = [shard_older, shard_newer];
         for _ in 0..2 {
-            let merged =
-                merge_shards_impl::<DefaultIds>(1, &shards, &envelope, Instant::now()).unwrap();
+            let merged = merge(table, shards.to_vec(), &envelope).unwrap();
 
             assert_eq!(
                 merged.payload.term_seeds.len(),
@@ -865,6 +920,9 @@ mod tests {
         use crate::backend::{Postgres, Value};
 
         let catalog = make_catalog();
+        let table =
+            crate::catalog_helpers::table_id::<crate::backend::Postgres>(&catalog, "orders")
+                .unwrap();
 
         let first = (
             vec![Value::<Postgres>::Int(7)],
@@ -880,14 +938,13 @@ mod tests {
 
         let low = term_seed_shard(1500, vec![7, 8], vec![(7, first_seed)]);
         let high = term_seed_shard(1500, vec![7, 8], vec![(7, second_seed.clone())]);
-        let shard_low = serialize_shard(1, &low, &catalog).unwrap();
-        let shard_high = serialize_shard(1, &high, &catalog).unwrap();
-        let envelope = expected_envelope(&catalog, 1).unwrap();
+        let shard_low = serialize_shard(table, &low, &catalog).unwrap();
+        let shard_high = serialize_shard(table, &high, &catalog).unwrap();
+        let envelope = expected_envelope(&catalog, table).unwrap();
 
         let mut shards = [shard_low, shard_high];
         for _ in 0..2 {
-            let merged =
-                merge_shards_impl::<DefaultIds>(1, &shards, &envelope, Instant::now()).unwrap();
+            let merged = merge(table, shards.to_vec(), &envelope).unwrap();
             assert_eq!(
                 merged.payload.term_seeds.len(),
                 1,

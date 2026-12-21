@@ -14,12 +14,12 @@
 //! to the engine, so [`CdcEvent::kind`] is only ever called on an Insert,
 //! Update, Delete, or Truncate.
 
+use pg_diesel::PgDieselDatabase;
 use std::sync::Arc;
 
 #[cfg(feature = "pg-streaming")]
 use pg_walstream::RelationColumn;
 use pg_walstream::{ChangeEvent, ColumnValue, EventType, ReplicaIdentity, RowData};
-use sql_traits::prelude::DatabaseLike;
 
 #[cfg(feature = "pg-streaming")]
 use super::pg_array::binary_array_elements;
@@ -634,17 +634,15 @@ impl From<PgRowItem> for PgSourceItem {
 /// Resolve the observed table for `event` to a subql [`TableId`], or
 /// `None` when the event carries no table (a non-row event) or the name is
 /// not in `db`.
-fn event_table_id<DB: DatabaseLike>(event: &ChangeEvent, db: &DB) -> Option<TableId> {
+fn event_table_id(event: &ChangeEvent, db: &PgDieselDatabase) -> Option<TableId> {
     match &event.event_type {
         EventType::Insert { schema, table, .. }
         | EventType::Update { schema, table, .. }
-        | EventType::Delete { schema, table, .. } => {
-            resolve_table::<Pg18, DB>(schema, table, db).ok()
-        }
+        | EventType::Delete { schema, table, .. } => resolve_table::<Pg18>(schema, table, db).ok(),
         EventType::Truncate { tables, .. } => {
             let full = tables.first()?.as_ref();
             let (schema, table) = full.rsplit_once('.').unwrap_or(("", full));
-            resolve_table::<Pg18, DB>(schema, table, db).ok()
+            resolve_table::<Pg18>(schema, table, db).ok()
         }
         _ => None,
     }
@@ -706,7 +704,7 @@ impl WireEvent for PgChangeEvent {
         )
     }
 
-    fn wire_table_id<DB: DatabaseLike>(&self, db: &DB) -> TableId {
+    fn wire_table_id(&self, db: &PgDieselDatabase) -> TableId {
         // Infallible in the trait, so an unresolved name yields the
         // `u32` sentinel, which the engine reports as an unknown table.
         event_table_id(&self.change, db).unwrap_or(TableId::MAX)
@@ -716,7 +714,7 @@ impl WireEvent for PgChangeEvent {
         Some(self.position)
     }
 
-    fn wire_pk_columns<DB: DatabaseLike>(&self, db: &DB, table_id: TableId) -> Vec<ColumnId> {
+    fn wire_pk_columns(&self, db: &PgDieselDatabase, table_id: TableId) -> Vec<ColumnId> {
         match &self.change.event_type {
             EventType::Insert { .. } | EventType::Update { .. } | EventType::Delete { .. } => {
                 catalog_helpers::primary_key_columns(db, table_id).unwrap_or_default()
@@ -725,7 +723,7 @@ impl WireEvent for PgChangeEvent {
         }
     }
 
-    fn wire_changed_columns<DB: DatabaseLike>(&self, db: &DB, table_id: TableId) -> Vec<ColumnId> {
+    fn wire_changed_columns(&self, db: &PgDieselDatabase, table_id: TableId) -> Vec<ColumnId> {
         // Only a `FULL` old image carries the columns an update left alone.
         let EventType::Update {
             old_data: Some(old),
@@ -748,9 +746,9 @@ impl WireEvent for PgChangeEvent {
         })
     }
 
-    fn wire_value_at<DB: DatabaseLike>(
+    fn wire_value_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
@@ -761,7 +759,7 @@ impl WireEvent for PgChangeEvent {
         let Some(image) = image_for(&self.change, row) else {
             return Ok(Value::Missing);
         };
-        let Some(name) = catalog_helpers::column_name::<Pg18, DB>(db, table_id, col) else {
+        let Some(name) = catalog_helpers::column_name::<Pg18>(db, table_id, col) else {
             return Ok(Value::Missing);
         };
         match image.get(&name) {
@@ -778,7 +776,7 @@ impl WireEvent for PgChangeEvent {
                         expected: PgCellFormat::Binary,
                     });
                 }
-                catalog_helpers::column_scalar_kind::<Postgres, DB>(db, table_id, col).map_or(
+                catalog_helpers::column_scalar_kind::<Postgres>(db, table_id, col).map_or(
                     Ok(Value::Missing),
                     |kind| {
                         // Non-UTF-8 bytes fail before any kind is consulted,
@@ -805,7 +803,7 @@ impl WireEvent for PgChangeEvent {
             Some(ColumnValue::Binary(bytes)) => {
                 #[cfg(feature = "pg-streaming")]
                 if let Some(reader_oid) = self.binary_reader(col, &name)? {
-                    return catalog_helpers::column_scalar_kind::<Postgres, DB>(db, table_id, col)
+                    return catalog_helpers::column_scalar_kind::<Postgres>(db, table_id, col)
                         .map_or(Ok(Value::Missing), |kind| {
                             crate::backend::decode_cell(col, kind, |builtin| {
                                 binary_to_pg_value_by_kind(bytes, reader_oid, builtin)
@@ -822,9 +820,9 @@ impl WireEvent for PgChangeEvent {
         }
     }
 
-    fn wire_list_at<DB: DatabaseLike>(
+    fn wire_list_at(
         &self,
-        db: &DB,
+        db: &PgDieselDatabase,
         table_id: TableId,
         row: RowKind,
         col: ColumnId,
@@ -835,11 +833,11 @@ impl WireEvent for PgChangeEvent {
         let Some(image) = image_for(&self.change, row) else {
             return Ok(ArrayCell::Missing);
         };
-        let Some(name) = catalog_helpers::column_name::<Pg18, DB>(db, table_id, col) else {
+        let Some(name) = catalog_helpers::column_name::<Pg18>(db, table_id, col) else {
             return Ok(ArrayCell::Missing);
         };
         let Some(element) =
-            catalog_helpers::column_array_element_kind::<Postgres, DB>(db, table_id, col)
+            catalog_helpers::column_array_element_kind::<Postgres>(db, table_id, col)
         else {
             return Ok(ArrayCell::Missing);
         };
@@ -884,19 +882,16 @@ mod tests {
     use crate::backend::{CdcEvent, Pg18};
     use crate::visibility::transition::{transitions, Transition, TransitionError, Transitions};
     use crate::visibility::{RowView, RowWrite, Verdict, VisibilityPolicy};
+    use crate::PgDieselDatabase;
     use crate::{PgLsn, PgXid};
     use core::convert::Infallible;
     use core::future::{ready, Future};
     use pg_walstream::Lsn;
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
 
-    fn orders() -> ParserDB {
-        ParserDB::parse(
-            &PostgreSqlDialect {},
+    fn orders() -> PgDieselDatabase {
+        crate::testdb::database(
             "CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT, status TEXT);",
         )
-        .expect("parse DDL")
     }
 
     fn row(pairs: Vec<(&str, ColumnValue)>) -> RowData {
@@ -1053,6 +1048,18 @@ mod tests {
         assert_eq!(ev.value_at(&db, RowKind::Old, 3).unwrap(), Value::Missing);
         // Pre-update PK identifies the row through the old image.
         assert_eq!(ev.value_at(&db, RowKind::Pk, 0).unwrap(), Value::Int(7));
+        let deleted = delete(padded_old_image("7"), ReplicaIdentity::Default, &["id"]);
+        for event in [&ev, &deleted] {
+            assert_eq!(event.value_at(&db, RowKind::Old, 0).unwrap(), Value::Int(7));
+            assert_eq!(event.value_at(&db, RowKind::Pk, 0).unwrap(), Value::Int(7));
+            for column in 1..4 {
+                assert_eq!(
+                    event.value_at(&db, RowKind::Old, column).unwrap(),
+                    Value::Missing
+                );
+            }
+            assert_eq!(event.changed_columns(&db).as_slice(), &[] as &[u16]);
+        }
     }
 
     /// Grants the row to the watcher its `customer` column names.
@@ -1096,7 +1103,7 @@ mod tests {
     /// What `ev` does to watcher 3's copy of the row.
     fn transitions_of(
         ev: &PgChangeEvent,
-        db: &ParserDB,
+        db: &PgDieselDatabase,
     ) -> Result<Vec<Transition>, TransitionError<Infallible>> {
         let mut buffers = Transitions::new();
         crate::testing::block_on(transitions(&CustomerPolicy, ev, db, &[3], &mut buffers))?;
@@ -1126,13 +1133,13 @@ mod tests {
         assert_eq!(transitions_of(&ev, &db), Ok(vec![Transition::Withdraw]));
     }
 
-    fn team_members() -> ParserDB {
-        ParserDB::parse(&PostgreSqlDialect {},
+    fn team_members() -> PgDieselDatabase {
+        crate::testdb::database_in(
             "CREATE SCHEMA authz;
              CREATE TYPE authz.team_role AS ENUM ('member', 'admin');
              CREATE TABLE team_members (team_id INT, user_id INT, team_role authz.team_role NOT NULL, PRIMARY KEY (team_id, user_id));",
+            &["public", "authz"],
         )
-        .expect("parse DDL")
     }
 
     /// A membership row of user 3 in team 9 holding `role`.
@@ -1196,7 +1203,7 @@ mod tests {
         use crate::wal::{PgSourceItem, SourceItem, TransactionOrderError};
         use crate::{PgCommitPosition, PgLsn, PgXid};
         use pg_walstream::{
-            ChangeEvent, ColumnValue, Lsn, RelationColumn, ReplicaIdentity, RowData,
+            ChangeEvent, ColumnValue, EventType, Lsn, RelationColumn, ReplicaIdentity, RowData,
         };
         use std::sync::Arc;
 
@@ -1241,40 +1248,70 @@ mod tests {
             }
         }
 
-        fn positions(
-            order: &mut PgOutputOrder,
-            changes: Vec<ChangeEvent>,
-        ) -> Vec<PgCommitPosition> {
-            let mut items: Vec<PgRowItem> = Vec::new();
-            for change in changes {
-                order.apply(change, &mut items).expect("frames in place");
-            }
-            items
-                .into_iter()
-                .filter_map(|item| match item {
-                    PgRowItem::Event(event) => Some(event.position()),
-                    // A relation states the table, not a row position.
-                    PgRowItem::Relation(_) => None,
-                })
-                .collect()
-        }
-
         /// T1, xid 3, writes at 1000 and commits at 1500, and T2, xid 4,
         /// writes at 1200 and commits at 1300, so T2 arrives first.
         #[test]
         fn an_older_transaction_committing_later_orders_later() {
             let mut order = PgOutputOrder::new();
-            let placed = positions(
-                &mut order,
-                vec![
-                    begin(4, 1300),
-                    insert(1200),
-                    commit(1300, 1310),
-                    begin(3, 1500),
-                    insert(1000),
-                    insert(1100),
-                    commit(1500, 1510),
-                ],
+            let mut placed = Vec::new();
+            let mut commits = Vec::new();
+            let metadata = [
+                pg_walstream::EventType::Type {
+                    type_id: 16_384,
+                    namespace: "public".into(),
+                    type_name: "mood".into(),
+                },
+                pg_walstream::EventType::Origin {
+                    origin_lsn: Lsn::new(900),
+                    origin_name: "upstream".into(),
+                },
+                pg_walstream::EventType::Message {
+                    flags: 1,
+                    message_lsn: Lsn::new(1001),
+                    prefix: "test".into(),
+                    content: bytes::Bytes::new(),
+                },
+            ];
+            let mut changes = vec![
+                begin(4, 1300),
+                insert(1200),
+                commit(1300, 1310),
+                begin(3, 1500),
+                insert(1000),
+            ];
+            changes.extend(metadata.into_iter().map(|event_type| ChangeEvent {
+                event_type,
+                lsn: Lsn::new(1001),
+                metadata: None,
+                xid: None,
+            }));
+            changes.extend([insert(1100), commit(1500, 1510)]);
+            for change in changes {
+                let mut items = Vec::new();
+                let committed = order.apply(change, &mut items).expect("frames in place");
+                placed.extend(items.into_iter().filter_map(|item| match item {
+                    PgRowItem::Event(event) => Some(event.position()),
+                    PgRowItem::Relation(_) => None,
+                }));
+                if let Some(committed) = committed {
+                    assert!(placed
+                        .last()
+                        .is_some_and(|position| *position < committed.position()));
+                    commits.push((committed.position(), committed.end_lsn()));
+                }
+            }
+            assert_eq!(
+                commits,
+                [
+                    (
+                        PgCommitPosition::at_commit(PgLsn(1300), PgXid(4)),
+                        PgLsn(1310)
+                    ),
+                    (
+                        PgCommitPosition::at_commit(PgLsn(1500), PgXid(3)),
+                        PgLsn(1510)
+                    ),
+                ]
             );
             assert_eq!(
                 placed,
@@ -1368,6 +1405,78 @@ mod tests {
                 })
             );
             assert!(rows.is_empty());
+            let position = Lsn::new(1500);
+            let timestamp = chrono::DateTime::UNIX_EPOCH;
+            for event_type in [
+                EventType::StreamStart {
+                    transaction_id: 9,
+                    first_segment: true,
+                },
+                EventType::StreamStop,
+                EventType::StreamCommit {
+                    transaction_id: 9,
+                    commit_lsn: position,
+                    end_lsn: position,
+                    commit_timestamp: timestamp,
+                },
+                EventType::StreamAbort {
+                    transaction_id: 9,
+                    subtransaction_xid: 9,
+                    abort_lsn: None,
+                    abort_timestamp: None,
+                },
+                EventType::BeginPrepare {
+                    transaction_id: 9,
+                    prepare_lsn: position,
+                    end_lsn: position,
+                    prepare_timestamp: timestamp,
+                    gid: "test".into(),
+                },
+                EventType::Prepare {
+                    flags: 0,
+                    transaction_id: 9,
+                    prepare_lsn: position,
+                    end_lsn: position,
+                    prepare_timestamp: timestamp,
+                    gid: "test".into(),
+                },
+                EventType::CommitPrepared {
+                    flags: 0,
+                    transaction_id: 9,
+                    commit_lsn: position,
+                    end_lsn: position,
+                    commit_timestamp: timestamp,
+                    gid: "test".into(),
+                },
+                EventType::RollbackPrepared {
+                    flags: 0,
+                    transaction_id: 9,
+                    prepare_end_lsn: position,
+                    rollback_end_lsn: position,
+                    prepare_timestamp: timestamp,
+                    rollback_timestamp: timestamp,
+                    gid: "test".into(),
+                },
+                EventType::StreamPrepare {
+                    flags: 0,
+                    transaction_id: 9,
+                    prepare_lsn: position,
+                    end_lsn: position,
+                    prepare_timestamp: timestamp,
+                    gid: "test".into(),
+                },
+            ] {
+                let change = ChangeEvent {
+                    event_type,
+                    lsn: position,
+                    metadata: None,
+                    xid: None,
+                };
+                let expected =
+                    TransactionOrderError::UnexpectedMessage(change.event_type_str().into());
+                assert_eq!(PgOutputOrder::new().apply(change, &mut rows), Err(expected));
+                assert!(rows.is_empty());
+            }
         }
 
         /// A `Relation` message states the table's definition and takes the
@@ -1447,28 +1556,96 @@ mod tests {
 
     #[cfg(feature = "pg-streaming")]
     mod release {
-        use super::super::{PgCommit, ReleaseQueue};
-        use crate::{PgCommitPosition, PgLsn, PgXid};
-
-        /// The commit of transaction `xid` committing at `commit`, ending ten past it.
-        fn commit(xid: u32, commit: u64) -> PgCommit {
-            PgCommit::new(
-                PgCommitPosition::at_commit(PgLsn(commit), PgXid(xid)),
-                PgLsn(commit + 10),
-            )
-        }
+        use crate::wal::PgSourceItem;
+        use crate::{CdcSource, PgStreamingCdcSource, PgStreamingConfig};
 
         #[test]
         fn a_commit_is_released_with_every_commit_before_it_and_none_after() {
-            let mut queue = ReleaseQueue::new();
-            queue.committed(commit(3, 1300));
-            queue.committed(commit(4, 1500));
-            queue.committed(commit(5, 1700));
-            queue.acknowledge(PgCommitPosition::new(PgLsn(1700), PgXid(5), 1));
-            assert_eq!(queue.release(), Some(PgLsn(1510)), "T1 and T2 are whole");
-            assert_eq!(queue.release(), None, "T3's commit is unacknowledged");
-            queue.acknowledge(PgCommitPosition::at_commit(PgLsn(1700), PgXid(5)));
-            assert_eq!(queue.release(), Some(PgLsn(1710)));
+            let database = crate::testdb::live_database(
+                "CREATE TABLE orders (id INT PRIMARY KEY);
+                 CREATE PUBLICATION acknowledgement_test FOR TABLE orders;",
+            );
+            database.apply(
+                "SELECT pg_create_logical_replication_slot('acknowledgement_test', 'pgoutput')",
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    let mut source = PgStreamingCdcSource::connect(
+                        PgStreamingConfig::new(
+                            database.url(),
+                            "acknowledgement_test",
+                            "acknowledgement_test",
+                        ),
+                        database.read(),
+                    )
+                    .await
+                    .expect("source");
+                    for identity in 1..=3 {
+                        database.apply(&format!("INSERT INTO orders VALUES ({identity})"));
+                    }
+                    let mut commits = Vec::new();
+                    let mut rows = Vec::new();
+                    while commits.len() < 3 {
+                        match source
+                            .next_item()
+                            .await
+                            .expect("source item")
+                            .expect("open source")
+                        {
+                            PgSourceItem::Event(event) => rows.push(event.position()),
+                            PgSourceItem::Commit(commit) => commits.push(commit),
+                            PgSourceItem::Relation(_) => {}
+                        }
+                        assert_eq!(source.acknowledged_position(), None);
+                    }
+                    drop(source);
+                    let mut source = PgStreamingCdcSource::connect(
+                        PgStreamingConfig::new(
+                            database.url(),
+                            "acknowledgement_test",
+                            "acknowledgement_test",
+                        ),
+                        database.read(),
+                    )
+                    .await
+                    .expect("reopened source");
+                    source
+                        .ack(rows[2])
+                        .await
+                        .expect("early row acknowledgement");
+                    for (index, expected) in commits.iter().enumerate() {
+                        loop {
+                            if let PgSourceItem::Commit(commit) = source
+                                .next_item()
+                                .await
+                                .expect("source item")
+                                .expect("open source")
+                            {
+                                assert_eq!(commit.position(), expected.position());
+                                break;
+                            }
+                        }
+                        let released = commits[index.min(1)].end_lsn();
+                        assert_eq!(source.acknowledged_position(), Some(released));
+                    }
+                    source
+                        .ack(commits[0].position())
+                        .await
+                        .expect("regressive acknowledgement");
+                    assert_eq!(source.acknowledged_position(), Some(commits[1].end_lsn()));
+                    source
+                        .ack(commits[2].position())
+                        .await
+                        .expect("final commit acknowledgement");
+                    assert_eq!(source.acknowledged_position(), Some(commits[2].end_lsn()));
+                })
+                .await
+                .expect("acknowledgement source deadline");
+            });
         }
     }
 }

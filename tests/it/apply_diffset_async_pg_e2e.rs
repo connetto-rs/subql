@@ -1,21 +1,4 @@
-//! Docker-backed E2E for the async apply entry points
-//! [`SubscriptionEngine::apply_diffset_bytes_async`](subql::SubscriptionEngine::apply_diffset_bytes_async)
-//! (both the patchset and changeset dispatch arms) and
-//! [`SubscriptionEngine::apply_changeset_async`](subql::SubscriptionEngine::apply_changeset_async)
-//! (a primary-key-relocating UPDATE, which only a changeset can carry).
-//!
-//! The uploaded session bytes are built in memory with
-//! `DiffSetBuilder::build`, so no SQLite session harness is needed. Ops run
-//! against a real Postgres over a `diesel-async` connection on a
-//! multi-thread runtime.
-//!
-//! Tests are `#[ignore]`d so default `cargo test` does not require Docker.
-//! Run with:
-//!
-//! ```sh
-//! cargo test --test it apply_diffset_async_pg_e2e:: \
-//!     --features apply-patchset-postgres-async -- --ignored --nocapture
-//! ```
+//! Asynchronous uploads apply diffs to PostgreSQL.
 
 #![allow(clippy::unwrap_used)]
 
@@ -23,14 +6,11 @@ use crate::common;
 
 use diesel::{sql_query, Connection, PgConnection, QueryableByName, RunQueryDsl};
 use diesel_async::{AsyncConnection, AsyncPgConnection};
-use sql_traits::structs::ParserDB;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, PatchsetFormat, SimpleTable, Update, Value};
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::drift::{Incompatibility, NoRefusals, RefusalView};
 use subql::patchset::{ApplyError, PgAdapter};
 use subql::{DefaultIds, PgChangeEvent, SubscriptionEngine};
 
-const DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, label TEXT, qty INT);";
 const PG_DDL: &str = "CREATE TABLE items (id INT PRIMARY KEY, label TEXT, qty INT)";
 
 #[derive(QueryableByName, Debug, PartialEq)]
@@ -51,11 +31,6 @@ fn load_items(conn: &mut diesel::PgConnection) -> Vec<Item> {
 
 fn items_table() -> SimpleTable {
     SimpleTable::new("items", &[("id", ""), ("label", ""), ("qty", "")], &[0])
-}
-
-fn engine() -> SubscriptionEngine<PgChangeEvent, DefaultIds, ParserDB> {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse subql DDL");
-    SubscriptionEngine::new(catalog)
 }
 
 struct RefusedItems;
@@ -92,9 +67,11 @@ async fn assert_refused_upload(
 /// reconstruct against the catalog, and apply. Covers the patchset arm plus
 /// the byte-parse entry point.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn diffset_bytes_async_applies_patchset_bytes() {
-    common::assert_docker_available();
     let db = common::pg_database();
     let url = db.url();
 
@@ -107,7 +84,8 @@ fn diffset_bytes_async_applies_patchset_bytes() {
             .await
             .expect("async pg connect");
 
-        let engine = engine();
+        let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> =
+            SubscriptionEngine::new(db.read());
         let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
         let table = items_table();
 
@@ -165,6 +143,60 @@ fn diffset_bytes_async_applies_patchset_bytes() {
             ]
         );
 
+        let changes = sqlite_diff_rs::ChangeSet::<SimpleTable, String, Vec<u8>>::new().update(
+            Update::<_, sqlite_diff_rs::ChangesetFormat, String, Vec<u8>>::from(table.clone())
+                .set(0, 1_i64, 3_i64)
+                .unwrap(),
+        );
+        let changes_bytes = changes.build();
+        let before = load_items(&mut verify);
+        assert_refused_upload(
+            engine.apply_diffset_bytes_async(&changes_bytes, &RefusedItems, &mut conn, &adapter),
+            &mut verify,
+            &before,
+        )
+        .await;
+        assert_refused_upload(
+            engine.apply_changeset_async(&changes, &RefusedItems, &mut conn, &adapter),
+            &mut verify,
+            &before,
+        )
+        .await;
+        assert_eq!(
+            engine
+                .apply_diffset_bytes_async(&changes_bytes, &NoRefusals, &mut conn, &adapter)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            load_items(&mut verify),
+            vec![
+                Item {
+                    id: 2,
+                    label: "b".into(),
+                    qty: 20
+                },
+                Item {
+                    id: 3,
+                    label: "a".into(),
+                    qty: 10
+                },
+            ]
+        );
+        let moved = sqlite_diff_rs::ChangeSet::<SimpleTable, String, Vec<u8>>::new().update(
+            Update::<_, sqlite_diff_rs::ChangesetFormat, String, Vec<u8>>::from(table.clone())
+                .set(0, 3_i64, 1_i64)
+                .unwrap(),
+        );
+        assert_eq!(
+            engine
+                .apply_changeset_async(&moved, &NoRefusals, &mut conn, &adapter)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(load_items(&mut verify), before);
         let update_bytes = PatchSet::<SimpleTable, String, Vec<u8>>::new()
             .update(
                 Update::<_, PatchsetFormat, String, Vec<u8>>::from(table)

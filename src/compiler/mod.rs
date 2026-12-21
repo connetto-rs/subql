@@ -66,37 +66,40 @@ pub(crate) fn bind_placeholder(dialect: &dyn sqlparser::dialect::Dialect) -> Bin
 
 #[cfg(test)]
 mod tests {
-    use super::quoted_ident;
-    use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement};
-    use sqlparser::dialect::{Dialect, PostgreSqlDialect};
-
     #[test]
     fn quoting_round_trips_every_dialect_delimiter() {
-        let dialects: [&dyn Dialect; 1] = [&PostgreSqlDialect {}];
-        for dialect in dialects {
-            let delimiter = dialect
-                .identifier_quote_style("x")
-                .expect("every supported dialect delimits identifiers");
-            let name = format!("a{delimiter}b");
-            let rendered = quoted_ident(dialect, &name).to_string();
-
-            let sql = format!("SELECT {rendered} FROM t");
-            let mut parsed = sqlparser::parser::Parser::parse_sql(dialect, &sql)
-                .unwrap_or_else(|e| panic!("`{sql}` must re-parse, got {e}"));
-            let Statement::Query(query) = parsed.remove(0) else {
-                panic!("a SELECT");
-            };
-            let SetExpr::Select(select) = *query.body else {
-                panic!("a plain SELECT");
-            };
-            let Some(SelectItem::UnnamedExpr(Expr::Identifier(ident))) = select.projection.first()
-            else {
-                panic!("expected a bare identifier, got {:?}", select.projection);
-            };
-            assert_eq!(
-                ident.value, name,
-                "delimiter {delimiter:?} did not round trip, rendered as `{rendered}`"
-            );
-        }
+        let database =
+            crate::testdb::database(r#"CREATE TABLE t (id INT PRIMARY KEY, "a""b" INT);"#);
+        let select = crate::compiler::parser::derive_update_follow_select(
+            r#"UPDATE t SET id = 2 WHERE "a""b" = 7"#,
+            &sqlparser::dialect::PostgreSqlDialect {},
+        )
+        .expect("the follow query builds");
+        assert_eq!(select, r#"SELECT * FROM t WHERE "a""b" = 7"#);
+        let compiled = crate::compiler::parser::parse_compile_normalize_and_prefilter::<
+            crate::backend::Pg18,
+        >(&select, &database)
+        .expect("the generated query compiles");
+        let table = crate::catalog_helpers::table_id::<crate::backend::Postgres>(&database, "t")
+            .expect("t exists");
+        let mut engine = crate::SubscriptionEngine::<
+            crate::testing::TestEvent<crate::backend::Pg18>,
+            crate::DefaultIds,
+        >::new(database);
+        engine
+            .register_select(1, select)
+            .expect("the generated query registers");
+        assert_eq!(compiled.table_id, table);
+        let event = crate::testing::TestEvent::insert(
+            table,
+            vec![crate::backend::Value::Int(1), crate::backend::Value::Int(7)],
+        );
+        assert_eq!(
+            engine
+                .consumers(&event)
+                .expect("dispatch succeeds")
+                .inserted(),
+            &[1]
+        );
     }
 }

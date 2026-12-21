@@ -4,8 +4,6 @@
 #![cfg(feature = "dhat-heap")]
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-
 use std::sync::Mutex;
 use subql::backend::CdcEvent;
 use subql::testing::dispatch_fixtures::{bench_catalog_folded, make_test_event_folded, mix_seed};
@@ -25,7 +23,7 @@ fn a_consumer_match_allocates_no_transition_output_for_shared_predicates() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _profiler = dhat::Profiler::builder().testing().build();
-    let mut engine: SubscriptionEngine<_, DefaultIds, ParserDB> =
+    let mut engine: SubscriptionEngine<_, DefaultIds> =
         SubscriptionEngine::new(bench_catalog_folded());
     for consumer in 0..1_000u64 {
         engine

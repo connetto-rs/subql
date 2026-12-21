@@ -2,9 +2,8 @@
 
 use super::{
     absorb_keyed_page, decode_grouped_seed_rows, deltas_from, one_grouped_row, reconcile_fence,
-    AutoResolvingEngine, CdcEvent, Connector, DatabaseLike, IdTypes, InProcessKind, KeyBatches,
-    KeyedPage, ReExecError, RowDelta, RowsUpdate, SeenKeys, SnapshotResult, SubscriptionId,
-    SyncMode, Value,
+    AutoResolvingEngine, CdcEvent, Connector, IdTypes, InProcessKind, KeyBatches, KeyedPage,
+    ReExecError, RowDelta, RowsUpdate, SeenKeys, SnapshotResult, SubscriptionId, SyncMode, Value,
 };
 use crate::backend::Postgres;
 
@@ -30,11 +29,10 @@ impl<X: Connector> Drop for CloseOnUnwind<'_, X> {
     }
 }
 
-impl<E, I, DB, X> AutoResolvingEngine<E, I, DB, SyncMode<X>>
+impl<E, I, X> AutoResolvingEngine<E, I, SyncMode<X>>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
     X: Connector<Version = E::Version>,
 {
     /// The connector this engine drives.
@@ -630,11 +628,10 @@ where
     }
 }
 
-impl<E, I, DB, X> AutoResolvingEngine<E, I, DB, SyncMode<X>>
+impl<E, I, X> AutoResolvingEngine<E, I, SyncMode<X>>
 where
     E: CdcEvent,
     I: IdTypes,
-    DB: DatabaseLike + 'static,
     X: Connector<Version = E::Version>,
 {
     /// Re-read a captured query in full, delivering each page into `sink` as

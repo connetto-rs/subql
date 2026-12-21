@@ -1,14 +1,11 @@
-//! `Value::Uuid` and `Value::Decimal` binds through placeholder resolution,
-//! end to end against the parser-backed catalog and the `TestEvent` harness.
+//! UUID and decimal binds retain their PostgreSQL comparison semantics.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, TableId};
 
-type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type PgEngine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 const KEY: &str = "550e8400-e29b-41d4-a716-446655440000";
 const OTHER_KEY: &str = "550e8400-e29b-41d4-a716-44665544ffff";
@@ -16,12 +13,9 @@ const PRICE: &str = "12345678901234567890.123456789";
 const NEIGHBOUR_PRICE: &str = "12345678901234567890.123456788";
 
 fn pg_engine() -> (PgEngine, TableId) {
-    let db = ParserDB::parse(
-        &PostgreSqlDialect {},
-        "CREATE TABLE t (id INT PRIMARY KEY, key UUID, price NUMERIC);",
-    )
-    .expect("parse DDL");
-    let table_id = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("table t exists");
+    let db =
+        crate::common::catalog("CREATE TABLE t (id INT PRIMARY KEY, key UUID, price NUMERIC);");
+    let table_id = catalog_helpers::table_id::<Postgres>(&db, "t").expect("table t exists");
     (SubscriptionEngine::new(db), table_id)
 }
 

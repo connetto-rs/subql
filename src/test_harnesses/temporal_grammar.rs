@@ -1,8 +1,8 @@
 //! Generated filters over PostgreSQL's date, time and interval arithmetic.
 //!
 
+use crate::PgDieselDatabase;
 use arbitrary::Unstructured;
-use sql_traits::structs::ParserDB;
 use sql_values::postgres::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
 
 use super::predicate_grammar::{
@@ -11,8 +11,7 @@ use super::predicate_grammar::{
 use crate::backend::{Interval, Pg18, Postgres, Value};
 
 /// The table every case reads.
-pub const DDL: &str = "CREATE TABLE tt (id INT PRIMARY KEY, ts TIMESTAMP, tz TIMESTAMPTZ, \
-                       d DATE, tm TIME, span INTERVAL, n BIGINT, x DOUBLE PRECISION, q NUMERIC)";
+pub const DDL: &str = include_str!("../testing/catalogs/temporal.sql");
 
 /// Timestamps with month ends, a leap day, a fraction, the first year and
 /// one past year 9999.
@@ -460,19 +459,19 @@ impl Case {
 ///
 /// # Panics
 ///
-/// If the fixed DDL stops parsing.
+/// If the committed catalog cannot be decoded or assembled.
 #[must_use]
-pub fn catalog() -> ParserDB {
-    ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, DDL).expect("the case table parses")
+pub fn catalog() -> PgDieselDatabase {
+    crate::testing::catalogs::temporal()
 }
 
 /// Whether subql, serving the filter in process on PostgreSQL, delivers the
 /// row, `None` when it does not answer in process.
 ///
 /// `database` is [`catalog`], taken by value so a caller judging many cases
-/// parses it once and clones it.
+/// loads it once and clones it.
 #[must_use]
-pub fn subql_selects(case: &Case, database: ParserDB) -> Option<bool> {
+pub fn subql_selects(case: &Case, database: PgDieselDatabase) -> Option<bool> {
     served_verdict::<Pg18>(
         database,
         "tt",

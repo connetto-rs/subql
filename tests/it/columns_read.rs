@@ -1,7 +1,7 @@
 //! The columns of each table a registered statement references, checked
 //! against what PostgreSQL holds a reader with column grants to.
 
-use sql_traits::structs::ParserDB;
+use subql::PgDieselDatabase;
 
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::{deployment, TestEvent};
@@ -68,13 +68,13 @@ const CASES: [Case; 10] = [
     },
 ];
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
-fn table(db: &ParserDB, name: &str) -> TableId {
-    catalog_helpers::table_id::<Postgres, _>(db, name).expect("the table is in the catalog")
+fn table(db: &PgDieselDatabase, name: &str) -> TableId {
+    catalog_helpers::table_id::<Postgres>(db, name).expect("the table is in the catalog")
 }
 
-fn engine(db: ParserDB) -> Engine {
+fn engine(db: PgDieselDatabase) -> Engine {
     SubscriptionEngine::new(db)
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]))
 }
@@ -103,7 +103,7 @@ fn registered(engine: &mut Engine, consumer: u64, case: &Case) -> ColumnsRead {
 /// PostgreSQL serves exactly the statements whose reported columns lie within
 /// those grants.
 #[test]
-#[ignore = "requires docker"]
+
 fn postgres_serves_exactly_the_reads_within_the_grants() {
     use diesel::connection::SimpleConnection;
 
@@ -112,15 +112,16 @@ fn postgres_serves_exactly_the_reads_within_the_grants() {
     let role = format!("{}_reader", db.name());
     let mut pg = db.connect();
     pg.batch_execute(&format!(
-        "{TABLES}
+        "{} {TABLES}
          {POLICY}
          CREATE ROLE {role};
          GRANT SELECT (id, title) ON docs TO {role};
-         GRANT SELECT (doc_id, user_id) ON members TO {role};"
+         GRANT SELECT (doc_id, user_id) ON members TO {role};",
+        deployment::ROLES
     ))
     .expect("create the tables, the policy and the reader");
 
-    let catalog = deployment::db(TABLES);
+    let catalog = crate::common::deployment_catalog(TABLES);
     let (docs, members) = (table(&catalog, "docs"), table(&catalog, "members"));
     let mut engine = engine(catalog);
     let within = |read: Option<&[ColumnId]>, granted: &[ColumnId]| {
@@ -129,14 +130,15 @@ fn postgres_serves_exactly_the_reads_within_the_grants() {
     let mut answers = Vec::new();
     for (consumer, case) in (1..).zip(&CASES) {
         let read = registered(&mut engine, consumer, case);
+        if case.sql == "SELECT id, title FROM docs" {
+            assert_eq!(read.get(docs), Some([ID, TITLE].as_slice()));
+        }
         let reads_members = case.sql.contains("members");
         let granted = within(read.get(docs), &[ID, TITLE])
             && (!reads_members || within(read.get(members), &[DOC_ID, USER_ID]));
         let served = crate::common::pg::postgres_allows(&mut pg, &role, case.sql);
         answers.push((case.sql, granted, served));
     }
-    pg.batch_execute(&format!("DROP TABLE docs, members; DROP ROLE {role}"))
-        .expect("drop the tables and the reader");
 
     for (sql, granted, served) in answers {
         assert_eq!(

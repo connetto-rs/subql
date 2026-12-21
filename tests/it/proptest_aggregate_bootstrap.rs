@@ -1,21 +1,11 @@
-//! Property: for every `AggSpec` and every starting table, the value the engine
-//! holds after being given the bootstrap component row equals a direct
-//! aggregate recompute over that table. This pins the component-to-slot
-//! mapping against textbook aggregate math and catches any future `AggSpec`
-//! variant that decodes its components wrong.
-//!
-//! subql has no database, so "run the bootstrap SQL" is modeled by
-//! computing the component cells (`c`, `s`, `sq`) a correct executor would
-//! return, exactly as the rendered SQL projects them. The exact rendered
-//! SQL itself is pinned by `tests/it/aggregate_bootstrap.rs`.
+//! Aggregate seeds match independently computed values.
 
 #![allow(clippy::unwrap_used)]
 
 use proptest::prelude::*;
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
+use subql::PgDieselDatabase;
 use subql::{AggSpec, AggValue, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, amount INT);";
@@ -119,10 +109,16 @@ fn oracle(spec: &AggSpec, c: &Components) -> AggValue {
         // Postgres divides the exact total by the count as `numeric`.
         AggSpec::Avg { .. } => AggValue::Avg((c.numeric > 0).then(|| {
             subql::NumericValue::Decimal(
-                subql::compiler::vm::arithmetic::quotient_at_significant_digits(
-                    &bigdecimal::BigDecimal::from(c.sum),
-                    &bigdecimal::BigDecimal::from(c.numeric),
-                ),
+                bigdecimal::BigDecimal::try_from(
+                    &sql_values::postgres::PgNumeric::parse(&c.sum.to_string())
+                        .unwrap()
+                        .checked_div(
+                            &sql_values::postgres::PgNumeric::parse(&c.numeric.to_string())
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                )
+                .unwrap(),
             )
         })),
         AggSpec::VarPop { .. } => AggValue::VarPop(var_pop),
@@ -166,8 +162,8 @@ fn all_specs() -> Vec<(&'static str, AggSpec)> {
 /// Register `sql` on `db`, hand it `row` as its starting numbers, and answer
 /// with the value it then holds. Nothing has been folded against it, so the
 /// read cannot have raced a change and needs no stream position.
-fn seeded_value(db: &ParserDB, sql: &str, row: &[Value<Postgres>]) -> AggValue {
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
+fn seeded_value(db: &PgDieselDatabase, sql: &str, row: &[Value<Postgres>]) -> AggValue {
+    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
         SubscriptionEngine::new(db.clone());
     let registered = engine
         .register(SubscriptionRequest::<DefaultIds, Pg18>::new(1u64, sql))
@@ -197,7 +193,7 @@ proptest! {
             0..=50,
         ),
     ) {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::common::catalog(DDL);
         let c = components(&amounts);
         for (sql, spec) in all_specs() {
             prop_assert_eq!(

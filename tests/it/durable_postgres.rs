@@ -1,7 +1,7 @@
-use sql_traits::structs::ParserDB;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::reexec::ReExecutionRead;
-use subql::testing::{deployment, TestEvent};
+use subql::testing::TestEvent;
+use subql::PgDieselDatabase;
 use subql::{
     catalog_helpers, DefaultIds, GroupedScalarSeedInstall, Install, PgLsn, ScalarInstall,
     SubscriptionEngine, SubscriptionRequest, TableId, Tier,
@@ -17,18 +17,18 @@ CREATE TABLE project_members (project_id INTEGER REFERENCES projects(id), user_i
 CREATE TABLE docs (id INTEGER PRIMARY KEY, project_id INTEGER, title TEXT);
 ";
 
-fn catalog() -> ParserDB {
-    deployment::db(SCHEMA)
+fn catalog() -> PgDieselDatabase {
+    crate::common::deployment_catalog(SCHEMA)
 }
 
 fn table_id(name: &str) -> TableId {
-    catalog_helpers::table_id::<Postgres, _>(&catalog(), name).expect("the table resolves")
+    catalog_helpers::table_id::<Postgres>(&catalog(), name).expect("the table resolves")
 }
 
 #[test]
 fn live_extremes_enter_read_tiers_and_emit_read_triggers() {
     // The ordinary scalar MIN query.
-    let mut engine = SubscriptionEngine::<LiveEvent, DefaultIds, _>::new(catalog());
+    let mut engine = SubscriptionEngine::<LiveEvent, DefaultIds>::new(catalog());
     let registered = engine
         .register(SubscriptionRequest::new(1, "SELECT MIN(cost) FROM items"))
         .expect("a scalar extreme registers");
@@ -69,7 +69,7 @@ fn live_extremes_enter_read_tiers_and_emit_read_triggers() {
     );
 
     // The ordinary grouped MAX query.
-    let mut engine = SubscriptionEngine::<LiveEvent, DefaultIds, _>::new(catalog());
+    let mut engine = SubscriptionEngine::<LiveEvent, DefaultIds>::new(catalog());
     let registered = engine
         .register(SubscriptionRequest::new(
             2,

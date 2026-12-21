@@ -1,8 +1,6 @@
 //! PostgreSQL `AVG` preserves the result type and division precision.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -20,7 +18,7 @@ const TENTH: f64 = 0.100_000_001_490_116_12;
 /// One seeded `AVG` subscription, seeded empty so every number came from a
 /// fold.
 struct Folding<V: PgVersion + 'static> {
-    engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB>,
+    engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds>,
     table: TableId,
     arity: usize,
     lsn: u64,
@@ -49,9 +47,9 @@ fn folding<V>(ddl: &str, column: &str, arity: usize) -> Folding<V>
 where
     V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
-    let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB> =
+    let database = crate::common::catalog(ddl);
+    let table = catalog_helpers::table_id::<Postgres>(&database, "t").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds> =
         SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(
@@ -85,13 +83,39 @@ fn pg(column: &str) -> Folding<Pg18> {
 }
 
 fn decimal(text: &str) -> AggValue {
-    AggValue::Avg(Some(NumericValue::Decimal(crate::common::decimal(text))))
+    AggValue::Avg(Some(NumericValue::Decimal(
+        text.parse().expect("decimal result"),
+    )))
 }
 
 /// The digits an `f64` mean lost: two rows of `9007199254740993` average
 /// to themselves, and `f64` answers `9007199254740992`.
 #[test]
 fn avg_past_2_53_is_exact() {
+    for (column, ordinal, cell, expected) in [
+        ("small", 1, Value::Int(3), decimal("3.0000000000000000")),
+        (
+            "exact",
+            3,
+            Value::Decimal(crate::common::decimal("0.25")),
+            decimal("0.25000000000000000000"),
+        ),
+        (
+            "approx",
+            4,
+            Value::Float(0.25),
+            AggValue::Avg(Some(NumericValue::Double(0.25))),
+        ),
+        (
+            "single",
+            SINGLE,
+            Value::Float(TENTH),
+            AggValue::Avg(Some(NumericValue::Double(TENTH))),
+        ),
+    ] {
+        let mut folding = pg(column);
+        assert_eq!(folding.fold(ordinal, cell), Some(expected));
+    }
     let mut pg_folding = pg("big");
     pg_folding.fold(BIG, Value::Int(9_007_199_254_740_993));
     assert_eq!(

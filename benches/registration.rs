@@ -2,7 +2,7 @@
 
 use core::hint::black_box;
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
-use sql_traits::structs::ParserDB;
+
 use sqlparser::ast::Expr;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -12,24 +12,22 @@ use subql::compiler::MAX_TERMS_PER_FILTER;
 use subql::testing::{deployment, TestEvent};
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
-const TABLE: &str = "CREATE TABLE docs(id INTEGER PRIMARY KEY, owner TEXT, score INTEGER,
-    project1 INTEGER, project2 INTEGER, project3 INTEGER, project4 INTEGER);";
 const RULE: &str = "owner = current_setting('app.user_id', true)";
 
 /// One registration and the expressions its compiler normalizes.
 struct Case {
     name: String,
-    schema: String,
+    catalog: fn() -> subql::PgDieselDatabase,
     predicate: String,
     terms: Vec<String>,
     read_rule: bool,
 }
 
 /// Build an empty engine outside the timed registration.
-fn engine(schema: &str) -> Engine {
-    SubscriptionEngine::new(deployment::db(schema))
+fn engine(catalog: fn() -> subql::PgDieselDatabase) -> Engine {
+    SubscriptionEngine::new(catalog())
         .with_deployment(deployment::with_settings([deployment::set("app.subjects")]))
 }
 
@@ -38,28 +36,32 @@ fn cases() -> Vec<Case> {
     let mut cases = vec![
         Case {
             name: "comparison".into(),
-            schema: TABLE.into(),
+            catalog: subql::testing::catalogs::registration,
             predicate: "score > 10".into(),
             terms: Vec::new(),
             read_rule: false,
         },
         Case {
             name: "read_rule".into(),
-            schema: format!("{TABLE} ALTER TABLE docs ENABLE ROW LEVEL SECURITY; CREATE POLICY docs_read ON docs FOR ALL USING ({RULE});"),
+            catalog: subql::testing::catalogs::registration_rls,
             predicate: "score > 10".into(),
             terms: Vec::new(),
             read_rule: true,
         },
     ];
     for count in 1..=MAX_TERMS_PER_FILTER {
-        let mut schema = TABLE.to_owned();
-        schema.extend((1..=count).map(|number| format!("CREATE TABLE members{number}(project_id INTEGER, user_id TEXT, PRIMARY KEY(project_id, user_id));")));
+        let catalog = [
+            subql::testing::catalogs::registration_membership_1,
+            subql::testing::catalogs::registration_membership_2,
+            subql::testing::catalogs::registration_membership_3,
+            subql::testing::catalogs::registration_membership_4,
+        ][count - 1];
         let terms: Vec<String> = (1..=count)
             .map(|number| format!("project{number} IN (SELECT project_id FROM members{number} WHERE user_id = ANY(string_to_array(current_setting('app.subjects', true), ',')))"))
             .collect();
         cases.push(Case {
             name: format!("membership_{count}"),
-            schema,
+            catalog,
             predicate: terms.join(" AND "),
             terms,
             read_rule: false,
@@ -67,7 +69,7 @@ fn cases() -> Vec<Case> {
     }
     cases.push(Case {
         name: "and_or_32".into(),
-        schema: TABLE.into(),
+        catalog: subql::testing::catalogs::registration,
         predicate: (0..16)
             .map(|number| format!("(score > {number} OR id = {number})"))
             .collect::<Vec<_>>()
@@ -111,7 +113,7 @@ fn registration(criterion: &mut Criterion) {
     let dialect = PostgreSqlDialect {};
     let canonicalizer = Canonicalizer::new(&dialect);
     for case in cases() {
-        let registered = engine(&case.schema)
+        let registered = engine(case.catalog)
             .register(request(&case))
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(
@@ -123,7 +125,7 @@ fn registration(criterion: &mut Criterion) {
         );
         criterion.bench_function(&format!("registration/{}", case.name), |bencher| {
             bencher.iter_batched_ref(
-                || (engine(&case.schema), Some(request(&case))),
+                || (engine(case.catalog), Some(request(&case))),
                 |(engine, request)| {
                     black_box(
                         engine

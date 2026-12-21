@@ -3,8 +3,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, RowKind, ScalarFamily, Value};
 use subql::reexec::{AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot, SyncMode};
 use subql::testing::TestEvent;
@@ -72,8 +70,7 @@ impl Connector for AnsweringSouth {
 
 type FencedEvent = TestEvent<Pg18, PgLsn>;
 type AlteredFenced = AlteredCell<FencedEvent>;
-type FencedEngine =
-    AutoResolvingEngine<AlteredFenced, DefaultIds, ParserDB, SyncMode<AnsweringSouth>>;
+type FencedEngine = AutoResolvingEngine<AlteredFenced, DefaultIds, SyncMode<AnsweringSouth>>;
 
 /// An `orders` row, with id, region, amount and status.
 fn row(
@@ -130,11 +127,11 @@ fn altered_change(orders: subql::TableId, at: PgLsn) -> AlteredFenced {
 
 #[test]
 fn a_stopped_subscription_takes_its_held_re_read_with_it() {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
+    let catalog = crate::common::catalog(DDL);
     let orders =
-        catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
+        catalog_helpers::table_id::<Postgres>(&catalog, "orders").expect("orders resolves");
     let mut engine: FencedEngine = AutoResolvingEngine::new(
-        SubscriptionEngine::<AlteredFenced, DefaultIds, ParserDB>::new(catalog),
+        SubscriptionEngine::<AlteredFenced, DefaultIds>::new(catalog),
         SyncMode(AnsweringSouth),
     );
     // Registration goes through the wrapper, which is what records the read

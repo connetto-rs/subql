@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 
 use subql::compiler::vm::refusal::{ArithmeticOp, EvaluationRefusal};
@@ -12,11 +10,9 @@ const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, qty BIGINT, rate DOUBLE P
 
 macro_rules! dispatch {
     ($version:ty, $ddl:expr, $predicate:expr, $cells:expr) => {{
-        let db =
-            ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, $ddl).expect("DDL parses");
-        let table =
-            catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
-        let mut engine: SubscriptionEngine<TestEvent<$version>, DefaultIds, ParserDB> =
+        let db = crate::common::catalog($ddl);
+        let table = catalog_helpers::table_id::<Postgres>(&db, "t").expect("t is in the catalog");
+        let mut engine: SubscriptionEngine<TestEvent<$version>, DefaultIds> =
             SubscriptionEngine::new(db);
 
         let registered = engine
@@ -58,53 +54,57 @@ fn modulo_has_no_overflow_case() {
 /// consumer, rather than answering the event with nothing at all.
 #[test]
 fn dispatch_reports_a_refused_aggregate() {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let table = catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t is in the catalog");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
+    for (predicate, operation) in [
+        ("100 / qty > 0", ArithmeticOp::Divide),
+        ("100.0 / rate > 0", ArithmeticOp::Divide),
+        ("100 % qty > 0", ArithmeticOp::Modulo),
+    ] {
+        let db = crate::common::catalog(DDL);
+        let table = catalog_helpers::table_id::<Postgres>(&db, "t").expect("t is in the catalog");
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::new(db);
 
-    let subscription = engine
-        .register(SubscriptionRequest::new(
-            7u64,
-            "SELECT COUNT(*) FROM t WHERE 100 / qty > 0",
-        ))
-        .expect("the aggregate registers")
-        .subscription_id;
-    subql::Install::install(
-        &mut engine,
-        subscription,
-        subql::AggregateSeedInstall {
-            rows: vec![vec![Value::Int(0)]],
-            fence: None,
-        },
-    )
-    .expect("the count seeds");
-
-    let output = engine
-        .dispatch(&TestEvent::insert(table, row(0, 1.0)))
-        .expect("dispatch succeeds");
-
-    assert_eq!(
-        output
-            .notifications()
-            .evaluation_failures()
-            .iter()
-            .map(|failure| (
-                failure.subscription_id,
-                failure.consumer_id,
-                failure.refusal
+        let subscription = engine
+            .register(SubscriptionRequest::new(
+                7u64,
+                format!("SELECT COUNT(*) FROM t WHERE {predicate}"),
             ))
-            .collect::<Vec<_>>(),
-        vec![(
+            .expect("the aggregate registers")
+            .subscription_id;
+        subql::Install::install(
+            &mut engine,
             subscription,
-            7,
-            EvaluationRefusal::DivisionByZero {
-                operation: ArithmeticOp::Divide,
-            }
-        )]
-    );
-    assert!(
-        output.aggregate_updates().is_empty(),
-        "the refused row is not folded"
-    );
+            subql::AggregateSeedInstall {
+                rows: vec![vec![Value::Int(0)]],
+                fence: None,
+            },
+        )
+        .expect("the count seeds");
+
+        let output = engine
+            .dispatch(&TestEvent::insert(table, row(0, 0.0)))
+            .expect("dispatch succeeds");
+
+        assert_eq!(
+            output
+                .notifications()
+                .evaluation_failures()
+                .iter()
+                .map(|failure| (
+                    failure.subscription_id,
+                    failure.consumer_id,
+                    failure.refusal
+                ))
+                .collect::<Vec<_>>(),
+            vec![(
+                subscription,
+                7,
+                EvaluationRefusal::DivisionByZero { operation }
+            )]
+        );
+        assert!(
+            output.aggregate_updates().is_empty(),
+            "the refused row is not folded"
+        );
+    }
 }

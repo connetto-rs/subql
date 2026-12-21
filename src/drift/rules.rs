@@ -12,6 +12,8 @@
 //! answers the same rules as a load of every table. A table a reached
 //! function reads carries its own rules.
 
+use pg_diesel::model_metadata::PgTable;
+use pg_diesel::PgDieselDatabase;
 use std::collections::BTreeSet;
 
 use sql_traits::errors::LookupError;
@@ -30,7 +32,7 @@ pub struct TableRules {
 impl TableRules {
     /// The rules of `table` in `database`.
     #[must_use]
-    pub fn of<DB: DatabaseLike>(table: &DB::Table, database: &DB) -> Self {
+    pub fn of(table: &PgTable, database: &PgDieselDatabase) -> Self {
         let mut facts = Vec::new();
         table_fact(table, database, &mut facts);
         let mut reached = BTreeSet::new();
@@ -44,7 +46,8 @@ impl TableRules {
             let check = answer(policy.check_functions(database), &mut facts);
             reached.extend(check.into_iter().flatten());
         }
-        let mut unvisited: Vec<&DB::Function> = reached.iter().copied().collect();
+        let mut unvisited: Vec<&<PgDieselDatabase as DatabaseLike>::Function> =
+            reached.iter().copied().collect();
         while let Some(function) = unvisited.pop() {
             let called = answer(function.referenced_functions(database), &mut facts);
             for callee in called.into_iter().flatten() {
@@ -98,7 +101,7 @@ fn answer<T>(read: Result<T, LookupError>, facts: &mut Vec<String>) -> Option<T>
 }
 
 /// `table`'s owner and row-security flags.
-fn table_fact<T: TableLike>(table: &T, database: &T::DB, facts: &mut Vec<String>) {
+fn table_fact(table: &PgTable, database: &PgDieselDatabase, facts: &mut Vec<String>) {
     let owner = answer(table.owner(database), facts);
     let enabled = answer(table.has_row_level_security(database), facts);
     let forced = answer(table.has_forced_row_level_security(database), facts);
@@ -108,7 +111,11 @@ fn table_fact<T: TableLike>(table: &T, database: &T::DB, facts: &mut Vec<String>
 }
 
 /// Everything `policy` declares.
-fn policy_fact<P: PolicyLike>(policy: &P, database: &P::DB, facts: &mut Vec<String>) {
+fn policy_fact<P: PolicyLike<DB = PgDieselDatabase>>(
+    policy: &P,
+    database: &PgDieselDatabase,
+    facts: &mut Vec<String>,
+) {
     let mut roles: Vec<String> = policy.roles(database).map(ToString::to_string).collect();
     roles.sort_unstable();
     let using = answer(policy.using_clause(database), facts)
@@ -128,7 +135,11 @@ fn policy_fact<P: PolicyLike>(policy: &P, database: &P::DB, facts: &mut Vec<Stri
 
 /// Everything `function` declares that decides what a call of it answers
 /// and as whom it runs.
-fn function_fact<F: FunctionLike>(function: &F, database: &F::DB, facts: &mut Vec<String>) {
+fn function_fact<F: FunctionLike<DB = PgDieselDatabase>>(
+    function: &F,
+    database: &PgDieselDatabase,
+    facts: &mut Vec<String>,
+) {
     let modes: Vec<String> = function
         .argument_modes()
         .map(|mode| mode.to_string())
@@ -185,7 +196,10 @@ fn joined(statements: &[sqlparser::ast::Statement]) -> String {
 
 /// The privileges, grantees, grant option and grantor of `grant`, each
 /// list sorted.
-fn grant_fact<G: GrantLike>(grant: &G, database: &G::DB) -> String {
+fn grant_fact<G: GrantLike<DB = PgDieselDatabase>>(
+    grant: &G,
+    database: &PgDieselDatabase,
+) -> String {
     let mut privileges: Vec<String> = grant
         .privileges(database)
         .map(ToString::to_string)
@@ -207,9 +221,7 @@ fn grant_fact<G: GrantLike>(grant: &G, database: &G::DB) -> String {
 #[expect(clippy::unwrap_used, reason = "The fixtures must be valid.")]
 mod tests {
     use super::*;
-    use sql_traits::structs::{IdentifierCase, ParserDB, TargetName};
-    use sql_traits::traits::ParserDialect;
-    use sqlparser::dialect::PostgreSqlDialect;
+    use sql_traits::structs::{IdentifierCase, TargetName};
 
     /// Two tables under row security, one policy reaching a helper through
     /// another, and an unrelated function.
@@ -230,23 +242,13 @@ mod tests {
         GRANT SELECT ON docs TO app_user;
     ";
 
-    /// The rules of `table` in the database `ddl` declares in `dialect`.
-    fn rules_in(
-        dialect: &'static dyn ParserDialect<ParserDB>,
-        ddl: &str,
-        table: &str,
-    ) -> TableRules {
-        let database = ParserDB::parse(dialect, ddl).unwrap();
+    fn rules(ddl: &str, table: &str) -> TableRules {
+        let database = crate::testdb::database(ddl);
         let found = database
             .table_by_target(TargetName::new(table, false), IdentifierCase::AsWritten)
             .unwrap()
             .unwrap();
         TableRules::of(found, &database)
-    }
-
-    /// The rules of `table` in the PostgreSQL database `ddl` declares.
-    fn rules(ddl: &str, table: &str) -> TableRules {
-        rules_in(&PostgreSqlDialect {}, ddl, table)
     }
 
     /// `BASE` with `from` replaced by `to`, asserting the text held `from`.
@@ -259,11 +261,12 @@ mod tests {
     fn a_column_grant_on_a_foreign_table_changes_its_rules() {
         let foreign = "
             CREATE ROLE app_user;
+            CREATE EXTENSION postgres_fdw;
             CREATE SERVER remote FOREIGN DATA WRAPPER postgres_fdw;
             CREATE FOREIGN TABLE feed (id INT, title TEXT) SERVER remote;
         ";
         let rules = |ddl: &str| {
-            let database = ParserDB::parse(&PostgreSqlDialect {}, ddl).unwrap();
+            let database = crate::testdb::database(ddl);
             let found = database
                 .foreign_table_by_target(TargetName::new("feed", false), IdentifierCase::AsWritten)
                 .unwrap()
@@ -276,9 +279,12 @@ mod tests {
 
     #[test]
     fn a_helper_whose_calls_cannot_be_read_still_answers_the_rest() {
-        let unreadable = changed(
-            "AS $$ SELECT is_member(d) $$",
-            "AS $$ SELEC is_member(d) $$",
+        let unreadable = format!(
+            "SET check_function_bodies = off; {}",
+            changed(
+                "AS $$ SELECT is_member(d) $$",
+                "AS $$ SELEC is_member(d) $$",
+            )
         );
         let role_changed =
             unreadable.replace("TO app_user USING (can_read", "TO PUBLIC USING (can_read");

@@ -1,6 +1,4 @@
-//! Docker-backed reads of PostgreSQL `interval` values through the
-//! re-execution connectors: an interval bind reaches the server as an
-//! interval, and an interval column reads back field for field.
+//! PostgreSQL interval binds and aggregate results retain their values.
 
 #![allow(clippy::unwrap_used)]
 
@@ -22,36 +20,58 @@ fn interval(text: &str) -> Value<Postgres> {
 /// interval comparison on the server does, and each row's interval reads
 /// back as the months, days and microseconds the server stores.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn intervals_bind_and_read_back_on_postgres() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    db.connect().batch_execute(SETUP).unwrap();
-    let connector = PgDieselConnector::new(db.connect());
+    {
+        let db = common::pg_database();
+        db.connect().batch_execute(SETUP).unwrap();
+        let connector = PgDieselConnector::new(db.connect());
 
-    let bound = ReadQuery::owned(
-        String::from("SELECT id FROM shifts WHERE span = $1"),
-        vec![interval("30 days")],
-    );
-    let page = connector.read_page(&bound, 4096, &()).unwrap();
-    assert_eq!(page.value.rows, vec![vec![Value::Int(1)]]);
+        let bound = ReadQuery::owned(
+            String::from("SELECT id FROM shifts WHERE span = $1"),
+            vec![interval("30 days")],
+        );
+        let page = connector.read_page(&bound, 4096, &()).unwrap();
+        assert_eq!(page.value.rows, vec![vec![Value::Int(1)]]);
 
-    let all = ReadQuery::without_binds("SELECT span FROM shifts ORDER BY id");
-    let page = connector.read_page(&all, 4096, &()).unwrap();
-    assert_eq!(
-        page.value.rows,
-        vec![
-            vec![interval("1 mon")],
-            vec![interval("1 day")],
-            vec![interval("-1 days +02:00:00")],
-        ]
-    );
+        let all = ReadQuery::without_binds("SELECT span FROM shifts ORDER BY id");
+        let page = connector.read_page(&all, 4096, &()).unwrap();
+        assert_eq!(
+            page.value.rows,
+            vec![
+                vec![interval("1 mon")],
+                vec![interval("1 day")],
+                vec![interval("-1 days +02:00:00")],
+            ]
+        );
+    }
+
+    #[cfg(feature = "executor-diesel-async-postgres")]
+    {
+        use diesel_async::pooled_connection::bb8::Pool;
+        use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+        use diesel_async::AsyncPgConnection;
+        use subql::reexec::{AsyncConnector, PgAsyncDieselConnector};
+
+        let db = common::pg_database();
+        db.connect().batch_execute(SETUP).unwrap();
+        let url = db.url();
+        common::multi_thread_rt().block_on(async move {
+            let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
+            let pool = Pool::builder().build(manager).await.unwrap();
+            let connector = PgAsyncDieselConnector::new(pool);
+            let query = ReadQuery::owned(
+                String::from("SELECT id FROM shifts WHERE span < $1 ORDER BY id"),
+                vec![interval("00:00:00")],
+            );
+            let page = connector.read_page(&query, 4096, &()).await.unwrap();
+            assert_eq!(page.value.rows, vec![vec![Value::Int(3)]]);
+        });
+    }
 }
 
 /// The interval seed runs on PostgreSQL, and the installed `SUM` and `AVG`
 /// then answer what the server answers, before and after a folded insert.
 #[test]
-#[ignore = "requires Docker; run with --ignored"]
 fn interval_aggregates_seed_and_fold_as_postgres_answers() {
     use diesel::RunQueryDsl;
     use subql::testing::TestEvent;
@@ -64,20 +84,12 @@ fn interval_aggregates_seed_and_fold_as_postgres_answers() {
         avg: String,
     }
 
-    common::assert_docker_available();
     let db = common::pg_database();
     db.connect().batch_execute(SETUP).unwrap();
-    let catalog = sql_traits::structs::ParserDB::parse(
-        &sqlparser::dialect::PostgreSqlDialect {},
-        "CREATE TABLE shifts (id INT PRIMARY KEY, span INTERVAL);",
-    )
-    .unwrap();
-    let table = subql::catalog_helpers::table_id::<Postgres, _>(&catalog, "shifts").unwrap();
-    let mut engine: subql::SubscriptionEngine<
-        TestEvent<Pg18>,
-        subql::DefaultIds,
-        sql_traits::structs::ParserDB,
-    > = subql::SubscriptionEngine::new(catalog);
+    let catalog = db.read();
+    let table = subql::catalog_helpers::table_id::<Postgres>(&catalog, "shifts").unwrap();
+    let mut engine: subql::SubscriptionEngine<TestEvent<Pg18>, subql::DefaultIds> =
+        subql::SubscriptionEngine::new(catalog);
 
     let connector = PgDieselConnector::new(db.connect());
     let mut held = (String::new(), String::new());

@@ -6,8 +6,6 @@
     clippy::float_cmp
 )]
 
-use sql_traits::structs::ParserDB;
-
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
@@ -20,7 +18,7 @@ const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, x DOUBLE PRECISION)";
 const ROWS: [f64; 3] = [100_000_000.0, 100_000_001.0, 100_000_002.0];
 
 struct Folding2<V: PgVersion + 'static> {
-    engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB>,
+    engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds>,
     table: TableId,
     lsn: u64,
 }
@@ -88,10 +86,10 @@ fn folding<V>(ddl: &str, sql: &str, components: Vec<Value<Postgres<V>>>) -> (Fol
 where
     V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
+    let database = crate::common::catalog(ddl);
 
-    let table = catalog_helpers::table_id::<Postgres, _>(&database, "t").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds, ParserDB> =
+    let table = catalog_helpers::table_id::<Postgres>(&database, "t").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V, PgLsn>, DefaultIds> =
         SubscriptionEngine::new(database);
     let registered = engine.register(SubscriptionRequest::new(7, sql)).unwrap();
     let Tier::InProcess(served) = &registered.tier else {
@@ -135,6 +133,53 @@ fn pg(sql: &str) -> Folding2<Pg18> {
 /// The sample forms, measured on the same three rows.
 #[test]
 fn the_sample_forms_match_the_engine() {
+    for (function, expected) in [
+        ("VAR_POP", 2.0 / 3.0),
+        ("VAR_SAMP", 1.0),
+        ("STDDEV_POP", (2.0f64 / 3.0).sqrt()),
+        ("STDDEV_SAMP", 1.0),
+    ] {
+        let statement = format!("SELECT {function}(x) FROM t");
+        let mut empty = pg(&statement);
+        empty.insert(ROWS[0]);
+        empty.insert(ROWS[1]);
+        assert_eq!(empty.real(ROWS[2], true), expected);
+        let mut seeded = folding::<Pg18>(
+            PG_DDL,
+            &statement,
+            vec![
+                Value::Float(300_000_003.0),
+                Value::Float(2.0),
+                Value::Int(3),
+            ],
+        )
+        .0;
+        assert_eq!(
+            seeded.real(ROWS[2], false),
+            if function.starts_with("STDDEV") {
+                if function.ends_with("SAMP") {
+                    0.5f64.sqrt()
+                } else {
+                    0.5
+                }
+            } else if function.ends_with("SAMP") {
+                0.5
+            } else {
+                0.25
+            }
+        );
+        let singleton = seeded.delete(ROWS[1]).unwrap();
+        assert_eq!(
+            singleton,
+            match function {
+                "VAR_POP" => AggValue::VarPop(Some(0.0)),
+                "VAR_SAMP" => AggValue::VarSamp(None),
+                "STDDEV_POP" => AggValue::StddevPop(Some(0.0)),
+                "STDDEV_SAMP" => AggValue::StddevSamp(None),
+                _ => unreachable!(),
+            }
+        );
+    }
     let mut folding = pg("SELECT VAR_SAMP(x) FROM t");
     folding.insert(ROWS[0]);
     folding.insert(ROWS[1]);

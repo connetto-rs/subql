@@ -148,23 +148,59 @@ mod tests {
     use super::*;
     use crate::backend::{Pg18, Postgres, Value};
 
-    fn row(id: i64, p: i64) -> Row<Pg18> {
-        Arc::from([Value::<Postgres>::Int(id), Value::<Postgres>::Int(p)])
+    fn row(values: &[i64]) -> Row<Pg18> {
+        values.iter().copied().map(Value::<Postgres>::Int).collect()
     }
 
-    /// T7.1: mixed insert + delete keyed by `id`.
     #[test]
     fn t7_1_insert_and_delete() {
-        let prev = [row(1, 5), row(2, 9)];
-        let next = [row(2, 9), row(3, 11)];
-        let delta = row_set_delta(&prev, &next, &[0]);
-        assert_eq!(delta.inserted.len(), 1);
-        assert!(rows_equal(&delta.inserted[0], &row(3, 11)));
-        assert_eq!(delta.deleted.len(), 1);
-        assert!(rows_equal(&delta.deleted[0], &row(1, 5)));
-        assert!(
-            delta.updated.is_empty(),
-            "row(2,9) is identical in both sets so it was not updated"
-        );
+        for (previous, next, keys, inserted, deleted, updated) in [
+            (
+                vec![row(&[1, 5]), row(&[2, 9]), row(&[4, 10])],
+                vec![row(&[2, 9]), row(&[3, 11]), row(&[4, 12])],
+                vec![0],
+                vec![row(&[3, 11])],
+                vec![row(&[1, 5])],
+                vec![(row(&[4, 10]), row(&[4, 12]))],
+            ),
+            (
+                vec![row(&[1, 1, 5]), row(&[1, 2, 9])],
+                vec![row(&[1, 1, 6]), row(&[1, 2, 9]), row(&[2, 1, 5])],
+                vec![0, 1],
+                vec![row(&[2, 1, 5])],
+                vec![],
+                vec![(row(&[1, 1, 5]), row(&[1, 1, 6]))],
+            ),
+            (vec![], vec![], vec![0], vec![], vec![], vec![]),
+            (
+                vec![],
+                vec![row(&[1, 5])],
+                vec![0],
+                vec![row(&[1, 5])],
+                vec![],
+                vec![],
+            ),
+            (
+                vec![row(&[1, 5])],
+                vec![],
+                vec![0],
+                vec![],
+                vec![row(&[1, 5])],
+                vec![],
+            ),
+            (
+                vec![row(&[1, 5])],
+                vec![row(&[1, 5])],
+                vec![0],
+                vec![],
+                vec![],
+                vec![],
+            ),
+        ] {
+            let delta = row_set_delta(&previous, &next, &keys);
+            assert_eq!(delta.inserted, inserted);
+            assert_eq!(delta.deleted, deleted);
+            assert_eq!(delta.updated, updated);
+        }
     }
 }

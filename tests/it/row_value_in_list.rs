@@ -2,7 +2,6 @@
 //! row is as wide as the tested row and holds literals or binds.
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest, Tier};
@@ -13,9 +12,9 @@ fn matched_rows<V>(ddl: &str, sql: &str) -> Vec<(i64, &'static str)>
 where
     V: PgVersion + 'static,
 {
-    let database = ParserDB::parse(&sqlparser::dialect::PostgreSqlDialect {}, ddl).unwrap();
-    let table = catalog_helpers::table_id::<Postgres<V>, _>(&database, "orders").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds, ParserDB> =
+    let database = crate::common::catalog(ddl);
+    let table = catalog_helpers::table_id::<Postgres<V>>(&database, "orders").unwrap();
+    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> =
         SubscriptionEngine::new(database);
     let registered = engine
         .register(SubscriptionRequest::new(1u64, sql).binds(vec![
@@ -59,4 +58,29 @@ fn a_numbered_bind_list_matches_only_its_rows() {
         ),
         [(3, "seed"), (7, "live")]
     );
+    let rows = std::iter::repeat_n("(3, 'seed')", 128)
+        .chain(["(7, 'live')"])
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        matched_rows::<Pg18>(
+            "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
+            &format!("SELECT * FROM orders WHERE (quantity, status) IN ({rows})"),
+        ),
+        [(3, "seed"), (7, "live")],
+    );
+    for sql in [
+        "SELECT * FROM orders WHERE (quantity, status) IN ((3, 'seed', 1))",
+        "SELECT * FROM orders WHERE (quantity, status) IN ((id, 'seed'))",
+    ] {
+        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> =
+            SubscriptionEngine::new(crate::common::catalog(
+                "CREATE TABLE orders (id INT PRIMARY KEY, quantity INT, status TEXT);",
+            ));
+        match engine.register(SubscriptionRequest::new(1u64, sql)) {
+            Ok(registered) => assert!(!matches!(registered.tier, Tier::InProcess(_)), "{sql}"),
+            Err(subql::RegisterError::UnsupportedSql(_)) => {}
+            other => panic!("unexpected routing for {sql}, {other:?}"),
+        }
+    }
 }

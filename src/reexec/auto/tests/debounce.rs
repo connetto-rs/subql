@@ -69,8 +69,7 @@ fn debounce_skips_within_window_and_fires_after() {
         "debounced trigger must not call the connector"
     );
 
-    // Past the window now: 50ms + 100ms = 150ms total since first.
-    clock.advance(core::time::Duration::from_millis(100));
+    clock.advance(std::time::Duration::from_millis(50));
     // Reinstall the value the engine thinks is current so the next
     // displacement is well-defined. The test exercises debounce,
     // not the state machine.
@@ -92,4 +91,109 @@ fn debounce_skips_within_window_and_fires_after() {
     assert_eq!(n.scalar_updates.len(), 1, "post-window trigger must fire");
     assert_eq!(n.scalar_updates[0].value, Value::Float(20.0));
     assert_eq!(e.connector().call_count(), 2);
+    assert_absent_clock_preserves_reads();
+    assert_missing_cell_reads_debounce();
+    assert_group_keys_debounce_independently();
+}
+
+fn assert_absent_clock_preserves_reads() {
+    let (mut unclocked, table) = engine_with_values(vec![Value::Float(9.0), Value::Float(7.0)]);
+    unclocked = unclocked.with_debounce_per_query(std::time::Duration::from_mins(1));
+    let subscription = crate::reexec::test_fixtures::bootstrap_scalar_query(
+        &mut unclocked,
+        1,
+        "SELECT MIN(price) FROM orders",
+        5.0,
+    );
+    for price in [5.0, 7.0] {
+        let delivered = unclocked
+            .apply(&delete_event(table, 1, price))
+            .unwrap()
+            .resolve_collect();
+        assert_eq!(delivered.dispatched.debounced, 0);
+        let updates = delivered.reads.unwrap().scalar_updates;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].subscription_id, subscription);
+    }
+}
+
+fn assert_missing_cell_reads_debounce() {
+    let (mut fallback, table) = engine_with_values(vec![]);
+    let fallback_clock: crate::ClockHandle = std::sync::Arc::new(crate::ManualClock::new(0));
+    fallback = fallback
+        .with_clock(fallback_clock)
+        .with_debounce_per_query(std::time::Duration::from_millis(100));
+    fallback
+        .register(
+            SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE status = 'paid'"),
+            (),
+        )
+        .unwrap();
+    let mut missing = row(1, 5.0);
+    missing[3] = Value::Missing;
+    let event = TestEvent::insert(table, missing).with_pk_columns([0u16]);
+    fallback
+        .connector()
+        .cursor_pages
+        .borrow_mut()
+        .push(crate::reexec::RowPage {
+            columns: vec!["id".into()],
+            rows: vec![vec![Value::Int(1)]],
+            more: false,
+        });
+    let first = fallback.apply(&event).unwrap().resolve_collect();
+    assert_eq!(first.dispatched.debounced, 0);
+    assert_eq!(first.reads.unwrap().rows_updates.len(), 1);
+    let second = fallback.apply_leaving_reads_queued(&event).unwrap();
+    assert_eq!(second.debounced, 1);
+    assert_eq!(second.outstanding, 0);
+}
+
+fn assert_group_keys_debounce_independently() {
+    let (mut grouped, table) = engine_with_values(vec![]);
+    let grouped_clock: crate::ClockHandle = std::sync::Arc::new(crate::ManualClock::new(0));
+    grouped = grouped
+        .with_clock(grouped_clock)
+        .with_debounce_per_query(std::time::Duration::from_millis(100));
+    let subscription = grouped
+        .register(
+            SubscriptionRequest::new(
+                1u64,
+                "SELECT status, MIN(price) FROM orders GROUP BY status",
+            ),
+            (),
+        )
+        .unwrap()
+        .subscription_id;
+    crate::Install::install(
+        &mut grouped,
+        subscription,
+        crate::GroupedScalarSeedInstall {
+            rows: ["paid", "open"]
+                .into_iter()
+                .map(|status| {
+                    vec![
+                        Value::String(status.into()),
+                        Value::Float(5.0),
+                        Value::Int(2),
+                    ]
+                })
+                .collect(),
+            fence: None,
+        },
+    )
+    .unwrap();
+    for (identifier, status) in [(1, "paid"), (2, "open")] {
+        grouped.connector().push_page(crate::reexec::RowPage {
+            columns: vec!["v".into(), "c1".into()],
+            rows: vec![vec![Value::Float(9.0), Value::Int(1)]],
+            more: false,
+        });
+        let mut cells = row(identifier, 5.0);
+        cells[3] = Value::String(status.into());
+        let event = TestEvent::delete(table, cells).with_pk_columns([0u16]);
+        let outcome = grouped.apply(&event).unwrap().resolve_collect();
+        assert_eq!(outcome.dispatched.debounced, 0);
+        assert_eq!(outcome.reads.unwrap().aggregate_updates.len(), 1);
+    }
 }

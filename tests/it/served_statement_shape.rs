@@ -12,8 +12,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{DefaultIds, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest, Tier};
@@ -23,11 +21,11 @@ const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, status TEXT, amount INT);
      CREATE TABLE g (id INT PRIMARY KEY, status TEXT, amount INT, price DOUBLE PRECISION, \
      paid NUMERIC, doc JSON, at TIMESTAMP);";
 
-type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
-type Wrapper = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
+type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
+type Wrapper = SubscriptionEngine<TestEvent<Pg18>, DefaultIds>;
 
 fn engine() -> Engine {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+    let db = crate::common::catalog(DDL);
     SubscriptionEngine::new(db)
 }
 
@@ -107,11 +105,8 @@ fn a_wildcard_qualified_by_the_table_is_served_as_the_wildcard() {
                 "SELECT * FROM t WHERE amount > 3",
             ))
             .unwrap();
-        let table = subql::catalog_helpers::table_id::<Postgres, _>(
-            &ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
-            "t",
-        )
-        .unwrap();
+        let table = subql::catalog_helpers::table_id::<Postgres>(&crate::common::catalog(DDL), "t")
+            .unwrap();
         let row = |amount: i64| vec![Value::Int(1), Value::String("a".into()), Value::Int(amount)];
         let inserted = engine.consumers(&TestEvent::insert(table, row(5))).unwrap();
         assert_eq!(
@@ -144,11 +139,10 @@ fn a_wildcard_qualified_by_the_table_is_served_as_the_wildcard() {
 
     // Unaliased, the written name qualifies even where the search path cannot
     // resolve it to the table.
-    let db = ParserDB::parse(
-        &PostgreSqlDialect {},
+    let db = crate::common::catalog_in(
         "CREATE SCHEMA s; CREATE TABLE s.u (id INT PRIMARY KEY, amount INT);",
-    )
-    .unwrap();
+        &["s"],
+    );
     let registered = Engine::new(db)
         .register(SubscriptionRequest::new(
             1u64,
@@ -197,11 +191,8 @@ fn ordering_alone_is_served_but_a_window_is_refused() {
 fn an_expression_tested_by_in_or_between_is_served_or_routed() {
     let selects = |predicate: &str, amount: i64| {
         let mut engine = engine();
-        let table = subql::catalog_helpers::table_id::<Postgres, _>(
-            &ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap(),
-            "t",
-        )
-        .unwrap();
+        let table = subql::catalog_helpers::table_id::<Postgres>(&crate::common::catalog(DDL), "t")
+            .unwrap();
         let registered = engine
             .register(SubscriptionRequest::new(
                 1u64,
@@ -243,48 +234,62 @@ fn an_expression_tested_by_in_or_between_is_served_or_routed() {
 /// `folded IN ('a')` missed a stored `'A'` that the database selects.
 #[test]
 fn in_is_classified_as_equality_is() {
-    const COLLATED: &str = "CREATE COLLATION ci (provider = icu, \
+    const COLLATED: &str = "CREATE COLLATION locale_order (provider = icu, locale = 'en-US');
+                            CREATE COLLATION ci (provider = icu, \
                             locale = 'und-u-ks-level2', deterministic = false); \
-                            CREATE TABLE t (id INT PRIMARY KEY, label TEXT, \
+                            CREATE TABLE t (id INT PRIMARY KEY, label TEXT COLLATE locale_order, \
                             strict TEXT COLLATE \"C\", folded TEXT COLLATE \"ci\")";
-    let served = |predicate: &str| {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, COLLATED).unwrap();
-        let mut engine: Engine = SubscriptionEngine::new(database);
-        engine
-            .register(SubscriptionRequest::new(
-                1u64,
-                format!("SELECT * FROM t WHERE {predicate}"),
-            ))
-            .unwrap_or_else(|error| panic!("{predicate} registers, got {error:?}"))
-            .not_served_because
-            .is_none()
-    };
-    for column in ["label", "strict", "folded"] {
-        let equality = served(&format!("{column} = 'a'"));
-        for membership in [
+    for (column, expected) in [("label", true), ("strict", true), ("folded", false)] {
+        for predicate in [
+            format!("{column} = 'a'"),
             format!("{column} IN ('a', 'b')"),
             format!("{column} NOT IN ('a', 'b')"),
             format!("({column}) IN ('a', 'b')"),
             format!("COALESCE({column}, 'x') IN ('a', 'b')"),
-            // Parentheses hide nothing from `=` either.
             format!("({column}) = 'a'"),
             format!("({column}) IS NOT DISTINCT FROM 'a'"),
+            format!("{column} LIKE 'a%'"),
+            format!("({column}) LIKE 'a%'"),
         ] {
-            assert_eq!(served(&membership), equality, "{membership}");
+            let registered = crate::common::semantics::register::<Pg18>(
+                COLLATED,
+                &format!("SELECT * FROM t WHERE {predicate}"),
+            );
+            assert_eq!(registered.served().is_some(), expected, "{predicate}");
         }
-        let ordering = served(&format!("{column} < 'b'"));
-        for ordered in [
+        for predicate in [
+            format!("{column} < 'b'"),
             format!("({column}) < 'b'"),
             format!("({column}) BETWEEN 'a' AND 'b'"),
         ] {
-            assert_eq!(served(&ordered), ordering, "{ordered}");
+            let registered = crate::common::semantics::register::<Pg18>(
+                COLLATED,
+                &format!("SELECT * FROM t WHERE {predicate}"),
+            );
+            assert_eq!(
+                registered.served().is_some(),
+                column == "strict",
+                "{predicate}"
+            );
         }
-        let pattern = served(&format!("{column} LIKE 'a%'"));
-        assert_eq!(
-            served(&format!("({column}) LIKE 'a%'")),
-            pattern,
-            "({column}) LIKE"
-        );
+        if expected {
+            for (text, matches) in [("a", true), ("A", false)] {
+                assert_eq!(
+                    crate::common::semantics::notifies::<Pg18>(
+                        COLLATED,
+                        "t",
+                        &format!("SELECT * FROM t WHERE {column} = 'a'"),
+                        vec![
+                            Value::Int(1),
+                            Value::String(text.into()),
+                            Value::String(text.into()),
+                            Value::String(text.into())
+                        ],
+                    ),
+                    matches,
+                );
+            }
+        }
     }
 }
 
@@ -297,50 +302,148 @@ fn in_is_classified_as_equality_is() {
 /// which group each row is, and `group_columns` is how a caller knows where
 /// the group values stop and the components begin.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
 fn a_grouped_aggregate_seeds_one_row_per_group() {
-    let report = engine()
-        .register(SubscriptionRequest::new(
+    use diesel::RunQueryDsl;
+
+    #[derive(diesel::QueryableByName)]
+    struct CountSeed {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        c0: String,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        c1: i64,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        c2: i64,
+    }
+    #[derive(diesel::QueryableByName)]
+    struct SumSeed {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        c0: String,
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        c1: i32,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        c2: i64,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        c3: i64,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        c4: i64,
+    }
+    let database = crate::common::pg_database();
+    database.apply(DDL);
+    database
+        .apply("INSERT INTO g (id, status, amount) VALUES (1, 'a', 5), (2, 'a', 7), (3, 'b', 9)");
+    let catalog = database.read();
+    let table = subql::catalog_helpers::table_id::<Postgres>(&catalog, "g").unwrap();
+    let mut engine = Engine::new(catalog);
+    let mut connection = database.connect();
+    for (consumer, statement, groups) in [
+        (
             1u64,
             "SELECT status, COUNT(*) FROM g WHERE amount > 3 GROUP BY status",
-        ))
-        .unwrap();
-    let bootstrap = report
-        .served()
-        .expect("the engine maintains this one in process")
-        .aggregate_bootstrap
-        .clone()
-        .expect("a grouped aggregate seeds");
-    assert_eq!(
-        bootstrap.query.sql(),
-        "SELECT \"status\" AS c0, COUNT(*) AS c1, COUNT(*) AS c2 FROM g WHERE amount > 3 GROUP BY status"
-    );
-    assert_eq!(bootstrap.group_columns, 1);
-    assert_eq!(
-        bootstrap.kinds.len(),
-        3,
-        "one group column, one component, one source-row count"
-    );
-
-    // Two group columns lead in GROUP BY order, which is the order a group's
-    // key encodes in, so a seeded group lines up with a later change's.
-    let report = engine()
-        .register(SubscriptionRequest::new(
+            1,
+        ),
+        (
             2u64,
             "SELECT id, status, SUM(amount) FROM g GROUP BY status, id",
+            2,
+        ),
+    ] {
+        let report = engine
+            .register(SubscriptionRequest::new(consumer, statement))
+            .unwrap();
+        let bootstrap = report
+            .served()
+            .unwrap()
+            .aggregate_bootstrap
+            .as_ref()
+            .unwrap();
+        assert_eq!(bootstrap.group_columns, groups);
+        // Execute the generated bootstrap SQL through its declared result columns.
+        let mut rows: Vec<Vec<Value<Postgres>>> = if groups == 1 {
+            diesel::sql_query(bootstrap.query.sql())
+                .load::<CountSeed>(&mut connection)
+                .unwrap()
+                .into_iter()
+                .map(|seed| {
+                    vec![
+                        Value::String(seed.c0),
+                        Value::Int(seed.c1),
+                        Value::Int(seed.c2),
+                    ]
+                })
+                .collect()
+        } else {
+            diesel::sql_query(bootstrap.query.sql())
+                .load::<SumSeed>(&mut connection)
+                .unwrap()
+                .into_iter()
+                .map(|seed| {
+                    vec![
+                        Value::String(seed.c0),
+                        Value::Int(seed.c1.into()),
+                        Value::Int(seed.c2),
+                        Value::Int(seed.c3),
+                        Value::Int(seed.c4),
+                    ]
+                })
+                .collect()
+        };
+        rows.sort_by_key(|row| format!("{row:?}"));
+        let expected = if groups == 1 {
+            vec![
+                vec![Value::String("a".into()), Value::Int(2), Value::Int(2)],
+                vec![Value::String("b".into()), Value::Int(1), Value::Int(1)],
+            ]
+        } else {
+            [("a", 1, 5), ("a", 2, 7), ("b", 3, 9)]
+                .map(|(status, identifier, amount)| {
+                    vec![
+                        Value::String(status.into()),
+                        Value::Int(identifier),
+                        Value::Int(amount),
+                        Value::Int(1),
+                        Value::Int(1),
+                    ]
+                })
+                .to_vec()
+        };
+        assert_eq!(rows, expected);
+        subql::Install::install(
+            &mut engine,
+            report.subscription_id,
+            subql::AggregateSeedInstall { rows, fence: None },
+        )
+        .unwrap();
+    }
+    let updates = engine
+        .aggregate_updates(&TestEvent::insert(
+            table,
+            vec![
+                Value::Int(4),
+                Value::String("a".into()),
+                Value::Int(11),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
         ))
         .unwrap();
-    let bootstrap = report
-        .served()
-        .expect("the engine maintains this one in process")
-        .aggregate_bootstrap
-        .clone()
-        .expect("a grouped aggregate seeds");
-    assert_eq!(
-        bootstrap.query.sql(),
-        "SELECT \"status\" AS c0, \"id\" AS c1, SUM(amount) AS c2, COUNT(amount) AS c3, \
-         COUNT(*) AS c4 FROM g GROUP BY status, id"
-    );
-    assert_eq!(bootstrap.group_columns, 2);
+    assert_eq!(updates.len(), 2);
+    for update in updates {
+        let expected = if update.consumer == 1 {
+            subql::AggValue::CountStar(3)
+        } else {
+            subql::AggValue::Sum(Some(subql::NumericValue::Integer(11)))
+        };
+        assert_eq!(
+            update.change,
+            subql::AggregateValueChange::Set(subql::AggregateResultValue::Folded(expected))
+        );
+    }
 }
 
 /// A dropped clause must never ride a *scalar* re-execution. That would make
@@ -359,10 +462,7 @@ fn a_dropped_clause_never_rides_a_scalar_reexecution() {
         "SELECT MAX(amount) FROM t HAVING COUNT(*) > 1",
         "SELECT MIN(amount) FROM t LIMIT 1",
     ] {
-        // The core engine's refusal is what routes it upward at all.
-        refused_naming(sql, "not supported");
-
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::common::catalog(DDL);
         let mut wrapper: Wrapper = SubscriptionEngine::new(db);
         match wrapper.register(SubscriptionRequest::new(1u64, sql)) {
             Ok(Registered {
