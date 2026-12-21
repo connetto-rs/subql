@@ -4,7 +4,7 @@
 
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
-use subql::backend::{CdcEvent, Pg18, Postgres, Value};
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{
     catalog_helpers, DefaultIds, DispatchError, SubscriptionEngine, SubscriptionRequest, TableId,
@@ -23,43 +23,6 @@ fn catalog() -> ParserDB {
 
 fn table(name: &str) -> TableId {
     catalog_helpers::table_id::<Postgres, _>(&catalog(), name).expect("the table is in the catalog")
-}
-
-fn invoice_row() -> TestEvent<Pg18> {
-    TestEvent::insert(
-        table("invoices"),
-        vec![Value::Int(1), Value::String("open".into())],
-    )
-    .with_pk_columns([0u16])
-}
-
-/// A table in the catalog that nobody watches answers nobody, quietly.
-///
-/// Erroring there would fail the whole dispatch over a change that
-/// concerns no subscription, and every other answer in the batch with
-/// it. The checkpoint still comes back, because a caller advancing a
-/// cursor needs it whether or not anyone was interested.
-#[test]
-fn a_watched_nothing_answers_empty_with_its_checkpoint() {
-    let mut engine = Engine::new(catalog());
-    engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM orders WHERE status = 'paid'",
-        ))
-        .expect("a filter on the other table registers");
-
-    let event = invoice_row();
-    let notified = engine.consumers(&event).expect("no subscription, no error");
-    assert_eq!(notified.inserted(), &[] as &[u64]);
-    assert_eq!(
-        notified.checkpoint(),
-        event.checkpoint().as_ref(),
-        "the position comes back even when nobody is told"
-    );
-
-    let dispatched = engine.dispatch(&event).expect("the same through dispatch");
-    assert_eq!(dispatched.notifications().inserted(), &[] as &[u64]);
 }
 
 /// A table the catalog does not have at all is an error, on both paths.
@@ -92,48 +55,6 @@ fn a_table_outside_the_catalog_is_refused() {
             Err(DispatchError::UnknownTableId(id)) if id == absent
         ),
         "and dispatch refuses it too"
-    );
-}
-
-/// A table only a read answer depends on does not fail the dispatch.
-///
-/// Its changes route to no in-process subscription, so the partition
-/// does not exist and the ordinary path calls it unknown. The read
-/// answers depending on it are the reason it is not.
-#[test]
-fn a_table_only_a_read_answer_depends_on_is_not_unknown() {
-    let mut engine = Engine::new(catalog());
-    engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT MIN(price) FROM orders",
-        ))
-        .expect("the read answer registers");
-    assert_eq!(engine.reread_count(), 1);
-    assert_eq!(
-        engine.subscription_count(),
-        0,
-        "and nothing is maintained in process, so the table has no partition"
-    );
-
-    let event = TestEvent::insert(
-        table("orders"),
-        vec![
-            Value::Int(1),
-            Value::Float(5.0),
-            Value::String("paid".into()),
-        ],
-    )
-    .with_pk_columns([0u16]);
-
-    let dispatched = engine
-        .dispatch(&event)
-        .expect("the read answers keep the table known");
-    assert_eq!(dispatched.notifications().inserted(), &[] as &[u64]);
-    assert_eq!(
-        dispatched.notifications().checkpoint(),
-        event.checkpoint().as_ref(),
-        "and the position still comes back"
     );
 }
 

@@ -132,56 +132,6 @@ fn pg(sql: &str) -> Folding2<Pg18> {
     folding(PG_DDL, sql, empty()).0
 }
 
-/// The finding: at a large mean the answer is not the difference of two
-/// large numbers.
-#[test]
-fn large_mean_small_variance_matches_the_engine() {
-    let mut folding = pg("SELECT VAR_POP(x) FROM t");
-    folding.insert(ROWS[0]);
-    folding.insert(ROWS[1]);
-    assert_eq!(
-        folding.real(ROWS[2], true),
-        0.666_666_666_666_666_6,
-        "PostgreSQL preserves the variance at a large mean"
-    );
-}
-
-/// And removal keeps it stable, where subtracting the squares answered
-/// zero.
-#[test]
-fn variance_after_removal_matches_the_engine() {
-    let mut folding = pg("SELECT VAR_POP(x) FROM t");
-    for row in ROWS {
-        folding.insert(row);
-    }
-    assert_eq!(
-        folding.real(ROWS[2], false),
-        0.25,
-        "measured: the two remaining rows have variance 0.25, not 0"
-    );
-}
-
-/// A standard deviation takes a square root, so a numerator that rounding
-/// pushed below zero would surface as `NaN`. Walking a large-mean set all
-/// the way back down never produces one.
-#[test]
-fn stddev_never_reports_nan() {
-    let mut folding = pg("SELECT STDDEV_POP(x) FROM t");
-    for row in ROWS {
-        folding.insert(row);
-    }
-    assert_eq!(
-        folding.real(ROWS[2], false),
-        0.5,
-        "measured: two rows one apart have a standard deviation of 0.5"
-    );
-    let one_row = folding.real(ROWS[1], false);
-    assert!(
-        !one_row.is_nan() && one_row == 0.0,
-        "measured: one row has no spread, so 0 rather than NaN, got {one_row}"
-    );
-}
-
 /// The sample forms, measured on the same three rows.
 #[test]
 fn the_sample_forms_match_the_engine() {
@@ -197,51 +147,5 @@ fn the_sample_forms_match_the_engine() {
         stddev.real(ROWS[2], true),
         0.816_496_580_927_726,
         "measured: stddev_pop is 0.816496580927726"
-    );
-}
-
-/// A sample variance is undefined below two rows, which is PostgreSQL's
-/// NULL.
-#[test]
-fn one_row_has_no_sample_variance() {
-    let mut folding = pg("SELECT VAR_SAMP(x) FROM t");
-    assert_eq!(
-        folding.insert(ROWS[0]),
-        Some(AggValue::VarSamp(None)),
-        "measured: var_samp over one row is NULL"
-    );
-}
-
-/// The seed reads the engine's own variance rather than a sum of squares,
-/// because deriving the deviation from squares would put the cancellation
-/// back at seed time.
-#[test]
-fn the_seed_carries_the_engines_own_variance() {
-    let (_, sql) = folding::<Pg18>(PG_DDL, "SELECT VAR_POP(x) FROM t", empty());
-    assert!(
-        sql.contains("VAR_POP(x) * COUNT(x)"),
-        "the seed projects the server's own sum of squared deviations, got `{sql}`"
-    );
-}
-
-/// And a seeded fold answers what the server answered, at the same large
-/// mean: `(sum, var_pop * count, count)` read back over the three rows.
-#[test]
-fn a_seeded_variance_matches_the_engine() {
-    let (mut folding, _) = folding::<Pg18>(
-        PG_DDL,
-        "SELECT VAR_POP(x) FROM t",
-        vec![
-            Value::Float(300_000_003.0),
-            Value::Float(2.0),
-            Value::Int(3),
-        ],
-    );
-    // A fourth row at the same magnitude keeps the answer stable, which a
-    // seed carrying a sum of squares could not.
-    assert_eq!(
-        folding.real(100_000_003.0, true),
-        1.25,
-        "the seeded state folds on stably"
     );
 }

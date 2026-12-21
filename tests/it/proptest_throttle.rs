@@ -1,8 +1,6 @@
-//! Property-based extension of `tests/it/reexec_throttle.rs`.
+//! The re-execution concurrency cap, as a property.
 //!
-//! The hand-written integration test exercises `cap = 1`, `cap = 2`,
-//! and `cap = QUERIES.len()`. This proptest broadens the matrix to
-//! arbitrary `(num_triggers, cap, per-call delay)` tuples and asserts
+//! This proptest draws arbitrary `(num_triggers, cap, per-call delay)` tuples and asserts
 //! the same load-bearing invariants on every case:
 //!
 //! 1. **Cap respected.** `peak inflight <= cap` for every schedule the

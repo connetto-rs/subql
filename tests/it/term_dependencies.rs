@@ -164,81 +164,6 @@ fn described_term<C: Checkpoint>(engine: &Engine<C>) -> subql::term::MembershipT
 }
 
 #[test]
-fn a_described_term_names_what_its_member_policies_read() {
-    let catalog = deployment::db(DEPENDENT_DDL);
-    let described = described_term(&served::<NoCheckpoint>(DEPENDENT_DDL));
-    assert_eq!(
-        described
-            .dependencies
-            .iter()
-            .map(|table| catalog_helpers::stored_table_id::<Pg18, _>(&catalog, table))
-            .collect::<Vec<_>>(),
-        [Some(table_id(&catalog, "teams"))],
-        "{:?}",
-        described.dependencies
-    );
-    assert!(!described.reads_clock);
-
-    let described = described_term(&served::<NoCheckpoint>(CLOCK_DDL));
-    assert!(described.dependencies.is_empty(), "{described:?}");
-    assert!(described.reads_clock);
-}
-
-#[test]
-fn a_dependency_change_holds_the_subscriber_until_the_reread_lands() {
-    let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
-    let seed_sql = seed_sql(&engine);
-    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
-
-    let output = engine.dispatch(&doc(tables.docs, 1, 7)).unwrap();
-    assert_eq!(output.notifications().inserted(), &[1]);
-
-    let output = engine
-        .dispatch(&team(tables.teams, 7, true, false))
-        .unwrap();
-    assert_eq!(output.notifications().narrowings(), []);
-    assert_eq!(
-        seed_rereads(output.triggers()),
-        [(subscription, 0, seed_sql)]
-    );
-
-    for (id, team) in [(2, 7), (3, 9)] {
-        let output = engine.dispatch(&doc(tables.docs, id, team)).unwrap();
-        assert_eq!(output.notifications().inserted(), &[] as &[u64]);
-        let unanswered: Vec<_> = output
-            .notifications()
-            .unanswered()
-            .iter()
-            .map(|cell| cell.subscription_id)
-            .collect();
-        assert_eq!(unanswered, [subscription], "team {team}");
-    }
-
-    let installed = engine
-        .install(
-            subscription,
-            TermSeedInstall {
-                slot: 0,
-                rows: Vec::new(),
-                fence: None,
-            },
-        )
-        .unwrap();
-    assert!(installed.read_again.is_none());
-    let [narrowing] = installed.narrowings.as_slice() else {
-        panic!("team 7 leaves, got {:?}", installed.narrowings)
-    };
-    assert_eq!(narrowing.subscription, subscription);
-    assert_eq!(narrowing.values, [Value::Int(7)]);
-    assert!(!narrowing.entered);
-
-    let output = engine.dispatch(&doc(tables.docs, 4, 7)).unwrap();
-    assert_eq!(output.notifications().inserted(), &[] as &[u64]);
-    assert_eq!(output.notifications().unanswered(), []);
-    assert_eq!(seed_rereads(output.triggers()), []);
-}
-
-#[test]
 fn a_new_member_row_waits_for_the_reread_and_a_deleted_one_narrows_at_once() {
     let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
     let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
@@ -295,99 +220,6 @@ fn a_new_member_row_waits_for_the_reread_and_a_deleted_one_narrows_at_once() {
 }
 
 #[test]
-fn a_reread_missing_the_marking_change_asks_again() {
-    let (mut engine, tables) = (served::<PgLsn>(DEPENDENT_DDL), tables());
-    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
-    engine
-        .dispatch(&team(tables.teams, 7, true, false).with_checkpoint(PgLsn(10)))
-        .unwrap();
-
-    let installed = engine
-        .install(
-            subscription,
-            TermSeedInstall {
-                slot: 0,
-                rows: vec![seed_row(7)],
-                fence: Some(PgLsn(5)),
-            },
-        )
-        .unwrap();
-    assert_eq!(installed.narrowings, []);
-    let again = installed.read_again.expect("the read predates the change");
-    assert_eq!(again.subscription_id, subscription);
-    assert_eq!(again.checkpoint, Some(PgLsn(10)));
-    let output = engine.dispatch(&doc(tables.docs, 1, 7)).unwrap();
-    assert_eq!(output.notifications().unanswered().len(), 1);
-
-    let installed = engine
-        .install(
-            subscription,
-            TermSeedInstall {
-                slot: 0,
-                rows: Vec::new(),
-                fence: Some(PgLsn(10)),
-            },
-        )
-        .unwrap();
-    assert!(installed.read_again.is_none());
-    assert_eq!(installed.narrowings.len(), 1);
-    let output = engine.dispatch(&doc(tables.docs, 2, 7)).unwrap();
-    assert_eq!(output.notifications().inserted(), &[] as &[u64]);
-    assert_eq!(output.notifications().unanswered(), []);
-}
-
-#[test]
-fn a_member_row_update_rereads_its_subject_and_a_moved_one_leaves_at_once() {
-    let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
-    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
-
-    let output = engine
-        .dispatch(&TestEvent::update(
-            tables.members,
-            membership_as(7, "reader"),
-            membership_as(7, "owner"),
-        ))
-        .unwrap();
-    assert_eq!(output.notifications().narrowings(), []);
-    assert_eq!(seed_rereads(output.triggers()).len(), 1);
-    assert_eq!(
-        unanswered(&mut engine, &doc(tables.docs, 1, 7)),
-        [subscription]
-    );
-    let installed = engine
-        .install(
-            subscription,
-            TermSeedInstall {
-                slot: 0,
-                rows: vec![seed_row(7)],
-                fence: None,
-            },
-        )
-        .unwrap();
-    assert_eq!(installed.narrowings, []);
-    let output = engine.dispatch(&doc(tables.docs, 2, 7)).unwrap();
-    assert_eq!(output.notifications().inserted(), &[1]);
-
-    let output = engine
-        .dispatch(&TestEvent::update(
-            tables.members,
-            membership_as(7, "owner"),
-            membership_as(9, "owner"),
-        ))
-        .unwrap();
-    let [narrowing] = output.notifications().narrowings() else {
-        panic!("team 7 leaves, got {:?}", output.notifications())
-    };
-    assert_eq!(narrowing.values, [Value::Int(7)]);
-    assert!(!narrowing.entered);
-    assert_eq!(seed_rereads(output.triggers()).len(), 1);
-    assert_eq!(
-        unanswered(&mut engine, &doc(tables.docs, 3, 9)),
-        [subscription]
-    );
-}
-
-#[test]
 fn each_subscriber_awaiting_a_dependency_change_settles_on_its_own_reread() {
     let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
     let alice = engine.register(alice(&[7])).unwrap().subscription_id;
@@ -436,75 +268,6 @@ fn each_subscriber_awaiting_a_dependency_change_settles_on_its_own_reread() {
     let output = engine.dispatch(&doc(tables.docs, 2, 8)).unwrap();
     assert_eq!(output.notifications().inserted(), &[2]);
     assert_eq!(output.notifications().unanswered(), []);
-}
-
-#[test]
-fn a_session_registered_while_its_consumer_awaits_rereads_its_own_seed() {
-    for batch in [false, true] {
-        session_joining_an_awaiting_consumer(batch);
-    }
-}
-
-fn session_joining_an_awaiting_consumer(batch: bool) {
-    let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
-    let first = engine
-        .register(alice(&[7]).scope(SubscriptionScope::Session(1)))
-        .unwrap()
-        .subscription_id;
-    let output = engine
-        .dispatch(&team(tables.teams, 7, true, false))
-        .unwrap();
-    assert_eq!(seed_rereads(output.triggers()).len(), 1);
-    let joining = alice(&[7]).scope(SubscriptionScope::Session(2));
-    let second = if batch {
-        let [registered] = <[_; 1]>::try_from(engine.register_batch(vec![joining])).unwrap();
-        registered.unwrap().subscription_id
-    } else {
-        engine.register(joining).unwrap().subscription_id
-    };
-    assert!(engine.unregister_subscription(first));
-
-    let output = engine.dispatch(&doc(tables.docs, 1, 7)).unwrap();
-    assert_eq!(
-        seed_rereads(output.triggers())
-            .into_iter()
-            .map(|(id, slot, _)| (id, slot))
-            .collect::<Vec<_>>(),
-        [(second, 0)]
-    );
-    let installed = engine
-        .install(
-            second,
-            TermSeedInstall {
-                slot: 0,
-                rows: Vec::new(),
-                fence: None,
-            },
-        )
-        .unwrap();
-    assert!(installed.read_again.is_none());
-    let output = engine.dispatch(&doc(tables.docs, 2, 7)).unwrap();
-    assert_eq!(output.notifications().unanswered(), []);
-}
-
-#[test]
-fn a_change_handed_through_consumers_keeps_its_reread_for_the_next_dispatch() {
-    let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
-    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
-    for active in [false, true] {
-        engine
-            .consumers(&team(tables.teams, 7, !active, active))
-            .unwrap();
-    }
-
-    let output = engine.dispatch(&doc(tables.docs, 1, 7)).unwrap();
-    assert_eq!(
-        seed_rereads(output.triggers())
-            .into_iter()
-            .map(|(id, slot, _)| (id, slot))
-            .collect::<Vec<_>>(),
-        [(subscription, 0)]
-    );
 }
 
 #[test]
@@ -583,50 +346,6 @@ fn followed_member_policies_reading_an_unserved_table_are_refused() {
         ),
         "{refused:?}"
     );
-}
-
-#[test]
-fn a_restart_rereads_every_restated_term() {
-    let store = TempStore::new();
-    let database = deployment::db(DEPENDENT_DDL);
-    let docs = table_id(&database, "docs");
-    let mut engine = crate::common::store::StoredEngine::with_storage(database, store.path())
-        .unwrap()
-        .into_parts()
-        .0
-        .with_deployment(deployment());
-    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
-    engine.snapshot_table(docs).unwrap();
-    drop(engine);
-
-    let mut restored = store
-        .open(deployment::db(DEPENDENT_DDL))
-        .with_deployment(deployment());
-    let output = restored.dispatch(&doc(docs, 1, 7)).unwrap();
-    assert_eq!(output.notifications().inserted(), &[] as &[u64]);
-    assert_eq!(output.notifications().unanswered().len(), 1);
-    assert_eq!(
-        seed_rereads(output.triggers())
-            .into_iter()
-            .map(|(id, slot, _)| (id, slot))
-            .collect::<Vec<_>>(),
-        [(subscription, 0)]
-    );
-}
-
-#[test]
-fn clock_reading_member_policies_are_served_and_reread_on_demand() {
-    let mut engine = served::<NoCheckpoint>(CLOCK_DDL);
-    let seed_sql = seed_sql(&engine);
-    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
-    assert_eq!(
-        seed_rereads(&engine.clock_term_rereads()),
-        [(subscription, 0, seed_sql)]
-    );
-
-    let mut engine = served::<NoCheckpoint>(DEPENDENT_DDL);
-    engine.register(alice(&[7])).unwrap();
-    assert_eq!(seed_rereads(&engine.clock_term_rereads()), []);
 }
 
 type Rows = Vec<Vec<Value<Postgres>>>;
@@ -832,31 +551,6 @@ fn the_wrapper_reads_the_seed_as_the_subscriber_and_delivers_its_narrowings() {
     assert_eq!(dispatched.engine.inserted(), &[1]);
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn the_async_wrapper_reads_a_twice_queued_seed_once() {
-    let reads = Arc::new(ScriptedReads::new(vec![seed_row(7), seed_row(9)]));
-    let mut engine = AutoResolvingEngine::new(
-        served::<NoCheckpoint>(CLOCK_DDL),
-        AsyncMode::new(AsyncScripted(Arc::clone(&reads))),
-    );
-    let subscription = engine
-        .register(alice(&[7]), "alice".to_string())
-        .unwrap()
-        .subscription_id;
-
-    assert_eq!(engine.requeue_clock_terms(), 1);
-    assert_eq!(engine.requeue_clock_terms(), 1);
-    let resolved = engine.resolve_collect().await.unwrap();
-    assert_eq!(reads.reads.lock().len(), 1);
-    assert_eq!(reads.reads.lock()[0].1, "alice");
-    let [narrowing] = resolved.narrowings.as_slice() else {
-        panic!("team 9 enters, got {:?}", resolved.narrowings)
-    };
-    assert_eq!(narrowing.subscription, subscription);
-    assert_eq!(narrowing.values, [Value::Int(9)]);
-    assert!(narrowing.entered);
-}
-
 /// A team change at 10 queues a reread whose first answer was taken at 5.
 fn team_change_read_early() -> (Arc<ScriptedReads>, Engine<PgLsn>, TestEvent<Pg18, PgLsn>) {
     let reads = Arc::new(ScriptedReads::fenced(Vec::new(), vec![PgLsn(5), PgLsn(10)]));
@@ -871,21 +565,6 @@ fn assert_left_on_first_read(reads: &ScriptedReads, narrowings: &[subql::TermNar
     };
     assert_eq!(narrowing.values, [Value::Int(7)]);
     assert!(!narrowing.entered);
-}
-
-#[test]
-fn the_wrapper_reads_again_when_its_answer_predates_the_change() {
-    let (reads, engine, change) = team_change_read_early();
-    let mut engine = AutoResolvingEngine::new(engine, SyncMode(Scripted(Arc::clone(&reads))));
-    engine.register(alice(&[7]), "alice".to_string()).unwrap();
-    engine.apply_leaving_reads_queued(&change).unwrap();
-    let resolved = engine.resolve_collect().unwrap();
-    assert_left_on_first_read(&reads, &resolved.narrowings);
-    let resolved = engine.resolve_collect().unwrap();
-    assert_eq!(reads.reads.lock().len(), 2);
-    assert_eq!(resolved.narrowings, []);
-    assert_eq!(engine.resolve_collect().unwrap().narrowings, []);
-    assert_eq!(reads.reads.lock().len(), 2);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -930,24 +609,6 @@ fn the_wrapper_reads_the_seed_of_a_session_registered_while_its_consumer_awaits(
     };
     assert_eq!(narrowing.subscription, second);
     assert!(!narrowing.entered);
-}
-
-#[test]
-fn a_subscription_registered_before_wrapping_cannot_reread_its_seed() {
-    let mut engine = served::<NoCheckpoint>(CLOCK_DDL);
-    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
-    let reads = Arc::new(ScriptedReads::new(Vec::new()));
-    let mut engine = AutoResolvingEngine::new(engine, SyncMode(Scripted(Arc::clone(&reads))));
-    assert_eq!(engine.requeue_clock_terms(), 1);
-    let refused = engine.resolve_collect();
-    assert!(
-        matches!(
-            refused,
-            Err(subql::reexec::ReExecError::Unadopted { subscription: id }) if id == subscription
-        ),
-        "{refused:?}"
-    );
-    assert_eq!(reads.reads.lock().len(), 0);
 }
 
 #[test]

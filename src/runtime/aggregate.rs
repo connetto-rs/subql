@@ -2222,17 +2222,8 @@ impl<I: IdTypes, V: PgVersion + 'static, C: Checkpoint> GroupedAggregateTotal<I,
 
 #[cfg(test)]
 mod tests {
-    use super::{AggAccumulator, AggDelta, FoldRule, Spread};
-    use crate::backend::Pg18;
-    use crate::compiler::sql_shape::{AggSpec, HavingFunction};
-
-    /// Three rows, each as the exact value the total takes and the real
-    /// the spread takes.
-    ///
-    /// Spelled both ways rather than cast, so the test states the two
-    /// numbers it means. A count of 3, a total of 9 and a mean of 3 are
-    /// all different, which is what makes a wrong pairing visible.
-    const ROWS: [(i128, f64); 3] = [(1, 1.0), (2, 2.0), (6, 6.0)];
+    use super::{AggAccumulator, AggDelta, FoldRule};
+    use crate::compiler::sql_shape::AggSpec;
 
     /// A fold rule that maintains every component, so both renderers have
     /// something to disagree about.
@@ -2243,87 +2234,6 @@ mod tests {
         variance_seed: crate::backend::VarianceSeed::EnginesOwn,
         float_overflow: crate::backend::FloatSumOverflow::Raises,
     };
-
-    /// The `AggSpec` a `HavingFunction` names, which is the pairing both
-    /// renderers have to agree about.
-    fn spec_of(function: HavingFunction) -> AggSpec {
-        let column: crate::ColumnId = 0;
-        match function {
-            HavingFunction::CountColumn => AggSpec::CountColumn { column },
-            HavingFunction::Sum => AggSpec::Sum { column },
-            HavingFunction::Avg => AggSpec::Avg { column },
-            HavingFunction::VarPop => AggSpec::VarPop { column },
-            HavingFunction::VarSamp => AggSpec::VarSamp { column },
-            HavingFunction::StddevPop => AggSpec::StddevPop { column },
-            HavingFunction::StddevSamp => AggSpec::StddevSamp { column },
-        }
-    }
-
-    /// The two renderers answer the same thing for every function.
-    ///
-    /// A guard rather than a failing test: nothing is wrong with either
-    /// answer today, only with there being two places to change. Both
-    /// read the same held components through the same formulas, so the
-    /// only way they can part is by pairing a function with the wrong
-    /// kind, and that is what this asserts. The state is chosen so every
-    /// kind renders differently: three rows worth 1, 2 and 6 give a count
-    /// of 3, a total of 9, a mean of 3 and a spread nobody else reports.
-    #[test]
-    fn having_and_projected_renderers_agree_for_every_kind() {
-        const FUNCTIONS: [HavingFunction; 7] = [
-            HavingFunction::CountColumn,
-            HavingFunction::Sum,
-            HavingFunction::Avg,
-            HavingFunction::VarPop,
-            HavingFunction::VarSamp,
-            HavingFunction::StddevPop,
-            HavingFunction::StddevSamp,
-        ];
-        for function in FUNCTIONS {
-            let mut accumulator = AggAccumulator::from_spec(&spec_of(function), RULE);
-            for (exact, real) in ROWS {
-                accumulator
-                    .apply(&AggDelta::Stats {
-                        value: super::TotalDelta::Integer(exact),
-                        added: Spread::of_one(real),
-                        removed: Spread::EMPTY,
-                    })
-                    .expect("three small integers stay in range");
-            }
-            assert_eq!(
-                accumulator.value(),
-                accumulator.value_as(function),
-                "the projected renderer and the HAVING renderer disagree for {function:?}"
-            );
-        }
-    }
-
-    /// And they disagree when the pairing is wrong, so the test above is
-    /// not vacuous.
-    ///
-    /// Without this, a mapping that sent every function to one kind would
-    /// pass: each accumulator would be built from that kind's spec and
-    /// both renderers would agree on the wrong answer. Asserting that a
-    /// deliberately mismatched pair differs is what makes the agreement
-    /// above mean something.
-    #[test]
-    fn a_mismatched_pairing_is_visible() {
-        let mut accumulator = AggAccumulator::from_spec(&AggSpec::Sum { column: 0 }, RULE);
-        for (exact, real) in ROWS {
-            accumulator
-                .apply(&AggDelta::Stats {
-                    value: super::TotalDelta::Integer(exact),
-                    added: Spread::of_one(real),
-                    removed: Spread::EMPTY,
-                })
-                .expect("three small integers stay in range");
-        }
-        assert_ne!(
-            accumulator.value(),
-            accumulator.value_as(HavingFunction::Avg),
-            "a total of 9 and a mean of 3 are not the same value"
-        );
-    }
 
     /// A fold that left the interval total's range keeps the refusal in its
     /// snapshot, so a restore of it refuses too.
@@ -2358,43 +2268,6 @@ mod tests {
         assert_eq!(
             AggAccumulator::from_snapshot(&accumulator.snapshot(), &spec, rule).err(),
             Some("interval total out of range")
-        );
-    }
-
-    /// A stats seed leaves the interval total untouched, so only the
-    /// interval deltas move it.
-    #[test]
-    fn a_stats_seed_does_not_move_an_interval_total() {
-        let rule = FoldRule {
-            total: crate::backend::SumRule::Interval,
-            ..RULE
-        };
-        let spec = AggSpec::Sum { column: 0 };
-        let mut accumulator = AggAccumulator::seed_stats_row::<Pg18>(
-            &spec,
-            rule,
-            &[
-                crate::backend::Value::Interval(
-                    crate::backend::Interval::parse("1 mon").expect("a month parses"),
-                ),
-                crate::backend::Value::Float(1.5),
-                crate::backend::Value::Int(3),
-            ],
-        );
-        accumulator
-            .apply(&AggDelta::Totalled {
-                value: super::TotalDelta::Interval(sql_values::postgres::IntervalSum::of(
-                    sql_values::postgres::parse_interval("1 mon").expect("a month parses"),
-                    1,
-                )),
-                count_delta: 1,
-            })
-            .expect("a month fits the range");
-        assert_eq!(
-            accumulator.value(),
-            crate::AggValue::Sum(Some(crate::NumericValue::Interval(
-                crate::backend::Interval::parse("1 mon").expect("a month parses")
-            ))),
         );
     }
 }

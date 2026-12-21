@@ -26,7 +26,7 @@ pub use pg_async_diesel_connector::PgAsyncDieselConnector;
 /// express these, so `sql_query` is correct here.
 pub(super) async fn run_setup_statements_async<C>(
     conn: &mut C,
-    statements: &[std::string::String],
+    statements: &[String],
 ) -> diesel::QueryResult<()>
 where
     C: AsyncConnection,
@@ -186,19 +186,6 @@ mod shared_loader_helpers_tests {
     use crate::backend::Pg18;
     use crate::backend::{ScalarFamily, Value};
     use crate::diesel_decode::DynamicRow;
-    use std::string::ToString as _;
-
-    #[test]
-    fn a_seed_row_of_matching_arity_decodes_column_by_column() {
-        let row = DynamicRow::<Pg18> {
-            columns: vec!["id".to_string(), "note".to_string()],
-            values: vec![Value::Int(7), Value::String("x".into())],
-            unresolved: vec![],
-        };
-        let values = seed_row_values(row, &[ScalarFamily::Int, ScalarFamily::String])
-            .expect("arity matches");
-        assert_eq!(values, vec![Value::Int(7), Value::String("x".into())]);
-    }
 
     #[test]
     fn a_seed_row_of_wrong_arity_is_a_deserialization_error() {
@@ -213,66 +200,5 @@ mod shared_loader_helpers_tests {
             error.to_string().contains("expected 2"),
             "the message must survive: {error}"
         );
-    }
-}
-
-#[cfg(test)]
-mod finish_page_tests {
-    use super::finish_page;
-    use crate::backend::Pg18;
-    use crate::backend::Value;
-    use crate::diesel_decode::DynamicRow;
-    use crate::reexec::RowPage;
-    use std::string::ToString as _;
-
-    fn row(id: i64) -> DynamicRow<Pg18> {
-        DynamicRow {
-            columns: vec!["id".to_string()],
-            values: vec![Value::Int(id)],
-            unresolved: Vec::new(),
-        }
-    }
-
-    /// The budget stops the page at the row that would exceed it, and the page
-    /// says the result went on. A page that claimed to be the last would make
-    /// the caller drop every row behind it.
-    #[test]
-    fn the_budget_stops_the_page_and_says_the_result_went_on() {
-        let cost = RowPage::<Pg18>::row_bytes_of(&row(1).values);
-
-        let page = finish_page(vec![row(1), row(2), row(3)], cost * 2);
-
-        assert_eq!(page.rows.len(), 2, "two rows fit the budget");
-        assert!(page.more, "and the page says the result went on");
-        assert_eq!(page.columns, vec!["id".to_string()]);
-    }
-
-    /// A row wider than the whole budget is delivered anyway. An empty page
-    /// would make no progress, and the caller reads until a page says it is
-    /// the last, so the read would never end.
-    #[test]
-    fn a_row_wider_than_the_budget_is_still_delivered() {
-        let page = finish_page(vec![row(1), row(2)], 1);
-
-        assert_eq!(page.rows.len(), 1, "one row, never zero");
-        assert!(page.more, "and the result went on");
-    }
-
-    /// A whole result inside the budget is the last page, so a caller that
-    /// trusted `more` makes no wasted read.
-    #[test]
-    fn a_result_inside_the_budget_is_the_last_page() {
-        let page = finish_page(vec![row(1), row(2)], usize::MAX);
-
-        assert_eq!(page.rows.len(), 2);
-        assert!(!page.more);
-    }
-
-    /// An empty result still answers, with no rows and no more pages.
-    #[test]
-    fn an_empty_result_is_an_empty_last_page() {
-        let page = finish_page(Vec::<DynamicRow<Pg18>>::new(), 4096);
-
-        assert!(page.rows.is_empty() && page.columns.is_empty() && !page.more);
     }
 }

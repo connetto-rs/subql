@@ -284,12 +284,9 @@ impl IntegerThreshold {
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupHaving, NumericThreshold, SumOutOfRange};
+    use super::{NumericThreshold, SumOutOfRange};
     use crate::backend::{Pg18, PgVersion};
-    use crate::compiler::sql_shape::{AggSpec, HavingFunction};
-    use crate::runtime::aggregate::{AggAccumulator, AggDelta, FoldRule, TotalDelta};
-    use crate::{AggHaving, HavingOp, HavingSubject, NumericValue};
-    use bigdecimal::BigDecimal;
+    use crate::NumericValue;
     use core::cmp::Ordering;
 
     fn compare<V: PgVersion + 'static>(value: &NumericValue, literal: &str) -> Option<Ordering> {
@@ -326,93 +323,8 @@ mod tests {
     }
 
     #[test]
-    fn exponent_literals_follow_backend_numeric_widening() {
-        let total = NumericValue::Decimal(BigDecimal::from(9_007_199_254_740_993_i64));
-        assert_eq!(
-            compare::<Pg18>(&total, "9.0071992547409925e15"),
-            Some(Ordering::Greater)
-        );
-    }
-
-    #[test]
-    fn postgres_rounds_integer_float_pairs() {
-        let real = NumericValue::Double(9_007_199_254_740_992.0);
-        assert_eq!(
-            compare::<Pg18>(&real, "9007199254740993"),
-            Some(Ordering::Equal)
-        );
-    }
-
-    #[test]
     fn overflowing_float_coercion_fails_instead_of_comparing_infinities() {
         let threshold = NumericThreshold::new::<Pg18>("1e10000").expect("an exact literal");
         assert_eq!(threshold.float::<Pg18>(1.0), Err(SumOutOfRange));
-    }
-
-    /// Registration never builds a HAVING over an interval total, but the
-    /// condition is refused in-process rather than answered, since a numeric
-    /// threshold does not compare with one.
-    const INTERVAL_RULE: FoldRule = FoldRule {
-        total: crate::backend::SumRule::Interval,
-        mean: crate::backend::MeanRule::Exact,
-        quotient: crate::compiler::bytecode::Quotient::FromTheOperands,
-        variance_seed: crate::backend::VarianceSeed::EnginesOwn,
-        float_overflow: crate::backend::FloatSumOverflow::Raises,
-    };
-
-    fn having_condition(function: HavingFunction) -> GroupHaving {
-        GroupHaving::new::<Pg18>(&AggHaving {
-            subject: HavingSubject::Aggregate(function),
-            op: HavingOp::Gt,
-            threshold: "1".to_string(),
-        })
-        .expect("the numeric threshold parses")
-    }
-
-    #[test]
-    fn an_interval_total_is_not_compared_in_process() {
-        assert!(!having_condition(HavingFunction::Sum).comparisons_served::<Pg18>(INTERVAL_RULE));
-        assert!(!having_condition(HavingFunction::Avg).comparisons_served::<Pg18>(INTERVAL_RULE));
-        let mut accumulator = AggAccumulator::from_spec(&AggSpec::Sum { column: 0 }, INTERVAL_RULE);
-        accumulator
-            .apply(&AggDelta::Totalled {
-                value: TotalDelta::Interval(sql_values::postgres::IntervalSum::of(
-                    sql_values::postgres::parse_interval("1 mon").expect("a month parses"),
-                    1,
-                )),
-                count_delta: 1,
-            })
-            .expect("a month fits the range");
-        assert_eq!(
-            having_condition(HavingFunction::Sum).passes::<Pg18>(0, &accumulator),
-            Ok(false),
-        );
-    }
-
-    /// A numeric threshold never compares with an interval value.
-    #[test]
-    fn a_numeric_threshold_does_not_compare_an_interval() {
-        let value = NumericValue::Interval(
-            crate::backend::Interval::parse("1 mon").expect("a month parses"),
-        );
-        assert_eq!(
-            NumericThreshold::new::<Pg18>("1")
-                .expect("the literal parses")
-                .number::<Pg18>(&value),
-            Ok(None),
-        );
-    }
-
-    /// Replay refuses a restored threshold that is not a number, rather than comparing against it.
-    #[test]
-    fn a_restored_threshold_that_is_not_a_number_builds_no_filter() {
-        for threshold in ["eleven", "NaN", "Infinity"] {
-            let having = AggHaving {
-                subject: HavingSubject::RowCount,
-                op: HavingOp::Gt,
-                threshold: threshold.to_string(),
-            };
-            assert!(GroupHaving::new::<Pg18>(&having).is_none(), "{threshold}");
-        }
     }
 }

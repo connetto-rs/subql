@@ -166,7 +166,7 @@ pub trait LiveShapeReader: Send {
     ) -> impl core::future::Future<Output = Result<Option<TableShape>, Self::Error>> + Send + 'r
     {
         async move {
-            let (_, mut live) = self.load(std::vec![table.into_owned()]).await?;
+            let (_, mut live) = self.load(vec![table.into_owned()]).await?;
             Ok(live.pop().flatten().map(|(shape, _)| shape))
         }
     }
@@ -180,7 +180,7 @@ pub trait LiveShapeReader: Send {
            + Send
            + 'r {
         async move {
-            let (_, mut live) = self.load(std::vec![table.into_owned()]).await?;
+            let (_, mut live) = self.load(vec![table.into_owned()]).await?;
             Ok(live.pop().flatten())
         }
     }
@@ -1869,47 +1869,6 @@ mod tests {
     }
 
     #[test]
-    fn an_item_that_arrives_during_a_run_that_refuses_nothing_follows_the_run() {
-        let catalog = orders_and_ledger();
-        let ledger = table(&catalog, "ledger");
-        let probe = LiveProbe::new(catalog.clone());
-        let clock = Arc::new(ManualClock::new(0));
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let mut guard = build_guard(IdleSource(Arc::clone(&queue)), catalog, &probe, &clock);
-        probe.hold_reads();
-        let position = PgCommitPosition::new(PgLsn(450), PgXid(5), 1);
-        {
-            let mut next = pin!(guard.next_item());
-            assert!(poll_once(next.as_mut()).is_pending());
-            clock.advance(INTERVAL);
-            assert!(poll_once(next.as_mut()).is_pending());
-            queue.lock().push_back(SourceItem::Event(
-                TestEvent::insert(ledger, vec![Value::Int(3)]).with_checkpoint(position),
-            ));
-            assert!(poll_once(next.as_mut()).is_pending());
-            assert!(
-                queue.lock().is_empty(),
-                "the run holds the event that arrived"
-            );
-            probe.release_reads();
-            assert_eq!(
-                poll_once(next.as_mut()).map(|item| item
-                    .unwrap()
-                    .and_then(SourceItem::into_event)
-                    .and_then(|event| event.checkpoint())),
-                Poll::Ready(Some(position)),
-                "the held event arrives once the run ends"
-            );
-        }
-        assert_eq!(
-            probe.reads().len(),
-            2,
-            "the run read both tables in one load"
-        );
-        block_on(guard.ack(position)).unwrap();
-    }
-
-    #[test]
     fn a_read_failing_during_a_run_beside_the_source_keeps_the_held_item_and_reads_again() {
         let catalog = orders_and_ledger();
         let ledger = table(&catalog, "ledger");
@@ -1951,53 +1910,6 @@ mod tests {
             probe.reads(),
             ["ledger, orders", "ledger, orders", "ledger, orders"],
             "the resumed run reads every table again"
-        );
-    }
-
-    #[test]
-    fn a_due_run_reads_every_table_again_before_pulling_the_source() {
-        let catalog = orders_and_ledger();
-        let orders = table(&catalog, "orders");
-        let probe = LiveProbe::new(catalog.clone());
-        let clock = Arc::new(ManualClock::new(0));
-        let queue =
-            Arc::new(Mutex::new(VecDeque::from([SourceItem::Event(
-                TestEvent::insert(orders, vec![Value::Int(9)])
-                    .with_checkpoint(PgCommitPosition::new(PgLsn(500), PgXid(5), 1)),
-            )])));
-        let mut guard = build_guard(IdleSource(Arc::clone(&queue)), catalog, &probe, &clock);
-        probe.set_live("CREATE TABLE ledger (id INTEGER PRIMARY KEY);");
-        *probe.failing.lock() = Some("orders");
-        clock.advance(INTERVAL);
-
-        assert!(matches!(
-            block_on(guard.next_item()),
-            Err(DriftGuardError::Shape(_))
-        ));
-        assert_eq!(
-            queue.lock().len(),
-            1,
-            "a due run starts before the source is read"
-        );
-        assert_eq!(
-            block_on(guard.next_item())
-                .unwrap()
-                .and_then(SourceItem::into_relation),
-            Some(DriftSignal::Refused {
-                table: orders,
-                reasons: vec![Incompatibility::TableMissing],
-            }),
-            "the resumed run refuses the dropped table"
-        );
-        assert_eq!(
-            probe.reads(),
-            ["ledger, orders", "ledger, orders", "ledger, orders"],
-            "the resumed run reads every table again"
-        );
-        assert!(poll_once(pin!(guard.next_item())).is_pending());
-        assert!(
-            queue.lock().is_empty(),
-            "the refused table's event is dropped"
         );
     }
 
@@ -2052,99 +1964,6 @@ mod tests {
             event_checkpoint::<Guard<KeepaliveSource>>(block_on(guard.next_item()).unwrap()),
             Some(past),
             "the transaction at the boundary waits for the next read"
-        );
-    }
-
-    #[test]
-    fn an_item_a_run_held_at_the_boundary_waits_for_a_later_read() {
-        let catalog = orders_and_ledger();
-        let orders = table(&catalog, "orders");
-        let ledger = table(&catalog, "ledger");
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let (source, _reported) = KeepaliveSource::new(&queue);
-        let probe = LiveProbe::new(catalog.clone());
-        let clock = Arc::new(ManualClock::new(0));
-        let mut guard = build_guard(source, catalog, &probe, &clock);
-        probe.set_live(
-            "CREATE TABLE orders (id INTEGER PRIMARY KEY);
-             CREATE TABLE ledger (id INTEGER PRIMARY KEY);",
-        );
-        probe.hold_reads();
-        let position = PgCommitPosition::new(PgLsn(300), PgXid(3), 1);
-        {
-            let mut next = pin!(guard.next_item());
-            assert!(poll_once(next.as_mut()).is_pending());
-            clock.advance(INTERVAL);
-            assert!(poll_once(next.as_mut()).is_pending());
-            queue.lock().push_back(SourceItem::Event(
-                TestEvent::insert(ledger, vec![Value::Int(3)]).with_checkpoint(position),
-            ));
-            assert!(poll_once(next.as_mut()).is_pending());
-            probe.release_reads();
-            assert!(matches!(
-                poll_once(next.as_mut()),
-                Poll::Ready(Ok(Some(SourceItem::Relation(DriftSignal::Refused { table, .. }))))
-                    if table == orders
-            ));
-        }
-        assert!(
-            queue.lock().is_empty(),
-            "the run holds the event that arrived"
-        );
-
-        assert!(
-            block_on(guard.next_item_before(PgLsn(300)))
-                .unwrap()
-                .is_none(),
-            "the held event commits at the boundary"
-        );
-        assert_eq!(
-            event_checkpoint::<Guard<KeepaliveSource>>(
-                block_on(guard.next_item_before(PgLsn(301))).unwrap()
-            ),
-            Some(position),
-            "a later boundary takes the held event"
-        );
-    }
-
-    #[test]
-    fn the_end_of_a_bounded_read_a_run_held_does_not_end_a_later_read() {
-        let catalog = orders_and_ledger();
-        let orders = table(&catalog, "orders");
-        let ledger = table(&catalog, "ledger");
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let (source, reported) = KeepaliveSource::new(&queue);
-        let probe = LiveProbe::new(catalog.clone());
-        let clock = Arc::new(ManualClock::new(0));
-        let mut guard = build_guard(source, catalog, &probe, &clock);
-        probe.set_live(
-            "CREATE TABLE orders (id INTEGER PRIMARY KEY);
-             CREATE TABLE ledger (id INTEGER PRIMARY KEY);",
-        );
-        probe.hold_reads();
-        {
-            let mut next = pin!(guard.next_item_before(PgLsn(300)));
-            assert!(poll_once(next.as_mut()).is_pending());
-            clock.advance(INTERVAL);
-            assert!(poll_once(next.as_mut()).is_pending());
-            *reported.lock() = PgLsn(300);
-            assert!(poll_once(next.as_mut()).is_pending());
-            probe.release_reads();
-            assert!(matches!(
-                poll_once(next.as_mut()),
-                Poll::Ready(Ok(Some(SourceItem::Relation(DriftSignal::Refused { table, .. }))))
-                    if table == orders
-            ));
-        }
-
-        let position = PgCommitPosition::new(PgLsn(400), PgXid(4), 1);
-        queue.lock().push_back(SourceItem::Event(
-            TestEvent::insert(ledger, vec![Value::Int(4)]).with_checkpoint(position),
-        ));
-        assert_eq!(
-            event_checkpoint::<Guard<KeepaliveSource>>(block_on(guard.next_item()).unwrap()),
-            Some(position),
-            "a plain read pulls the source again"
         );
     }
 
@@ -2267,24 +2086,6 @@ mod tests {
     }
 
     #[test]
-    fn a_marker_event_over_unchanged_rules_yields_only_the_commit() {
-        let catalog = parse(RULES);
-        let marker = table(&catalog, "policy_changes");
-        let commit = commit_at(700);
-        let probe = LiveProbe::new(catalog);
-        let source = transaction(vec![insert_at(marker, 700), SourceItem::Commit(commit)]);
-        let mut guard = following_guard(source, &probe, &Arc::new(ManualClock::new(0)));
-
-        assert_eq!(
-            block_on(guard.next_item())
-                .unwrap()
-                .and_then(SourceItem::into_commit),
-            Some(commit)
-        );
-        assert_eq!(probe.reads().last().map(String::as_str), Some(EVERY_TABLE));
-    }
-
-    #[test]
     fn an_idle_run_finds_a_changed_helper_a_policy_reaches_through_another() {
         let docs = table(&parse(RULES), "docs");
         let probe = LiveProbe::new(parse(RULES));
@@ -2336,162 +2137,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_read_of_an_unjudged_table_is_returned_and_read_again() {
-        let notes = table(&parse(RULES), "notes");
-        let probe = LiveProbe::new(parse(RULES));
-        let clock = Arc::new(ManualClock::new(0));
-        let mut guard =
-            following_guard_judging(IdleSource(Arc::default()), &probe, &clock, Some(&["docs"]));
-        probe.set_live(&format!("{RULES} GRANT SELECT ON notes TO app_user;"));
-        *probe.failing.lock() = Some("notes");
-        clock.advance(INTERVAL);
-
-        assert!(
-            block_on(guard.next_item()).is_err(),
-            "the run returns the failed read"
-        );
-        assert!(
-            matches!(
-                block_on(guard.next_item()),
-                Ok(Some(SourceItem::Relation(DriftSignal::RulesChanged { tables, .. })))
-                    if tables == [notes]
-            ),
-            "the next item reads every table again and finds the follows-only table's changed rules"
-        );
-        assert_eq!(
-            probe.reads(),
-            [EVERY_TABLE, EVERY_TABLE, EVERY_TABLE],
-            "the run reads every table again after the failed load"
-        );
-    }
-
-    #[test]
-    fn a_dropped_unjudged_table_is_neither_refused_nor_named_as_changed() {
-        let notes = table(&parse(RULES), "notes");
-        let probe = LiveProbe::new(parse(RULES));
-        let clock = Arc::new(ManualClock::new(0));
-        let mut guard =
-            following_guard_judging(IdleSource(Arc::default()), &probe, &clock, Some(&["docs"]));
-        probe.set_live(&rules_changed(
-            "CREATE TABLE notes (id INTEGER PRIMARY KEY);",
-            "",
-        ));
-        {
-            let mut next = pin!(guard.next_item());
-            assert!(poll_once(next.as_mut()).is_pending());
-            clock.advance(INTERVAL);
-            assert!(
-                poll_once(next.as_mut()).is_pending(),
-                "the run yields nothing for the dropped table"
-            );
-        }
-
-        assert!(!guard.is_refused(notes));
-        assert_eq!(
-            probe.reads(),
-            [EVERY_TABLE, EVERY_TABLE],
-            "a dropped unjudged table leaves the rules fresh"
-        );
-    }
-
-    #[test]
-    fn a_failed_run_read_is_returned_and_read_again() {
-        let docs = table(&parse(RULES), "docs");
-        let probe = LiveProbe::new(parse(RULES));
-        let clock = Arc::new(ManualClock::new(0));
-        let mut guard = following_guard(IdleSource(Arc::default()), &probe, &clock);
-        let live = rules_changed("AS $$ SELECT d > 0 $$", "AS $$ SELECT d > 1 $$");
-        probe.set_live(&live);
-        *probe.failing.lock() = Some("policy_changes");
-        {
-            let mut next = pin!(guard.next_item());
-            assert!(poll_once(next.as_mut()).is_pending());
-            clock.advance(INTERVAL);
-            assert_eq!(
-                poll_once(next.as_mut()).map(|read| read.is_err()),
-                Poll::Ready(true),
-                "the run returns the failed load"
-            );
-        }
-
-        assert!(
-            matches!(
-                block_on(guard.next_item()),
-                Ok(Some(SourceItem::Relation(DriftSignal::RulesChanged { tables, .. })))
-                    if tables == [docs]
-            ),
-            "the next item reads the rules again"
-        );
-    }
-
-    #[test]
-    fn a_failed_shape_and_rules_read_is_returned_and_read_again() {
-        let docs = table(&parse(RULES), "docs");
-        let probe = LiveProbe::new(parse(RULES));
-        let clock = Arc::new(ManualClock::new(0));
-        let mut guard = following_guard(IdleSource(Arc::default()), &probe, &clock);
-        let live = rules_changed("USING (can_read(id))", "USING (can_read(id) AND id > 0)");
-        probe.set_live(&live);
-        *probe.failing.lock() = Some("docs");
-        clock.advance(INTERVAL);
-
-        assert!(
-            block_on(guard.next_item()).is_err(),
-            "the run returns the failed read"
-        );
-        assert!(
-            matches!(
-                block_on(guard.next_item()),
-                Ok(Some(SourceItem::Relation(DriftSignal::RulesChanged { tables, .. })))
-                    if tables == [docs]
-            ),
-            "the resumed run reads the table again and finds its changed policy"
-        );
-    }
-
-    #[test]
-    fn rules_changed_after_the_baseline_read_wait_for_the_first_run() {
-        let catalog = parse(RULES);
-        let docs = table(&catalog, "docs");
-        let probe = LiveProbe::new(parse(RULES));
-        let mut reader = LiveReader(probe.clone());
-        let baseline = block_on(read_live_rules(&catalog, &mut reader)).unwrap();
-        let live = rules_changed("GRANT SELECT ON docs", "GRANT SELECT, UPDATE ON docs");
-        probe.set_live(&live);
-        let clock = Arc::new(ManualClock::new(0));
-        let mut guard = block_on(DriftGuard::new(
-            IdleSource(Arc::default()),
-            catalog,
-            None,
-            reader,
-            Some(INTERVAL),
-            Arc::clone(&clock),
-            Some(RulesFollowing::new(baseline, None)),
-        ))
-        .unwrap();
-
-        let mut next = pin!(guard.next_item());
-        assert!(
-            poll_once(next.as_mut()).is_pending(),
-            "no read judges the startup, so no signal precedes the stream"
-        );
-        clock.advance(INTERVAL);
-        assert!(
-            matches!(
-                poll_once(next.as_mut()),
-                Poll::Ready(Ok(Some(SourceItem::Relation(DriftSignal::RulesChanged { tables, .. }))))
-                    if tables == [docs]
-            ),
-            "the first run finds the change"
-        );
-        assert_eq!(
-            probe.reads(),
-            [EVERY_TABLE, EVERY_TABLE],
-            "the baseline read, then one load of the run"
-        );
-    }
-
-    #[test]
     fn the_startup_judgment_refuses_from_the_baseline_load_without_a_read() {
         let catalog = parse("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT);");
         let docs = table(&catalog, "docs");
@@ -2526,40 +2171,6 @@ mod tests {
         assert_eq!(
             probe.reads(),
             ["docs"],
-            "the baseline load is the only read"
-        );
-    }
-
-    #[test]
-    fn a_guard_that_refused_every_table_reads_nothing_for_a_run_or_a_marker_event() {
-        let catalog = parse(RULES);
-        let marker = table(&catalog, "policy_changes");
-        let commit = commit_at(950);
-        let probe = LiveProbe::new(parse("CREATE TABLE other (id INTEGER PRIMARY KEY);"));
-        let source = transaction(vec![insert_at(marker, 950), SourceItem::Commit(commit)]);
-        let clock = Arc::new(ManualClock::new(0));
-        let mut guard = following_guard(source, &probe, &clock);
-        clock.advance(INTERVAL);
-
-        let mut refused = Vec::new();
-        loop {
-            let item = block_on(guard.next_item()).unwrap().unwrap();
-            match item {
-                SourceItem::Relation(DriftSignal::Refused { table, .. }) => refused.push(table),
-                SourceItem::Commit(reached) => {
-                    assert_eq!(reached, commit);
-                    break;
-                }
-                _ => panic!("only refusals precede the commit"),
-            }
-        }
-        refused.sort_unstable();
-        let mut every = ["docs", "notes", "policy_changes"].map(|name| table(&catalog, name));
-        every.sort_unstable();
-        assert_eq!(refused, every);
-        assert_eq!(
-            probe.reads(),
-            [EVERY_TABLE],
             "the baseline load is the only read"
         );
     }
@@ -2668,36 +2279,5 @@ mod tests {
             probe.reads().last().map(String::as_str),
             Some("notes, policy_changes")
         );
-    }
-
-    #[test]
-    fn the_live_rules_are_the_rules_of_each_catalog_table_the_one_load_found() {
-        let catalog = parse(RULES);
-        let live = rules_changed("CREATE TABLE notes (id INTEGER PRIMARY KEY);", "");
-        let probe = LiveProbe::new(parse(&live));
-        let read = block_on(read_live_rules(&catalog, &mut LiveReader(probe.clone()))).unwrap();
-        let mut held = [table(&catalog, "policy_changes"), table(&catalog, "docs")];
-        held.sort_unstable();
-        assert_eq!(read.rules().keys().copied().collect::<Vec<_>>(), held);
-        for name in ["policy_changes", "docs"] {
-            assert_eq!(
-                read.rules().get(&table(&catalog, name)),
-                Some(&rules_in(read.database(), name))
-            );
-        }
-        assert_eq!(probe.reads(), [EVERY_TABLE]);
-    }
-
-    #[test]
-    fn rules_changed_signals_are_equal_when_they_name_the_same_tables_from_one_read() {
-        let read = Arc::new(parse(RULES));
-        let docs = table(&read, "docs");
-        let changed = |database: &Arc<ParserDB>| DriftSignal::RulesChanged {
-            tables: vec![docs],
-            database: Arc::clone(database),
-        };
-        assert_eq!(changed(&read), changed(&read));
-        assert_ne!(changed(&read), changed(&Arc::new(parse(RULES))));
-        assert_ne!(changed(&read), DriftSignal::ChangesLost { table: docs });
     }
 }

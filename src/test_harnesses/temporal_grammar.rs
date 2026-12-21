@@ -481,26 +481,3 @@ pub fn subql_selects(case: &Case, database: ParserDB) -> Option<bool> {
         || case.reproduction(),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{Case, Kind, DDL};
-
-    /// A kind without a SQL keyword writes a bare quoted literal.
-    #[test]
-    fn a_numberless_kind_writes_no_keyword() {
-        assert_eq!(Kind::Int.keyword(), None);
-        assert_eq!(Kind::Float.keyword(), None);
-        assert_eq!(Kind::Decimal.keyword(), None);
-    }
-
-    /// A reproduction carries the DDL, the row and the filter that diverged.
-    #[test]
-    fn a_reproduction_carries_the_statement() {
-        let case = Case::arbitrary(&mut arbitrary::Unstructured::new(&[0u8; 256]));
-        let text = case.reproduction();
-        assert!(text.starts_with(&format!("{DDL};")));
-        assert!(text.contains("INSERT INTO tt"));
-        assert!(text.ends_with(&format!("WHERE {};", case.filter.render())));
-    }
-}

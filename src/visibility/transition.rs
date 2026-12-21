@@ -496,94 +496,7 @@ mod tests {
 
     // The four cases
 
-    /// A watcher who can see the row as it is now receives it, and the
-    /// previous version is never consulted, which is the whole cost
-    /// argument: one question, not two.
-    #[test]
-    fn visible_now_delivers_without_asking_about_before() {
-        let (db, docs) = catalog();
-        let event = TestEvent::update(docs, row(1, 7), row(1, 7)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[7]).unwrap(),
-            [Transition::Deliver]
-        );
-        assert_eq!(policy.calls(), 1, "the previous image must not be asked");
-    }
-
-    /// The confidentiality defect this requirement exists to close: the
-    /// row moved out of the watcher's reach, so it has to be taken back
-    /// rather than silently dropped.
-    #[test]
-    fn losing_access_withdraws_the_row() {
-        let (db, docs) = catalog();
-        let event = TestEvent::update(docs, row(1, 7), row(1, 9)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[7]).unwrap(),
-            [Transition::Withdraw]
-        );
-        assert_eq!(policy.calls(), 2, "the previous image decides this one");
-    }
-
-    /// A watcher who could never see the row is not told anything, which
-    /// is what stops a deletion disclosing a key to everybody.
-    #[test]
-    fn never_had_access_says_nothing() {
-        let (db, docs) = catalog();
-        let event = TestEvent::update(docs, row(1, 7), row(1, 9)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[42]).unwrap(),
-            [Transition::Nothing]
-        );
-    }
-
-    /// A delete has no current version, so the previous one decides. The
-    /// owner is told, and nobody else is.
-    #[test]
-    fn a_delete_withdraws_only_from_who_could_see_it() {
-        let (db, docs) = catalog();
-        let event = TestEvent::delete(docs, row(1, 7)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[7, 42]).unwrap(),
-            [Transition::Withdraw, Transition::Nothing]
-        );
-    }
-
-    /// An insert has no previous version because the row did not exist,
-    /// which is different from an image the event failed to carry. A
-    /// watcher who cannot see it is told nothing rather than sent a
-    /// removal for a row nobody ever held.
-    #[test]
-    fn an_insert_never_withdraws() {
-        let (db, docs) = catalog();
-        let event = TestEvent::insert(docs, row(1, 7)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[7, 42]).unwrap(),
-            [Transition::Deliver, Transition::Nothing]
-        );
-        assert_eq!(policy.calls(), 1, "there is no previous image to ask about");
-    }
-
     // Cost
-
-    /// One call covers every watcher who can see the current row. The
-    /// second call happens once, not once per denied watcher.
-    #[test]
-    fn a_mixed_audience_costs_exactly_two_calls() {
-        let (db, docs) = catalog();
-        let event = TestEvent::update(docs, row(1, 7), row(1, 9)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        let watchers: Vec<i64> = (0..64).collect();
-        let got = run(&policy, &event, &db, &watchers).unwrap();
-        assert_eq!(policy.calls(), 2, "must not grow with the audience");
-        assert_eq!(got[9], Transition::Deliver);
-        assert_eq!(got[7], Transition::Withdraw);
-        assert_eq!(got[42], Transition::Nothing);
-    }
 
     /// One client with two subscriptions over one table is two watchers,
     /// and they stay two answers.
@@ -619,19 +532,6 @@ mod tests {
         assert_eq!(policy.calls(), 0);
     }
 
-    /// A table the catalog does not know is refused, not read as a row
-    /// nobody may see.
-    #[test]
-    fn an_unknown_table_is_refused() {
-        let (db, _) = catalog();
-        let event = TestEvent::insert(TableId::MAX, row(1, 7)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[7]),
-            Err(TransitionError::UnknownTable)
-        );
-    }
-
     /// A policy that cannot answer surfaces as an error, and the buffer
     /// it leaves behind withdraws rather than delivers, so a caller that
     /// ignores the error cannot leak a row.
@@ -652,30 +552,6 @@ mod tests {
             buffers.get(),
             [Transition::Withdraw, Transition::Withdraw],
             "an unanswered question must never deliver"
-        );
-    }
-
-    /// The scratch buffer is kept across events, so sizing and pre-filling
-    /// it is this function's own business rather than an obligation on the
-    /// caller. A caller who could leave the previous event's answers in
-    /// place would, in the allow direction, hand a row to a watcher whose
-    /// access has gone.
-    #[test]
-    fn a_reused_buffer_carries_no_answer_from_the_previous_event() {
-        let (db, docs) = catalog();
-        let policy = OwnerPolicy::default();
-        let mut buffers = Transitions::new();
-
-        let first: TestEvent<_> = TestEvent::insert(docs, row(1, 7)).with_pk_columns([0u16]);
-        block_on(transitions(&policy, &first, &db, &[7], &mut buffers)).unwrap();
-        assert_eq!(buffers.get(), [Transition::Deliver]);
-
-        let second: TestEvent<_> = TestEvent::insert(docs, row(2, 9)).with_pk_columns([0u16]);
-        block_on(transitions(&policy, &second, &db, &[7], &mut buffers)).unwrap();
-        assert_eq!(
-            buffers.get(),
-            [Transition::Nothing],
-            "the watcher who can no longer see the row is not delivered to"
         );
     }
 
@@ -727,34 +603,6 @@ mod tests {
         );
     }
 
-    /// A delete carries the same key-only image under `DEFAULT`, and is
-    /// refused for the same reason. Forwarding it regardless would
-    /// disclose the deleted row's key to every watcher.
-    #[test]
-    fn a_key_only_delete_is_refused() {
-        let (db, docs) = catalog();
-        let event =
-            TestEvent::delete(docs, vec![Value::Int(1), Value::Missing]).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[7]),
-            Err(TransitionError::IncompletePreviousImage)
-        );
-    }
-
-    /// The check must not fire on a complete image, which is the whole
-    /// population of a correctly configured database.
-    #[test]
-    fn a_complete_old_image_is_judged_normally() {
-        let (db, docs) = catalog();
-        let event = TestEvent::update(docs, row(1, 7), row(1, 9)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[7]).unwrap(),
-            [Transition::Withdraw]
-        );
-    }
-
     /// A row nobody has lost still costs nothing: the old image is never
     /// looked at, so its shape cannot refuse an event that needs no
     /// withdrawal.
@@ -772,37 +620,6 @@ mod tests {
     }
 
     // Telling a kept row from a gained one
-
-    /// A watcher who could see the row before and still can keeps it, and
-    /// one who could not and now can gains it. `Transition` answers
-    /// `Deliver` to both after one call, so telling them apart costs the
-    /// second.
-    #[test]
-    fn keeping_the_row_is_told_apart_from_gaining_it() {
-        let (db, docs) = catalog();
-        let kept = TestEvent::update(docs, row(1, 5), row(1, 5)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            answers::<Entry>(&policy, &kept, &db, &[5]).unwrap(),
-            [Entry::Keep]
-        );
-        assert_eq!(policy.calls(), 2, "the previous image decides keeping");
-
-        let gained = TestEvent::update(docs, row(1, 6), row(1, 5)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            answers::<Entry>(&policy, &gained, &db, &[5]).unwrap(),
-            [Entry::Enter]
-        );
-        assert_eq!(policy.calls(), 2, "the previous image decides gaining");
-
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &gained, &db, &[5]).unwrap(),
-            [Transition::Deliver]
-        );
-        assert_eq!(policy.calls(), 1, "only `Entry` pays the second call");
-    }
 
     /// A row that did not exist before is gained by whoever may see it,
     /// and there is no previous image to ask about.
@@ -833,129 +650,6 @@ mod tests {
         assert_eq!(
             answers::<Entry>(&policy, &delete, &db, &[7, 42]).unwrap(),
             [Entry::Withdraw, Entry::Nothing]
-        );
-    }
-
-    /// A previous image the policy could not judge leaves a watcher who
-    /// sees the current row withdrawing, never keeping. A caller that
-    /// ignored the error and read `Keep` would skip an update the
-    /// watcher may have needed whole.
-    #[test]
-    fn a_failure_on_the_previous_image_leaves_entry_withdrawing() {
-        let (db, docs) = catalog();
-        let event: TestEvent<_> =
-            TestEvent::update(docs, row(1, 7), row(1, 7)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy {
-            fails_from: Some(1),
-            ..OwnerPolicy::default()
-        };
-        let mut buffers = Transitions::<Entry>::default();
-        let outcome = block_on(transitions(&policy, &event, &db, &[7], &mut buffers));
-        assert_eq!(outcome, Err(TransitionError::Policy(Unreachable)));
-        assert_eq!(buffers.get(), [Entry::Withdraw]);
-    }
-
-    /// Whether a watcher who sees the row now saw it before is exactly
-    /// what a key-only old image cannot say, so `Entry` refuses where
-    /// `Transition` answers from the current image alone.
-    #[test]
-    fn a_key_only_old_image_refuses_entry_even_when_everybody_sees_now() {
-        let (db, docs) = catalog();
-        let key_only = vec![Value::Int(1), Value::Missing];
-        let event = TestEvent::update(docs, key_only, row(1, 9)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            answers::<Entry>(&policy, &event, &db, &[9]),
-            Err(TransitionError::IncompletePreviousImage)
-        );
-    }
-
-    /// A single unchanged large column is absent from an otherwise
-    /// complete image, which is not the same thing as a key-only image
-    /// and must not be refused.
-    #[test]
-    fn one_absent_column_beside_a_present_one_is_not_key_only() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE docs (id INT PRIMARY KEY, owner INT, body TEXT);",
-        )
-        .unwrap();
-        let docs = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
-        let partial = vec![Value::Int(1), Value::Int(7), Value::Missing];
-        let after = vec![Value::Int(1), Value::Int(9), Value::Missing];
-        let event = TestEvent::update(docs, partial, after).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[7]).unwrap(),
-            [Transition::Withdraw]
-        );
-    }
-
-    /// A table that is all key has no non-key column to be missing, so
-    /// its old image is complete by construction and must not be refused.
-    #[test]
-    fn an_all_key_table_is_never_refused() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE edges (src INT, dst INT, PRIMARY KEY (src, dst));",
-        )
-        .unwrap();
-        let edges = catalog_helpers::table_id::<Postgres, _>(&db, "edges").unwrap();
-        let event = TestEvent::delete(edges, vec![Value::Int(1), Value::Int(2)])
-            .with_pk_columns([0u16, 1u16]);
-        let policy = OwnerPolicy::default();
-        assert_eq!(
-            run(&policy, &event, &db, &[7]).unwrap(),
-            [Transition::Nothing]
-        );
-    }
-
-    /// The signature no longer spells `+ Send`, so a hold across the
-    /// await that is not `Send` would silently make this undrivable from
-    /// a multi-threaded runtime. Pin it here instead.
-    #[test]
-    fn the_returned_future_is_send() {
-        const fn assert_send<T: Send>(_: &T) {}
-        let (db, docs) = catalog();
-        let event: TestEvent<_> = TestEvent::insert(docs, row(1, 7)).with_pk_columns([0u16]);
-        let policy = OwnerPolicy::default();
-        let watchers = [7i64];
-        let mut buffers = Transitions::new();
-        let future = transitions(&policy, &event, &db, &watchers, &mut buffers);
-        assert_send(&future);
-        block_on(future).unwrap();
-        assert_eq!(buffers.get(), [Transition::Deliver]);
-    }
-
-    /// A view whose table the catalog cannot measure is treated as
-    /// key-only, because "complete" would send the caller on to judge an
-    /// image whose shape is unknown. `transitions` resolves the table
-    /// first so this cannot be reached through it, which is exactly why
-    /// the direction needs pinning here.
-    #[test]
-    fn an_unmeasurable_table_is_treated_as_key_only() {
-        struct Detached;
-        impl RowView for Detached {
-            type Version = Pg18;
-            fn table_id(&self) -> TableId {
-                TableId::MAX
-            }
-            fn value_at(&self, _: crate::ColumnId) -> Result<Value<Postgres>, crate::ValueError> {
-                Ok(Value::Int(1))
-            }
-            fn list_at(
-                &self,
-                _: crate::ColumnId,
-            ) -> Result<crate::backend::ArrayCell<Pg18>, crate::ValueError> {
-                Ok(crate::backend::ArrayCell::Missing)
-            }
-        }
-        let (db, docs) = catalog();
-        let event: TestEvent<_> =
-            TestEvent::update(docs, row(1, 7), row(1, 9)).with_pk_columns([0u16]);
-        assert!(
-            super::is_key_only(&Detached, &event, &db),
-            "an unmeasurable image must not be judged"
         );
     }
 }

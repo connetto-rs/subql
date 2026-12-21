@@ -170,7 +170,7 @@ pub trait AsyncConnector: Send + Sync {
     ) -> impl core::future::Future<
         Output = Result<
             (
-                std::vec::Vec<Value<Postgres<Self::Version>>>,
+                Vec<Value<Postgres<Self::Version>>>,
                 Option<<Self::Checkpoint as Checkpoint>::Fence>,
             ),
             ScalarRowError<Self::Error>,

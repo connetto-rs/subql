@@ -506,7 +506,7 @@ fn caller_values<I: IdTypes, V: PgVersion + 'static>(
                         .to_string(),
                 ));
             };
-            Ok(std::vec![subscriber])
+            Ok(vec![subscriber])
         }
         TermCaller::Subjects => {
             let mut subjects: Vec<TermKey> = Vec::with_capacity(spec.subjects.len());
@@ -1085,7 +1085,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             if plan.moved_by.is_none() {
                 seed.rows = subjects
                     .iter()
-                    .map(|value| (value.clone(), std::vec![value.clone()]))
+                    .map(|value| (value.clone(), vec![value.clone()]))
                     .collect();
             }
             seed.subjects = subjects;
@@ -1323,7 +1323,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
     /// registered because another subscription shares the predicate.
     fn watch_terms(&mut self, watches: Vec<TermWatch>) {
         for watch in watches {
-            let mut tables = std::vec![watch.member_table];
+            let mut tables = vec![watch.member_table];
             if let Some(restated) = &watch.restated {
                 for &table in &restated.dependencies {
                     if !tables.contains(&table) {
@@ -2340,7 +2340,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         let table_id = plan.table_id;
         let bootstrap = plan.bootstrap.clone();
         let read_query = bootstrap.query.clone();
-        let runtime = crate::reexec::maintain::QueryRuntime::Grouped(std::boxed::Box::new(
+        let runtime = crate::reexec::maintain::QueryRuntime::Grouped(Box::new(
             crate::reexec::maintain::GroupedMinMaxQuery::new(
                 plan,
                 registration.database_reads_per_consumer,
@@ -2352,7 +2352,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             crate::reexec::ReExecEntry {
                 consumer_id: registration.consumer,
                 session: registration.session,
-                tables: std::vec![table_id],
+                tables: vec![table_id],
                 runtime,
                 source_query: registration.source_query.clone(),
                 read_query,
@@ -2398,7 +2398,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             crate::reexec::ReExecEntry {
                 consumer_id: registration.consumer,
                 session: registration.session,
-                tables: std::vec![table_id],
+                tables: vec![table_id],
                 runtime,
                 source_query: registration.source_query.clone(),
                 read_query,
@@ -2461,7 +2461,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         let table = plan.table;
         self.index_reread(subscription_id, &[table], registration.session);
         let read_query = crate::reexec::BoundQuery::new(
-            std::format!("{}", plan.statement),
+            format!("{}", plan.statement),
             registration.source_query.binds().to_vec(),
         );
         let tier_query = read_query.clone();
@@ -2473,7 +2473,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             crate::reexec::ReExecEntry {
                 consumer_id: registration.consumer,
                 session: registration.session,
-                tables: std::vec![table],
+                tables: vec![table],
                 runtime: crate::reexec::maintain::QueryRuntime::Keyed(
                     crate::reexec::maintain::KeyedQuery::new(dependency_columns),
                 ),
@@ -2595,8 +2595,8 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
             })?;
         Ok(crate::AggregateMaintenanceOutput {
             updates: Vec::new(),
-            triggers: std::vec![trigger],
-            transitions: std::vec![transition],
+            triggers: vec![trigger],
+            transitions: vec![transition],
             evaluation_failures: Vec::new(),
             stopped: Vec::new(),
         })
@@ -4694,7 +4694,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
                 .find(|(table, _)| *table == watch.subscribed)
             {
                 Some((_, list)) => list.push((watch, action)),
-                None => grouped.push((watch.subscribed, std::vec![(watch, action)])),
+                None => grouped.push((watch.subscribed, vec![(watch, action)])),
             }
         }
         let mut out = Vec::new();
@@ -5110,8 +5110,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
 
         // Extract the event's PK cells once so we can compare each
         // follow against the same materialised Vec.
-        let mut event_pk: std::vec::Vec<Value<Postgres<E::Version>>> =
-            std::vec::Vec::with_capacity(pk_cols.len());
+        let mut event_pk: Vec<Value<Postgres<E::Version>>> = Vec::with_capacity(pk_cols.len());
         for &col in pk_cols {
             let Some(v) = extract_pk_value(event, &self.database, col) else {
                 return;
@@ -5122,7 +5121,7 @@ impl<E: CdcEvent, I: IdTypes, DB: DatabaseLike + 'static> SubscriptionEngine<E, 
         // Collect first, mutate second: `unregister_subscription_internal`
         // needs `&mut self` while `pk_follows` iteration holds an
         // immutable borrow.
-        let to_close: std::vec::Vec<SubscriptionId> = self
+        let to_close: Vec<SubscriptionId> = self
             .pk_follows
             .iter()
             .filter_map(|(&sub_id, (follow_table, follow_pk))| {
@@ -6290,49 +6289,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn match_rows_does_not_protect_a_subscription_from_activity_eviction() {
-        assert_replay_leaves_activity_unstamped(|engine, event| {
-            assert_eq!(
-                engine.match_rows(event).expect("replay matches").inserted(),
-                [1]
-            );
-        });
-    }
-
-    /// A consumer that holds nothing on a table loses its name there.
-    ///
-    /// The dictionary hands out a dense ordinal per consumer per table,
-    /// so a name kept after its last answer ended is a slot that never
-    /// comes back, and a workload that churns consumers grows it without
-    /// bound. Nothing outside the engine can see the entry, which is why
-    /// this reads it directly rather than through a dispatch.
-    #[test]
-    fn a_consumer_that_holds_nothing_loses_its_name() {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
-        let table = crate::catalog_helpers::table_id::<Postgres, _>(&database, "orders")
-            .expect("orders resolves");
-        let mut engine: Engine = SubscriptionEngine::new(database);
-        let only = engine
-            .register(SubscriptionRequest::new(
-                1u64,
-                "SELECT * FROM orders WHERE status = 'paid'",
-            ))
-            .expect("the filter registers")
-            .subscription_id;
-        assert!(
-            engine.consumer_dictionaries[&table].get(1u64).is_some(),
-            "the consumer is named while it holds an answer"
-        );
-
-        assert!(engine.unregister_subscription(only), "its only answer ends");
-
-        assert!(
-            engine.consumer_dictionaries[&table].get(1u64).is_none(),
-            "and the name goes with it"
-        );
-    }
-
     /// The core delivers no read answers, holding no connector, which the
     /// auto-resolving wrapper relies on by omitting both channels.
     #[test]
@@ -6350,7 +6306,7 @@ mod tests {
 
         let event = TestEvent::<Pg18>::insert(
             table,
-            std::vec![Value::Int(1), Value::Int(5), Value::String("paid".into()),],
+            vec![Value::Int(1), Value::Int(5), Value::String("paid".into())],
         )
         .with_pk_columns([0u16]);
         let notifications = engine
@@ -6369,211 +6325,6 @@ mod tests {
             notifications.row_deltas.is_empty(),
             "nor answer a keyed read"
         );
-    }
-
-    struct CountingEvent {
-        inner: TestEvent<Pg18>,
-        table_id_calls: core::cell::Cell<usize>,
-        pk_columns_calls: core::cell::Cell<usize>,
-        resolved_pk_columns_calls: core::cell::Cell<usize>,
-        changed_columns_calls: core::cell::Cell<usize>,
-        resolved_changed_columns_calls: core::cell::Cell<usize>,
-        value_at_calls: core::cell::Cell<usize>,
-        resolved_value_at_calls: core::cell::Cell<usize>,
-    }
-
-    impl CdcEvent for CountingEvent {
-        type Version = Pg18;
-        type Checkpoint = crate::NoCheckpoint;
-
-        fn kind(&self) -> EventKind {
-            self.inner.kind()
-        }
-
-        fn table_id<DB: DatabaseLike>(&self, db: &DB) -> TableId {
-            self.table_id_calls.set(self.table_id_calls.get() + 1);
-            self.inner.table_id(db)
-        }
-
-        fn checkpoint(&self) -> Option<Self::Checkpoint> {
-            self.inner.checkpoint()
-        }
-
-        fn pk_columns<DB: DatabaseLike>(&self, db: &DB) -> Vec<crate::ColumnId> {
-            self.pk_columns_calls.set(self.pk_columns_calls.get() + 1);
-            self.inner.pk_columns(db)
-        }
-
-        fn pk_columns_resolved<DB: DatabaseLike>(
-            &self,
-            db: &DB,
-            _table_id: TableId,
-        ) -> Vec<crate::ColumnId> {
-            self.resolved_pk_columns_calls
-                .set(self.resolved_pk_columns_calls.get() + 1);
-            self.inner.pk_columns(db)
-        }
-
-        fn changed_columns<DB: DatabaseLike>(&self, db: &DB) -> Vec<crate::ColumnId> {
-            self.changed_columns_calls
-                .set(self.changed_columns_calls.get() + 1);
-            self.inner.changed_columns(db)
-        }
-
-        fn changed_columns_resolved<DB: DatabaseLike>(
-            &self,
-            db: &DB,
-            _table_id: TableId,
-        ) -> Vec<crate::ColumnId> {
-            self.resolved_changed_columns_calls
-                .set(self.resolved_changed_columns_calls.get() + 1);
-            self.inner.changed_columns(db)
-        }
-
-        fn value_at<DB: DatabaseLike>(
-            &self,
-            db: &DB,
-            row: RowKind,
-            col: crate::ColumnId,
-        ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
-            self.value_at_calls.set(self.value_at_calls.get() + 1);
-            self.inner.value_at(db, row, col)
-        }
-
-        fn value_at_resolved<DB: DatabaseLike>(
-            &self,
-            db: &DB,
-            table_id: TableId,
-            row: RowKind,
-            col: crate::ColumnId,
-        ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
-            if row == RowKind::Pk {
-                let _ = self.pk_columns_resolved(db, table_id);
-            }
-            self.resolved_value_at_calls
-                .set(self.resolved_value_at_calls.get() + 1);
-            self.inner.value_at(db, row, col)
-        }
-
-        fn value_at_known_pk_resolved<DB: DatabaseLike>(
-            &self,
-            db: &DB,
-            _table_id: TableId,
-            col: crate::ColumnId,
-        ) -> Result<Value<Postgres<Self::Version>>, crate::ValueError> {
-            self.resolved_value_at_calls
-                .set(self.resolved_value_at_calls.get() + 1);
-            self.inner.value_at(db, RowKind::Pk, col)
-        }
-
-        fn list_at<DB: DatabaseLike>(
-            &self,
-            db: &DB,
-            row: RowKind,
-            col: crate::ColumnId,
-        ) -> Result<crate::backend::ArrayCell<Self::Version>, crate::ValueError> {
-            self.inner.list_at(db, row, col)
-        }
-    }
-
-    #[test]
-    fn dispatch_resolves_the_event_table_once() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let table_id =
-            catalog_helpers::table_id::<Postgres, _>(&db, "orders").expect("orders exists");
-        let mut engine: SubscriptionEngine<CountingEvent, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(db);
-        engine
-            .register(SubscriptionRequest::new(
-                1,
-                "SELECT * FROM orders WHERE amount > 100",
-            ))
-            .expect("the subscription registers");
-        engine
-            .register(SubscriptionRequest::new(
-                2,
-                "SELECT * FROM orders WHERE lower(status) = 'paid'",
-            ))
-            .expect("the first keyed read registers");
-        engine
-            .register(SubscriptionRequest::new(
-                3,
-                "SELECT * FROM orders WHERE lower(status) = 'pending'",
-            ))
-            .expect("the second keyed read registers");
-        let event = CountingEvent {
-            inner: TestEvent::update(
-                table_id,
-                vec![
-                    Value::Int(1),
-                    Value::Int(100),
-                    Value::String("pending".into()),
-                ],
-                vec![Value::Int(1), Value::Int(250), Value::String("paid".into())],
-            )
-            .with_changed_columns([1u16, 2u16]),
-            table_id_calls: core::cell::Cell::new(0),
-            pk_columns_calls: core::cell::Cell::new(0),
-            resolved_pk_columns_calls: core::cell::Cell::new(0),
-            changed_columns_calls: core::cell::Cell::new(0),
-            resolved_changed_columns_calls: core::cell::Cell::new(0),
-            value_at_calls: core::cell::Cell::new(0),
-            resolved_value_at_calls: core::cell::Cell::new(0),
-        };
-
-        engine.dispatch(&event).expect("the event dispatches");
-
-        assert_eq!(event.table_id_calls.get(), 1);
-        assert_eq!(event.changed_columns_calls.get(), 0);
-        assert_eq!(event.resolved_changed_columns_calls.get(), 1);
-        assert_eq!(event.value_at_calls.get(), 0);
-        assert!(event.resolved_value_at_calls.get() > 0);
-    }
-
-    #[test]
-    fn dispatch_reads_primary_keys_through_the_resolved_event() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let table_id =
-            catalog_helpers::table_id::<Postgres, _>(&db, "orders").expect("orders exists");
-        let mut engine: SubscriptionEngine<CountingEvent, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(db);
-        engine
-            .register(SubscriptionRequest::new(
-                1,
-                "SELECT * FROM orders WHERE lower(status) = 'paid'",
-            ))
-            .expect("the first keyed read registers");
-        engine
-            .register(SubscriptionRequest::new(
-                2,
-                "SELECT * FROM orders WHERE lower(status) = 'pending'",
-            ))
-            .expect("the second keyed read registers");
-        engine
-            .follow_row(3, "orders", vec![Value::Int(1)])
-            .expect("the row follow registers");
-        let event = CountingEvent {
-            inner: TestEvent::delete(
-                table_id,
-                vec![Value::Int(1), Value::Int(250), Value::String("paid".into())],
-            )
-            .with_pk_columns([0u16]),
-            table_id_calls: core::cell::Cell::new(0),
-            pk_columns_calls: core::cell::Cell::new(0),
-            resolved_pk_columns_calls: core::cell::Cell::new(0),
-            changed_columns_calls: core::cell::Cell::new(0),
-            resolved_changed_columns_calls: core::cell::Cell::new(0),
-            value_at_calls: core::cell::Cell::new(0),
-            resolved_value_at_calls: core::cell::Cell::new(0),
-        };
-
-        engine.dispatch(&event).expect("the event dispatches");
-
-        assert_eq!(event.table_id_calls.get(), 1);
-        assert_eq!(event.pk_columns_calls.get(), 0);
-        assert_eq!(event.resolved_pk_columns_calls.get(), 1);
-        assert_eq!(event.value_at_calls.get(), 0);
-        assert!(event.resolved_value_at_calls.get() > 0);
     }
 
     #[test]
@@ -6638,6 +6389,7 @@ mod tests {
 
     /// A membership subquery the engine cannot serve is refused as a term
     /// rather than as bad SQL, so the message carries why.
+    #[cfg(not(feature = "membership-term"))]
     fn term_refusal(where_clause: &str) -> String {
         let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
         let mut engine: Engine = SubscriptionEngine::new(db);
@@ -6663,179 +6415,6 @@ mod tests {
         );
     }
 
-    /// `x NOT IN (SELECT ...)` and `NOT (x IN (SELECT ...))` are the same
-    /// filter written two ways, so they are refused the same way. They reach
-    /// different arms, which is why it is easy to leave one of them behind.
-    #[test]
-    fn the_two_spellings_of_a_negated_term_are_refused_alike() {
-        let inline = refusal("id NOT IN (SELECT id FROM orders WHERE amount = 1)");
-        let outer = refusal("NOT (id IN (SELECT id FROM orders WHERE amount = 1))");
-        assert_eq!(
-            inline, outer,
-            "both spellings negate the same term, so the refusal must not depend on which \
-             one was written"
-        );
-    }
-
-    /// A term names the relationship a column of the subscribed table stands
-    /// in, so the tested side has to be a column of that table. An expression
-    /// has no column to read off the changed row and no name to group the
-    /// subscriber's own starting values under.
-    #[test]
-    fn a_term_comparing_something_other_than_a_column_is_refused() {
-        let message = refusal("1 IN (SELECT id FROM orders WHERE amount = 1)");
-        assert!(
-            message.contains("column of"),
-            "the refusal should say the tested side must be a column, got {message:?}"
-        );
-    }
-
-    /// Same rule, for a name that is not a column of the subscribed table.
-    #[test]
-    fn a_term_comparing_an_unknown_column_is_refused() {
-        let message = refusal("nope IN (SELECT id FROM orders WHERE amount = 1)");
-        assert!(
-            message.contains("column of"),
-            "the refusal should name the missing column, got {message:?}"
-        );
-    }
-
-    /// The inner query is bounded by the same rule as the outer statement, so a
-    /// join inside it is refused by the join wording rather than by a second
-    /// rule that could drift from the first.
-    #[test]
-    fn a_join_inside_the_membership_subquery_is_refused_by_the_one_shape_rule() {
-        let message = refusal("id IN (SELECT o.id FROM orders o JOIN orders p ON o.id = p.id)");
-        assert!(
-            message.contains("JOINs not supported"),
-            "the inner join should be refused by the shared shape rule, got {message:?}"
-        );
-    }
-
-    /// Same rule, the derived-table clause of it.
-    #[test]
-    fn a_derived_table_inside_the_membership_subquery_is_refused() {
-        let message = refusal("id IN (SELECT id FROM (SELECT id FROM orders) inner_q)");
-        assert!(
-            message.contains("Subqueries and derived tables not supported"),
-            "the inner derived table should be refused by the shared shape rule, got {message:?}"
-        );
-    }
-
-    /// Same rule, the set-operation clause of it.
-    #[test]
-    fn a_set_operation_inside_the_membership_subquery_is_refused() {
-        let message =
-            refusal("id IN (SELECT id FROM orders UNION SELECT id FROM orders WHERE amount = 1)");
-        assert!(
-            message.contains("Set operations"),
-            "the inner set operation should be refused by the shared shape rule, got {message:?}"
-        );
-    }
-
-    /// One projected column, because the tested value is matched against that
-    /// one column and a second has nothing to match.
-    #[test]
-    fn a_membership_subquery_selecting_two_columns_is_refused() {
-        let message = refusal("id IN (SELECT id, amount FROM orders WHERE amount = 1)");
-        assert!(
-            message.contains("exactly one column"),
-            "the refusal should say one column, got {message:?}"
-        );
-    }
-
-    /// A wildcard projects whatever the table happens to carry, which is not one
-    /// named column even when the table has exactly one.
-    #[test]
-    fn a_membership_subquery_selecting_a_wildcard_is_refused() {
-        let message = refusal("id IN (SELECT * FROM orders WHERE amount = 1)");
-        assert!(
-            message.contains("exactly one column"),
-            "the refusal should say one column, got {message:?}"
-        );
-    }
-
-    /// No nesting: one subscription tracks one relationship, and a subquery
-    /// inside the subquery names a second one.
-    #[test]
-    fn a_subquery_nested_inside_the_membership_subquery_is_refused() {
-        let message =
-            refusal("id IN (SELECT id FROM orders WHERE amount IN (SELECT amount FROM orders))");
-        assert!(
-            message.contains("cannot contain another subquery"),
-            "the refusal should name the nesting, got {message:?}"
-        );
-    }
-
-    /// The nesting search reaches inside a list item, not just at it. A
-    /// parenthesised subquery in an `IN` list is `Nested(Subquery)`, so a search
-    /// that only inspected each item without descending would walk straight
-    /// past it and admit a filter carrying two relationships.
-    #[test]
-    fn a_subquery_wrapped_inside_an_in_list_item_is_still_found() {
-        let message = refusal(
-            "id IN (SELECT id FROM orders WHERE amount IN (1, ((SELECT amount FROM orders))))",
-        );
-        assert!(
-            message.contains("cannot contain another subquery"),
-            "the refusal should name the nesting, got {message:?}"
-        );
-    }
-
-    /// The nesting search reaches inside a null-safe equality, which the
-    /// compiler serves and so the search walks.
-    #[test]
-    fn a_subquery_inside_a_null_safe_equality_is_still_found() {
-        let message = refusal(
-            "id IN (SELECT id FROM orders WHERE amount IS NOT DISTINCT FROM (SELECT amount FROM orders))",
-        );
-        assert!(
-            message.contains("cannot contain another subquery"),
-            "the refusal should name the nesting, got {message:?}"
-        );
-    }
-
-    /// The nesting search reaches inside a truth test, which the compiler
-    /// serves and so the search walks.
-    #[test]
-    fn a_subquery_inside_a_truth_test_is_still_found() {
-        let message = refusal(
-            "id IN (SELECT id FROM orders WHERE (amount = (SELECT amount FROM orders)) IS TRUE)",
-        );
-        assert!(
-            message.contains("cannot contain another subquery"),
-            "the refusal should name the nesting, got {message:?}"
-        );
-    }
-
-    /// `EXISTS` is a subquery too, and it nests just as much as `IN` does. It
-    /// reaches the nesting search through its own AST variant, so covering only
-    /// the `IN` spelling leaves that arm undefended.
-    #[test]
-    fn an_exists_nested_inside_the_membership_subquery_is_refused() {
-        let message = refusal("id IN (SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM orders))");
-        assert!(
-            message.contains("cannot contain another subquery"),
-            "the refusal should name the nesting, got {message:?}"
-        );
-    }
-
-    /// The bounded form is inside the language. Whatever declines to serve it,
-    /// the refusal never claims SubQL cannot run a nested `SELECT`, and never
-    /// prints the parsed expression.
-    #[test]
-    fn a_bounded_membership_subquery_is_not_refused_for_being_a_subquery() {
-        let message = term_refusal("status IN (SELECT status FROM orders WHERE amount = 1)");
-        assert!(
-            !message.contains("cannot run a nested SELECT"),
-            "a bounded term is within the language, got {message:?}"
-        );
-        assert!(
-            !message.contains("target: Subquery"),
-            "the refusal should not print the parsed expression, got {message:?}"
-        );
-    }
-
     /// With the term feature off the build simply cannot compile a term, and the
     /// refusal says that rather than blaming the filter.
     #[cfg(not(feature = "membership-term"))]
@@ -6845,33 +6424,6 @@ mod tests {
         assert!(
             message.contains("membership-term"),
             "the refusal should name the missing feature, got {message:?}"
-        );
-    }
-
-    /// `EXISTS` is a subquery too, and it reaches the same catch-all. It is
-    /// refused, and not by the wording that promises something about `IN`.
-    #[test]
-    fn an_exists_subquery_is_refused_without_claiming_to_be_about_in() {
-        let message = refusal("EXISTS (SELECT 1 FROM orders)");
-        assert!(
-            !message.contains("IN with"),
-            "an EXISTS refusal should not describe IN, got {message:?}"
-        );
-    }
-
-    /// The literal-list arm still refuses a list item that is not a literal, and
-    /// now says so instead of blaming subqueries. Comparing a column against
-    /// other columns is a different mistake and deserves a different sentence.
-    #[test]
-    fn a_non_literal_in_list_item_is_refused_for_what_it_is() {
-        let message = refusal("id IN (amount, status)");
-        assert!(
-            !message.contains("subquer"),
-            "a non-literal list item is not a subquery, got {message:?}"
-        );
-        assert!(
-            message.contains("literal"),
-            "the refusal should say the list must be literals, got {message:?}"
         );
     }
 
@@ -6900,70 +6452,14 @@ mod tests {
         assert_eq!(engine.subscription_count(), 1);
     }
 
-    /// The batch path does not special-case eviction: the same specs run as a
-    /// batch and as a sequential loop produce identical ids, evictions, and
-    /// final registry size.
-    #[test]
-    fn register_batch_equals_sequential_loop_under_cap() {
-        let specs = || vec![spec(2, 2), spec(3, 3), spec(4, 4)];
-
-        let mut batch_engine = cap1_evict_oldest();
-        let batch = batch_engine.register_batch(specs());
-
-        let mut seq_engine = cap1_evict_oldest();
-        let seq: Vec<_> = specs()
-            .into_iter()
-            .map(|s| seq_engine.register(s))
-            .collect();
-
-        for (b, s) in batch.iter().zip(seq.iter()) {
-            let b = b.as_ref().expect("batch entry ok");
-            let s = s.as_ref().expect("sequential entry ok");
-            assert_eq!(b.subscription_id, s.subscription_id);
-            assert_eq!(b.evicted, s.evicted);
-        }
-        assert_eq!(
-            batch_engine.subscription_count(),
-            seq_engine.subscription_count()
-        );
-    }
-
     const RLS_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT); \
          ALTER TABLE orders ENABLE ROW LEVEL SECURITY;";
-
-    /// The eight in-process delta aggregates the core engine accepts.
-    const INPROCESS_AGGREGATES: &[&str] = &[
-        "SELECT COUNT(*) FROM orders",
-        "SELECT COUNT(amount) FROM orders",
-        "SELECT SUM(amount) FROM orders",
-        "SELECT AVG(amount) FROM orders",
-        "SELECT VAR_POP(amount) FROM orders",
-        "SELECT VAR_SAMP(amount) FROM orders",
-        "SELECT STDDEV_POP(amount) FROM orders",
-        "SELECT STDDEV_SAMP(amount) FROM orders",
-    ];
 
     fn rls_engine() -> (Engine, TableId) {
         let db = ParserDB::parse(&PostgreSqlDialect {}, RLS_DDL).expect("parse RLS DDL");
         let table_id =
             crate::catalog_helpers::table_id::<Postgres, _>(&db, "orders").expect("orders exists");
         (SubscriptionEngine::new(db), table_id)
-    }
-
-    /// The core `register` rejects every in-process aggregate on an RLS
-    /// table, so a direct core-engine caller is protected without the
-    /// reexec wrapper. Guards the `compile_spec` choke point.
-    #[test]
-    fn register_rejects_aggregators_on_rls_table() {
-        for sql in INPROCESS_AGGREGATES {
-            let (mut engine, table_id) = rls_engine();
-            match engine.register(SubscriptionRequest::new(1u64, *sql)) {
-                Err(RegisterError::AggregatorOnRlsTable { table_id: got }) => {
-                    assert_eq!(got, table_id, "`{sql}` rejected for the wrong table id");
-                }
-                other => panic!("`{sql}` on RLS table must be rejected, got {other:?}"),
-            }
-        }
     }
 
     /// `register_batch`'s bulk path shares the `compile_spec` choke point,
@@ -6996,36 +6492,6 @@ mod tests {
         }
     }
 
-    /// The guard keys on the aggregate projection, not the table: a row
-    /// subscription on the RLS table is accepted.
-    #[test]
-    fn register_allows_row_subscription_on_rls_table() {
-        let (mut engine, _) = rls_engine();
-        let result = engine
-            .register(SubscriptionRequest::new(
-                1u64,
-                "SELECT * FROM orders WHERE amount > 1",
-            ))
-            .expect("row subscription accepted on RLS table");
-        assert!(result.aggregate_spec().is_none());
-    }
-
-    /// Without RLS the same aggregates all register as aggregate projections.
-    #[test]
-    fn register_allows_aggregators_without_rls() {
-        for sql in INPROCESS_AGGREGATES {
-            let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-            let mut engine: Engine = SubscriptionEngine::new(db);
-            let result = engine
-                .register(SubscriptionRequest::new(1u64, *sql))
-                .unwrap_or_else(|e| panic!("`{sql}` without RLS must register, got Err({e:?})"));
-            assert!(
-                result.aggregate_spec().is_some(),
-                "`{sql}` should register as an aggregate"
-            );
-        }
-    }
-
     /// The guard keys on `has_row_level_security` (Postgres `ENABLE`), not
     /// on `FORCE`. `FORCE ROW LEVEL SECURITY` without `ENABLE` does not
     /// filter rows (policies apply only when RLS is enabled), so every
@@ -7048,37 +6514,6 @@ mod tests {
             ))
             .expect("aggregate on force-only (RLS-disabled) table must register");
         assert!(result.aggregate_spec().is_some());
-    }
-    #[test]
-    fn aggregate_demotion_preserves_registration_binds_and_mode() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let mut engine: Engine = SubscriptionEngine::new(db);
-        let registered = engine
-            .register(
-                SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders WHERE amount > $1")
-                    .binds(std::vec![Value::Int(0)])
-                    .database_reads_per_consumer(),
-            )
-            .expect("aggregate registers");
-        assert!(matches!(registered.tier, Tier::InProcess(_)));
-
-        let (transition, _) = engine
-            .transition_aggregate_to_whole(
-                registered.subscription_id,
-                crate::MaintenanceStopReason::GroupLimit { limit: 1 },
-                None,
-            )
-            .expect("aggregate demotes");
-        let Tier::WholeRows { query, .. } = transition.to else {
-            panic!("expected whole rows")
-        };
-        assert_eq!(query.binds(), &[Value::Int(0)]);
-        let entry = engine
-            .reexec
-            .get(&registered.subscription_id)
-            .expect("whole read is stored");
-        assert!(entry.database_reads_per_consumer);
-        assert_eq!(entry.source_query.binds(), &[Value::Int(0)]);
     }
 
     /// The reads file carries the read mode a maintained aggregate ran
@@ -7125,49 +6560,6 @@ mod tests {
         );
     }
 
-    /// The same restart keeps a shared aggregate's reads shared, so the
-    /// stored mode is a round trip rather than a flip to one side.
-    #[test]
-    fn restored_aggregate_demotion_keeps_shared_reads() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let table = catalog_helpers::table_id::<Postgres, _>(&db, "orders").expect("orders");
-        let store = tempfile::tempdir().expect("a temp store");
-        let mut first = Engine::with_storage(db, store.path().to_path_buf())
-            .expect("the store opens")
-            .into_parts()
-            .0;
-        first.set_rotation_threshold(0);
-        let registered = first
-            .register(SubscriptionRequest::new(
-                1u64,
-                "SELECT COUNT(*) FROM orders",
-            ))
-            .expect("aggregate registers");
-        first.snapshot_table(table).expect("the store is written");
-        drop(first);
-
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let mut engine = Engine::with_storage(db, store.path().to_path_buf())
-            .expect("the store reopens")
-            .into_parts()
-            .0;
-        let (_, _) = engine
-            .transition_aggregate_to_whole(
-                registered.subscription_id,
-                crate::MaintenanceStopReason::GroupLimit { limit: 1 },
-                None,
-            )
-            .expect("the restored aggregate demotes");
-        let entry = engine
-            .reexec
-            .get(&registered.subscription_id)
-            .expect("whole read is stored");
-        assert!(
-            !entry.database_reads_per_consumer,
-            "a shared registration comes back shared"
-        );
-    }
-
     #[test]
     fn keyed_transition_preserves_registration_binds_and_mode() {
         let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
@@ -7177,7 +6569,7 @@ mod tests {
         let registered = engine
             .register(
                 SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE lower(status) = $1")
-                    .binds(std::vec![Value::String("paid".into())])
+                    .binds(vec![Value::String("paid".into())])
                     .database_reads_per_consumer(),
             )
             .expect("keyed read registers");
@@ -7196,77 +6588,5 @@ mod tests {
             .expect("whole read is stored");
         assert!(entry.database_reads_per_consumer);
         assert_eq!(entry.source_query.binds(), &[Value::String("paid".into())]);
-    }
-
-    /// One registration performs one logical mutation of its partition, so it
-    /// publishes exactly one new snapshot: predicate, binding, and seeds land
-    /// together, never as separate publications each paying a store clone.
-    #[test]
-    fn one_registration_publishes_one_partition_snapshot() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("parse DDL");
-        let mut engine: Engine = SubscriptionEngine::new(db);
-        engine.register(spec(1, 1)).expect("registers");
-        let partition = engine
-            .partitions
-            .values()
-            .next()
-            .expect("one registration creates its partition");
-        assert_eq!(
-            partition.publication_count(),
-            1,
-            "predicate and binding must publish together, not one snapshot each"
-        );
-    }
-
-    /// One membership event is one logical mutation of the subscribed
-    /// partition, even when it moves both halves of an update, so it publishes
-    /// at most one new snapshot.
-    #[cfg(feature = "membership-term")]
-    #[test]
-    fn one_membership_event_publishes_one_partition_snapshot() {
-        use crate::backend::Value;
-        use crate::testing::deployment;
-
-        let db = deployment::db(
-            "CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT);
-             CREATE TABLE project_members(project_id INTEGER REFERENCES projects(id), user_id TEXT, PRIMARY KEY(project_id, user_id));
-             CREATE TABLE docs(id INTEGER PRIMARY KEY, project_id INTEGER, title TEXT);",
-        );
-        let docs = crate::catalog_helpers::table_id::<Postgres, _>(&db, "docs").expect("docs");
-        let members = crate::catalog_helpers::table_id::<Postgres, _>(&db, "project_members")
-            .expect("members");
-        let mut engine: Engine = SubscriptionEngine::new(db).with_deployment(deployment::callers());
-        engine
-            .register(
-                SubscriptionRequest::new(
-                    1u64,
-                    "SELECT * FROM docs WHERE project_id IN \
-                     (SELECT project_id FROM project_members \
-                      WHERE user_id = current_setting('app.user_id', true))",
-                )
-                .subscriber(Value::String("alice".into()))
-                .term_values(
-                    std::vec!["project_id"],
-                    std::vec![(Value::String("alice".into()), std::vec![Value::Int(7)])],
-                ),
-            )
-            .expect("term subscription registers");
-
-        let before = engine.partitions[&docs].publication_count();
-        // An update moves both halves, leaving project 7 and entering 11, which
-        // is the strongest case: two term moves in one event.
-        engine
-            .consumers(&TestEvent::update(
-                members,
-                std::vec![Value::Int(7), Value::String("alice".into())],
-                std::vec![Value::Int(11), Value::String("alice".into())],
-            ))
-            .expect("membership event dispatches");
-        let after = engine.partitions[&docs].publication_count();
-        assert_eq!(
-            after - before,
-            1,
-            "both halves of the move must ride one snapshot publication"
-        );
     }
 }

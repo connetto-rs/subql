@@ -21,8 +21,7 @@ pub type KeyedRows<V> = Vec<(Vec<Value<Postgres<V>>>, Vec<Value<Postgres<V>>>)>;
 pub type PlannedJob<I, C, V> = (crate::reexec::ReExecutionTrigger<I, C, V>, ResolveJob<V>);
 
 /// Every read planned in one pass, or the first refusal that stopped it.
-pub type PlannedJobs<I, C, V, E> =
-    Result<std::vec::Vec<PlannedJob<I, C, V>>, crate::reexec::ReExecError<E>>;
+pub type PlannedJobs<I, C, V, E> = Result<Vec<PlannedJob<I, C, V>>, crate::reexec::ReExecError<E>>;
 
 /// One concurrent read's outcome, entering phase three. The trigger travels
 /// with the failure too, so phase three can drop a read whose failure is
@@ -48,7 +47,7 @@ pub enum ResolveJob<V: PgVersion + 'static> {
     },
     /// Rows for the keys that changed, read scoped to those keys. Boxed: this
     /// variant carries a parsed statement, and the others carry a string.
-    Keyed(std::boxed::Box<KeyedJob<V>>),
+    Keyed(Box<KeyedJob<V>>),
     /// The whole result, paged. The generation is taken when the job is built,
     /// so a read that fails part way cannot let a later one reuse it.
     Whole {
@@ -88,7 +87,7 @@ pub enum Resolved<V: PgVersion + 'static, C: crate::Checkpoint> {
     },
     Keyed {
         keys: Vec<Vec<Value<Postgres<V>>>>,
-        columns: Vec<std::string::String>,
+        columns: Vec<String>,
         present: KeyedRows<V>,
     },
 
@@ -109,6 +108,6 @@ pub enum Resolved<V: PgVersion + 'static, C: crate::Checkpoint> {
 /// One page of a whole re-read buffered for a snapshot answer, which returns
 /// the whole result by contract.
 pub struct ReadPage<V: PgVersion + 'static> {
-    pub columns: Vec<std::string::String>,
+    pub columns: Vec<String>,
     pub rows: Vec<Vec<Value<Postgres<V>>>>,
 }

@@ -240,9 +240,9 @@ diesel-async = { version = "0.10", default-features = false, features = ["postgr
 # Property-based testing
 proptest = "1"
 
-# Multi-task async runtime for tests that need real concurrency (e.g.
-# `tests/reexec_throttle.rs`, which observes peak in-flight connector
-# calls during a batch). Just enough features to spawn tasks and sleep.
+# Multi-task async runtime for tests that need real concurrency, such as
+# `tests/it/proptest_throttle.rs`, which observes peak in-flight connector
+# calls during a batch. Just enough features to spawn tasks and sleep.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
 
 # Non-poisoning locks in test fixtures. Matches the workspace rs-parking-lot

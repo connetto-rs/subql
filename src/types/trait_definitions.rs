@@ -211,10 +211,10 @@ pub struct TermNarrowing<V: PgVersion + 'static> {
     /// The table that subscription reads.
     pub table: TableId,
     /// The columns its membership subquery compares, in the filter's order.
-    pub columns: std::vec::Vec<ColumnId>,
+    pub columns: Vec<ColumnId>,
     /// The value row those columns now match, or stopped matching, pairwise
     /// with [`columns`](Self::columns).
-    pub values: std::vec::Vec<Value<Postgres<V>>>,
+    pub values: Vec<Value<Postgres<V>>>,
     /// Whether the values entered the subscription's set or left it.
     pub entered: bool,
 }

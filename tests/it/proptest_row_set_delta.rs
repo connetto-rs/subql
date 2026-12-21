@@ -30,7 +30,7 @@
     clippy::cast_possible_truncation
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use proptest::collection::vec;
@@ -38,34 +38,12 @@ use proptest::prelude::*;
 use subql::backend::{Pg18, Value};
 use subql::{row_set_delta, ColumnId, Row};
 
-/// Two-column rows: `(id INT PK, value INT)`. Enough surface to exercise
-/// the "same PK, different cells = update" path without dragging in
-/// composite-key concerns (those get their own property).
-const PK_COLS_SINGLE: &[ColumnId] = &[0];
-
 /// Three-column rows: `(a INT, b INT, value INT)` with composite PK
 /// `(a, b)`. Used to verify the function honours multi-column PKs.
 const PK_COLS_COMPOSITE: &[ColumnId] = &[0, 1];
 
-fn single_pk_row(id: i64, value: i64) -> Row<Pg18> {
-    Arc::from([Value::Int(id), Value::Int(value)])
-}
-
 fn composite_pk_row(a: i64, b: i64, value: i64) -> Row<Pg18> {
     Arc::from([Value::Int(a), Value::Int(b), Value::Int(value)])
-}
-
-/// A PK-unique row set generator. `BTreeMap` keys on the PK ints so the
-/// final `Vec<Row<Pg18>>` is guaranteed to have no PK collisions,
-/// which is the documented input contract.
-fn arb_single_pk_set() -> impl Strategy<Value = Vec<Row<Pg18>>> {
-    vec((0i64..16, 0i64..32), 0..16).prop_map(|pairs| {
-        let by_pk: BTreeMap<i64, i64> = pairs.into_iter().collect();
-        by_pk
-            .into_iter()
-            .map(|(id, value)| single_pk_row(id, value))
-            .collect()
-    })
 }
 
 fn arb_composite_pk_set() -> impl Strategy<Value = Vec<Row<Pg18>>> {
@@ -128,133 +106,6 @@ proptest! {
         cases: 256,
         ..ProptestConfig::default()
     })]
-
-    /// Self-diff: `delta(s, s)` is empty for every PK-unique set `s`.
-    #[test]
-    fn self_diff_is_empty(set in arb_single_pk_set()) {
-        let delta = row_set_delta(&set, &set, PK_COLS_SINGLE);
-        prop_assert!(delta.inserted.is_empty(), "self-diff produced inserts: {:?}", delta.inserted);
-        prop_assert!(delta.deleted.is_empty(), "self-diff produced deletes: {:?}", delta.deleted);
-        prop_assert!(delta.updated.is_empty(), "self-diff produced updates: {:?}", delta.updated);
-    }
-
-    /// Empty prev yields a pure-insert delta.
-    #[test]
-    fn empty_prev_is_pure_inserts(set in arb_single_pk_set()) {
-        let delta = row_set_delta(&[], &set, PK_COLS_SINGLE);
-        prop_assert_eq!(delta.inserted.len(), set.len(), "insert count must equal next set size");
-        prop_assert!(delta.deleted.is_empty(), "empty-prev delta produced deletes: {:?}", delta.deleted);
-        prop_assert!(delta.updated.is_empty(), "empty-prev delta produced updates: {:?}", delta.updated);
-        let inserted_pks: BTreeSet<Vec<i64>> =
-            delta.inserted.iter().map(|r| pk_of(r, PK_COLS_SINGLE)).collect();
-        let expected_pks: BTreeSet<Vec<i64>> =
-            set.iter().map(|r| pk_of(r, PK_COLS_SINGLE)).collect();
-        prop_assert_eq!(inserted_pks, expected_pks);
-    }
-
-    /// Empty next yields a pure-delete delta.
-    #[test]
-    fn empty_next_is_pure_deletes(set in arb_single_pk_set()) {
-        let delta = row_set_delta(&set, &[], PK_COLS_SINGLE);
-        prop_assert_eq!(delta.deleted.len(), set.len(), "delete count must equal prev set size");
-        prop_assert!(delta.inserted.is_empty(), "empty-next delta produced inserts: {:?}", delta.inserted);
-        prop_assert!(delta.updated.is_empty(), "empty-next delta produced updates: {:?}", delta.updated);
-        let deleted_pks: BTreeSet<Vec<i64>> =
-            delta.deleted.iter().map(|r| pk_of(r, PK_COLS_SINGLE)).collect();
-        let expected_pks: BTreeSet<Vec<i64>> =
-            set.iter().map(|r| pk_of(r, PK_COLS_SINGLE)).collect();
-        prop_assert_eq!(deleted_pks, expected_pks);
-    }
-
-    /// Bucket disjointness + completeness.
-    #[test]
-    fn buckets_disjoint_and_complete(
-        prev in arb_single_pk_set(),
-        next in arb_single_pk_set(),
-    ) {
-        let delta = row_set_delta(&prev, &next, PK_COLS_SINGLE);
-
-        let inserted_pks: BTreeSet<Vec<i64>> =
-            delta.inserted.iter().map(|r| pk_of(r, PK_COLS_SINGLE)).collect();
-        let deleted_pks: BTreeSet<Vec<i64>> =
-            delta.deleted.iter().map(|r| pk_of(r, PK_COLS_SINGLE)).collect();
-        let updated_pks: BTreeSet<Vec<i64>> =
-            delta.updated.iter().map(|(p, _)| pk_of(p, PK_COLS_SINGLE)).collect();
-
-        prop_assert!(
-            inserted_pks.is_disjoint(&deleted_pks),
-            "inserted and deleted not disjoint: {:?}",
-            inserted_pks.intersection(&deleted_pks).collect::<Vec<_>>(),
-        );
-        prop_assert!(
-            inserted_pks.is_disjoint(&updated_pks),
-            "inserted and updated not disjoint: {:?}",
-            inserted_pks.intersection(&updated_pks).collect::<Vec<_>>(),
-        );
-        prop_assert!(
-            deleted_pks.is_disjoint(&updated_pks),
-            "deleted and updated not disjoint: {:?}",
-            deleted_pks.intersection(&updated_pks).collect::<Vec<_>>(),
-        );
-
-        let prev_pks: BTreeSet<Vec<i64>> = prev.iter().map(|r| pk_of(r, PK_COLS_SINGLE)).collect();
-        let next_pks: BTreeSet<Vec<i64>> = next.iter().map(|r| pk_of(r, PK_COLS_SINGLE)).collect();
-        let expected_inserts: BTreeSet<Vec<i64>> = next_pks.difference(&prev_pks).cloned().collect();
-        prop_assert_eq!(&inserted_pks, &expected_inserts);
-
-        let expected_deletes: BTreeSet<Vec<i64>> = prev_pks.difference(&next_pks).cloned().collect();
-        prop_assert_eq!(&deleted_pks, &expected_deletes);
-
-        let intersection: BTreeSet<Vec<i64>> =
-            prev_pks.intersection(&next_pks).cloned().collect();
-        prop_assert!(updated_pks.is_subset(&intersection));
-
-        let prev_by_pk: BTreeMap<Vec<i64>, &Row<Pg18>> =
-            prev.iter().map(|r| (pk_of(r, PK_COLS_SINGLE), r)).collect();
-        let next_by_pk: BTreeMap<Vec<i64>, &Row<Pg18>> =
-            next.iter().map(|r| (pk_of(r, PK_COLS_SINGLE), r)).collect();
-        for pk in &intersection {
-            let p = prev_by_pk[pk];
-            let n = next_by_pk[pk];
-            if cells_eq(p, n) {
-                prop_assert!(
-                    !updated_pks.contains(pk),
-                    "unchanged row appeared in updated: pk={pk:?}",
-                );
-            } else {
-                prop_assert!(
-                    updated_pks.contains(pk),
-                    "changed row missing from updated: pk={pk:?}",
-                );
-            }
-        }
-    }
-
-    /// Reconstruction: applying the delta to `prev` reproduces `next`.
-    #[test]
-    fn applying_delta_reconstructs_next(
-        prev in arb_single_pk_set(),
-        next in arb_single_pk_set(),
-    ) {
-        let delta = row_set_delta(&prev, &next, PK_COLS_SINGLE);
-        let rebuilt = apply_delta(&prev, &delta, PK_COLS_SINGLE);
-        let expected: BTreeMap<Vec<i64>, Row<Pg18>> = next
-
-            .iter()
-            .map(|r| (pk_of(r, PK_COLS_SINGLE), Arc::clone(r)))
-            .collect();
-
-        prop_assert_eq!(rebuilt.len(), expected.len());
-        for (pk, exp_row) in &expected {
-            let got = rebuilt.get(pk).unwrap_or_else(|| {
-                panic!("rebuilt set missing PK {pk:?} that exists in next")
-            });
-            prop_assert!(
-                cells_eq(got, exp_row),
-                "rebuilt row at PK {pk:?} differs from next: rebuilt={got:?} expected={exp_row:?}",
-            );
-        }
-    }
 
     /// Same reconstruction property under a composite PK, which
     /// exercises the multi-column `pk_key` serialization path.

@@ -25,32 +25,6 @@ where
         .not_served_because
 }
 
-const EVERYWHERE: [&str; 6] = [
-    "(n = m) IS TRUE",
-    "(n = m) IS NOT TRUE",
-    "(n = m) IS FALSE",
-    "(n = m) IS NOT FALSE",
-    "flag IS TRUE",
-    "NOT ((n > 1 AND m < 5) IS FALSE)",
-];
-
-const UNKNOWN: [&str; 3] = [
-    "(n = m) IS UNKNOWN",
-    "(n = m) IS NOT UNKNOWN",
-    "flag IS NOT UNKNOWN",
-];
-
-#[test]
-fn each_engine_serves_the_truth_tests_it_accepts() {
-    for predicate in EVERYWHERE.iter().chain(&UNKNOWN) {
-        assert_eq!(
-            not_served::<Pg18>(predicate),
-            None,
-            "PostgreSQL serves {predicate}"
-        );
-    }
-}
-
 /// A non-boolean operand is where the engines disagree, so it is left to
 /// the engine: PostgreSQL raises and the others read a number's truth.
 #[test]

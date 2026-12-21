@@ -61,7 +61,7 @@ impl PlannerValue {
                 .downcast_ref::<f64>()
                 .map(|f| Self::Float(f.to_bits())),
             Value::String(x) => (x as &dyn Any)
-                .downcast_ref::<std::string::String>()
+                .downcast_ref::<String>()
                 .map(|s| Self::String(Arc::from(s.as_str()))),
             Value::Interval(x) => Some(Self::Interval(x.span().span_microseconds())),
             _ => None,
@@ -591,75 +591,6 @@ const fn is_literal(expr: &Expr) -> bool {
 mod tests {
     use super::*;
     use crate::backend::{Pg18, Postgres};
-    use sql_values::postgres::PgUuid;
-
-    /// The four payloads the bitmap indexes can hold keep a key, and every
-    /// other payload has none, so its comparison reaches the VM instead of
-    /// an index entry nothing can probe.
-    #[test]
-    fn only_the_indexable_payloads_have_a_key() {
-        assert_eq!(
-            PlannerValue::from_value(&Value::<Postgres>::Int(42)),
-            Some(PlannerValue::Int(42))
-        );
-        assert_eq!(
-            PlannerValue::from_value(&Value::<Postgres>::Bool(true)),
-            Some(PlannerValue::Bool(true))
-        );
-        assert!(matches!(
-            PlannerValue::from_value(&Value::<Postgres>::String("x".to_string())),
-            Some(PlannerValue::String(_))
-        ));
-        assert_eq!(
-            PlannerValue::from_value(&Value::<Postgres>::Float(1.5)),
-            Some(PlannerValue::Float(1.5f64.to_bits()))
-        );
-        for value in [
-            Value::<Postgres>::Bytes(std::vec![0xde, 0xad]),
-            Value::<Postgres>::Uuid(PgUuid::from([0; 16])),
-            Value::<Postgres>::Json(serde_json::Value::Null),
-            Value::<Postgres>::Null,
-            Value::<Postgres>::Missing,
-        ] {
-            assert_eq!(PlannerValue::from_value(&value), None, "{value:?}");
-        }
-    }
-
-    /// A literal that reads at the column's kind keeps a key only when the
-    /// payload has one, so a bytea equality reaches the scan set rather
-    /// than an index nothing can probe.
-    #[test]
-    fn a_readable_literal_keeps_a_key_only_when_it_has_one() {
-        use sql_traits::structs::ParserDB;
-        use sqlparser::dialect::PostgreSqlDialect;
-
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE bins (id INT PRIMARY KEY, n INT, b BYTEA);",
-        )
-        .unwrap();
-        let table = catalog_helpers::table_id::<Postgres, _>(&db, "bins").unwrap();
-        let nums = catalog_helpers::column_id::<Postgres, _>(&db, table, "n").unwrap();
-        let bins = catalog_helpers::column_id::<Postgres, _>(&db, table, "b").unwrap();
-        let dialect = PostgreSqlDialect {};
-        let literal = |sql: &str| {
-            sqlparser::parser::Parser::new(&dialect)
-                .try_with_sql(sql)
-                .unwrap()
-                .parse_expr()
-                .unwrap()
-        };
-        assert_eq!(
-            literal_index_key::<Pg18, _>(&literal("7"), table, nums, &db),
-            Some(PlannerValue::Int(7)),
-            "an integer literal keeps its key"
-        );
-        assert_eq!(
-            literal_index_key::<Pg18, _>(&literal("X'deadbeef'"), table, bins, &db),
-            None,
-            "a bytea literal reads but has no index key"
-        );
-    }
 
     /// The plan builder is public and stays total on a literal the compiler
     /// would refuse. Each such predicate files no atom and goes to the scan

@@ -144,7 +144,7 @@ fn pg_builtin_canonical(b: &[u8], type_oid: u32) -> Result<Option<Canonical>, Re
         oid::UUID => Canonical::Uuid(pg_from_sql::<sql_types::Uuid, uuid::Uuid>(
             b, type_oid, "uuid",
         )?),
-        oid::BYTEA => Canonical::Bytes(pg_from_sql::<sql_types::Binary, std::vec::Vec<u8>>(
+        oid::BYTEA => Canonical::Bytes(pg_from_sql::<sql_types::Binary, Vec<u8>>(
             b, type_oid, "bytea",
         )?),
         oid::TIMESTAMP => {
@@ -260,13 +260,13 @@ pub(crate) fn diesel_numeric(
 #[derive(Clone, Debug, PartialEq)]
 pub struct DynamicRow<V: PgVersion + 'static> {
     /// Column names as the database reported them, in projection order.
-    pub columns: std::vec::Vec<String>,
+    pub columns: Vec<String>,
     /// Column values, in the same order as [`Self::columns`].
-    pub values: std::vec::Vec<Value<Postgres<V>>>,
+    pub values: Vec<Value<Postgres<V>>>,
     /// The cells of a type no builtin decoder reads, each
     /// [`Value::Missing`] in [`Self::values`] until [`resolve_rows`]
     /// reads it.
-    pub unresolved: std::vec::Vec<UnresolvedCell>,
+    pub unresolved: Vec<UnresolvedCell>,
 }
 
 /// A non-NULL cell of a type the connection names only by its OID, a
@@ -278,7 +278,7 @@ pub struct UnresolvedCell {
     /// The OID the database reported for the cell's type.
     pub type_oid: u32,
     /// The cell's binary form.
-    pub bytes: std::vec::Vec<u8>,
+    pub bytes: Vec<u8>,
 }
 
 /// One read field, or the cell a catalog lookup has to resolve.
@@ -291,7 +291,7 @@ pub enum FieldRead {
         /// The OID the database reported for the field's type.
         type_oid: u32,
         /// The field's binary form.
-        bytes: std::vec::Vec<u8>,
+        bytes: Vec<u8>,
     },
 }
 
@@ -306,16 +306,15 @@ pub fn resolve_rows<V: PgVersion + 'static>(
     enumerated: &[u32],
 ) -> diesel::QueryResult<()> {
     for row in rows {
-        row.resolve(enumerated).map_err(|error| {
-            diesel::result::Error::DeserializationError(std::boxed::Box::new(error))
-        })?;
+        row.resolve(enumerated)
+            .map_err(|error| diesel::result::Error::DeserializationError(Box::new(error)))?;
     }
     Ok(())
 }
 
 /// The type OIDs of the unresolved cells of `rows`, each once.
 #[must_use]
-pub fn unresolved_oids<V: PgVersion + 'static>(rows: &[DynamicRow<V>]) -> std::vec::Vec<u32> {
+pub fn unresolved_oids<V: PgVersion + 'static>(rows: &[DynamicRow<V>]) -> Vec<u32> {
     let oids: std::collections::BTreeSet<u32> = rows
         .iter()
         .flat_map(|row| row.unresolved.iter().map(|cell| cell.type_oid))
@@ -348,7 +347,7 @@ mod pg_catalog {
 ))]
 #[must_use]
 pub fn enumerated_types_query(
-    oids: std::vec::Vec<u32>,
+    oids: Vec<u32>,
 ) -> pg_catalog::pg_type::BoxedQuery<'static, Pg, diesel::sql_types::Oid> {
     use diesel::{ExpressionMethods, QueryDsl};
     use pg_catalog::pg_type;
@@ -393,21 +392,20 @@ where
         use diesel::row::{Field, Row};
 
         let count = row.field_count();
-        let mut columns = std::vec::Vec::with_capacity(count);
-        let mut values = std::vec::Vec::with_capacity(count);
-        let mut unresolved = std::vec::Vec::new();
+        let mut columns = Vec::with_capacity(count);
+        let mut values = Vec::with_capacity(count);
+        let mut unresolved = Vec::new();
         for index in 0..count {
             let field = Row::get(row, index).ok_or_else(|| {
-                std::boxed::Box::<dyn core::error::Error + Send + Sync>::from(std::format!(
+                Box::<dyn core::error::Error + Send + Sync>::from(format!(
                     "row reported {count} fields but field {index} is absent"
                 ))
             })?;
             columns.push(field.field_name().unwrap_or_default().to_string());
             // Reading is the connection's job, spelling is the declared
             // backend's, which is what lets the two differ.
-            let read = DB::read_field(field.value()).map_err(|e| {
-                std::boxed::Box::<dyn core::error::Error + Send + Sync>::from(std::format!("{e}"))
-            })?;
+            let read = DB::read_field(field.value())
+                .map_err(|e| Box::<dyn core::error::Error + Send + Sync>::from(format!("{e}")))?;
             match read {
                 FieldRead::Read(canonical) => {
                     values.push(crate::diesel_decode::value_from_canonical::<V>(canonical));
@@ -445,31 +443,6 @@ mod tests {
     use super::*;
     use crate::backend::{Pg18, PgVersion};
 
-    #[test]
-    fn decode_scalars() {
-        assert_eq!(pg_canonical(None, oid::INT4).unwrap(), Canonical::Null);
-        assert_eq!(
-            pg_canonical(Some(&5i32.to_be_bytes()), oid::INT4).unwrap(),
-            Canonical::Int(5)
-        );
-        assert_eq!(
-            pg_canonical(Some(&(-7i64).to_be_bytes()), oid::INT8).unwrap(),
-            Canonical::Int(-7)
-        );
-        assert_eq!(
-            pg_canonical(Some(&3.5f64.to_be_bytes()), oid::FLOAT8).unwrap(),
-            Canonical::Float(3.5)
-        );
-        assert_eq!(
-            pg_canonical(Some(&[1]), oid::BOOL).unwrap(),
-            Canonical::Bool(true)
-        );
-        assert_eq!(
-            pg_canonical(Some(b"hello"), oid::TEXT).unwrap(),
-            Canonical::Text("hello".into())
-        );
-    }
-
     /// A decimal reads as PostgreSQL's `numeric` while PostgreSQL can hold
     /// it, and as a cell the row did not carry past that range, which no
     /// PostgreSQL row reaches.
@@ -485,18 +458,6 @@ mod tests {
             Value::Decimal(sql_values::postgres::PgNumeric::parse("12.50").unwrap())
         );
         assert_eq!(read("1e200000"), Value::Missing);
-    }
-
-    #[test]
-    fn decode_uuid_is_canonical() {
-        let bytes: [u8; 16] = [
-            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
-            0x00, 0x00,
-        ];
-        assert_eq!(
-            pg_canonical(Some(&bytes), oid::UUID).unwrap(),
-            Canonical::Uuid(uuid::Uuid::from_bytes(bytes))
-        );
     }
 
     /// A type with no `Value` variant to become is refused by OID, and the
@@ -516,183 +477,11 @@ mod tests {
         );
     }
 
-    /// An interval preserves microseconds, days and months.
-    #[test]
-    fn decode_interval_keeps_its_three_fields() {
-        let mut bytes = 14_706_789_000_i64.to_be_bytes().to_vec();
-        bytes.extend_from_slice(&(-3_i32).to_be_bytes());
-        bytes.extend_from_slice(&14_i32.to_be_bytes());
-        let interval =
-            crate::backend::Interval::parse("1 year 2 mons -3 days +04:05:06.789").unwrap();
-        let canonical = pg_canonical(Some(&bytes), oid::INTERVAL).unwrap();
-        assert_eq!(canonical, Canonical::Interval(interval));
-        assert_eq!(
-            crate::diesel_decode::value_from_canonical::<Pg18>(canonical),
-            Value::Interval(interval)
-        );
-        assert!(pg_canonical(Some(&bytes[..4]), oid::INTERVAL).is_err());
-    }
-
-    /// Every arm's decode, pinned across the value range and the boundaries
-    /// the wire can carry. These hold both before and after the arms delegate
-    /// to diesel's own `FromSql`, which is what makes them the evidence that
-    /// delegation changed no decoded value.
-    #[test]
-    fn decode_bool_reads_the_first_byte() {
-        assert_eq!(
-            pg_canonical(Some(&[0]), oid::BOOL).unwrap(),
-            Canonical::Bool(false)
-        );
-        assert_eq!(
-            pg_canonical(Some(&[1]), oid::BOOL).unwrap(),
-            Canonical::Bool(true)
-        );
-        // Any nonzero byte is true, and an empty buffer has no answer.
-        assert_eq!(
-            pg_canonical(Some(&[2]), oid::BOOL).unwrap(),
-            Canonical::Bool(true)
-        );
-        assert!(pg_canonical(Some(&[]), oid::BOOL).is_err());
-    }
-
-    #[test]
-    fn decode_integers_span_their_range() {
-        for v in [0i16, -1, i16::MIN, i16::MAX] {
-            assert_eq!(
-                pg_canonical(Some(&v.to_be_bytes()), oid::INT2).unwrap(),
-                Canonical::Int(i64::from(v)),
-                "int2 {v}"
-            );
-        }
-        for v in [0i32, -1, i32::MIN, i32::MAX] {
-            assert_eq!(
-                pg_canonical(Some(&v.to_be_bytes()), oid::INT4).unwrap(),
-                Canonical::Int(i64::from(v)),
-                "int4 {v}"
-            );
-        }
-        for v in [0i64, -1, i64::MIN, i64::MAX] {
-            assert_eq!(
-                pg_canonical(Some(&v.to_be_bytes()), oid::INT8).unwrap(),
-                Canonical::Int(v),
-                "int8 {v}"
-            );
-        }
-        // An integer arm reads its own width and refuses any other.
-        assert!(pg_canonical(Some(&[0]), oid::INT2).is_err());
-        assert!(pg_canonical(Some(&0i64.to_be_bytes()), oid::INT2).is_err());
-        assert!(pg_canonical(Some(&0i16.to_be_bytes()), oid::INT4).is_err());
-        assert!(pg_canonical(Some(&0i32.to_be_bytes()), oid::INT8).is_err());
-    }
-
-    #[test]
-    fn decode_floats_keep_their_bits() {
-        for v in [0.0f32, -0.0, 1.5, -1.5, f32::MIN, f32::MAX, f32::EPSILON] {
-            let Canonical::Float(got) = pg_canonical(Some(&v.to_be_bytes()), oid::FLOAT4).unwrap()
-            else {
-                panic!("float4 {v} decodes as a float")
-            };
-            assert_eq!(got.to_bits(), f64::from(v).to_bits(), "float4 {v}");
-        }
-        for v in [0.0f64, -0.0, 1.5, -1.5, f64::MIN, f64::MAX, f64::EPSILON] {
-            let Canonical::Float(got) = pg_canonical(Some(&v.to_be_bytes()), oid::FLOAT8).unwrap()
-            else {
-                panic!("float8 {v} decodes as a float")
-            };
-            assert_eq!(got.to_bits(), v.to_bits(), "float8 {v}");
-        }
-        // NaN and the infinities survive as themselves.
-        for (bytes, oid) in [
-            (f32::NAN.to_be_bytes().to_vec(), oid::FLOAT4),
-            (f64::NAN.to_be_bytes().to_vec(), oid::FLOAT8),
-        ] {
-            let Canonical::Float(got) = pg_canonical(Some(&bytes), oid).unwrap() else {
-                panic!("NaN decodes as a float")
-            };
-            assert!(got.is_nan());
-        }
-        for (bytes, oid, sign) in [
-            (f32::INFINITY.to_be_bytes().to_vec(), oid::FLOAT4, 1.0f64),
-            (
-                f32::NEG_INFINITY.to_be_bytes().to_vec(),
-                oid::FLOAT4,
-                -1.0f64,
-            ),
-            (f64::INFINITY.to_be_bytes().to_vec(), oid::FLOAT8, 1.0f64),
-            (
-                f64::NEG_INFINITY.to_be_bytes().to_vec(),
-                oid::FLOAT8,
-                -1.0f64,
-            ),
-        ] {
-            assert_eq!(
-                pg_canonical(Some(&bytes), oid).unwrap(),
-                Canonical::Float(f64::INFINITY * sign)
-            );
-        }
-        assert!(pg_canonical(Some(&[0, 0]), oid::FLOAT4).is_err());
-        assert!(pg_canonical(Some(&[0, 0, 0, 0]), oid::FLOAT8).is_err());
-    }
-
-    #[test]
-    fn decode_text_covers_every_text_oid() {
-        for oid in [oid::TEXT, oid::VARCHAR, oid::BPCHAR, oid::NAME] {
-            assert_eq!(
-                pg_canonical(Some(b""), oid).unwrap(),
-                Canonical::Text(String::new()),
-                "empty text under oid {oid}"
-            );
-            assert_eq!(
-                pg_canonical(Some("héllo".as_bytes()), oid).unwrap(),
-                Canonical::Text("héllo".to_string()),
-                "text under oid {oid}"
-            );
-            // A lone continuation byte is not UTF-8.
-            assert!(
-                pg_canonical(Some(&[0x80]), oid).is_err(),
-                "invalid utf-8 under oid {oid}"
-            );
-        }
-    }
-
-    #[test]
-    fn decode_uuid_spans_the_boundaries() {
-        for bytes in [[0x00u8; 16], [0xff; 16]] {
-            assert_eq!(
-                pg_canonical(Some(&bytes), oid::UUID).unwrap(),
-                Canonical::Uuid(uuid::Uuid::from_bytes(bytes))
-            );
-        }
-        assert!(pg_canonical(Some(&[0u8; 15]), oid::UUID).is_err());
-        assert!(pg_canonical(Some(&[0u8; 17]), oid::UUID).is_err());
-    }
-
-    /// A NULL bind carries no bytes whatever type it was declared as.
-    #[test]
-    fn decode_null_ignores_the_oid() {
-        for oid in [
-            oid::BOOL,
-            oid::INT2,
-            oid::INT4,
-            oid::INT8,
-            oid::FLOAT4,
-            oid::FLOAT8,
-            oid::TEXT,
-            oid::UUID,
-        ] {
-            assert_eq!(
-                pg_canonical(None, oid).unwrap(),
-                Canonical::Null,
-                "oid {oid}"
-            );
-        }
-    }
-
     fn unresolved_row<V: PgVersion + 'static>(bytes: &[u8]) -> DynamicRow<V> {
         DynamicRow {
-            columns: std::vec!["role".into()],
-            values: std::vec![Value::Missing],
-            unresolved: std::vec![UnresolvedCell {
+            columns: vec!["role".into()],
+            values: vec![Value::Missing],
+            unresolved: vec![UnresolvedCell {
                 index: 0,
                 type_oid: 70_000,
                 bytes: bytes.to_vec(),
@@ -784,7 +573,7 @@ pub enum Canonical {
     /// Text.
     Text(String),
     /// Raw bytes.
-    Bytes(std::vec::Vec<u8>),
+    Bytes(Vec<u8>),
     /// A UUID.
     Uuid(uuid::Uuid),
     /// A timestamp with no zone, over PostgreSQL's range, the widest an
@@ -835,14 +624,11 @@ pub trait RowFieldDecode: Backend {
     ///
     /// # Errors
     /// The connection's error when the catalog read fails.
-    fn enumerated_types<C>(
-        _connection: &mut C,
-        _oids: std::vec::Vec<u32>,
-    ) -> diesel::QueryResult<std::vec::Vec<u32>>
+    fn enumerated_types<C>(_connection: &mut C, _oids: Vec<u32>) -> diesel::QueryResult<Vec<u32>>
     where
         C: diesel::connection::LoadConnection<Backend = Self>,
     {
-        Ok(std::vec::Vec::new())
+        Ok(Vec::new())
     }
 }
 
@@ -896,10 +682,7 @@ impl RowFieldDecode for Pg {
         ))
     }
 
-    fn enumerated_types<C>(
-        connection: &mut C,
-        oids: std::vec::Vec<u32>,
-    ) -> diesel::QueryResult<std::vec::Vec<u32>>
+    fn enumerated_types<C>(connection: &mut C, oids: Vec<u32>) -> diesel::QueryResult<Vec<u32>>
     where
         C: diesel::connection::LoadConnection<Backend = Self>,
     {

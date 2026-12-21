@@ -266,7 +266,7 @@ impl<DB: DatabaseLike, W, V> PostgresPolicy<DB, W, V> {
                 SetResidual::Gates(_) => asked.push(SetGroup {
                     question,
                     residual,
-                    members: std::vec![(position, request)],
+                    members: vec![(position, request)],
                 }),
             }
         }

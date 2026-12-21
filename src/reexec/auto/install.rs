@@ -37,12 +37,12 @@ impl<I: IdTypes, V: PgVersion + 'static, C: crate::Checkpoint> InstallOutputTran
 }
 
 impl<I: IdTypes, V: PgVersion + 'static, C: crate::Checkpoint> InstallOutputTransitions<V>
-    for std::vec::Vec<crate::reexec::RowsUpdate<I, V, C>>
+    for Vec<crate::reexec::RowsUpdate<I, V, C>>
 {
 }
 
 impl<I: IdTypes, V: PgVersion + 'static, C: crate::Checkpoint> InstallOutputTransitions<V>
-    for std::vec::Vec<crate::reexec::RowDelta<I, V, C>>
+    for Vec<crate::reexec::RowDelta<I, V, C>>
 {
 }
 

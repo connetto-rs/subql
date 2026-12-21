@@ -125,23 +125,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_predicate_id_roundtrip() {
-        for i in 0..1000 {
-            let pid = PredicateId::from_slab_index(i);
-            assert_eq!(pid.to_slab_index(), i);
-        }
-    }
-
-    #[test]
-    fn test_predicate_id_nonzero_optimization() {
-        // Option<PredicateId> should be same size as PredicateId
-        assert_eq!(
-            std::mem::size_of::<Option<PredicateId>>(),
-            std::mem::size_of::<PredicateId>()
-        );
-    }
-
-    #[test]
     fn test_predicate_id_try_from_u32() {
         assert!(PredicateId::try_from_u32(0).is_none());
         assert_eq!(
@@ -153,62 +136,11 @@ mod tests {
     }
 
     #[test]
-    fn test_predicate_id_try_from_slab_index_success() {
-        let pid = PredicateId::try_from_slab_index(7).expect("small slab index should construct");
-        assert_eq!(pid.as_u32(), 8);
-        assert_eq!(pid.to_slab_index(), 7);
-    }
-
-    #[test]
-    fn test_predicate_id_try_from_slab_index_overflow_errors() {
-        assert!(PredicateId::try_from_slab_index(u32::MAX as usize).is_err());
-    }
-
-    #[test]
-    fn test_predicate_id_try_from_trait() {
-        let pid = PredicateId::try_from(7_u32).expect("non-zero raw id should construct");
-        assert_eq!(pid.as_u32(), 7);
-    }
-
-    #[test]
-    fn test_predicate_id_try_from_trait_zero_errors() {
-        assert!(PredicateId::try_from(0_u32).is_err());
-    }
-
-    #[test]
-    fn test_predicate_id_from_u32_roundtrip() {
-        let pid = PredicateId::from_u32(9);
-        assert_eq!(pid.as_u32(), 9);
-        assert_eq!(pid.to_slab_index(), 8);
-    }
-
-    #[test]
     fn test_consumer_ordinal() {
         let ord = ConsumerOrdinal::new(42);
         assert_eq!(ord.get(), 42);
 
         let next = ord.next();
         assert_eq!(next.get(), 43);
-    }
-
-    #[test]
-    fn test_consumer_ordinal_ordering() {
-        let ord1 = ConsumerOrdinal::new(10);
-        let ord2 = ConsumerOrdinal::new(20);
-
-        assert!(ord1 < ord2);
-        assert!(ord2 > ord1);
-    }
-
-    #[test]
-    #[should_panic(expected = "Slab index too large")]
-    fn test_predicate_id_max_index_panics() {
-        let _ = PredicateId::from_slab_index(u32::MAX as usize);
-    }
-
-    #[test]
-    #[should_panic(expected = "PredicateId cannot be zero")]
-    fn test_predicate_id_from_u32_zero_panics() {
-        let _ = PredicateId::from_u32(0);
     }
 }

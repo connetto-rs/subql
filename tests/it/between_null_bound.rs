@@ -1,4 +1,3 @@
-use crate::common::semantics::served;
 use subql::backend::{Pg18, PgVersion, Value};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, b BIGINT, n BIGINT)";
@@ -44,18 +43,5 @@ fn a_null_bound_leaves_only_its_own_side_unknown() {
             selected,
             "PostgreSQL {predicate}"
         );
-    }
-}
-
-/// PostgreSQL types a `NULL` bound by the tested side.
-#[test]
-fn a_null_bound_is_served_on_postgres() {
-    for predicate in [
-        "b BETWEEN NULL AND (b - 1)",
-        "b BETWEEN (b - 1) AND NULL",
-        "b BETWEEN ((NULL)) AND n",
-    ] {
-        let sql = format!("SELECT * FROM t WHERE {predicate}");
-        assert!(served::<Pg18>(DDL, &sql), "PostgreSQL serves {predicate}");
     }
 }

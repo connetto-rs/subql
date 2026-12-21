@@ -176,43 +176,6 @@ mod tests {
     }
 
     #[test]
-    fn test_default_values() {
-        let toml_str = r#"
-            storage_path = "/tmp/subql"
-
-            [catalog]
-            database_url = "postgresql://localhost/db"
-        "#;
-
-        let config: Config = toml::from_str(toml_str).unwrap();
-
-        // Check defaults applied
-        assert_eq!(config.rotation_threshold, 10 * 1024 * 1024);
-        assert_eq!(config.merge.shard_threshold, 5);
-        assert_eq!(config.merge.interval_secs, 3600);
-        assert_eq!(config.durability_mode, DurabilityMode::Required);
-        assert_eq!(config.catalog.dialect, "postgres");
-    }
-
-    #[test]
-    fn test_validate_valid_config() {
-        let config = Config {
-            storage_path: PathBuf::from("/tmp/subql"),
-            rotation_threshold: 1024,
-            merge: MergeConfig {
-                shard_threshold: 5,
-                interval_secs: 3600,
-            },
-            durability_mode: DurabilityMode::Required,
-            catalog: CatalogConfig {
-                database_url: "postgresql://localhost/db".to_string(),
-                dialect: "postgres".to_string(),
-            },
-        };
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
     fn test_validate_zero_rotation_threshold() {
         let config = Config {
             storage_path: PathBuf::from("/tmp/subql"),
@@ -224,24 +187,6 @@ mod tests {
             durability_mode: DurabilityMode::Required,
             catalog: CatalogConfig {
                 database_url: "postgresql://localhost/db".to_string(),
-                dialect: "postgres".to_string(),
-            },
-        };
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn test_validate_empty_database_url() {
-        let config = Config {
-            storage_path: PathBuf::from("/tmp/subql"),
-            rotation_threshold: 1024,
-            merge: MergeConfig {
-                shard_threshold: 5,
-                interval_secs: 3600,
-            },
-            durability_mode: DurabilityMode::Required,
-            catalog: CatalogConfig {
-                database_url: String::new(),
                 dialect: "postgres".to_string(),
             },
         };

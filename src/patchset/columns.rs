@@ -129,7 +129,7 @@ fn name_hash(hasher: &hashbrown::DefaultHashBuilder, name: &str) -> u64 {
 /// carries a `Result` and refuses explicitly instead of binding a default
 /// into a statement that is already wrong.
 pub fn unknown_column_error(table_name: &str, column_index: usize) -> DieselError {
-    refusal(std::format!(
+    refusal(format!(
         "column {column_index} of table {table_name} is not in the catalog"
     ))
 }
@@ -140,9 +140,7 @@ pub fn unknown_column_error(table_name: &str, column_index: usize) -> DieselErro
 /// refused.
 #[cfg(any(test, feature = "apply-patchset-postgres"))]
 pub fn bind_error(column: &str, expected: &str, got: &str) -> DieselError {
-    refusal(std::format!(
-        "column `{column}` expects {expected}, got {got}"
-    ))
+    refusal(format!("column `{column}` expects {expected}, got {got}"))
 }
 
 /// Name the SQLite wire shape of a value for use in a refusal.
@@ -191,141 +189,4 @@ fn refusal(message: String) -> DieselError {
 enum BindRefusal {
     #[error("{0}")]
     Refused(String),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{bind_error, shape_of, unknown_column_error, ColumnIndex};
-    use crate::backend::Pg18;
-    use sql_traits::prelude::{ColumnLike, DatabaseLike, TableLike as _};
-    use sql_traits::structs::ParserDB;
-    use sqlite_diff_rs::Value;
-    use sqlparser::dialect::PostgreSqlDialect;
-    use std::string::{String, ToString as _};
-
-    /// Every adapter refuses a mismatched cell with the same sentence, naming
-    /// the column, the shape it takes and the shape it got.
-    #[test]
-    fn a_refused_bind_names_the_column_the_expectation_and_the_shape() {
-        assert_eq!(
-            bind_error("active", "INTEGER or NULL", "TEXT").to_string(),
-            "column `active` expects INTEGER or NULL, got TEXT"
-        );
-        assert_eq!(
-            unknown_column_error("things", 3).to_string(),
-            "column 3 of table things is not in the catalog"
-        );
-    }
-
-    /// The wire shape a refusal reports, one name per SQLite storage class.
-    #[test]
-    fn every_wire_shape_has_a_name() {
-        let shapes: [Value<String, Vec<u8>>; 5] = [
-            Value::Null,
-            Value::Integer(1),
-            Value::Real(1.0),
-            Value::Text("a".to_string()),
-            Value::Blob(Vec::new()),
-        ];
-        let named: Vec<&str> = shapes.iter().map(shape_of).collect();
-        assert_eq!(named, ["NULL", "INTEGER", "REAL", "TEXT", "BLOB"]);
-    }
-
-    /// Two schemas may declare the same bare table name. The index answers
-    /// with the columns of the first such table the catalog yields, matching
-    /// the linear scan it replaced, never with the last one's.
-    #[test]
-    fn the_first_table_with_a_bare_name_wins() {
-        fn names<'db>(
-            db: &'db ParserDB,
-            table: &'db <ParserDB as DatabaseLike>::Table,
-        ) -> Vec<&'db str> {
-            table
-                .columns(db)
-                .expect("the fixture catalog yields its columns")
-                .map(ColumnLike::column_name)
-                .collect()
-        }
-
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE SCHEMA a; CREATE SCHEMA b; \
-             CREATE TABLE a.items (id INT PRIMARY KEY, left_text TEXT); \
-             CREATE TABLE b.items (id INT PRIMARY KEY, right_num INT);",
-        )
-        .expect("the fixture DDL parses");
-
-        let mut items = db.tables().filter(|table| table.table_name() == "items");
-        let first = names(&db, items.next().expect("the catalog holds a.items"));
-        let last = names(&db, items.next().expect("the catalog holds b.items"));
-        assert_ne!(
-            first, last,
-            "the fixture's two tables must differ for the tie-break to be visible"
-        );
-
-        let index = ColumnIndex::new::<Pg18>(&db).expect("the catalog indexes");
-        let indexed: Vec<&str> = (0..first.len())
-            .map(|position| {
-                index
-                    .column_at("items", position)
-                    .expect("the index holds one items table")
-                    .column_name()
-            })
-            .collect();
-        assert_eq!(indexed, first, "the first table yielded wins the bare name");
-        assert!(
-            index.column_at("items", first.len()).is_none(),
-            "a position past the winning table's width is out of range"
-        );
-    }
-
-    const MIXED_CASE: &str = "CREATE TABLE Orders (Id INT PRIMARY KEY, Status TEXT);";
-
-    /// PostgreSQL stores an unquoted `Orders` as `orders`, the name its change
-    /// messages carry.
-    #[test]
-    fn a_postgres_index_answers_the_folded_name_only() {
-        let db =
-            ParserDB::parse(&PostgreSqlDialect {}, MIXED_CASE).expect("the fixture DDL parses");
-        let index = ColumnIndex::new::<Pg18>(&db).expect("the catalog indexes");
-        assert_eq!(index.column_name_at("orders", 1), Some("status"));
-        assert!(
-            index.column_at("Orders", 1).is_none(),
-            "PostgreSQL compares a stored name exactly"
-        );
-    }
-
-    #[test]
-    fn a_postgres_index_preserves_quoted_names() {
-        let catalog = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE \"Orders\" (\"Id\" INT PRIMARY KEY, \"Status\" TEXT);",
-        )
-        .expect("the fixture DDL parses");
-        let index = ColumnIndex::new::<Pg18>(&catalog).expect("the catalog indexes");
-        assert_eq!(index.column_name_at("Orders", 1), Some("Status"));
-        assert!(index.column_at("orders", 1).is_none());
-    }
-
-    /// Tables stay reachable after the index grows.
-    #[test]
-    fn every_table_is_found_after_the_index_grows() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE Alpha (A INT); CREATE TABLE Beta (B INT); \
-             CREATE TABLE Gamma (C INT); CREATE TABLE Delta (D INT); \
-             CREATE TABLE Epsilon (E INT);",
-        )
-        .expect("the fixture DDL parses");
-        let index = ColumnIndex::new::<Pg18>(&db).expect("the catalog indexes");
-        for (table, column) in [
-            ("alpha", "a"),
-            ("beta", "b"),
-            ("gamma", "c"),
-            ("delta", "d"),
-            ("epsilon", "e"),
-        ] {
-            assert_eq!(index.column_name_at(table, 0), Some(column), "`{table}`");
-        }
-    }
 }

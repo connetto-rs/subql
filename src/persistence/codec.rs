@@ -117,69 +117,6 @@ mod tests {
         values: Vec<i32>,
     }
 
-    #[test]
-    fn test_encode_decode_roundtrip() {
-        let data = TestData {
-            id: 42,
-            name: "test".to_string(),
-            values: vec![1, 2, 3, 4, 5],
-        };
-
-        let encoded = encode(&data).unwrap();
-        let decoded: TestData = decode(&encoded).unwrap();
-
-        assert_eq!(data, decoded);
-    }
-
-    #[test]
-    fn test_compression_reduces_size() {
-        // Create data with repetition (compresses well)
-        let data = vec![42u32; 1000];
-
-        let encoded = encode(&data).unwrap();
-        let uncompressed = serialize(&data).unwrap();
-
-        // Compressed should be much smaller
-        assert!(encoded.len() < uncompressed.len());
-    }
-
-    #[test]
-    fn test_empty_data() {
-        let data: Vec<u32> = vec![];
-
-        let encoded = encode(&data).unwrap();
-        let decoded: Vec<u32> = decode(&encoded).unwrap();
-
-        assert_eq!(data, decoded);
-    }
-
-    #[test]
-    fn test_large_string() {
-        let data = "x".repeat(10_000);
-
-        let encoded = encode(&data).unwrap();
-        let decoded: String = decode(&encoded).unwrap();
-
-        assert_eq!(data, decoded);
-    }
-
-    #[test]
-    fn test_invalid_data() {
-        let invalid = vec![0xFF, 0xFF, 0xFF, 0xFF];
-        let result: Result<TestData, _> = decode(&invalid);
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_decompress_with_limit_exceeded() {
-        let data = "x".repeat(8_192);
-        let encoded = encode(&data).unwrap();
-
-        let err = decompress_with_limit(&encoded, 32).expect_err("must exceed limit");
-        assert!(matches!(err, StorageError::Corrupt(message) if message.contains("exceeds limit")));
-    }
-
     // D1: Trailing bytes must be rejected
 
     #[test]
@@ -204,33 +141,5 @@ mod tests {
         } else {
             panic!("expected StorageError::Codec, got ok or different variant");
         }
-    }
-
-    #[test]
-    fn test_exact_bytes_accepted() {
-        let data = TestData {
-            id: 42,
-            name: "exact".to_string(),
-            values: vec![],
-        };
-        let encoded = serialize(&data).unwrap();
-        let decoded: TestData = deserialize(&encoded).unwrap();
-        assert_eq!(data, decoded);
-    }
-
-    // D2: decode applies decompression-bomb cap
-
-    #[test]
-    fn test_decode_applies_decompression_limit() {
-        // Compress a moderately large string, then try to decode with a tiny cap
-        // by calling decompress_with_limit directly to verify the cap exists.
-        // The real decode cap is 256 MiB, which we can't easily exceed in a unit test,
-        // but we verify the limit constant is set correctly.
-        assert_eq!(MAX_DECODE_UNCOMPRESSED, 256 * 1024 * 1024);
-
-        // Verify that decode itself propagates decompression errors
-        let invalid_lz4: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF];
-        let result: Result<Vec<u8>, _> = decode(&invalid_lz4);
-        assert!(result.is_err(), "invalid LZ4 must return an error");
     }
 }

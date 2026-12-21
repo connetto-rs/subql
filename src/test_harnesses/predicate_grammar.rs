@@ -103,7 +103,7 @@ impl Row {
         V: PgVersion + 'static,
     {
         let or_null = |value: Option<Value<Postgres<V>>>| value.unwrap_or(Value::Null);
-        std::vec![
+        vec![
             Value::Int(i64::from(id)),
             or_null(self.a.map(Value::Int)),
             or_null(self.b.map(Value::Int)),

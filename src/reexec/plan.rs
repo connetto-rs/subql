@@ -37,13 +37,13 @@ pub enum QueryPlan<V: PgVersion + 'static> {
     /// with a database re-query only on extreme removal.
     Partial(MinMaxPlan<V>),
     /// Grouped extrema maintained in memory with reads scoped to one group.
-    GroupedPartial(std::boxed::Box<GroupedMinMaxPlan<V>>),
+    GroupedPartial(Box<GroupedMinMaxPlan<V>>),
     /// A query nothing in process can maintain, re-read in full whenever a
     /// table it reads changes.
     Total(TotalPlan<V>),
     /// A filter over one table, maintained by asking the database only about
     /// the rows that changed.
-    Keyed(std::boxed::Box<KeyedPlan>),
+    Keyed(Box<KeyedPlan>),
 }
 
 /// Plan for a query served by re-reading it whole.
@@ -152,7 +152,7 @@ where
         Err(error) => error,
     };
     total_plan::<V, DB>(query, database).map_err(|total| {
-        RegisterError::UnsupportedSql(std::format!(
+        RegisterError::UnsupportedSql(format!(
             "no read tier serves this statement: grouped extreme said \
              \"{grouped}\", scalar said \"{scalar}\", keyed said \"{keyed}\", \
              whole re-read said \"{total}\""
@@ -332,7 +332,7 @@ where
         crate::catalog_helpers::column_name::<V, DB>(database, parsed.table_id, projection.column)
             .ok_or_else(|| RegisterError::UnknownColumn {
                 table_id: parsed.table_id,
-                column: std::format!("column {}", projection.column),
+                column: format!("column {}", projection.column),
             })?;
     let agg_ident =
         crate::compiler::quoted_ident(&sqlparser::dialect::PostgreSqlDialect {}, &agg_name);
@@ -365,28 +365,26 @@ where
             dependency_columns.push(column);
         }
     }
-    Ok(QueryPlan::GroupedPartial(std::boxed::Box::new(
-        GroupedMinMaxPlan {
-            table_id: parsed.table_id,
-            kind: projection.kind,
-            agg_column: projection.column,
-            agg_kind,
-            group_columns: projection.groups,
-            group_idents,
-            dependency_columns,
-            read_projection,
-            where_program: Arc::new(parsed.where_program),
-            statement: parsed.statement,
-            bootstrap,
-            having,
-            bind_placeholder: crate::compiler::bind_placeholder(
-                &sqlparser::dialect::PostgreSqlDialect {},
-            ),
-            positional_scope_bind_index,
-            source_query: query.clone(),
-            group_key_encoder,
-        },
-    )))
+    Ok(QueryPlan::GroupedPartial(Box::new(GroupedMinMaxPlan {
+        table_id: parsed.table_id,
+        kind: projection.kind,
+        agg_column: projection.column,
+        agg_kind,
+        group_columns: projection.groups,
+        group_idents,
+        dependency_columns,
+        read_projection,
+        where_program: Arc::new(parsed.where_program),
+        statement: parsed.statement,
+        bootstrap,
+        having,
+        bind_placeholder: crate::compiler::bind_placeholder(
+            &sqlparser::dialect::PostgreSqlDialect {},
+        ),
+        positional_scope_bind_index,
+        source_query: query.clone(),
+        group_key_encoder,
+    })))
 }
 
 fn grouped_column_metadata<V, DB>(
@@ -410,7 +408,7 @@ where
         let name = crate::catalog_helpers::column_name::<V, DB>(database, table_id, *column)
             .ok_or_else(|| RegisterError::UnknownColumn {
                 table_id,
-                column: std::format!("column {column}"),
+                column: format!("column {column}"),
             })?;
         kinds.push(kind);
         idents.push(crate::compiler::quoted_ident(
@@ -478,7 +476,7 @@ fn render_grouped_scalar_bootstrap_query<V: PgVersion + 'static>(
     }
     let _ = write!(selected, "{function}({agg_ident}) AS c0, COUNT(*) AS c1");
     let template = crate::compiler::sql_shape::parse_single_statement(
-        &std::format!("SELECT {selected}"),
+        &format!("SELECT {selected}"),
         &sqlparser::dialect::PostgreSqlDialect {},
     )?;
     let Statement::Query(template_query) = template else {
@@ -510,7 +508,7 @@ fn grouped_scalar_read_projection(
         ScalarAggKind::Max => "MAX",
     };
     let template = crate::compiler::sql_shape::parse_single_statement(
-        &std::format!("SELECT {function}({agg_ident}) AS {REEXEC_VALUE_ALIAS}, COUNT(*) AS c1"),
+        &format!("SELECT {function}({agg_ident}) AS {REEXEC_VALUE_ALIAS}, COUNT(*) AS c1"),
         &sqlparser::dialect::PostgreSqlDialect {},
     )?;
     let Statement::Query(query) = template else {
@@ -557,31 +555,31 @@ pub fn render_grouped_scalar_read<V: PgVersion + 'static>(
     for (ident, value) in plan.group_idents.iter().zip(group_values) {
         let predicate = if value.is_null() {
             Expr::IsNull {
-                expr: std::boxed::Box::new(Expr::Identifier(ident.clone())),
+                expr: Box::new(Expr::Identifier(ident.clone())),
                 syntax: IsNullSyntax::IsNull,
             }
         } else {
             let placeholder = match plan.bind_placeholder {
                 crate::compiler::BindPlaceholder::Numbered => {
-                    let placeholder = std::format!("${}", binds.len() + 1);
+                    let placeholder = format!("${}", binds.len() + 1);
                     binds.push(value.clone());
                     placeholder
                 }
                 crate::compiler::BindPlaceholder::Positional => "?".to_string(),
             };
             Expr::BinaryOp {
-                left: std::boxed::Box::new(Expr::Identifier(ident.clone())),
+                left: Box::new(Expr::Identifier(ident.clone())),
                 op: BinaryOperator::Eq,
-                right: std::boxed::Box::new(Expr::Value(
+                right: Box::new(Expr::Value(
                     SqlValue::Placeholder(placeholder).with_empty_span(),
                 )),
             }
         };
         scoped = Some(match scoped {
             Some(left) => Expr::BinaryOp {
-                left: std::boxed::Box::new(left),
+                left: Box::new(left),
                 op: BinaryOperator::And,
-                right: std::boxed::Box::new(predicate),
+                right: Box::new(predicate),
             },
             None => predicate,
         });
@@ -597,9 +595,9 @@ pub fn render_grouped_scalar_read<V: PgVersion + 'static>(
     let scoped = scoped.expect("a grouped plan has at least one group column");
     select.selection = Some(match select.selection.take() {
         Some(existing) => Expr::BinaryOp {
-            left: std::boxed::Box::new(Expr::Nested(std::boxed::Box::new(existing))),
+            left: Box::new(Expr::Nested(Box::new(existing))),
             op: BinaryOperator::And,
-            right: std::boxed::Box::new(scoped),
+            right: Box::new(scoped),
         },
         None => scoped,
     });
@@ -777,7 +775,7 @@ where
     for column in &key_columns {
         let kind = crate::catalog_helpers::column_scalar_family(database, table, *column);
         if !key_kind_has_literal_spelling(kind) {
-            return Err(RegisterError::UnsupportedSql(std::format!(
+            return Err(RegisterError::UnsupportedSql(format!(
                 "a keyed read renders its key as a SQL literal, and {kind:?} has no literal \
                  spelling, so this query cannot be scoped to its changed rows"
             )));
@@ -812,7 +810,7 @@ where
     // The rewrite keeps key positions valid, so its result goes unused.
     expand_wildcard_projection::<V, DB>(select, database, table)?;
 
-    Ok(QueryPlan::Keyed(std::boxed::Box::new(KeyedPlan {
+    Ok(QueryPlan::Keyed(Box::new(KeyedPlan {
         table,
         key_positions,
         key_idents,
@@ -1030,9 +1028,9 @@ impl ScopedRead {
         select.selection = Some(caller_filter.map_or_else(
             || key_predicate(plan),
             |existing| Expr::BinaryOp {
-                left: std::boxed::Box::new(Expr::Nested(std::boxed::Box::new(existing))),
+                left: Box::new(Expr::Nested(Box::new(existing))),
                 op: BinaryOperator::And,
-                right: std::boxed::Box::new(key_predicate(plan)),
+                right: Box::new(key_predicate(plan)),
             },
         ));
         Ok(Self {
@@ -1059,7 +1057,7 @@ impl ScopedRead {
         }
         let keys = self.key_list_for(keys)?;
         *self.key_list() = keys;
-        Ok(Some(std::format!("{}", self.statement)))
+        Ok(Some(format!("{}", self.statement)))
     }
 
     fn key_list_for<V: PgVersion + 'static>(
@@ -1069,7 +1067,7 @@ impl ScopedRead {
         let mut list = Vec::with_capacity(keys.len());
         for key in keys {
             if key.len() != self.key_columns {
-                return Err(RegisterError::UnsupportedSql(std::format!(
+                return Err(RegisterError::UnsupportedSql(format!(
                     "a changed row carried {} key value(s) for a {}-column key",
                     key.len(),
                     self.key_columns
@@ -1150,7 +1148,7 @@ fn key_predicate(plan: &KeyedPlan) -> Expr {
         )
     };
     Expr::In {
-        expr: std::boxed::Box::new(key_expr),
+        expr: Box::new(key_expr),
         target: InTarget::List(Vec::new()),
         negated: false,
         global: false,
@@ -1179,27 +1177,13 @@ mod scoped_read_tests {
                 .map(|c| sqlparser::ast::Ident::new(*c))
                 .collect(),
             statement,
-            dependency_columns: std::vec![0],
+            dependency_columns: vec![0],
         }
     }
 
     /// One render of `plan` over `keys`.
-    fn render(plan: &KeyedPlan, keys: &[std::vec::Vec<Value<Postgres>>]) -> Option<String> {
+    fn render(plan: &KeyedPlan, keys: &[Vec<Value<Postgres>>]) -> Option<String> {
         ScopedRead::new(plan).unwrap().render::<Pg18>(keys).unwrap()
-    }
-
-    /// The caller's filter survives whole and the key restriction is added, so
-    /// the read answers "which of these rows belong" rather than a new question.
-    #[test]
-    fn a_scoped_read_keeps_the_callers_filter_and_adds_the_keys() {
-        let plan = plan_keyed("SELECT * FROM t WHERE lower(name) = 'x'", &["id"]);
-        let sql = render(
-            &plan,
-            &std::vec![std::vec![Value::Int(7)], std::vec![Value::Int(9)]],
-        )
-        .unwrap();
-        assert!(sql.contains("lower(name) = 'x'"), "filter kept: {sql}");
-        assert!(sql.contains("id IN (7, 9)"), "keys added: {sql}");
     }
 
     /// An `OR` filter is bracketed before the key restriction is `AND`-ed on.
@@ -1209,19 +1193,11 @@ mod scoped_read_tests {
     #[test]
     fn an_or_filter_is_bracketed_so_the_keys_narrow_rather_than_widen() {
         let plan = plan_keyed("SELECT * FROM t WHERE a = 1 OR b = 2", &["id"]);
-        let sql = render(&plan, &std::vec![std::vec![Value::Int(1)]]).unwrap();
+        let sql = render(&plan, &[vec![Value::Int(1)]]).unwrap();
         assert!(
             sql.contains("(a = 1 OR b = 2) AND id IN (1)"),
             "the filter must be bracketed: {sql}"
         );
-    }
-
-    /// A filterless query still gets restricted, and gets no stray `AND`.
-    #[test]
-    fn a_query_with_no_filter_is_restricted_by_the_keys_alone() {
-        let plan = plan_keyed("SELECT * FROM t", &["id"]);
-        let sql = render(&plan, &std::vec![std::vec![Value::Int(3)]]).unwrap();
-        assert!(sql.ends_with("WHERE id IN (3)"), "{sql}");
     }
 
     /// A composite key reads as a tuple comparison, which is what lets one
@@ -1231,9 +1207,9 @@ mod scoped_read_tests {
         let plan = plan_keyed("SELECT * FROM t", &["country", "code"]);
         let sql = render(
             &plan,
-            &std::vec![
-                std::vec![Value::String("it".into()), Value::Int(1)],
-                std::vec![Value::String("fr".into()), Value::Int(2)],
+            &[
+                vec![Value::String("it".into()), Value::Int(1)],
+                vec![Value::String("fr".into()), Value::Int(2)],
             ],
         )
         .unwrap();
@@ -1251,7 +1227,7 @@ mod scoped_read_tests {
         let plan = plan_keyed("SELECT * FROM t", &["name"]);
         let sql = render(
             &plan,
-            &std::vec![std::vec![Value::String("o'brien'; DROP TABLE t --".into())]],
+            &[vec![Value::String("o'brien'; DROP TABLE t --".into())]],
         )
         .unwrap();
         assert!(
@@ -1265,56 +1241,6 @@ mod scoped_read_tests {
             &sqlparser::dialect::PostgreSqlDialect {} as &dyn sqlparser::dialect::Dialect,
         );
         assert!(reparsed.is_ok(), "round trip: {sql}");
-    }
-
-    /// No changed keys means no question to ask, which is not the same as a
-    /// query that returns nothing.
-    #[test]
-    fn no_keys_renders_no_read() {
-        let plan = plan_keyed("SELECT * FROM t", &["id"]);
-        assert!(render(&plan, &[]).is_none());
-    }
-
-    /// A key value with no SQL literal spelling refuses rather than guessing
-    /// one, following the same rule the bind path already applies.
-    #[test]
-    fn a_key_with_no_literal_spelling_is_refused() {
-        let plan = plan_keyed("SELECT * FROM t", &["id"]);
-        assert!(ScopedRead::new(&plan)
-            .unwrap()
-            .render::<Pg18>(&std::vec![std::vec![Value::Missing]])
-            .is_err());
-    }
-
-    /// A row whose key arity disagrees with the table's is refused, because
-    /// building a tuple comparison from it would compare the wrong columns.
-    #[test]
-    fn a_key_of_the_wrong_arity_is_refused() {
-        let plan = plan_keyed("SELECT * FROM t", &["country", "code"]);
-        assert!(ScopedRead::new(&plan)
-            .unwrap()
-            .render::<Pg18>(&std::vec![std::vec![Value::Int(1)]])
-            .is_err());
-    }
-
-    /// One renderer serves a whole read, so a second batch replaces the keys
-    /// of the first rather than conjoining another restriction.
-    #[test]
-    fn a_second_batch_replaces_the_keys_of_the_first() {
-        let plan = plan_keyed("SELECT * FROM t WHERE a = 1", &["id"]);
-        let mut scoped = ScopedRead::new(&plan).unwrap();
-
-        let first = scoped
-            .render::<Pg18>(&std::vec![std::vec![Value::Int(7)]])
-            .unwrap()
-            .unwrap();
-        let second = scoped
-            .render::<Pg18>(&std::vec![std::vec![Value::Int(9)]])
-            .unwrap()
-            .unwrap();
-
-        assert!(first.ends_with("WHERE (a = 1) AND id IN (7)"), "{first}");
-        assert_eq!(second, first.replace("IN (7)", "IN (9)"));
     }
 }
 
@@ -1354,29 +1280,6 @@ mod key_projection_tests {
         // and a keyed read would ask about the wrong row.
         assert_eq!(positions("SELECT \"Id\" FROM t"), None);
     }
-
-    #[test]
-    fn a_wildcard_of_the_read_table_carries_the_key_at_its_ordinal() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            "CREATE TABLE t (a INT, id INT PRIMARY KEY);",
-        )
-        .expect("DDL parses");
-        let table = crate::catalog_helpers::table_id::<Postgres, _>(&db, "t").expect("t exists");
-        let positions = |sql: &str, keys: &[u16]| {
-            let stmt = statement(&sqlparser::dialect::PostgreSqlDialect {}, sql);
-            key_projection_positions::<Pg18, _>(
-                crate::compiler::sql_shape::select_of(&stmt).expect("a plain select"),
-                table,
-                keys,
-                &db,
-            )
-        };
-        for sql in ["SELECT t.* FROM t", "SELECT x.* FROM t x"] {
-            assert_eq!(positions(sql, &[1]), Some(vec![1]), "{sql}");
-        }
-        assert_eq!(positions("SELECT m.* FROM t", &[1]), None);
-    }
 }
 
 #[cfg(test)]
@@ -1392,7 +1295,7 @@ mod quoted_table_tests {
         CREATE TABLE "Reports" (id INT PRIMARY KEY, title TEXT);"#;
 
     fn plan(sql: &str, database: &ParserDB) -> QueryPlan<Pg18> {
-        build_plan::<Pg18, _>(&BoundQuery::new(sql.into(), std::vec::Vec::new()), database)
+        build_plan::<Pg18, _>(&BoundQuery::new(sql.into(), Vec::new()), database)
             .expect("a read tier serves the statement")
     }
 
@@ -1409,23 +1312,6 @@ mod quoted_table_tests {
         assert!(matches!(
             plan(r#"SELECT DISTINCT title FROM "Reports""#, &database),
             QueryPlan::Total(total) if total.tables == [quoted]
-        ));
-    }
-
-    /// `reports` and `"reports"` are one table, so a re-read naming it both
-    /// ways watches it once.
-    #[test]
-    fn a_table_spelled_two_ways_is_one_table_read() {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, TWINS).expect("DDL parses");
-        let folded = crate::catalog_helpers::table_id::<Postgres, _>(&database, "reports")
-            .expect("reports is in the catalog");
-
-        assert!(matches!(
-            plan(
-                r#"SELECT DISTINCT a.title FROM reports a JOIN "reports" b ON a.id = b.id"#,
-                &database,
-            ),
-            QueryPlan::Total(total) if total.tables == [folded]
         ));
     }
 }

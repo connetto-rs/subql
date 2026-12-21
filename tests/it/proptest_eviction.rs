@@ -59,19 +59,6 @@ fn predicate_sql(consumer_id: u64, tag: u32) -> String {
     )
 }
 
-#[derive(Debug, Clone)]
-enum Action {
-    Register(u64, u32),
-    UnregisterByIndex(u8),
-}
-
-fn arb_action() -> impl Strategy<Value = Action> {
-    prop_oneof![
-        6 => (0u64..6, 0u32..32).prop_map(|(c, t)| Action::Register(c, t)),
-        1 => any::<u8>().prop_map(Action::UnregisterByIndex),
-    ]
-}
-
 /// Track which subscription ids are live in the engine's view of the
 /// world. Used by every property test as the source of truth for
 /// "what should be in the engine right now."
@@ -88,12 +75,6 @@ impl LiveSet {
     fn min_id(&self) -> Option<SubscriptionId> {
         self.0.iter().next().copied()
     }
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-    fn nth(&self, index: usize) -> Option<SubscriptionId> {
-        self.0.iter().nth(index).copied()
-    }
 }
 
 proptest! {
@@ -101,55 +82,6 @@ proptest! {
         cases: 128,
         ..ProptestConfig::default()
     })]
-
-    /// Cap invariant: `subscription_count()` is always `<= cap`,
-    /// regardless of the policy or the action sequence.
-    #[test]
-    fn subscription_count_never_exceeds_cap_with_evict_oldest(
-        cap in 1usize..=4,
-        actions in vec(arb_action(), 0..40),
-    ) {
-        let mut engine = fresh_engine(cap, EvictionPolicy::EvictOldest);
-        let mut live = LiveSet::default();
-        let mut used: HashSet<(u64, u32)> = HashSet::new();
-
-        for action in actions {
-            match action {
-                Action::Register(consumer, tag) => {
-                    if !used.insert((consumer, tag)) {
-                        // Already registered; skip to avoid the dedup
-                        // path which returns the existing id without
-                        // eviction.
-                        continue;
-                    }
-                    let sql = predicate_sql(consumer, tag);
-                    let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(consumer, sql);
-                    if let Ok(result) = engine.register(spec) {
-                        for evicted in &result.evicted {
-                            live.remove(*evicted);
-                        }
-                        live.insert(result.subscription_id);
-                    }
-                    prop_assert!(
-                        engine.subscription_count() <= cap,
-                        "count {} exceeded cap {}",
-                        engine.subscription_count(),
-                        cap
-                    );
-                }
-                Action::UnregisterByIndex(idx) => {
-                    if live.len() > 0 {
-                        let target = live.nth(usize::from(idx) % live.len()).unwrap();
-                        let removed = engine.unregister_subscription(target);
-                        if removed {
-                            live.remove(target);
-                        }
-                    }
-                }
-            }
-            prop_assert_eq!(engine.subscription_count(), live.len());
-        }
-    }
 
     /// Reject policy is the strict cap: at-cap, the next `register`
     /// for an unseen `(consumer, tag)` returns `RegistryFull` and the

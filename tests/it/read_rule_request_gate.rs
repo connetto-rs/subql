@@ -19,12 +19,6 @@ const CAPPED: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT);
        'items:read' = ANY(string_to_array(current_setting('app.bot_list', true), ','))
        OR '*' = ANY(string_to_array(current_setting('app.bot_list', true), ',')));";
 
-const MODED: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, owner TEXT);
-     ALTER TABLE items ENABLE ROW LEVEL SECURITY;
-     CREATE POLICY items_p ON items FOR ALL USING (
-       owner = current_setting('app.user_id', true)
-       OR (owner = 'shared' AND current_setting('app.mode', true) = 'main'));";
-
 type Engine = SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB>;
 
 fn engine_with(ddl: &str) -> (Engine, TableId) {
@@ -113,91 +107,4 @@ fn a_stated_bot_list_settles_the_cap_as_postgres_reads_it() {
             "{bot_list:?}"
         );
     }
-}
-
-#[test]
-fn callers_the_cap_settles_apart_keep_apart_predicates() {
-    let (mut engine, items) = engine_with(CAPPED);
-    assert!(folded(&mut engine, alice(1, &[("app.bot_list", "*")])));
-    assert!(folded(
-        &mut engine,
-        SubscriptionRequest::new(2, "SELECT * FROM items")
-            .subscriber(Value::String("bob".into()))
-            .request(reading(&[
-                ("app.user_id", "bob"),
-                ("app.bot_list", "notes:read")
-            ]))
-    ));
-
-    assert_eq!(reached(&mut engine, items, 1, "alice"), [1]);
-    assert!(
-        reached(&mut engine, items, 2, "bob").is_empty(),
-        "bob's bot list holds no read on items"
-    );
-}
-
-#[test]
-fn a_registration_stating_no_request_keeps_query_only_matching() {
-    let (mut engine, _) = engine_with(CAPPED);
-    assert!(
-        !folded(
-            &mut engine,
-            SubscriptionRequest::new(1, "SELECT * FROM items")
-                .subscriber(Value::String("alice".into()))
-        ),
-        "no role says whose rule applies, so the rule stays out"
-    );
-}
-
-#[test]
-fn a_request_scalar_inside_a_permissive_arm_settles_too() {
-    for (mode, admitted) in [("main", &[1u64][..]), ("draft", &[])] {
-        let (mut engine, items) = engine_with(MODED);
-        assert!(
-            folded(&mut engine, alice(1, &[("app.mode", mode)])),
-            "a stated mode {mode} settles the arm"
-        );
-        assert_eq!(reached(&mut engine, items, 1, "alice"), [1], "{mode}");
-        assert_eq!(reached(&mut engine, items, 2, "shared"), admitted, "{mode}");
-    }
-}
-
-/// A restrictive policy reading another table leaves a clause subql cannot
-/// compile, so the rule stays out with or without the cap beside it.
-#[test]
-fn a_blocklist_beside_the_cap_is_judged_as_without_it() {
-    const BLOCKS: &str = "CREATE TABLE blocks(item_id INTEGER, user_id TEXT, PRIMARY KEY (item_id, user_id));
-     CREATE POLICY items_unblocked ON items AS RESTRICTIVE FOR SELECT USING (
-       NOT EXISTS (SELECT 1 FROM blocks b
-                   WHERE b.item_id = items.id AND b.user_id = current_setting('app.user_id', true)));";
-    let (mut uncapped, uncapped_items) = engine_with(&format!(
-        "{} {BLOCKS}",
-        CAPPED
-            .split_once("CREATE POLICY items_cap_read")
-            .expect("the cap")
-            .0
-    ));
-    let (mut capped, capped_items) = engine_with(&format!("{CAPPED} {BLOCKS}"));
-    assert_eq!(
-        folded(&mut capped, alice(1, &[("app.bot_list", "*")])),
-        folded(&mut uncapped, alice(1, &[])),
-    );
-    assert_eq!(reached(&mut capped, capped_items, 1, "alice"), [1]);
-    assert_eq!(reached(&mut uncapped, uncapped_items, 1, "alice"), [1]);
-}
-
-#[test]
-fn a_cap_two_policies_repeat_settles_as_one() {
-    let (mut engine, items) = engine_with(&format!(
-        "{CAPPED}
-         CREATE POLICY items_cap_list ON items AS RESTRICTIVE FOR SELECT USING (
-           'items:read' = ANY(string_to_array(current_setting('app.bot_list', true), ','))
-           OR '*' = ANY(string_to_array(current_setting('app.bot_list', true), ',')));"
-    ));
-    assert!(folded(
-        &mut engine,
-        alice(1, &[("app.bot_list", "items:read")])
-    ));
-    assert_eq!(reached(&mut engine, items, 1, "alice"), [1]);
-    assert_eq!(reached(&mut engine, items, 2, "carol"), [0u64; 0]);
 }

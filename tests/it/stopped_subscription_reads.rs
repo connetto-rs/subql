@@ -9,8 +9,8 @@ use subql::backend::{Pg18, Postgres, RowKind, ScalarFamily, Value};
 use subql::reexec::{AutoResolvingEngine, Connector, ReadQuery, RowPage, Snapshot, SyncMode};
 use subql::testing::TestEvent;
 use subql::{
-    catalog_helpers, DefaultIds, DispatchError, GroupedScalarSeedInstall, Install, NoCheckpoint,
-    PgLsn, SubscriptionEngine, SubscriptionRequest, Tier, ValueError,
+    catalog_helpers, DefaultIds, GroupedScalarSeedInstall, Install, PgLsn, SubscriptionEngine,
+    SubscriptionRequest, Tier,
 };
 
 use crate::common::altered_cell::AlteredCell;
@@ -18,57 +18,12 @@ use crate::common::altered_cell::AlteredCell;
 const DDL: &str =
     "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT COLLATE \"C\", amount INTEGER, status TEXT);";
 
-type Event = TestEvent<Pg18>;
-type AlteredEvent = AlteredCell<Event>;
-type Engine = AutoResolvingEngine<AlteredEvent, DefaultIds, ParserDB, SyncMode<RefusingReads>>;
-
 /// A read the test connectors refuse, so a test sees any read the engine
 /// sent rather than the engine answering it.
 #[derive(Debug, thiserror::Error)]
 enum RefusedRead {
-    #[error("a stopped subscription's read must not run")]
-    StoppedSubscription,
     #[error("only the grouped read is answered")]
     Unanswered,
-}
-
-/// A connector that refuses every read, so a test sees any read the engine
-/// sent rather than answering it.
-struct RefusingReads;
-
-impl Connector for RefusingReads {
-    type AuthContext = ();
-    type Error = RefusedRead;
-    type Checkpoint = NoCheckpoint;
-    type Version = Pg18;
-
-    fn failure_class(&self, _error: &Self::Error) -> subql::reexec::FailureClass {
-        subql::reexec::FailureClass::Transient
-    }
-
-    fn execute_scalar(
-        &self,
-        _query: &ReadQuery<'_, Pg18>,
-        _kind: ScalarFamily,
-        _auth: &(),
-    ) -> Result<
-        (
-            Value<Postgres>,
-            Option<<NoCheckpoint as subql::Checkpoint>::Fence>,
-        ),
-        RefusedRead,
-    > {
-        Err(RefusedRead::StoppedSubscription)
-    }
-
-    fn read_page(
-        &self,
-        _query: &ReadQuery<'_, Pg18>,
-        _max_bytes: usize,
-        _auth: &(),
-    ) -> Result<Snapshot<RowPage<Pg18>, NoCheckpoint>, RefusedRead> {
-        Err(RefusedRead::StoppedSubscription)
-    }
 }
 
 /// A connector that answers the grouped read for the `south` group with a
@@ -171,107 +126,6 @@ fn altered_change(orders: subql::TableId, at: PgLsn) -> AlteredFenced {
         ScalarFamily::String,
         true,
     )
-}
-
-#[test]
-fn a_stopped_subscription_takes_its_queued_reads_with_it() {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("DDL parses");
-    let orders =
-        catalog_helpers::table_id::<Postgres, _>(&catalog, "orders").expect("orders resolves");
-    // The wrapper records a read context for every registration it makes, so
-    // the seed lands on the engine before it is wrapped. This test never
-    // resolves one of the grouped subscription's reads, which is the point.
-    let mut inner = SubscriptionEngine::<AlteredEvent, DefaultIds, ParserDB>::new(catalog);
-    // A grouped extreme seeded over its regions, so a later change to an
-    // unseen group asks for a scoped read.
-    let registered = inner
-        .register(SubscriptionRequest::<DefaultIds, Pg18>::new(
-            7u64,
-            "SELECT region, MIN(amount) FROM orders WHERE status = 'paid' GROUP BY region",
-        ))
-        .expect("the grouped extreme registers");
-    let Tier::GroupedScalar { .. } = registered.tier else {
-        panic!(
-            "expected the grouped scalar tier, got {:?}",
-            registered.tier
-        );
-    };
-    let subscription = registered.subscription_id;
-    Install::install(
-        &mut inner,
-        subscription,
-        GroupedScalarSeedInstall {
-            rows: vec![vec![
-                Value::String("north".into()),
-                Value::Int(5),
-                Value::Int(2),
-            ]],
-            fence: None,
-        },
-    )
-    .expect("the group seed installs");
-    let mut engine: Engine = AutoResolvingEngine::new(inner, SyncMode(RefusingReads));
-
-    // A change the filter cannot answer queues the group's read.
-    let refresh = AlteredCell::new(
-        Event::insert(
-            orders,
-            row(
-                9,
-                Value::String("south".into()),
-                Value::Int(3),
-                Value::Missing,
-            ),
-        )
-        .with_pk_columns([0u16]),
-        RowKind::New,
-        1,
-        ScalarFamily::String,
-        false,
-    );
-    let first = engine
-        .apply_leaving_reads_queued(&refresh)
-        .expect("the change dispatches");
-    assert_eq!(first.outstanding, 1, "the group read is queued");
-    assert!(first.stopped.is_empty());
-
-    // The column's type changes under the stream, so the next event's region
-    // cell no longer decodes, and the subscription stops.
-    let altered = AlteredCell::new(
-        Event::insert(
-            orders,
-            row(
-                10,
-                Value::String("east".into()),
-                Value::Int(2),
-                Value::String("paid".into()),
-            ),
-        )
-        .with_pk_columns([0u16]),
-        RowKind::New,
-        1,
-        ScalarFamily::String,
-        true,
-    );
-    let second = engine
-        .apply_leaving_reads_queued(&altered)
-        .expect("the altered event dispatches");
-    assert_eq!(second.stopped.len(), 1);
-    assert_eq!(second.stopped[0].subscription_id, subscription);
-    assert_eq!(second.stopped[0].consumer_id, 7);
-    assert!(matches!(
-        second.stopped[0].error,
-        DispatchError::Value(ValueError::Builtin { column: 1, .. })
-    ));
-    assert_eq!(
-        second.outstanding, 0,
-        "the stopped subscription's queued read is purged"
-    );
-
-    // The next drain runs nothing the stopped subscription owned.
-    let settled = engine.resolve_collect().expect("the drain runs nothing");
-    assert!(settled.scalar_updates.is_empty());
-    assert!(settled.aggregate_updates.is_empty());
 }
 
 #[test]

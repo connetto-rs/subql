@@ -39,7 +39,7 @@ fn reconstruct_diff<V: PgVersion + 'static, DB: DatabaseLike, R: RefusalView>(
     refusals: &R,
 ) -> Result<ReconstructedDiff, ApplyError> {
     match ParsedDiffSet::parse(bytes).map_err(|err| {
-        ingest_error(std::format!(
+        ingest_error(format!(
             "failed to parse uploaded SQLite session diffset bytes: {err}"
         ))
     })? {
@@ -289,17 +289,17 @@ fn catalog_table<V: PgVersion + 'static, DB: DatabaseLike>(
 ) -> QueryResult<SimpleTable> {
     let table_id = crate::catalog_helpers::table_id_by_diffset_name(catalog, name)
         .map_err(|error| {
-            ingest_error(std::format!(
+            ingest_error(format!(
                 "uploaded patchset names table `{name}`, which more than one catalog table answers: {error}"
             ))
         })?
         .ok_or_else(|| {
-            ingest_error(std::format!(
+            ingest_error(format!(
                 "uploaded patchset names table `{name}`, which is absent from the catalog"
             ))
         })?;
     crate::catalog_helpers::simple_table::<V, DB>(catalog, table_id).map_err(|error| {
-        ingest_error(std::format!(
+        ingest_error(format!(
             "catalog table `{name}` could not be resolved to a schema: {error}"
         ))
     })
@@ -314,5 +314,5 @@ fn ingest_error(message: impl Into<String>) -> diesel::result::Error {
 
 /// Map a `sqlite-diff-rs` op reconstruction error to a diesel error.
 fn op_error(err: &sqlite_diff_rs::Error) -> diesel::result::Error {
-    ingest_error(std::format!("failed to reconstruct patchset op: {err}"))
+    ingest_error(format!("failed to reconstruct patchset op: {err}"))
 }

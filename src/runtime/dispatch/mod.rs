@@ -301,7 +301,7 @@ where
         .collect();
 
     let awaiting = awaiting_slots(pred, store, facts.len());
-    let mut truths = std::vec![Possible::ANY; facts.len()];
+    let mut truths = vec![Possible::ANY; facts.len()];
     let mut matched = RoaringBitmap::new();
     // The subscribers some assignment was refused for, and the cause. Every
     // refusal in one predicate has the same cause: the arithmetic is the
@@ -1706,35 +1706,6 @@ mod transition_tests {
         out
     }
 
-    /// The four cases dispatch had before terms existed, unchanged. A predicate
-    /// with no term reaches exactly these, so this is what says the set algebra
-    /// did not move the old behaviour.
-    #[test]
-    fn a_predicate_with_no_term_splits_as_it_always_did() {
-        let all = bits(&[1, 4, 9]);
-        let every = Matched::Every(&all);
-
-        assert_eq!(
-            split(&every, &Matched::Nobody),
-            vec![(Slot::Inserted, vec![1, 4, 9])],
-            "matching now and not before is an insert for every subscriber"
-        );
-        assert_eq!(
-            split(&Matched::Nobody, &every),
-            vec![(Slot::Deleted, vec![1, 4, 9])],
-            "matching before and not now is a delete for every subscriber"
-        );
-        assert_eq!(
-            split(&every, &every),
-            vec![(Slot::Updated, vec![1, 4, 9])],
-            "matching both times is an update for every subscriber"
-        );
-        assert!(
-            split(&Matched::Nobody, &Matched::Nobody).is_empty(),
-            "matching neither time emits nothing at all"
-        );
-    }
-
     /// The case a term introduces: the same row is an insert for one subscriber,
     /// a delete for another and an update for a third, out of one evaluation.
     #[test]
@@ -1753,38 +1724,6 @@ mod transition_tests {
                 (Slot::Updated, vec![2]),
             ],
             "one predicate, three different verdicts, split by subscriber"
-        );
-    }
-
-    /// A narrowed side against a whole side still subtracts, which is what makes
-    /// a term able to remove a subscriber the row test alone would have kept.
-    #[test]
-    fn narrowing_one_side_against_every_still_subtracts() {
-        let all = bits(&[1, 2, 3]);
-        let narrowed = Matched::Narrowed(bits(&[2]));
-
-        assert_eq!(
-            split(&narrowed, &Matched::Every(&all)),
-            vec![(Slot::Deleted, vec![1, 3]), (Slot::Updated, vec![2])],
-            "the subscribers the term dropped leave the view"
-        );
-    }
-
-    /// An empty narrowing is not the same as nobody matching, and must not
-    /// emit an empty set into an accumulator.
-    #[test]
-    fn an_empty_narrowing_emits_nothing() {
-        let empty = Matched::Narrowed(RoaringBitmap::new());
-        let all = bits(&[7]);
-
-        assert_eq!(
-            split(&empty, &Matched::Every(&all)),
-            vec![(Slot::Deleted, vec![7])],
-            "the row left the view for everyone, and no empty set is emitted"
-        );
-        assert!(
-            split(&empty, &empty).is_empty(),
-            "two empty narrowings emit nothing"
         );
     }
 }

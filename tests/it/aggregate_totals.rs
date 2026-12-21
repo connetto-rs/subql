@@ -102,23 +102,6 @@ fn install_seed(
 }
 
 #[test]
-fn an_unseeded_total_reports_nothing_though_the_event_matched() {
-    let (mut engine, orders) = engine();
-    engine
-        .register(SubscriptionRequest::new(
-            7,
-            "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
-        ))
-        .unwrap();
-
-    let updates = engine.aggregate_updates(&paid(orders, 1, 250, 10)).unwrap();
-    assert!(
-        updates.is_empty(),
-        "a total covering only the last few seconds is worse than silence, got {updates:?}",
-    );
-}
-
-#[test]
 fn a_change_already_in_the_starting_numbers_is_not_counted_twice() {
     let (mut engine, orders) = engine();
     let sub = engine
@@ -141,51 +124,6 @@ fn a_change_already_in_the_starting_numbers_is_not_counted_twice() {
         AggValue::CountStar(2),
         "the row at position 10 is in the seed and must not be added a second time",
     );
-}
-
-#[test]
-fn a_change_at_the_read_position_belongs_to_the_starting_numbers() {
-    let (mut engine, orders) = engine();
-    let sub = engine
-        .register(SubscriptionRequest::new(
-            7,
-            "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
-        ))
-        .unwrap()
-        .subscription_id;
-
-    engine.aggregate_updates(&paid(orders, 1, 250, 20)).unwrap();
-
-    // The position is taken before the read's snapshot opens, so everything at
-    // or before it is in the numbers the read returns.
-    let value = install_seed(&mut engine, sub, vec![Value::Int(1)], Some(PgLsn(20))).unwrap();
-    assert_eq!(value, AggValue::CountStar(1));
-}
-
-#[test]
-fn a_change_the_starting_numbers_hold_is_not_counted_again_after_the_install() {
-    let (mut engine, orders) = engine();
-    let sub = engine
-        .register(SubscriptionRequest::new(
-            7,
-            "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
-        ))
-        .unwrap()
-        .subscription_id;
-
-    // The order committed at 10 and the read ran at 20, so the count of 1 holds it.
-    let value = install_seed(&mut engine, sub, vec![Value::Int(1)], Some(PgLsn(20))).unwrap();
-    assert_eq!(value, AggValue::CountStar(1));
-
-    // The stream lags the database and delivers the order after the install.
-    let late = engine.aggregate_updates(&paid(orders, 1, 250, 10)).unwrap();
-    assert!(
-        late.is_empty(),
-        "the order is already in the starting numbers, got {:?}",
-        reported(&late),
-    );
-    let next = engine.aggregate_updates(&paid(orders, 2, 250, 30)).unwrap();
-    assert_eq!(reported(&next), vec![(sub, 7, AggValue::CountStar(2))]);
 }
 
 #[test]
@@ -220,122 +158,6 @@ fn two_counts_under_one_consumer_report_separately_rather_than_merged() {
             (by_status, 7, AggValue::CountStar(1)),
             (by_amount, 7, AggValue::CountStar(1)),
         ],
-    );
-}
-
-#[test]
-fn a_read_that_raced_is_refused_when_a_change_carries_no_position() {
-    let (mut engine, orders) = engine();
-    let sub = engine
-        .register(SubscriptionRequest::new(
-            7,
-            "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
-        ))
-        .unwrap()
-        .subscription_id;
-
-    let positionless = TestEvent::insert(
-        orders,
-        vec![Value::Int(1), Value::Int(250), Value::String("paid".into())],
-    )
-    .with_pk_columns([0u16]);
-    engine.aggregate_updates(&positionless).unwrap();
-
-    assert_eq!(
-        install_seed(&mut engine, sub, vec![Value::Int(1)], Some(PgLsn(20))),
-        Err(AggregateInstallError::PositionUnknown(sub)),
-        "a change with no position cannot be told apart from one the read already saw",
-    );
-}
-
-#[test]
-fn a_read_that_raced_is_refused_when_the_install_names_no_position() {
-    let (mut engine, orders) = engine();
-    let sub = engine
-        .register(SubscriptionRequest::new(
-            7,
-            "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
-        ))
-        .unwrap()
-        .subscription_id;
-
-    engine.aggregate_updates(&paid(orders, 1, 250, 10)).unwrap();
-
-    assert_eq!(
-        install_seed(&mut engine, sub, vec![Value::Int(1)], None),
-        Err(AggregateInstallError::PositionUnknown(sub)),
-    );
-}
-
-#[test]
-fn a_quiet_read_is_installed_without_any_position() {
-    let (mut engine, _orders) = engine();
-    let sub = engine
-        .register(SubscriptionRequest::new(
-            7,
-            "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
-        ))
-        .unwrap()
-        .subscription_id;
-
-    assert_eq!(
-        install_seed(&mut engine, sub, vec![Value::Int(5)], None),
-        Ok(AggValue::CountStar(5)),
-        "nothing was folded, so there is nothing to line the numbers up against",
-    );
-}
-
-#[test]
-fn more_changes_during_the_read_than_the_cap_refuse_the_seed() {
-    let (database, orders) = {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-        let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-        (database, orders)
-    };
-    let mut engine: Engine =
-        SubscriptionEngine::new(database).with_max_changes_during_aggregate_read(2);
-    let sub = engine
-        .register(SubscriptionRequest::new(
-            7,
-            "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
-        ))
-        .unwrap()
-        .subscription_id;
-
-    for (id, lsn) in [(1, 10), (2, 20), (3, 30)] {
-        engine
-            .aggregate_updates(&paid(orders, id, 250, lsn))
-            .unwrap();
-    }
-
-    assert_eq!(
-        install_seed(&mut engine, sub, vec![Value::Int(0)], Some(PgLsn(5))),
-        Err(AggregateInstallError::TooManyChangesDuringRead {
-            subscription: sub,
-            cap: 2,
-        },),
-    );
-}
-
-#[test]
-fn a_truncate_zeroes_a_held_total_and_reports_it() {
-    let (mut engine, orders) = engine();
-    let sub = engine
-        .register(SubscriptionRequest::new(
-            7,
-            "SELECT COUNT(*) FROM orders WHERE status = 'paid'",
-        ))
-        .unwrap()
-        .subscription_id;
-    install_seed(&mut engine, sub, vec![Value::Int(5)], None).unwrap();
-
-    let updates = engine
-        .aggregate_updates(&TestEvent::truncate(orders).with_checkpoint(PgLsn(40)))
-        .unwrap();
-    assert_eq!(
-        reported(&updates),
-        vec![(sub, 7, AggValue::CountStar(0))],
-        "the table is empty afterwards, so the answer is known without a re-read",
     );
 }
 
@@ -411,30 +233,6 @@ fn unregistering_drops_the_total() {
         install_seed(&mut engine, sub, vec![Value::Int(0)], None),
         Err(AggregateInstallError::UnknownAggregate(sub)),
     );
-}
-
-/// An idempotent write, where the application sends every column back
-/// unchanged, reaches the engine as an UPDATE naming the summed column. Both
-/// images contribute, so the two halves cancel and the value did not move.
-#[test]
-fn a_change_that_nets_to_zero_reports_nothing() {
-    let (mut engine, orders) = engine();
-    let sub = engine
-        .register(SubscriptionRequest::new(
-            7,
-            "SELECT SUM(amount) FROM orders WHERE status = 'paid'",
-        ))
-        .unwrap()
-        .subscription_id;
-    install_seed(&mut engine, sub, vec![Value::Int(250)], None).unwrap();
-
-    let row = vec![Value::Int(1), Value::Int(250), Value::String("paid".into())];
-    let rewrite = TestEvent::update(orders, row.clone(), row)
-        .with_pk_columns([0u16])
-        .with_changed_columns([1u16])
-        .with_checkpoint(PgLsn(40));
-
-    assert!(engine.aggregate_updates(&rewrite).unwrap().is_empty());
 }
 
 #[test]

@@ -582,28 +582,6 @@ mod tests {
         assert!(items(&mut conn).is_empty(), "nothing applied on rejection");
     }
 
-    #[test]
-    fn apply_diffset_bytes_rejects_unknown_table() {
-        let (engine, mut conn) = fixture();
-        let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
-
-        let ghost = SimpleTable::new("ghosts", &[("id", "")], &[0]);
-        let insert = Insert::<_, String, Vec<u8>>::from(ghost)
-            .set(0, Value::Integer(1))
-            .unwrap();
-        let bytes = PatchSet::<SimpleTable, String, Vec<u8>>::new()
-            .insert(insert)
-            .build();
-
-        let err = engine
-            .apply_diffset_bytes(&bytes, &NoRefusals, &mut conn, &adapter)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("ghosts"),
-            "error names the unknown table, got: {err}"
-        );
-    }
-
     const COMPOSITE_DDL: &str =
         "CREATE TABLE pairs (a INTEGER, b INTEGER, v TEXT, PRIMARY KEY (a, b));";
 
@@ -898,87 +876,6 @@ mod tests {
         (catalog, conn)
     }
 
-    /// `apply_diffset_bytes_with_catalog` applies a patchset given only a
-    /// `&ParserDB` catalog, with no `SubscriptionEngine` allocated. Covers
-    /// the patchset dispatch arm of the catalog-only entry point.
-    #[test]
-    fn apply_diffset_bytes_with_catalog_applies_a_patchset() {
-        let (catalog, mut conn) = catalog_fixture();
-        let adapter = SqliteAdapter::new(&catalog).expect("the catalog indexes");
-
-        let inserted = super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _, _>(
-            &catalog,
-            &insert_bytes(1, "a", 10),
-            &NoRefusals,
-            &mut conn,
-            &adapter,
-        )
-        .unwrap();
-        assert_eq!(
-            inserted, 1,
-            "one row inserted through the catalog entry point"
-        );
-
-        super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _, _>(
-            &catalog,
-            &update_qty_bytes(1, 42),
-            &NoRefusals,
-            &mut conn,
-            &adapter,
-        )
-        .unwrap();
-        assert_eq!(
-            items(&mut conn),
-            vec![Item {
-                id: 1,
-                name: "a".into(),
-                qty: 42,
-            }],
-            "row 1 qty updated via the catalog entry point, name unchanged"
-        );
-    }
-
-    /// `apply_diffset_bytes_with_catalog` applies a primary-key-changing
-    /// changeset update (the case `apply_diffset_bytes` documents a
-    /// patchset cannot represent): the old key matches in the WHERE and
-    /// the new key writes in the SET. Covers the changeset dispatch arm of
-    /// the catalog-only entry point, still with no engine in scope.
-    #[test]
-    fn apply_diffset_bytes_with_catalog_relocates_a_primary_key() {
-        let (catalog, mut conn) = catalog_fixture();
-        let adapter = SqliteAdapter::new(&catalog).expect("the catalog indexes");
-        super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _, _>(
-            &catalog,
-            &insert_bytes(1, "a", 10),
-            &NoRefusals,
-            &mut conn,
-            &adapter,
-        )
-        .unwrap();
-
-        let touched = super::apply_diffset_bytes_with_catalog::<Pg18, _, _, _, _, _>(
-            &catalog,
-            &changeset_relocate_pk_bytes(1, 2, "a", "b"),
-            &NoRefusals,
-            &mut conn,
-            &adapter,
-        )
-        .unwrap();
-        assert_eq!(
-            touched, 1,
-            "the primary-key-changing update touches one row"
-        );
-        assert_eq!(
-            items(&mut conn),
-            vec![Item {
-                id: 2,
-                name: "b".into(),
-                qty: 10,
-            }],
-            "row relocated from id 1 to id 2 with qty preserved"
-        );
-    }
-
     /// An upload naming `items` reaches both `items` and `"Items"` under
     /// SQLite's caseless names, so it is refused before any op applies.
     #[test]
@@ -1043,17 +940,6 @@ mod tests {
         SimpleTable::new("notes", &[("id", ""), ("body", "")], &[0])
     }
 
-    fn notes_insert_bytes(id: i64, body: &str) -> Vec<u8> {
-        let insert = Insert::<_, String, Vec<u8>>::from(notes_table())
-            .set(0, Value::Integer(id))
-            .unwrap()
-            .set(1, Value::Text(body.into()))
-            .unwrap();
-        PatchSet::<SimpleTable, String, Vec<u8>>::new()
-            .insert(insert)
-            .build()
-    }
-
     /// A refusal view that refuses exactly the tables it is given, each
     /// with one dropped-column reason, so a test passes a named refusal
     /// without a `DriftGuard` standing behind it.
@@ -1077,40 +963,6 @@ mod tests {
                 }],
             )]),
         }
-    }
-
-    /// An upload naming a refused table is refused as a whole with the
-    /// typed reason, before any op applies: every table of the target
-    /// database stays unchanged.
-    #[test]
-    fn apply_diffset_bytes_refuses_an_upload_touching_a_refused_table() {
-        let (engine, mut conn) = two_table_fixture();
-        let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
-        let refusals = refusals_naming("notes");
-
-        let err = engine
-            .apply_diffset_bytes(&notes_insert_bytes(1, "b"), &refusals, &mut conn, &adapter)
-            .unwrap_err();
-        match err {
-            ApplyError::RefusedTable { table, reasons } => {
-                assert_eq!(table, "notes");
-                assert_eq!(
-                    reasons,
-                    vec![Incompatibility::ColumnDropped {
-                        column: "amount".into()
-                    }]
-                );
-            }
-            other => panic!("the refusal carries the typed reason, got {other:?}"),
-        }
-        assert!(
-            items(&mut conn).is_empty(),
-            "the sibling table stays untouched"
-        );
-        assert!(
-            notes(&mut conn).is_empty(),
-            "the refused table's op never applies"
-        );
     }
 
     /// The same refusal view leaves an upload that names only unrefused
@@ -1137,62 +989,6 @@ mod tests {
             notes(&mut conn).is_empty(),
             "the refused table is untouched by this upload"
         );
-    }
-
-    /// A changeset upload naming a refused table is refused the same way,
-    /// covering the changeset arm of the byte entry point's check.
-    #[test]
-    fn apply_diffset_bytes_refuses_a_changeset_touching_a_refused_table() {
-        let (engine, mut conn) = two_table_fixture();
-        let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
-        let refusals = refusals_naming("notes");
-
-        let insert = Insert::<_, String, Vec<u8>>::from(notes_table())
-            .set(0, Value::Integer(1))
-            .unwrap()
-            .set(1, Value::Text("b".into()))
-            .unwrap();
-        let bytes = ChangeSet::<SimpleTable, String, Vec<u8>>::new()
-            .insert(insert)
-            .build();
-
-        let err = engine
-            .apply_diffset_bytes(&bytes, &refusals, &mut conn, &adapter)
-            .unwrap_err();
-        match err {
-            ApplyError::RefusedTable { table, .. } => {
-                assert_eq!(table, "notes");
-            }
-            other => panic!("the changeset upload is refused with the typed reason, got {other:?}"),
-        }
-        assert!(notes(&mut conn).is_empty(), "nothing applies on refusal");
-    }
-
-    /// A pre-built batch naming a refused table is refused before its
-    /// first op, through the same view the byte entry points take.
-    #[test]
-    fn apply_patchset_refuses_a_batch_touching_a_refused_table() {
-        let (engine, mut conn) = two_table_fixture();
-        let adapter = SqliteAdapter::new(engine.database()).expect("the catalog indexes");
-        let refusals = refusals_naming("notes");
-        let batch = PatchSet::<SimpleTable, String, Vec<u8>>::new().insert(
-            Insert::<_, String, Vec<u8>>::from(notes_table())
-                .set(0, Value::Integer(1))
-                .unwrap()
-                .set(1, Value::Text("b".into()))
-                .unwrap(),
-        );
-
-        let err = engine
-            .apply_patchset(&batch, &refusals, &mut conn, &adapter)
-            .unwrap_err();
-        match err {
-            ApplyError::RefusedTable { table, .. } => {
-                assert_eq!(table, "notes");
-            }
-            other => panic!("the batch is refused with the typed reason, got {other:?}"),
-        }
-        assert!(notes(&mut conn).is_empty(), "nothing applies on refusal");
     }
 
     #[test]

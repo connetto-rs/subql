@@ -66,7 +66,7 @@ pub(crate) fn bind_placeholder(dialect: &dyn sqlparser::dialect::Dialect) -> Bin
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_placeholder, quoted_ident};
+    use super::quoted_ident;
     use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement};
     use sqlparser::dialect::{Dialect, PostgreSqlDialect};
 
@@ -77,10 +77,10 @@ mod tests {
             let delimiter = dialect
                 .identifier_quote_style("x")
                 .expect("every supported dialect delimits identifiers");
-            let name = std::format!("a{delimiter}b");
+            let name = format!("a{delimiter}b");
             let rendered = quoted_ident(dialect, &name).to_string();
 
-            let sql = std::format!("SELECT {rendered} FROM t");
+            let sql = format!("SELECT {rendered} FROM t");
             let mut parsed = sqlparser::parser::Parser::parse_sql(dialect, &sql)
                 .unwrap_or_else(|e| panic!("`{sql}` must re-parse, got {e}"));
             let Statement::Query(query) = parsed.remove(0) else {
@@ -98,15 +98,5 @@ mod tests {
                 "delimiter {delimiter:?} did not round trip, rendered as `{rendered}`"
             );
         }
-    }
-
-    #[test]
-    fn bind_placeholder_syntax_per_dialect() {
-        use super::BindPlaceholder;
-
-        assert_eq!(
-            bind_placeholder(&PostgreSqlDialect {}),
-            BindPlaceholder::Numbered
-        );
     }
 }

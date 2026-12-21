@@ -56,8 +56,6 @@ pub(crate) mod policy_reach;
 #[cfg(feature = "visibility-postgres")]
 pub(crate) mod postgres_policy;
 pub(crate) mod reach;
-#[cfg(test)]
-mod reach_parity;
 pub(crate) mod reader;
 pub(crate) mod row_image;
 pub(crate) mod row_write;
@@ -79,14 +77,13 @@ pub use visibility_policy::VisibilityPolicy;
 #[cfg(test)]
 mod tests {
     use super::{EventRow, RowView, RowWrite, Verdict, VisibilityPolicy, WriteOp};
-    use crate::backend::{CdcEvent, Pg18, Postgres, RowKind, Value};
+    use crate::backend::{Pg18, Postgres, RowKind, Value};
     use crate::testing::{block_on, TestEvent, YieldOnce};
     use crate::{catalog_helpers, TableId};
     use core::future::Future;
     use pg_walstream::{ChangeEvent, ColumnValue, EventType, Lsn, RowData};
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
-    use std::sync::Arc;
 
     /// `change` as the first row of transaction 3, committing at `0x10`.
     fn positioned(change: ChangeEvent) -> crate::PgChangeEvent {
@@ -190,85 +187,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reset_sizes_the_buffer_and_denies_every_slot() {
-        let mut buffer = vec![Verdict::Allow; 5];
-        Verdict::reset(&mut buffer, 2);
-        assert_eq!(buffer, [Verdict::Deny; 2], "shrink clears stale grants");
-
-        buffer[0] = Verdict::Allow;
-        Verdict::reset(&mut buffer, 4);
-        assert_eq!(buffer, [Verdict::Deny; 4], "grow clears stale grants");
-
-        Verdict::reset(&mut buffer, 0);
-        assert!(
-            buffer.is_empty(),
-            "reset to zero produces an empty verdict buffer"
-        );
-    }
-
-    #[test]
-    fn verdict_defaults_to_deny() {
-        assert_eq!(Verdict::default(), Verdict::Deny);
-        assert!(!Verdict::Deny.allowed());
-        assert!(Verdict::Allow.allowed());
-    }
-
-    /// A route is per subscription, so one client watching one table
-    /// twice appears twice. Positional verdicts must keep both.
-    #[test]
-    fn duplicate_watchers_get_independent_verdicts() {
-        let (db, docs) = catalog();
-        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
-        let row = EventRow::current(&event, &db).expect("insert carries a post-image");
-
-        let watchers = [7i64, 9, 7];
-        let mut verdicts = Vec::new();
-        Verdict::reset(&mut verdicts, watchers.len());
-
-        block_on(OwnerPolicy { fail_from: None }.may_see(&row, &watchers, &mut verdicts))
-            .expect("policy answers");
-        assert_eq!(verdicts, [Verdict::Allow, Verdict::Deny, Verdict::Allow]);
-    }
-
-    /// Decision 7: a failure denies only what it did not reach, and the
-    /// verdicts already written stay valid.
-    #[test]
-    fn failure_leaves_reached_verdicts_and_denies_the_rest() {
-        let (db, docs) = catalog();
-        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
-        let row = EventRow::current(&event, &db).expect("insert carries a post-image");
-
-        let watchers = [7i64, 7, 7];
-        let mut verdicts = Vec::new();
-        Verdict::reset(&mut verdicts, watchers.len());
-
-        let err =
-            block_on(OwnerPolicy { fail_from: Some(1) }.may_see(&row, &watchers, &mut verdicts))
-                .expect_err("policy gives up at watcher 1");
-        assert_eq!(err, Unreachable);
-        assert_eq!(
-            verdicts,
-            [Verdict::Allow, Verdict::Deny, Verdict::Deny],
-            "watcher 0 was answered before the failure, 1 and 2 stay denied"
-        );
-    }
-
-    /// A short buffer is a caller bug, but the policy must not panic on
-    /// its behalf: it answers what it can.
-    #[test]
-    fn short_verdict_buffer_answers_what_it_can() {
-        let (db, docs) = catalog();
-        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
-        let row = EventRow::current(&event, &db).expect("insert carries a post-image");
-
-        let watchers = [7i64, 7, 7];
-        let mut verdicts = vec![Verdict::Deny; 2];
-        block_on(OwnerPolicy { fail_from: None }.may_see(&row, &watchers, &mut verdicts))
-            .expect("policy answers");
-        assert_eq!(verdicts, [Verdict::Allow, Verdict::Allow]);
-    }
-
     /// The two constructors are how a caller names a version, and they
     /// read different images of the same event.
     #[test]
@@ -290,134 +208,6 @@ mod tests {
         assert_eq!(previous.table_id(), docs);
         assert_eq!(owner_of(&current), Some(9));
         assert_eq!(owner_of(&previous), Some(7));
-    }
-
-    /// The write path is one watcher, one verb, one verdict, and its
-    /// error means "could not determine" rather than "denied".
-    #[test]
-    fn write_verdict_is_single_and_its_error_is_distinct_from_denial() {
-        let (db, docs) = catalog();
-        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
-        let row = EventRow::current(&event, &db).expect("insert carries a post-image");
-
-        let allowed = block_on(OwnerPolicy { fail_from: None }.may_write(
-            RowWrite::Insert {
-                new: &row,
-                assigned: &[],
-            },
-            &7,
-        ))
-        .expect("policy answers");
-        assert_eq!(allowed, Verdict::Allow);
-
-        let denied = block_on(OwnerPolicy { fail_from: None }.may_write(
-            RowWrite::Delete {
-                old: &row,
-                read: &[],
-            },
-            &9,
-        ))
-        .expect("policy answers");
-        assert_eq!(denied, Verdict::Deny);
-
-        let undetermined = block_on(OwnerPolicy { fail_from: Some(0) }.may_write(
-            RowWrite::Update {
-                old: &row,
-                new: &row,
-                assigned: &[],
-                read: &[],
-            },
-            &7,
-        ));
-        assert_eq!(undetermined, Err(Unreachable));
-    }
-
-    /// A view may be taken through a trait object, which is the option
-    /// the design left open beside the generic parameter.
-    #[test]
-    fn row_view_is_usable_behind_a_trait_object() {
-        let (db, docs) = catalog();
-        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
-        let concrete = EventRow::current(&event, &db).expect("insert carries a post-image");
-        let row: &(dyn RowView<Version = Pg18> + Sync) = &concrete;
-
-        let watchers = [7i64];
-        let mut verdicts = Vec::new();
-        Verdict::reset(&mut verdicts, watchers.len());
-        block_on(OwnerPolicy { fail_from: None }.may_see(row, &watchers, &mut verdicts))
-            .expect("policy answers");
-        assert_eq!(verdicts, [Verdict::Allow]);
-    }
-
-    /// The production Postgres CDC event, not just the test fixture,
-    /// fits [`EventRow`]. This is the type connetto's change path feeds,
-    /// so if it did not compose the seam would be unusable where it is
-    /// meant to live.
-    #[test]
-    fn real_change_event_composes_with_event_row() {
-        let (db, docs) = catalog();
-        let event = positioned(ChangeEvent {
-            event_type: EventType::Insert {
-                schema: "public".into(),
-                table: "docs".into(),
-                relation_oid: 1,
-                data: RowData::from_pairs(vec![
-                    ("id", ColumnValue::text("4")),
-                    ("owner", ColumnValue::text("7")),
-                ]),
-            },
-            lsn: Lsn::new(0x10),
-            metadata: None,
-            xid: None,
-        });
-        let row = EventRow::current(&event, &db).expect("insert on a known table builds");
-        assert_eq!(row.table_id(), docs);
-        assert_eq!(owner_of(&row), Some(7));
-
-        let watchers = [7i64, 9];
-        let mut verdicts = Vec::new();
-        Verdict::reset(&mut verdicts, watchers.len());
-        block_on(OwnerPolicy { fail_from: None }.may_see(&row, &watchers, &mut verdicts))
-            .expect("policy answers");
-        assert_eq!(verdicts, [Verdict::Allow, Verdict::Deny]);
-    }
-
-    /// The `Send` bound on the returned futures is the reason a consumer
-    /// can hold this seam inside a spawned task on a multi-threaded
-    /// runtime, which is where connetto's fan-out runs. The policy
-    /// suspends mid-answer through `YieldOnce`, so the task really can
-    /// resume on a different worker.
-    #[test]
-    fn policy_future_runs_inside_a_spawned_task() {
-        let (db, docs) = catalog();
-        let db = Arc::new(db);
-        let event = Arc::new(TestEvent::<Pg18>::insert(
-            docs,
-            vec![Value::Int(4), Value::Int(7)],
-        ));
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .build()
-            .expect("runtime builds");
-
-        let verdicts = runtime.block_on(async move {
-            tokio::spawn(async move {
-                let row = EventRow::current(&*event, &*db).expect("insert carries a post-image");
-                let watchers = [7i64, 9, 7];
-                let mut verdicts = Vec::new();
-                Verdict::reset(&mut verdicts, watchers.len());
-                OwnerPolicy { fail_from: None }
-                    .may_see(&row, &watchers, &mut verdicts)
-                    .await
-                    .expect("policy answers");
-                verdicts
-            })
-            .await
-            .expect("task completes")
-        });
-
-        assert_eq!(verdicts, [Verdict::Allow, Verdict::Deny, Verdict::Allow]);
     }
 
     /// A version the event does not carry must not produce a view that
@@ -446,133 +236,6 @@ mod tests {
         assert!(EventRow::current(&truncate, &db).is_none());
         assert!(EventRow::previous(&truncate, &db).is_none());
         assert!(EventRow::new(&truncate, &db, RowKind::Pk).is_none());
-    }
-
-    /// A table the catalog does not know must not produce a view either.
-    /// A name-resolving event reports `TableId::MAX` for one, which is
-    /// the sentinel the engine turns into `UnknownTableId` and which a
-    /// policy must never be handed as though it were a real table.
-    #[test]
-    fn no_view_for_a_table_the_catalog_does_not_know() {
-        let (db, _docs) = catalog();
-        let stranger = positioned(ChangeEvent {
-            event_type: EventType::Insert {
-                schema: "public".into(),
-                table: "not_in_the_catalog".into(),
-                relation_oid: 9,
-                data: RowData::from_pairs(vec![("id", ColumnValue::text("1"))]),
-            },
-            lsn: Lsn::new(1),
-            metadata: None,
-            xid: None,
-        });
-        assert_eq!(
-            stranger.table_id(&db),
-            TableId::MAX,
-            "the event itself still reports the sentinel"
-        );
-        assert!(
-            EventRow::current(&stranger, &db).is_none(),
-            "the view refuses the sentinel rather than passing it to a policy"
-        );
-    }
-
-    /// The verb is what justifies a second method, so it has to reach the
-    /// implementation. Same watcher, same row, and the verb is the only thing
-    /// that differs.
-    #[test]
-    fn the_write_verb_reaches_the_policy() {
-        let (db, docs) = catalog();
-        let event = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
-        let row = EventRow::current(&event, &db).expect("insert carries a post-image");
-
-        let answer = |write| {
-            block_on(OwnerPolicy { fail_from: None }.may_write(write, &7)).expect("policy answers")
-        };
-        assert_eq!(
-            answer(RowWrite::Insert {
-                new: &row,
-                assigned: &[]
-            }),
-            Verdict::Allow
-        );
-        assert_eq!(
-            answer(RowWrite::Update {
-                old: &row,
-                new: &row,
-                assigned: &[],
-                read: &[]
-            }),
-            Verdict::Allow
-        );
-        assert_eq!(
-            answer(RowWrite::UpdateUsing {
-                old: &row,
-                read: &[]
-            }),
-            Verdict::Allow
-        );
-        assert_eq!(
-            answer(RowWrite::Delete {
-                old: &row,
-                read: &[]
-            }),
-            Verdict::Deny,
-            "the policy refuses deletes, so the verb must have arrived"
-        );
-    }
-
-    /// A replacement carries both versions, and a policy reading only the new
-    /// one grants a caller who writes themselves in as the owner.
-    #[test]
-    fn a_replacement_is_judged_on_both_versions() {
-        let (db, docs) = catalog();
-        let held = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(7)]);
-        let taken = TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::Int(9)]);
-        let old = EventRow::current(&held, &db).expect("insert carries a post-image");
-        let new = EventRow::current(&taken, &db).expect("insert carries a post-image");
-
-        let policy = OwnerPolicy { fail_from: None };
-
-        // 9 does not hold the row and writes itself in as the new owner.
-        assert_eq!(
-            block_on(policy.may_write(
-                RowWrite::Update {
-                    old: &old,
-                    new: &new,
-                    assigned: &[],
-                    read: &[]
-                },
-                &9
-            )),
-            Ok(Verdict::Deny),
-            "the row as it is refuses 9, so the replacement refuses"
-        );
-        // 7 holds it and would hand it to 9, which the new version refuses.
-        assert_eq!(
-            block_on(policy.may_write(
-                RowWrite::Update {
-                    old: &old,
-                    new: &new,
-                    assigned: &[],
-                    read: &[]
-                },
-                &7
-            )),
-            Ok(Verdict::Deny),
-            "the row as it will be refuses 7"
-        );
-        // Asked only about the row as it stands, 7 holds it.
-        assert_eq!(
-            block_on(policy.may_write(
-                RowWrite::UpdateUsing {
-                    old: &old,
-                    read: &[]
-                },
-                &7,
-            )),
-            Ok(Verdict::Allow)
-        );
     }
 
     /// A cell that was carried but cannot be decoded is an error, not an

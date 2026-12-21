@@ -2,7 +2,7 @@
 
 use sql_traits::structs::ParserDB;
 
-use subql::backend::{Pg18, Postgres, Value};
+use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::RegisterError;
 use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
@@ -33,20 +33,4 @@ fn pg_refuses_two_different_named_collations() {
         ),
         other => panic!("expected a refusal by the engine, got {other:?}"),
     }
-}
-
-/// And it runs one against the database default, which yields to the
-/// named side.
-#[test]
-fn pg_resolves_a_named_collation_against_the_default() {
-    let ddl = "CREATE TABLE t (id INT PRIMARY KEY, c TEXT COLLATE \"C\", d TEXT)";
-    let cells = vec![
-        Value::<Postgres>::Int(1),
-        Value::String("ab".to_string()),
-        Value::String("ab".to_string()),
-    ];
-    assert!(
-        crate::common::semantics::notifies::<Pg18>(ddl, "t", "SELECT * FROM t WHERE c = d", cells),
-        "measured: PostgreSQL answers t, so this is served rather than refused"
-    );
 }

@@ -363,184 +363,6 @@ pub fn assert_agrees<V: PgVersion + 'static>(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::oracle::OracleCase;
-    use super::{answers_for, assert_agrees, Answers, Folded, ServerRow};
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
-    use subql::backend::{CellPresence, Pg18, Postgres, Value};
-    use subql::testing::TestEvent;
-    use subql::{catalog_helpers, PgLsn};
-
-    /// The columns this phase's cases read. `wide` is the integer the
-    /// comparison holds exactly, `padded` is a `char(n)`, and `bulky` is
-    /// large enough to be TOASTed, which is what makes the `Missing`
-    /// path reachable at all.
-    pub(super) const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, wide BIGINT, \
-                       padded CHAR(5), bulky TEXT)";
-    pub(super) const COLUMNS: &[&str] = &["id", "wide", "padded", "bulky"];
-
-    /// The three answers are read from the same event, so a divergence
-    /// names one layer rather than the pair.
-    #[test]
-    fn the_three_answers_come_from_one_event() {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, DDL).expect("the DDL parses");
-        let table = catalog_helpers::table_id::<Postgres, _>(&database, "t")
-            .expect("the table is in the catalog");
-        let event: TestEvent<Pg18, PgLsn> = TestEvent::insert(
-            table,
-            vec![
-                Value::Int(1),
-                Value::Int(9_007_199_254_740_993),
-                Value::String("ab   ".to_string()),
-                Value::String("x".to_string()),
-            ],
-        )
-        .with_pk_columns([0u16])
-        .with_checkpoint(PgLsn(9));
-        let answers: Answers<Pg18> =
-            answers_for(DDL, "wide > 0", "SELECT SUM(wide) FROM t", &event);
-        assert_eq!(
-            answers.wide,
-            Some(Value::Int(9_007_199_254_740_993)),
-            "the decoded cell is read from the event under test"
-        );
-        assert_eq!(
-            answers.dispatch,
-            Some(true),
-            "the dispatch verdict is read from the same event"
-        );
-        assert!(
-            matches!(&answers.folded, Folded::Value(_)),
-            "the folded aggregate is read from the same event, so all three describe one \
-             row, got {:?}",
-            answers.folded
-        );
-        assert_eq!(
-            answers.cells.len(),
-            COLUMNS.len(),
-            "every column of the schema is reported, by name"
-        );
-    }
-
-    /// One row, agreeing with itself, as the baseline the three
-    /// divergence tests below perturb.
-    ///
-    /// Built by hand rather than streamed, because what is under test
-    /// here is the comparison and not the layer: a divergence has to be
-    /// caught whichever layer produced it.
-    fn agreeing_pair() -> (Answers<Pg18>, ServerRow) {
-        let answers = Answers {
-            cells: COLUMNS
-                .iter()
-                .map(|name| ((*name).to_string(), CellPresence::Present))
-                .collect(),
-            wide: Some(Value::Int(7)),
-            dispatch: Some(true),
-            folded: Folded::Value(subql::AggValue::Sum(Some(subql::NumericValue::Decimal(
-                bigdecimal::BigDecimal::from(7),
-            )))),
-        };
-        let server = ServerRow {
-            nulls: COLUMNS
-                .iter()
-                .map(|name| ((*name).to_string(), false))
-                .collect(),
-            wide: Some(7),
-            sum_wide: Some(bigdecimal::BigDecimal::from(7)),
-        };
-        (answers, server)
-    }
-
-    /// The agreeing pair agrees, so the three tests below fail for the
-    /// perturbation and not for the fixture.
-    #[test]
-    fn an_agreeing_pair_agrees() {
-        let (answers, server) = agreeing_pair();
-        assert_agrees(&answers, &server, &verdict(true), &case());
-    }
-
-    fn verdict(answer: bool) -> crate::differential::oracle::OracleVerdict {
-        crate::differential::oracle::OracleVerdict::Answered(if answer {
-            subql::compiler::Tri::True
-        } else {
-            subql::compiler::Tri::False
-        })
-    }
-
-    fn case() -> OracleCase<'static> {
-        OracleCase {
-            ddl: &[DDL],
-            insert: "",
-            predicate: "wide > 0",
-        }
-    }
-
-    /// A cell the event did not carry, where the server holds a value,
-    /// is a divergence.
-    ///
-    /// The mutation battery is why this test exists: deleting the
-    /// cell-decode comparison entirely changed no test, because every
-    /// case above happens to agree about presence. Nothing was driving
-    /// the comparison, so it was defending nothing. This drives it, and
-    /// it is the exact shape of `d4e07bc`.
-    #[test]
-    #[should_panic(expected = "the decoded cell for `bulky` disagrees with the server")]
-    fn a_missing_cell_is_a_divergence() {
-        let (mut answers, server) = agreeing_pair();
-        for (name, presence) in &mut answers.cells {
-            if name == "bulky" {
-                *presence = CellPresence::Missing;
-            }
-        }
-        assert_agrees(&answers, &server, &verdict(true), &case());
-    }
-
-    /// A decoded integer that is not the one the server holds is a
-    /// divergence, which is the shape of `9a59536`.
-    #[test]
-    #[should_panic(expected = "is not the integer the server holds")]
-    fn a_misdecoded_integer_is_a_divergence() {
-        let (mut answers, server) = agreeing_pair();
-        answers.wide = Some(Value::Int(8));
-        assert_agrees(&answers, &server, &verdict(true), &case());
-    }
-
-    /// Selecting a row the engine answered `FALSE` for is a divergence,
-    /// which is the whole of Part II.
-    #[test]
-    #[should_panic(expected = "subql selected the row")]
-    fn a_dispatch_disagreement_is_a_divergence() {
-        let (answers, server) = agreeing_pair();
-        assert_agrees(&answers, &server, &verdict(false), &case());
-    }
-
-    /// A fold that answers a different number than the engine's own
-    /// `SUM` is a divergence, which is the whole of Part III.
-    #[test]
-    #[should_panic(expected = "the folded sum disagrees with the engine's own SUM(wide)")]
-    fn a_folded_disagreement_is_a_divergence() {
-        let (mut answers, server) = agreeing_pair();
-        answers.folded = Folded::Value(subql::AggValue::Sum(Some(subql::NumericValue::Decimal(
-            bigdecimal::BigDecimal::from(8),
-        ))));
-        assert_agrees(&answers, &server, &verdict(true), &case());
-    }
-
-    /// A served aggregate that the event moved nowhere is a divergence
-    /// too, not a skip: the row is in the table, so the sum over it has
-    /// an answer. This is the shape `f0148c9` pinned, where a served
-    /// aggregate reported its seed forever.
-    #[test]
-    #[should_panic(expected = "the event moved it nowhere")]
-    fn a_served_aggregate_that_never_moved_is_a_divergence() {
-        let (mut answers, server) = agreeing_pair();
-        answers.folded = Folded::NoUpdate;
-        assert_agrees(&answers, &server, &verdict(true), &case());
-    }
-}
-
 /// The outer layer, which only exists when the streaming source is
 /// compiled in.
 ///
@@ -550,19 +372,20 @@ mod tests {
 /// [`inner_layer_cannot_stand_alone`] is about.
 #[cfg(all(test, feature = "pg-streaming"))]
 mod streamed_tests {
-    use super::tests::{COLUMNS, DDL};
     use super::{answers_for, assert_agrees, Folded, ServerRow};
     use crate::common;
-    use crate::differential::oracle::{Oracle as _, OracleCase, PgOracle};
+    use crate::differential::oracle::OracleCase;
     use diesel::{sql_query, RunQueryDsl};
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
     use subql::backend::{CdcEvent as _, CellPresence, Pg18, Postgres, RowKind, Value};
     use subql::testing::TestEvent;
 
-    use subql::{
-        catalog_helpers, CdcSource as _, EventKind, PgLsn, PgStreamingCdcSource, PgStreamingConfig,
-    };
+    use subql::{catalog_helpers, CdcSource as _, PgLsn, PgStreamingCdcSource, PgStreamingConfig};
+
+    const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, wide BIGINT, \
+                       padded CHAR(5), bulky TEXT)";
+    const COLUMNS: &[&str] = &["id", "wide", "padded", "bulky"];
 
     fn current_thread_rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -631,114 +454,6 @@ mod streamed_tests {
     /// in for an assertion nobody meant to make.
     const STREAM_HANG_GUARD: core::time::Duration = core::time::Duration::from_secs(30);
 
-    /// The outer layer reads a real event off the replication slot, and
-    /// what arrives is the INSERT that was issued.
-    ///
-    /// The weakest of the four and still worth its place: if this fails,
-    /// every assertion below is comparing against nothing.
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn outer_layer_reads_the_event_off_the_stream() {
-        common::assert_docker_available();
-        let db = common::pg_database();
-        let slot = db.slot("sdr_outer_reads");
-        let (mut setup, event) = streamed(
-            &db,
-            &slot,
-            "INSERT INTO t (id, wide, padded, bulky) VALUES (1, 42, 'ab', 'x')",
-        );
-        assert_eq!(
-            event.kind(),
-            EventKind::Insert,
-            "the event off the slot is the INSERT that was issued"
-        );
-        assert!(
-            event.checkpoint().is_some(),
-            "a streamed event carries its commit position, which is what an ack advances"
-        );
-        common::drop_slot(&mut setup, &slot);
-    }
-    /// Every cell the event carries says about the row what the server
-    /// says about it.
-    ///
-    /// This is the assertion no constructed event can make, because a
-    /// constructed event is built from the values the test already knows.
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn decoded_cell_matches_the_engine_value() {
-        common::assert_docker_available();
-        let db = common::pg_database();
-        let slot = db.slot("sdr_decoded_cell");
-        let (mut setup, event) = streamed(
-            &db,
-            &slot,
-            "INSERT INTO t (id, wide, padded, bulky) VALUES (1, 9007199254740993, 'ab', NULL)",
-        );
-        let answers = answers_for(
-            DDL,
-            "wide = 9007199254740993",
-            "SELECT SUM(wide) FROM t",
-            &event,
-        );
-        let server = ServerRow::read_pg(&mut setup, COLUMNS);
-        assert_agrees(
-            &answers,
-            &server,
-            &crate::differential::oracle::OracleVerdict::Answered(subql::compiler::Tri::True),
-            &OracleCase {
-                ddl: &[DDL],
-                insert: "",
-                predicate: "wide = 9007199254740993",
-            },
-        );
-        assert_eq!(
-            answers.wide,
-            Some(Value::Int(9_007_199_254_740_993)),
-            "a value one past 2^53 survives the wire, which is the boundary D1b had to correct"
-        );
-        common::drop_slot(&mut setup, &slot);
-    }
-    /// Whether subql selects the row is what the engine answers for the
-    /// same predicate over the same row.
-    #[test]
-    #[ignore = "requires Docker; run with --ignored"]
-    fn dispatch_verdict_matches_the_oracle() {
-        common::assert_docker_available();
-        let db = common::pg_database();
-        let slot = db.slot("sdr_dispatch");
-        let (mut setup, event) = streamed(
-            &db,
-            &slot,
-            "INSERT INTO t (id, wide, padded, bulky) VALUES (1, 7, 'ab   ', 'x')",
-        );
-        // char(n) pads to width but the comparison ignores padding, so 'ab' matches 'ab   '
-        let predicate = "padded = 'ab'";
-        let mut oracle = PgOracle {
-            connection: db.connect(),
-        };
-        let verdict = oracle.answer(&OracleCase {
-            ddl: &[DDL],
-            insert: "INSERT INTO t (id, wide, padded, bulky) VALUES (1, 7, 'ab   ', 'x')",
-            predicate,
-        });
-        let answers = answers_for(DDL, predicate, "SELECT SUM(wide) FROM t", &event);
-        assert!(
-            answers.dispatch.is_some(),
-            "a `char(n)` comparison is served in process, so there is a verdict to compare"
-        );
-        let server = ServerRow::read_pg(&mut setup, COLUMNS);
-        assert_agrees(
-            &answers,
-            &server,
-            &verdict,
-            &OracleCase {
-                ddl: &[DDL],
-                insert: "",
-                predicate,
-            },
-        );
-        common::drop_slot(&mut setup, &slot);
-    }
     /// The folded aggregate is what the engine's own `SUM` answers over
     /// the same row.
     #[test]

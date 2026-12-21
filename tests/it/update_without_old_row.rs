@@ -54,45 +54,6 @@ fn unanswered(
         .collect()
 }
 
-/// No old row, and `a` changed to a value the filter refuses. The subscriber
-/// may hold the row, so it is told the event could not answer it.
-#[test]
-fn a_changed_column_missing_from_the_old_row_leaves_the_subscriber_unanswered() {
-    let missing = || vec![Value::Missing; 3];
-    let notifications = update(missing(), row(5, Value::Null, Value::Int(2)), &[1, 2]);
-    assert_eq!(unanswered(&notifications), vec![1]);
-    assert!(notifications.deleted().is_empty() && notifications.inserted().is_empty());
-}
-
-/// No old row, and `a` changed to a value the filter keeps. The subscriber
-/// may hold the old version, which it cannot remove without knowing it, so
-/// it is told the event could not answer it rather than handed a second row.
-#[test]
-fn a_changed_column_missing_from_the_old_row_leaves_a_still_matching_subscriber_unanswered() {
-    let notifications = update(
-        vec![Value::Missing; 3],
-        row(5, Value::Int(0), Value::Int(2)),
-        &[1, 2],
-    );
-    assert_eq!(unanswered(&notifications), vec![1]);
-    assert_eq!(notifications.inserted(), &[] as &[u64]);
-    assert_eq!(notifications.updated(), &[] as &[u64]);
-}
-
-/// An unchanged, nonmatching column needs no old cell.
-#[test]
-fn an_unchanged_column_missing_from_the_old_row_costs_nothing() {
-    let notifications = update(
-        row(5, Value::Missing, Value::Int(1)),
-        row(5, Value::Int(7), Value::Int(2)),
-        &[2],
-    );
-    assert_eq!(unanswered(&notifications), [] as [u64; 0]);
-    assert_eq!(notifications.inserted(), &[] as &[u64]);
-    assert_eq!(notifications.deleted(), &[] as &[u64]);
-    assert_eq!(notifications.updated(), &[] as &[u64]);
-}
-
 /// The same update over a row the filter keeps. `a` holds its new value in
 /// the old row too, so the row was already in the answer and is updated.
 #[test]

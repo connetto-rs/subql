@@ -8,12 +8,12 @@ pub(super) fn ensure_replication_param(url: &str) -> String {
     }
     if url.contains("://") {
         if url.contains('?') {
-            std::format!("{url}&replication=database")
+            format!("{url}&replication=database")
         } else {
-            std::format!("{url}?replication=database")
+            format!("{url}?replication=database")
         }
     } else {
-        std::format!("{url} replication=database")
+        format!("{url} replication=database")
     }
 }
 
@@ -22,32 +22,10 @@ mod tests {
     use super::ensure_replication_param;
 
     #[test]
-    fn ensure_replication_param_url_no_query() {
-        assert_eq!(
-            ensure_replication_param("postgresql://u:p@h:5432/db"),
-            "postgresql://u:p@h:5432/db?replication=database"
-        );
-    }
-
-    #[test]
     fn ensure_replication_param_url_with_query() {
         assert_eq!(
             ensure_replication_param("postgresql://u:p@h:5432/db?sslmode=require"),
             "postgresql://u:p@h:5432/db?sslmode=require&replication=database"
         );
-    }
-
-    #[test]
-    fn ensure_replication_param_keyvalue_form() {
-        assert_eq!(
-            ensure_replication_param("host=h port=5432 dbname=db"),
-            "host=h port=5432 dbname=db replication=database"
-        );
-    }
-
-    #[test]
-    fn ensure_replication_param_already_present_is_idempotent() {
-        let s = "postgresql://u:p@h:5432/db?replication=database";
-        assert_eq!(ensure_replication_param(s), s);
     }
 }

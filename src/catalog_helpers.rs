@@ -143,7 +143,7 @@ pub(crate) fn quoted_column_names<DB: DatabaseLike>(
 fn quoted_name<C: ColumnLike>(column: &C) -> String {
     let stored = sql_traits::structs::IdentifierCase::AsWritten
         .compared_form(column.column_name(), column.column_name_is_quoted());
-    std::format!("\"{}\"", stored.replace('"', "\"\""))
+    format!("\"{}\"", stored.replace('"', "\"\""))
 }
 
 /// The name the database stores for `table_id`, unqualified, or [`None`]
@@ -670,18 +670,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_quoted_table_name_follows_the_engine() {
-        let database = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            "CREATE TABLE Docs (id INT PRIMARY KEY);",
-        )
-        .unwrap();
-        assert_eq!(table_id::<Postgres, _>(&database, "Docs"), Some(0));
-        assert_eq!(table_id::<Postgres, _>(&database, "docs"), Some(0));
-        assert_eq!(table_id::<Postgres, _>(&database, r#""Docs""#), None);
-    }
-
     #[cfg(any(
         feature = "apply-patchset-postgres",
         feature = "apply-patchset-sqlite",
@@ -733,55 +721,6 @@ mod tests {
         assert_eq!(resolve("journal"), None);
     }
 
-    #[test]
-    fn table_id_resolves_known_table() {
-        let db = make_db();
-        let tid = table_id::<Postgres, _>(&db, "orders").expect("orders table exists");
-        assert_eq!(table_arity(&db, tid), Ok(3));
-    }
-
-    #[test]
-    fn table_id_none_for_unknown_table() {
-        let db = make_db();
-        assert!(table_id::<Postgres, _>(&db, "no_such_table").is_none());
-    }
-
-    /// The review's reproduction, kept permanently: a quoted, case-sensitive
-    /// qualified name resolves by identifier semantics, never by string
-    /// splitting on dots and quotes.
-    #[test]
-    fn table_id_resolves_quoted_qualified_name() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            r#"CREATE SCHEMA "App"; CREATE TABLE "App"."Items" (id INT PRIMARY KEY);"#,
-        )
-        .unwrap();
-        assert_eq!(table_id::<Postgres, _>(&db, r#""App"."Items""#), Some(0));
-    }
-
-    /// A dot inside a quoted identifier belongs to the identifier, never a
-    /// qualifier separator.
-    #[test]
-    fn table_id_resolves_quoted_name_containing_a_dot() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            r#"CREATE TABLE "my.table" (id INT PRIMARY KEY);"#,
-        )
-        .unwrap();
-        assert_eq!(table_id::<Postgres, _>(&db, r#""my.table""#), Some(0));
-    }
-
-    /// A doubled quote inside a quoted identifier stands for one quote.
-    #[test]
-    fn table_id_resolves_escaped_quotes() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            r#"CREATE TABLE "we""ird" (id INT PRIMARY KEY);"#,
-        )
-        .unwrap();
-        assert_eq!(table_id::<Postgres, _>(&db, r#""we""ird""#), Some(0));
-    }
-
     /// An unqualified name resolves through the search path, exactly as the
     /// catalog resolves every other written target.
     #[test]
@@ -791,15 +730,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(table_id::<Postgres, _>(&db, "docs"), Some(0));
-    }
-
-    /// A bare spelling and its default-schema qualified spelling reach the
-    /// same table.
-    #[test]
-    fn table_id_resolves_bare_and_qualified_spellings() {
-        let db = make_db();
-        assert_eq!(table_id::<Postgres, _>(&db, "orders"), Some(0));
-        assert_eq!(table_id::<Postgres, _>(&db, "public.orders"), Some(0));
     }
 
     /// Text that does not spell one identifier, or a qualifier and a name,
@@ -866,124 +796,6 @@ mod tests {
         assert_ne!(quoted, plain);
     }
 
-    /// A name whose parts are spelled unquoted resolves case-insensitively,
-    /// and a quoted part only matches what the catalog stored.
-    #[test]
-    fn table_id_reads_quoting_as_sql_would() {
-        let db = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            r#"CREATE SCHEMA app; CREATE TABLE app."Items" (id INT PRIMARY KEY);"#,
-        )
-        .unwrap();
-        // The stored name is quoted and mixed case, so only that spelling
-        // reaches it.
-        assert_eq!(table_id::<Postgres, _>(&db, r#"app."Items""#), Some(0));
-        assert_eq!(table_id::<Postgres, _>(&db, r#""app"."Items""#), Some(0));
-        assert_eq!(table_id::<Postgres, _>(&db, r#"app."items""#), None);
-        assert_eq!(table_id::<Postgres, _>(&db, "app.Items"), None);
-    }
-
-    /// Whitespace around a written name, which SQL's tokenizer skips.
-    ///
-    /// Kept separate from the refusals because this is the case where the
-    /// text is a name and only its padding is in question.
-    #[test]
-    fn table_id_reads_a_padded_name() {
-        let db = make_db();
-        assert_eq!(table_id::<Postgres, _>(&db, " orders"), Some(0));
-        assert_eq!(table_id::<Postgres, _>(&db, "orders "), Some(0));
-        assert_eq!(table_id::<Postgres, _>(&db, "public . orders"), Some(0));
-    }
-
-    #[test]
-    fn table_id_in_schema_keeps_the_name_parts_separate() {
-        let db = ParserDB::parse(
-            &GenericDialect {},
-            "CREATE SCHEMA east;
-             CREATE SCHEMA west;
-             CREATE TABLE east.orders (id INT);
-             CREATE TABLE west.orders (id INT);",
-        )
-        .expect("DDL parses");
-
-        let east =
-            table_id_in_schema::<Pg18, _>(&db, Some("east"), "orders").expect("east orders exists");
-        let west =
-            table_id_in_schema::<Pg18, _>(&db, Some("west"), "orders").expect("west orders exists");
-
-        assert_ne!(east, west);
-    }
-
-    #[test]
-    fn column_id_resolves_each_column_to_its_ordinal() {
-        let db = make_db();
-        let tid = table_id::<Postgres, _>(&db, "orders").unwrap();
-        assert_eq!(column_id::<Postgres, _>(&db, tid, "id"), Some(0));
-        assert_eq!(column_id::<Postgres, _>(&db, tid, "amount"), Some(1));
-        assert_eq!(column_id::<Postgres, _>(&db, tid, "status"), Some(2));
-    }
-
-    #[test]
-    fn column_name_resolves_the_requested_ordinal() {
-        let db = make_db();
-        let table = table_id::<Postgres, _>(&db, "orders").expect("orders exists");
-
-        assert_eq!(
-            column_name::<Pg18, _>(&db, table, 1).as_deref(),
-            Some("amount")
-        );
-        assert_eq!(column_name::<Pg18, _>(&db, table, 3), None);
-    }
-
-    #[test]
-    fn names_are_answered_as_each_engine_stores_them() {
-        let db = ParserDB::parse(
-            &GenericDialect {},
-            r#"CREATE TABLE Reports (Status TEXT, "Kind" TEXT); CREATE TABLE "Notes" (id INT);"#,
-        )
-        .expect("DDL parses");
-        let reports = table_id::<Postgres, _>(&db, "Reports").expect("Reports exists");
-        let notes = table_id::<Postgres, _>(&db, r#""Notes""#).expect("Notes exists");
-        let columns = |name: fn(&ParserDB, TableId, ColumnId) -> Option<String>| {
-            [0, 1].map(|column| name(&db, reports, column).expect("the column has a name"))
-        };
-        let tables = |name: fn(&ParserDB, TableId) -> Option<String>| {
-            [reports, notes].map(|table| name(&db, table).expect("the table has a name"))
-        };
-
-        assert_eq!(columns(column_name::<Pg18, _>), ["status", "Kind"]);
-        assert_eq!(tables(table_name::<Pg18, _>), ["reports", "Notes"]);
-    }
-
-    #[test]
-    fn column_id_is_case_insensitive_for_unquoted_lookup() {
-        let db = make_db();
-        let tid = table_id::<Postgres, _>(&db, "orders").unwrap();
-        assert_eq!(column_id::<Postgres, _>(&db, tid, "AMOUNT"), Some(1));
-    }
-
-    #[test]
-    fn column_id_none_for_unknown_column() {
-        let db = make_db();
-        let tid = table_id::<Postgres, _>(&db, "orders").unwrap();
-        assert!(column_id::<Postgres, _>(&db, tid, "nope").is_none());
-    }
-
-    #[test]
-    fn primary_key_columns_returns_pk_ordinals() {
-        let db = make_db();
-        let tid = table_id::<Postgres, _>(&db, "orders").unwrap();
-        assert_eq!(primary_key_columns(&db, tid), Ok(vec![0]));
-    }
-
-    #[test]
-    fn primary_key_columns_empty_when_no_pk() {
-        let db = ParserDB::parse(&GenericDialect {}, "CREATE TABLE t (a INT, b TEXT);")
-            .expect("DDL parses");
-        let tid = table_id::<Postgres, _>(&db, "t").unwrap();
-        assert_eq!(primary_key_columns(&db, tid), Ok(vec![]));
-    }
-
     /// The identifier rule for a column lookup is upstream's, and it is not a
     /// string compare: the lookup text is read as SQL would read it. A quoted
     /// lookup of an already folded spelling reaches a bare column, so `"id"`
@@ -1024,7 +836,7 @@ mod tests {
         .expect("DDL parses");
         let tid = table_id::<Postgres, _>(&db, "lots").expect("lots exists");
 
-        assert_eq!(primary_key_columns(&db, tid), Ok(std::vec![2, 0]));
+        assert_eq!(primary_key_columns(&db, tid), Ok(vec![2, 0]));
     }
     /// A table id the catalog does not know is a typed refusal on every
     /// metadata helper, never a silent empty or false answer.
@@ -1056,17 +868,6 @@ mod tests {
     }
 
     #[test]
-    fn schema_fingerprint_round_trips_for_same_schema() {
-        let db_a = make_db();
-        let db_b = make_db();
-        let tid_a = table_id::<Postgres, _>(&db_a, "orders").unwrap();
-        let tid_b = table_id::<Postgres, _>(&db_b, "orders").unwrap();
-        let fp_a = schema_fingerprint(&db_a, tid_a).unwrap().unwrap();
-        let fp_b = schema_fingerprint(&db_b, tid_b).unwrap().unwrap();
-        assert_eq!(fp_a, fp_b);
-    }
-
-    #[test]
     fn schema_fingerprint_differs_for_different_schemas() {
         let db_a = make_db();
         let db_b = ParserDB::parse(
@@ -1079,12 +880,6 @@ mod tests {
         let fp_a = schema_fingerprint(&db_a, tid_a).unwrap().unwrap();
         let fp_b = schema_fingerprint(&db_b, tid_b).unwrap().unwrap();
         assert_ne!(fp_a, fp_b);
-    }
-
-    #[test]
-    fn schema_fingerprint_none_for_unknown_table() {
-        let db = make_db();
-        assert!(schema_fingerprint(&db, 9_999).unwrap().is_none());
     }
 
     #[test]

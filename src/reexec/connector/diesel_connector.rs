@@ -107,7 +107,7 @@ pub(super) fn load_scalar_row<C, V>(
     conn: &mut C,
     query: &ReadQuery<'_, V>,
     kinds: &[ScalarFamily],
-) -> QueryResult<std::vec::Vec<Value<Postgres<V>>>>
+) -> QueryResult<Vec<Value<Postgres<V>>>>
 where
     C: diesel::connection::LoadConnection,
     C::Backend: super::ScalarSqlBackend + crate::diesel_decode::RowFieldDecode,
@@ -254,7 +254,7 @@ where
         auth: &S,
     ) -> Result<
         (
-            std::vec::Vec<Value<Postgres<V>>>,
+            Vec<Value<Postgres<V>>>,
             Option<<Self::Checkpoint as crate::Checkpoint>::Fence>,
         ),
         ScalarRowError<Self::Error>,
@@ -338,13 +338,13 @@ fn collect_page<'conn, C, V, Q>(
     conn: &'conn mut C,
     query: Q,
     max_bytes: usize,
-) -> QueryResult<(std::vec::Vec<crate::diesel_decode::DynamicRow<V>>, bool)>
+) -> QueryResult<(Vec<crate::diesel_decode::DynamicRow<V>>, bool)>
 where
     C: diesel::connection::LoadConnection<diesel::connection::DefaultLoadingMode>,
     V: PgVersion + 'static,
     Q: LoadQuery<'conn, C, crate::diesel_decode::DynamicRow<V>>,
 {
-    let mut rows = std::vec::Vec::new();
+    let mut rows = Vec::new();
     let mut spent = 0_usize;
     let iter = diesel::query_dsl::LoadQuery::<'conn, C, crate::diesel_decode::DynamicRow<V>>::internal_load(
         query,
@@ -370,10 +370,10 @@ where
 /// The page `rows` make, named by the first row's columns.
 #[cfg(feature = "executor-diesel")]
 fn page_of<V: PgVersion + 'static>(
-    rows: std::vec::Vec<crate::diesel_decode::DynamicRow<V>>,
+    rows: Vec<crate::diesel_decode::DynamicRow<V>>,
     more: bool,
 ) -> RowPage<V> {
-    let mut columns = std::vec::Vec::new();
+    let mut columns = Vec::new();
     let rows = rows
         .into_iter()
         .map(|row| {

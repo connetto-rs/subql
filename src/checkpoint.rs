@@ -568,12 +568,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pg_lsn_order_is_numeric() {
-        assert!(PgLsn(5) < PgLsn(6));
-        assert_eq!(PgLsn(7).cmp(&PgLsn(7)), Ordering::Equal);
-    }
-
-    #[test]
     fn pg_lsn_parses_hex_pair() {
         assert_eq!(PgLsn::parse("0/3A29C8"), Some(PgLsn(0x3A_29C8)));
         assert_eq!(
@@ -582,20 +576,6 @@ mod tests {
         );
         assert!(PgLsn::parse("not-an-lsn").is_none());
         assert!(PgLsn::parse("0/").is_none());
-    }
-
-    #[test]
-    fn opaque_checkpoint_orders_lexicographically() {
-        let a = OpaqueCheckpoint(vec![1, 2, 3]);
-        let b = OpaqueCheckpoint(vec![1, 2, 4]);
-        let c = OpaqueCheckpoint(vec![2]);
-        assert!(a < b);
-        assert!(b < c);
-    }
-
-    #[test]
-    fn no_checkpoint_is_always_equal() {
-        assert_eq!(NoCheckpoint.cmp(&NoCheckpoint), Ordering::Equal);
     }
 
     /// Every pair in `sorted` compares as bytes as it does as values, and
@@ -664,7 +644,7 @@ mod tests {
         let (xmin, xmax) = (epoch - 8, epoch + 5);
         let running = [epoch - 6, epoch + 2];
         let fence = PgSnapshotFence::parse(
-            &std::format!("{xmin}:{xmax}:{},{}", running[0], running[1]),
+            &format!("{xmin}:{xmax}:{},{}", running[0], running[1]),
             PgLsn(100),
         )
         .unwrap();

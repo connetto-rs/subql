@@ -110,7 +110,7 @@ pub(super) fn catalog() -> ParserDB {
 /// Column positions: `id` 0, `price` 1, `quantity` 2, `status` 3. Tests
 /// name them by index when declaring which columns an event changed.
 pub(super) fn row(id: i64, price: f64) -> Vec<Value<Postgres>> {
-    std::vec![
+    vec![
         Value::Int(id),
         Value::Float(price),
         Value::Int(1),

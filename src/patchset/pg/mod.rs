@@ -259,7 +259,7 @@ where
                         bind_error(
                             col_name,
                             "16-byte BLOB or hyphenated TEXT",
-                            &std::format!("BLOB of length {}", b.as_ref().len()),
+                            &format!("BLOB of length {}", b.as_ref().len()),
                         )
                     }),
                 Value::Text(s) => uuid::Uuid::parse_str(s.as_ref())

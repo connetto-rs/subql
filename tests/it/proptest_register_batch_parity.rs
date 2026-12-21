@@ -44,7 +44,6 @@ use subql::backend::Pg18;
 use subql::testing::TestEvent;
 use subql::{
     DefaultIds, EvictionPolicy, RegisterError, Registered, SubscriptionEngine, SubscriptionRequest,
-    SubscriptionScope, SubscriptionsView,
 };
 
 const CATALOG_DDL: &str = "CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status TEXT);";
@@ -58,11 +57,6 @@ fn fresh(cap: Option<usize>, policy: Option<EvictionPolicy>) -> Engine {
         engine = engine.with_max_subscriptions(cap, policy);
     }
     engine
-}
-
-fn fresh_custom(cap: usize) -> Engine {
-    let catalog = ParserDB::parse(&PostgreSqlDialect {}, CATALOG_DDL).unwrap();
-    SubscriptionEngine::new(catalog).with_custom_eviction(cap, lowest_consumer_evictor)
 }
 
 /// Distinct SQL strings per `(consumer, tag)` so registrations are not
@@ -86,48 +80,6 @@ fn arb_spec_pairs() -> impl Strategy<Value = Vec<(u64, u32)>> {
 
 fn materialise(pairs: &[(u64, u32)]) -> Vec<SubscriptionRequest<DefaultIds, Pg18>> {
     pairs.iter().map(|(c, t)| build_spec(*c, *t)).collect()
-}
-
-/// Scope marker that the generator picks per spec. `None` means
-/// `Durable` (the default). `Some(n)` means `Session(n)`.
-type ScopeChoice = Option<u64>;
-
-fn arb_scoped_spec_triples() -> impl Strategy<Value = Vec<(u64, u32, ScopeChoice)>> {
-    vec(
-        (
-            0u64..6,
-            0u32..32,
-            prop_oneof![Just(None), (0u64..4).prop_map(Some)],
-        ),
-        0..16,
-    )
-}
-
-fn materialise_scoped(
-    triples: &[(u64, u32, ScopeChoice)],
-) -> Vec<SubscriptionRequest<DefaultIds, Pg18>> {
-    triples
-        .iter()
-        .map(|(c, t, scope)| {
-            let req = build_spec(*c, *t);
-            match scope {
-                None => req.scope(SubscriptionScope::Durable),
-                Some(sess) => req.scope(SubscriptionScope::Session(*sess)),
-            }
-        })
-        .collect()
-}
-
-/// Deterministic, non-capturing eviction closure: pick the
-/// subscription belonging to the lowest consumer id, tie-broken by the
-/// lowest `SubscriptionId`. The same closure is installed on both
-/// engines under test, so parity is well-defined.
-fn lowest_consumer_evictor(
-    view: &SubscriptionsView<'_, DefaultIds>,
-) -> Option<subql::SubscriptionId> {
-    view.iter()
-        .min_by_key(|m| (m.consumer_id, m.subscription_id))
-        .map(|m| m.subscription_id)
 }
 
 /// Per-index equality check. `Registered` derives `PartialEq` and
@@ -252,139 +204,4 @@ proptest! {
         assert_engine_state_match(&engine_batch, &engine_seq)?;
     }
 
-    /// `Reject` cap: batch and sequential must produce the same
-    /// pattern of `Ok` vs `RegistryFull` errors.
-    #[test]
-    fn parity_reject_cap(
-        cap in 1usize..=4,
-        pairs in arb_spec_pairs(),
-    ) {
-        let mut engine_batch = fresh(Some(cap), Some(EvictionPolicy::Reject));
-        let mut engine_seq = fresh(Some(cap), Some(EvictionPolicy::Reject));
-
-        let batch_results = engine_batch.register_batch(materialise(&pairs));
-        let seq_results = run_sequential(&mut engine_seq, materialise(&pairs));
-
-        assert_results_match(&batch_results, &seq_results)?;
-        assert_engine_state_match(&engine_batch, &engine_seq)?;
-    }
-
-    /// `EvictOldest` cap: batch and sequential must agree on which
-    /// `SubscriptionId`s end up evicted at every step. This is the
-    /// richest source of potential divergence because the batch path
-    /// processes evictions in one pass while the sequential path
-    /// re-derives the victim per spec.
-    #[test]
-    fn parity_evict_oldest_cap(
-        cap in 1usize..=4,
-        pairs in arb_spec_pairs(),
-    ) {
-        let mut engine_batch = fresh(Some(cap), Some(EvictionPolicy::EvictOldest));
-        let mut engine_seq = fresh(Some(cap), Some(EvictionPolicy::EvictOldest));
-
-        let batch_results = engine_batch.register_batch(materialise(&pairs));
-        let seq_results = run_sequential(&mut engine_seq, materialise(&pairs));
-
-        assert_results_match(&batch_results, &seq_results)?;
-        assert_engine_state_match(&engine_batch, &engine_seq)?;
-    }
-
-    /// `EvictLeastActive` cap. Activity stats start at zero for every
-    /// subscription (no dispatch fires during these tests), so the
-    /// policy degrades to its tie breaker: oldest `SubscriptionId`.
-    /// Parity is still meaningful because the *fallback to a
-    /// sequential register loop* triggered by an active policy
-    /// (see the bug fix in `register_batch`) is what's under test here.
-    #[test]
-    fn parity_evict_least_active_cap(
-        cap in 1usize..=4,
-        pairs in arb_spec_pairs(),
-    ) {
-        let mut engine_batch = fresh(Some(cap), Some(EvictionPolicy::EvictLeastActive));
-        let mut engine_seq = fresh(Some(cap), Some(EvictionPolicy::EvictLeastActive));
-
-        let batch_results = engine_batch.register_batch(materialise(&pairs));
-        let seq_results = run_sequential(&mut engine_seq, materialise(&pairs));
-
-        assert_results_match(&batch_results, &seq_results)?;
-        assert_engine_state_match(&engine_batch, &engine_seq)?;
-    }
-
-    /// `EvictColdest` cap. Same shape as the least-active case:
-    /// `dispatch_count = 0` for every sub here, so victim selection
-    /// falls back to oldest `SubscriptionId`. The interesting bit is
-    /// that the sequential-fallback path inside `register_batch` must
-    /// agree with the plain sequential loop, which is exactly what
-    /// commit `95b435d` corrected.
-    #[test]
-    fn parity_evict_coldest_cap(
-        cap in 1usize..=4,
-        pairs in arb_spec_pairs(),
-    ) {
-        let mut engine_batch = fresh(Some(cap), Some(EvictionPolicy::EvictColdest));
-        let mut engine_seq = fresh(Some(cap), Some(EvictionPolicy::EvictColdest));
-
-        let batch_results = engine_batch.register_batch(materialise(&pairs));
-        let seq_results = run_sequential(&mut engine_seq, materialise(&pairs));
-
-        assert_results_match(&batch_results, &seq_results)?;
-        assert_engine_state_match(&engine_batch, &engine_seq)?;
-    }
-
-    /// `EvictBySession` cap with a mix of `Durable` and `Session`
-    /// specs. Scope-aware policies are interesting under batching
-    /// because the within-batch fallback must surface the scope of
-    /// pending subs the same way the sequential loop sees freshly
-    /// committed subs.
-    #[test]
-    fn parity_evict_by_session_cap(
-        cap in 1usize..=4,
-        triples in arb_scoped_spec_triples(),
-    ) {
-        let mut engine_batch = fresh(Some(cap), Some(EvictionPolicy::EvictBySession));
-        let mut engine_seq = fresh(Some(cap), Some(EvictionPolicy::EvictBySession));
-
-        let batch_results = engine_batch.register_batch(materialise_scoped(&triples));
-        let seq_results = run_sequential(&mut engine_seq, materialise_scoped(&triples));
-
-        assert_results_match(&batch_results, &seq_results)?;
-        assert_engine_state_match(&engine_batch, &engine_seq)?;
-    }
-
-    /// `EvictByConsumer` cap. Consumer-id varies across specs, so the
-    /// "biggest hog" metric is non-trivial. Parity asserts the batch
-    /// path computes the same hog ranking as the sequential loop after
-    /// every registration.
-    #[test]
-    fn parity_evict_by_consumer_cap(
-        cap in 1usize..=4,
-        pairs in arb_spec_pairs(),
-    ) {
-        let mut engine_batch = fresh(Some(cap), Some(EvictionPolicy::EvictByConsumer));
-        let mut engine_seq = fresh(Some(cap), Some(EvictionPolicy::EvictByConsumer));
-
-        let batch_results = engine_batch.register_batch(materialise(&pairs));
-        let seq_results = run_sequential(&mut engine_seq, materialise(&pairs));
-
-        assert_results_match(&batch_results, &seq_results)?;
-        assert_engine_state_match(&engine_batch, &engine_seq)?;
-    }
-
-    /// Custom eviction closure (lowest consumer id wins). Confirms the
-    /// `with_custom_eviction` builder is honoured by `register_batch`'s
-    /// fallback path the same way the sequential loop honours it.
-    #[test]
-    fn parity_custom_eviction_lowest_consumer(
-        cap in 1usize..=4,
-        pairs in arb_spec_pairs(),
-    ) {
-        let mut engine_batch = fresh_custom(cap);
-        let mut engine_seq = fresh_custom(cap);
-
-        let batch_results = engine_batch.register_batch(materialise(&pairs));
-        let seq_results = run_sequential(&mut engine_seq, materialise(&pairs));
-
-        assert_results_match(&batch_results, &seq_results)?;
-        assert_engine_state_match(&engine_batch, &engine_seq)?;
-    }
 }

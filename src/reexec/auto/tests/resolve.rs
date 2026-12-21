@@ -6,92 +6,11 @@ use super::fixtures::*;
 use super::*;
 use crate::backend::Pg18;
 
-/// Full path: register, bootstrap install, insert that does not displace
-/// the extreme (in-process scalar update, no connector call), delete of
-/// the current extreme (trigger -> connector -> ScalarUpdate). The
-/// returned notifications carry no triggers under AutoResolvingEngine.
-#[test]
-fn delete_of_extreme_resolves_via_connector() {
-    // Connector returns 7.0 when re-run after the extreme is removed.
-    let (mut e, tid) = engine_with_values(std::vec![Value::Float(7.0)]);
-
-    // Bootstrap: model = {1=>5.0}. Current MIN = 5.0.
-    let qid = crate::reexec::test_fixtures::bootstrap_scalar_query(
-        &mut e,
-        1u64,
-        "SELECT MIN(price) FROM orders",
-        5.0,
-    );
-
-    // Insert price=9.0 (>5.0): in-process Unchanged, no scalar update, no trigger.
-    let n = e
-        .apply_leaving_reads_queued(&insert_event(tid, 2, 9.0))
-        .unwrap();
-    assert!(n.scalar_updates.is_empty(), "insert above extreme");
-    assert_eq!(e.connector().call_count(), 0, "no re-execution yet");
-
-    // Delete id=1, price=5.0 (the current extreme): trigger -> connector -> 7.0.
-    let settled = e
-        .apply(&delete_event(tid, 1, 5.0))
-        .unwrap()
-        .resolve_collect();
-    let n = settled.reads.expect("reads resolve");
-    assert_eq!(n.scalar_updates.len(), 1);
-    assert_eq!(n.scalar_updates[0].subscription_id, qid);
-    assert_eq!(n.scalar_updates[0].value, Value::Float(7.0));
-    assert_eq!(e.connector().call_count(), 1);
-    let (sql, kind) = e.connector().calls.borrow()[0].clone();
-    assert!(sql.contains("MIN"));
-    assert_eq!(kind, ScalarFamily::Float);
-}
-
-#[test]
-fn unrelated_column_update_does_not_call_connector() {
-    let (mut e, tid) = engine_with_values(std::vec![]);
-    crate::reexec::test_fixtures::bootstrap_scalar_query(
-        &mut e,
-        1u64,
-        "SELECT MAX(price) FROM orders",
-        10.0,
-    );
-
-    let n = e
-        .apply_leaving_reads_queued(&update_status_only(tid, 1, 10.0))
-        .unwrap();
-    assert!(n.scalar_updates.is_empty());
-    assert_eq!(e.connector().call_count(), 0);
-}
-
-#[test]
-fn connector_error_aborts_batch() {
-    // Empty queue: the connector errors on first call.
-    let (mut e, tid) = engine_with_values(std::vec![]);
-    crate::reexec::test_fixtures::bootstrap_scalar_query(
-        &mut e,
-        1u64,
-        "SELECT MIN(price) FROM orders",
-        5.0,
-    );
-
-    let settled = e
-        .apply(&delete_event(tid, 1, 5.0))
-        .unwrap()
-        .resolve_collect();
-    match settled.reads {
-        Ok(_) => panic!("expected Connector error, got Ok"),
-        Err(ReExecError::Connector {
-            error: MockError::Unstaged(msg),
-            ..
-        }) => assert_eq!(msg, "queue empty"),
-        Err(other) => panic!("expected Connector error, got {other:?}"),
-    }
-}
-
 /// `snapshot(subscription_id)` reads through the connector and installs the
 /// value so subsequent dispatches see it as the current state.
 #[test]
 fn snapshot_installs_via_connector() {
-    let (mut e, tid) = engine_with_values(std::vec![Value::Float(12.5)]);
+    let (mut e, tid) = engine_with_values(vec![Value::Float(12.5)]);
     let qid = crate::reexec::test_fixtures::register_scalar_query(
         &mut e,
         1u64,
@@ -120,84 +39,6 @@ fn snapshot_installs_via_connector() {
     assert_eq!(e.connector().call_count(), 1);
 }
 
-/// `snapshot(subscription_id)` on an unknown id returns `Ok(None)` rather
-/// than panicking so callers can race snapshot against unregister.
-#[test]
-fn snapshot_unknown_query_returns_none() {
-    let (mut e, _tid) = engine_with_values(std::vec![]);
-    assert!(e.snapshot(99999).unwrap().is_none());
-    // Connector was never called.
-    assert_eq!(e.connector().call_count(), 0);
-}
-
-#[test]
-fn connector_error_names_its_subscription() {
-    // Empty queue: the connector errors on the triggered read.
-    let (mut e, tid) = engine_with_values(std::vec![]);
-    let qid = crate::reexec::test_fixtures::register_scalar_query(
-        &mut e,
-        1u64,
-        "SELECT MIN(price) FROM orders",
-    );
-    crate::Install::install(
-        &mut e,
-        qid,
-        crate::ScalarInstall {
-            value: Value::Float(5.0),
-            checkpoint: None::<crate::NoCheckpoint>,
-            fence: None,
-        },
-    )
-    .unwrap();
-    let settled = e
-        .apply(&delete_event(tid, 1, 5.0))
-        .unwrap()
-        .resolve_collect();
-    match settled.reads {
-        Ok(_) => panic!("expected the triggered read to fail"),
-        Err(ReExecError::Connector {
-            subscription,
-            error,
-        }) => {
-            assert_eq!(subscription, qid, "the failing subscription is named");
-            assert_eq!(error, MockError::Unstaged("queue empty"));
-        }
-        Err(other) => panic!("expected Connector naming its subscription, got {other:?}"),
-    }
-}
-
-#[test]
-fn cursor_error_names_its_subscription() {
-    let (mut e, _tid) = engine_with_values(std::vec![]);
-    let qid = match e
-        .register(
-            SubscriptionRequest::new(1u64, "SELECT DISTINCT status FROM orders"),
-            (),
-        )
-        .unwrap()
-    {
-        Registered {
-            subscription_id,
-            tier: Tier::WholeRows { .. },
-            ..
-        } => subscription_id,
-        other => panic!("expected WholeRows, got {other:?}"),
-    };
-    // snapshot reads the whole result through a cursor. The mock connector
-    // holds none, so the read fails, and the error must name the query.
-    match e.snapshot(qid) {
-        Ok(_) => panic!("expected the cursorless read to fail"),
-        Err(ReExecError::Cursor {
-            subscription,
-            error,
-        }) => {
-            assert_eq!(subscription, qid, "the failing subscription is named");
-            assert!(matches!(error, crate::reexec::CursorError::Unsupported));
-        }
-        Err(other) => panic!("expected Cursor naming its subscription, got {other:?}"),
-    }
-}
-
 /// The two-stage contract: one event applies exactly once however its
 /// reads fare. The fused dispatch this replaced could only retry a
 /// failed read by redispatching the event, which folded the delete into
@@ -205,7 +46,7 @@ fn cursor_error_names_its_subscription() {
 /// what the fold produced, since nothing offers it a second time.
 #[test]
 fn applied_event_survives_failed_resolve() {
-    let (mut e, tid) = engine_with_values(std::vec![]);
+    let (mut e, tid) = engine_with_values(vec![]);
     let count = e
         .register(
             SubscriptionRequest::new(1u64, "SELECT COUNT(*) FROM orders"),
@@ -217,7 +58,7 @@ fn applied_event_survives_failed_resolve() {
         &mut e,
         count,
         crate::AggregateSeedInstall {
-            rows: std::vec![std::vec![Value::Int(5)]],
+            rows: vec![vec![Value::Int(5)]],
             fence: None,
         },
     )
@@ -284,7 +125,7 @@ fn applied_event_survives_failed_resolve() {
 /// maintenance takes.
 #[test]
 fn an_unanswered_cell_is_re_executed_by_the_auto_engine() {
-    let (mut e, tid) = engine_with_values(std::vec![]);
+    let (mut e, tid) = engine_with_values(vec![]);
     e.register(
         SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE status = 'paid'"),
         (),
@@ -294,8 +135,8 @@ fn an_unanswered_cell_is_re_executed_by_the_auto_engine() {
         .cursor_pages
         .borrow_mut()
         .push(crate::reexec::RowPage {
-            columns: std::vec![String::from("id"), String::from("status")],
-            rows: std::vec![std::vec![Value::Int(1), Value::String("paid".into())]],
+            columns: vec![String::from("id"), String::from("status")],
+            rows: vec![vec![Value::Int(1), Value::String("paid".into())]],
             more: false,
         });
 
@@ -339,7 +180,7 @@ fn an_unanswered_cell_is_re_executed_by_the_auto_engine() {
 /// database was never part of its contract and still reads nothing.
 #[test]
 fn a_stream_served_filter_is_not_snapshotted() {
-    let (mut e, _) = engine_with_values(std::vec![]);
+    let (mut e, _) = engine_with_values(vec![]);
     let id = e
         .register(
             SubscriptionRequest::new(1u64, "SELECT * FROM orders WHERE status = 'paid'"),

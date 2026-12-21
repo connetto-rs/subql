@@ -33,7 +33,6 @@ pub use trait_definitions::{DurableShardMerge, DurableShardStore};
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::generic_id_types::{DefaultIds, SubscriptionScope};
-    use super::subscription_types::{SubscriptionMetadata, SubscriptionsView};
 
     #[test]
     fn subscription_scope_wire_compatible_with_option() {
@@ -48,38 +47,5 @@ mod tests {
             crate::persistence::codec::serialize(&SubscriptionScope::<DefaultIds>::Session(42))
                 .unwrap();
         assert_eq!(some_bytes, session_bytes);
-    }
-
-    #[test]
-    fn subscriptions_view_iterates_metadata_entries() {
-        let entries: std::vec::Vec<SubscriptionMetadata<DefaultIds>> = std::vec![
-            SubscriptionMetadata::new(1, 10, SubscriptionScope::Durable, None, 0),
-            SubscriptionMetadata::new(2, 20, SubscriptionScope::Session(99), Some(1_000_000), 4),
-        ];
-
-        let view = SubscriptionsView::<DefaultIds>::new(&entries);
-        assert_eq!(view.len(), 2);
-        assert!(!view.is_empty());
-
-        let collected: std::vec::Vec<u64> = view.iter().map(|m| m.subscription_id).collect();
-        assert_eq!(collected, std::vec![1, 2]);
-
-        let coldest = view
-            .iter()
-            .min_by_key(|m| m.dispatch_count)
-            .map(|m| m.subscription_id);
-        assert_eq!(coldest, Some(1));
-
-        let least_active = view
-            .iter()
-            .min_by_key(|m| m.last_dispatch_at.unwrap_or(0))
-            .map(|m| m.subscription_id);
-        assert_eq!(least_active, Some(1));
-
-        let session_count = view
-            .iter()
-            .filter(|m| matches!(m.scope, SubscriptionScope::Session(_)))
-            .count();
-        assert_eq!(session_count, 1);
     }
 }

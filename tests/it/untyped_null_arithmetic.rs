@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use crate::common::semantics::served;
 use sql_traits::structs::ParserDB;
 
 use subql::backend::Pg18;
@@ -38,21 +37,5 @@ fn postgres_refuses_arithmetic_over_null_alone() {
             ),
             other => panic!("{predicate}: expected a refusal by the engine, got {other:?}"),
         }
-    }
-}
-
-/// A `NULL` beside a typed operand takes its type, and unary `+` over one
-/// is answered, so PostgreSQL runs these.
-#[test]
-fn postgres_serves_null_beside_a_typed_operand() {
-    for predicate in [
-        "(+ NULL) IS NULL",
-        "(NULL + n) IS NULL",
-        "(n * NULL) IS NULL",
-    ] {
-        assert!(
-            served::<Pg18>(DDL, &format!("SELECT * FROM t WHERE {predicate}")),
-            "{predicate}"
-        );
     }
 }

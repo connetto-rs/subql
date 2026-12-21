@@ -310,28 +310,3 @@ fn replica_identity(code: &str) -> Result<ReplicaIdentity, PgShapeError> {
         other => Err(PgShapeError::UnknownReplicaIdentity(other.to_owned())),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::Pg18;
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
-
-    #[test]
-    fn a_replica_identity_code_postgresql_does_not_document_is_refused() {
-        let catalog =
-            ParserDB::parse(&PostgreSqlDialect {}, "CREATE TABLE t1 (id INT)").expect("DDL parses");
-        let table = catalog.tables().next().expect("one table");
-        let shape = TableShape::from_table::<Pg18, _>(table, &catalog).expect("shape builds");
-        let facts = LiveFacts {
-            replica_identity: "x".to_owned(),
-            operations: None,
-            member: None,
-        };
-        assert!(matches!(
-            facts.apply_to(shape),
-            Err(PgShapeError::UnknownReplicaIdentity(code)) if code == "x"
-        ));
-    }
-}

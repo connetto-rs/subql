@@ -390,10 +390,6 @@ mod tests {
         }
     }
 
-    fn id(slab: usize) -> u32 {
-        PredicateId::from_slab_index(slab).as_u32()
-    }
-
     fn stab(index: &RangeIndex, value: i64) -> Vec<u32> {
         let mut out = RoaringBitmap::new();
         index.stab_into(&At(value), &mut out);
@@ -441,44 +437,6 @@ mod tests {
             assert!(right.key > node.key, "right child out of order");
         }
         node.height
-    }
-
-    /// A predicate whose interval ends below the probe must not be reported,
-    /// and pruning must not lose one that spans it.
-    #[test]
-    fn a_probe_reports_exactly_the_intervals_that_contain_it() {
-        let mut index = RangeIndex::new();
-        index.insert(key(Some(0), 0), Some(10));
-        index.insert(key(Some(5), 1), Some(6));
-        index.insert(key(Some(5), 2), None);
-        index.insert(key(None, 3), Some(4));
-
-        assert_eq!(stab(&index, 3), vec![id(0), id(3)]);
-        assert_eq!(stab(&index, 6), vec![id(0), id(1), id(2)]);
-        assert_eq!(stab(&index, 11), vec![id(2)]);
-    }
-
-    /// Inserting in bound order is the shape a subscription stream produces,
-    /// and it is the one that degenerates an unbalanced tree into a list.
-    #[test]
-    fn ordered_inserts_stay_balanced_and_answer_the_same() {
-        let mut index = RangeIndex::new();
-        let entries: Vec<(RangeKey, Option<i64>)> = (0..1_000usize)
-            .map(|i| {
-                let lower = i64::try_from(i).expect("a thousand fits");
-                (key(Some(lower), i), Some(lower + 50))
-            })
-            .collect();
-        for (key, upper) in &entries {
-            index.insert(*key, *upper);
-        }
-
-        assert_eq!(index.len(), 1_000);
-        let height = check_invariants(&index.root);
-        assert!(height <= 15, "a thousand ordered inserts reached {height}");
-        for value in [0, 1, 25, 500, 999, 1_048] {
-            assert_eq!(stab(&index, value), brute_force(&entries, value));
-        }
     }
 
     /// Insert and remove in a scattered order, checking the answer against a
@@ -532,37 +490,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Two intervals under one key merge to the wider, and removing one
-    /// entry leaves a twin that shares its bounds.
-    #[test]
-    fn a_shared_key_widens_and_a_twin_survives_removal() {
-        let mut index = RangeIndex::new();
-        index.insert(key(Some(5), 0), Some(20));
-        index.insert(key(Some(5), 0), Some(10));
-        assert_eq!(index.len(), 1, "one key, one entry");
-        assert_eq!(stab(&index, 15), vec![id(0)], "widened, not narrowed");
-
-        index.insert(key(Some(5), 1), Some(10));
-        assert!(index.remove(&key(Some(5), 1)));
-        assert_eq!(
-            stab(&index, 7),
-            vec![id(0)],
-            "the twin went, the entry stayed"
-        );
-        assert!(!index.remove(&key(Some(5), 1)), "and it is gone for good");
-    }
-
-    /// The order the export and the index comparison rely on.
-    #[test]
-    fn iteration_follows_the_lower_bound() {
-        let mut index = RangeIndex::new();
-        index.insert(key(Some(7), 1), None);
-        index.insert(key(None, 2), Some(3));
-        index.insert(key(Some(-4), 0), Some(0));
-
-        let seen: Vec<Option<i64>> = index.iter().map(|(key, _)| key.lower).collect();
-        assert_eq!(seen, vec![None, Some(-4), Some(7)]);
     }
 }

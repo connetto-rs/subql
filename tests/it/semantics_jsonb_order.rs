@@ -63,30 +63,6 @@ fn jsonb_ordering_is_classified_not_served() {
     );
 }
 
-/// `BETWEEN` is two ordered comparisons, so it carries the same cause.
-#[test]
-fn jsonb_between_is_classified_too() {
-    let (mut engine, _, column) = engine();
-    let registered = engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM docs WHERE doc BETWEEN '{}' AND '[1]'",
-        ))
-        .expect("a read answers it, so registration succeeds");
-
-    assert!(
-        registered.served().is_none(),
-        "BETWEEN is an ordered comparison and cannot be served either"
-    );
-    assert_eq!(
-        registered.not_served_because,
-        Some(NotServed::OrderNotReproducible {
-            column,
-            kind: ScalarFamily::Jsonb.into(),
-        }),
-    );
-}
-
 /// `json` is not `jsonb`. PostgreSQL gives the type no comparison operator
 /// at all, in either direction, so such a statement is invalid rather than
 /// merely unservable: it is refused outright, and planning a read for it

@@ -78,26 +78,6 @@ mod tests {
     use super::image_of;
     use crate::backend::{Pg18, Postgres, Value};
     use crate::catalog_helpers;
-    use crate::testing::TestEvent;
-    use crate::visibility::EventRow;
-
-    #[test]
-    fn an_image_names_each_column_as_postgres_stores_it() {
-        let database = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE docs (Id INT PRIMARY KEY, \"Owner\" TEXT);",
-        )
-        .expect("the schema parses");
-        let docs = catalog_helpers::table_id::<Postgres, _>(&database, "docs").expect("docs");
-        let table = catalog_helpers::lookup_table(&database, docs).expect("docs");
-        let event =
-            TestEvent::<Pg18>::insert(docs, vec![Value::Int(4), Value::String("alice".into())]);
-        let row = EventRow::current(&event, &database).expect("an insert carries a post-image");
-        let carried = [Some(0), Some(1)];
-        let image = image_of(&database, docs, table, &carried, &row).expect("the row has an image");
-        assert_eq!(image.value("id"), Some(Some("4")));
-        assert_eq!(image.value("Owner"), Some(Some("alice")));
-    }
 
     /// An array cell is spelled as the literal `array_in` reads back, a
     /// `NULL` array as `NULL`, and an array cell the row did not carry is

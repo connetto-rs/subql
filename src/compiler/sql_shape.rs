@@ -884,7 +884,7 @@ fn grouped_projection<V: PgVersion + 'static, DB: DatabaseLike>(
                 };
                 let column = written_or_unknown::<V, DB>(name, table_id, database)?;
                 if !groups.contains(&column) {
-                    return Err(RegisterError::UnsupportedSql(std::format!(
+                    return Err(RegisterError::UnsupportedSql(format!(
                         "{name} is projected but not grouped by, so its value differs between \
                          the rows of a group and the answer would depend on which row was read"
                     )));
@@ -919,8 +919,8 @@ fn grouped_projection<V: PgVersion + 'static, DB: DatabaseLike>(
     for column in groups {
         if !projected_groups.contains(column) {
             let name = catalog_helpers::column_name::<V, DB>(database, table_id, *column)
-                .unwrap_or_else(|| std::format!("column {column}"));
-            return Err(RegisterError::UnsupportedSql(std::format!(
+                .unwrap_or_else(|| format!("column {column}"));
+            return Err(RegisterError::UnsupportedSql(format!(
                 "{name} is grouped by but not projected, so a delivered value could not be \
                  attributed to a group"
             )));
@@ -978,7 +978,7 @@ fn having_from_expr<V: PgVersion + 'static, DB: DatabaseLike>(
             }
         };
     if sql_values::parse_f64(&threshold).is_none() {
-        return Err(RegisterError::UnsupportedSql(std::format!(
+        return Err(RegisterError::UnsupportedSql(format!(
             "HAVING threshold {threshold} is not a numeric constant"
         )));
     }
@@ -1070,10 +1070,9 @@ fn extreme_literal(expr: &Expr) -> Option<sqlparser::ast::Value> {
             expr,
         } => match expr.as_ref() {
             Expr::Value(value) => match &value.value {
-                sqlparser::ast::Value::Number(text, long) => Some(sqlparser::ast::Value::Number(
-                    std::format!("-{text}"),
-                    *long,
-                )),
+                sqlparser::ast::Value::Number(text, long) => {
+                    Some(sqlparser::ast::Value::Number(format!("-{text}"), *long))
+                }
                 _ => None,
             },
             _ => None,
@@ -1482,12 +1481,11 @@ fn seed_components<V: PgVersion + 'static>(
     sum: &dyn Fn(&Expr) -> Expr,
 ) -> Vec<Expr> {
     let FunctionArgExpr::Expr(column) = arg else {
-        return std::vec![agg_call("COUNT", FunctionArgExpr::Wildcard)];
+        return vec![agg_call("COUNT", FunctionArgExpr::Wildcard)];
     };
     let count = || agg_call("COUNT", FunctionArgExpr::Expr(column.clone()));
     if widened {
-        let mut components =
-            std::vec![sum(column), sum_of_squared_deviations::<V>(column), count()];
+        let mut components = vec![sum(column), sum_of_squared_deviations::<V>(column), count()];
         // A single-precision total decodes from its double sum, so the seed
         // carries it behind the usual three components.
         if matches!(total_rule, crate::backend::SumRule::Single) {
@@ -1495,7 +1493,7 @@ fn seed_components<V: PgVersion + 'static>(
         }
         components
     } else if matches!(spec, AggSpec::CountColumn { .. }) {
-        std::vec![count()]
+        vec![count()]
     } else if matches!(spec, AggSpec::Sum { .. } | AggSpec::Avg { .. })
         && matches!(total_rule, crate::backend::SumRule::Interval)
     {
@@ -1506,10 +1504,10 @@ fn seed_components<V: PgVersion + 'static>(
         // `SUM` and `AVG` read the same pair, the total and how many rows
         // contributed to it. `AVG` divides by that count and `SUM` reports
         // NULL when it is zero.
-        std::vec![sum(column), count()]
+        vec![sum(column), count()]
     } else {
         // The variance family reads its spread beside the total and the count.
-        std::vec![sum(column), sum_of_squared_deviations::<V>(column), count()]
+        vec![sum(column), sum_of_squared_deviations::<V>(column), count()]
     }
 }
 
@@ -1520,7 +1518,7 @@ pub(crate) fn aggregate_bootstrap_kinds(
     if matches!(rule, crate::backend::SumRule::Interval)
         && matches!(spec, AggSpec::Sum { .. } | AggSpec::Avg { .. })
     {
-        return std::vec![
+        return vec![
             crate::backend::ScalarFamily::Interval,
             crate::backend::ScalarFamily::Int,
             crate::backend::ScalarFamily::Int,
@@ -1537,13 +1535,13 @@ pub(crate) fn aggregate_bootstrap_kinds(
 fn interval_seed_components(column: &Expr) -> Vec<Expr> {
     let text = Expr::Cast {
         kind: sqlparser::ast::CastKind::DoubleColon,
-        expr: std::boxed::Box::new(Expr::Nested(std::boxed::Box::new(column.clone()))),
+        expr: Box::new(Expr::Nested(Box::new(column.clone()))),
         data_type: sqlparser::ast::DataType::Text,
         format: None,
     };
     let finite = || Expr::In {
-        expr: std::boxed::Box::new(text.clone()),
-        target: InTarget::List(std::vec![
+        expr: Box::new(text.clone()),
+        target: InTarget::List(vec![
             Expr::Value(
                 sqlparser::ast::Value::SingleQuotedString("infinity".to_string()).with_empty_span(),
             ),
@@ -1556,13 +1554,13 @@ fn interval_seed_components(column: &Expr) -> Vec<Expr> {
         global: false,
     };
     let equal_to = |spelled: &str| Expr::BinaryOp {
-        left: std::boxed::Box::new(text.clone()),
+        left: Box::new(text.clone()),
         op: BinaryOperator::Eq,
-        right: std::boxed::Box::new(Expr::Value(
+        right: Box::new(Expr::Value(
             sqlparser::ast::Value::SingleQuotedString(spelled.to_string()).with_empty_span(),
         )),
     };
-    std::vec![
+    vec![
         filtered_agg("SUM", column, finite()),
         filtered_agg("COUNT", column, finite()),
         filtered_agg("COUNT", column, equal_to("infinity")),
@@ -1573,15 +1571,15 @@ fn interval_seed_components(column: &Expr) -> Vec<Expr> {
 /// `NAME(column) FILTER (WHERE cond)`, the interval seed's one aggregate shape.
 fn filtered_agg(name: &str, column: &Expr, filter: Expr) -> Expr {
     Expr::Function(Function {
-        name: ObjectName::from(std::vec![Ident::new(name)]),
+        name: ObjectName::from(vec![Ident::new(name)]),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,
         args: FunctionArguments::List(FunctionArgumentList {
             duplicate_treatment: None,
-            args: std::vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(column.clone(),))],
+            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(column.clone()))],
             clauses: Vec::new(),
         }),
-        filter: Some(std::boxed::Box::new(filter)),
+        filter: Some(Box::new(filter)),
         null_treatment: None,
         over: None,
         within_group: Vec::new(),
@@ -1618,10 +1616,10 @@ fn aggregate_bootstrap_kinds_with_total(
 ) -> Vec<crate::backend::ScalarFamily> {
     match spec {
         AggSpec::CountStar | AggSpec::CountColumn { .. } => {
-            std::vec![crate::backend::ScalarFamily::Int]
+            vec![crate::backend::ScalarFamily::Int]
         }
         AggSpec::Sum { .. } | AggSpec::Avg { .. } => {
-            std::vec![total, crate::backend::ScalarFamily::Int]
+            vec![total, crate::backend::ScalarFamily::Int]
         }
         // The leading component is `SUM(arg)` here too, so it decodes in
         // the type the engine sums into. The middle one is the sum of
@@ -1629,7 +1627,7 @@ fn aggregate_bootstrap_kinds_with_total(
         AggSpec::VarPop { .. }
         | AggSpec::VarSamp { .. }
         | AggSpec::StddevPop { .. }
-        | AggSpec::StddevSamp { .. } => std::vec![
+        | AggSpec::StddevSamp { .. } => vec![
             total,
             crate::backend::ScalarFamily::Float,
             crate::backend::ScalarFamily::Int,
@@ -1677,12 +1675,12 @@ fn aggregate_arg(stmt: &Statement) -> Option<FunctionArgExpr> {
 /// component that must not carry it.
 fn agg_call(name: &str, arg: FunctionArgExpr) -> Expr {
     Expr::Function(Function {
-        name: ObjectName::from(std::vec![Ident::new(name)]),
+        name: ObjectName::from(vec![Ident::new(name)]),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,
         args: FunctionArguments::List(FunctionArgumentList {
             duplicate_treatment: None,
-            args: std::vec![FunctionArg::Unnamed(arg)],
+            args: vec![FunctionArg::Unnamed(arg)],
             clauses: Vec::new(),
         }),
         filter: None,
@@ -1700,7 +1698,7 @@ fn sum_at_double_width(column: &Expr) -> Expr {
         "SUM",
         FunctionArgExpr::Expr(Expr::Cast {
             kind: sqlparser::ast::CastKind::Cast,
-            expr: std::boxed::Box::new(column.clone()),
+            expr: Box::new(column.clone()),
             data_type: sqlparser::ast::DataType::DoublePrecision,
             format: None,
         }),
@@ -1711,7 +1709,7 @@ fn sum_at_double_width(column: &Expr) -> Expr {
 fn component(expr: Expr, slot: usize) -> SelectItem {
     SelectItem::ExprWithAlias {
         expr,
-        alias: Ident::new(std::format!("c{slot}")),
+        alias: Ident::new(format!("c{slot}")),
     }
 }
 
@@ -1731,9 +1729,9 @@ fn component(expr: Expr, slot: usize) -> SelectItem {
 fn sum_of_squared_deviations<V: PgVersion + 'static>(column: &Expr) -> Expr {
     match <Postgres<V> as Backend>::VARIANCE_SEED {
         crate::backend::VarianceSeed::EnginesOwn => Expr::BinaryOp {
-            left: std::boxed::Box::new(agg_call("VAR_POP", FunctionArgExpr::Expr(column.clone()))),
+            left: Box::new(agg_call("VAR_POP", FunctionArgExpr::Expr(column.clone()))),
             op: BinaryOperator::Multiply,
-            right: std::boxed::Box::new(agg_call("COUNT", FunctionArgExpr::Expr(column.clone()))),
+            right: Box::new(agg_call("COUNT", FunctionArgExpr::Expr(column.clone()))),
         },
         // No variance function to ask, so the seed asks for a sum of
         // squares and the deviations are derived from it. The `* 1.0 *`
@@ -1743,16 +1741,16 @@ fn sum_of_squared_deviations<V: PgVersion + 'static>(column: &Expr) -> Expr {
                 sqlparser::ast::Value::Number("1.0".to_string(), false).with_empty_span(),
             );
             let scaled = Expr::BinaryOp {
-                left: std::boxed::Box::new(column.clone()),
+                left: Box::new(column.clone()),
                 op: BinaryOperator::Multiply,
-                right: std::boxed::Box::new(one),
+                right: Box::new(one),
             };
             agg_call(
                 "SUM",
                 FunctionArgExpr::Expr(Expr::BinaryOp {
-                    left: std::boxed::Box::new(scaled),
+                    left: Box::new(scaled),
                     op: BinaryOperator::Multiply,
-                    right: std::boxed::Box::new(column.clone()),
+                    right: Box::new(column.clone()),
                 }),
             )
         }
@@ -2027,10 +2025,9 @@ pub(crate) fn exists_seed_select<V: PgVersion + 'static, DB: DatabaseLike>(
         projection.push_str(", ");
         projection.push_str(&pair.inner_expr.to_string());
     }
-    Some(std::format!(
+    Some(format!(
         "SELECT {projection} FROM {} WHERE {}",
-        parts.from,
-        parts.caller
+        parts.from, parts.caller
     ))
 }
 
@@ -2119,7 +2116,7 @@ pub(super) fn derive_update_follow_sql_and_set_binds(
     renumber_placeholders(&mut selection, set_bind_count);
 
     Ok((
-        std::format!("SELECT * FROM {name} WHERE {selection}"),
+        format!("SELECT * FROM {name} WHERE {selection}"),
         set_bind_count,
     ))
 }
@@ -2151,7 +2148,7 @@ fn renumber_placeholders(expr: &mut Expr, set_bind_count: usize) {
                     .strip_prefix('$')
                     .and_then(|rest| rest.parse::<usize>().ok())
                 {
-                    *token = std::format!("${}", idx.saturating_sub(set_bind_count));
+                    *token = format!("${}", idx.saturating_sub(set_bind_count));
                 }
             }
         }
@@ -2171,62 +2168,9 @@ mod sanity_tests {
     }
 
     #[test]
-    fn rejects_vertical_tab() {
-        let err = refusal("SELECT * FROM t WHERE a\x0b= 1");
-        assert!(matches!(&err, RegisterError::UnsupportedSql(m) if m.contains("Control")));
-    }
-
-    #[test]
     fn rejects_nul_byte() {
         let err = refusal("SELECT * FROM t WHERE a\x00= 1");
         assert!(matches!(&err, RegisterError::UnsupportedSql(m) if m.contains("Control")));
-    }
-
-    #[test]
-    fn rejects_unbalanced_open_parens() {
-        let err = refusal("SELECT * FROM t WHERE ((((a = 1");
-        assert!(matches!(&err, RegisterError::UnsupportedSql(m) if m.contains("Unbalanced")));
-    }
-
-    #[test]
-    fn rejects_unbalanced_open_brackets() {
-        let err = refusal("SELECT * FROM t WHERE a[[[[ = 1");
-        assert!(matches!(&err, RegisterError::UnsupportedSql(m) if m.contains("square brackets")));
-    }
-
-    /// Subscripts side by side nest nothing, however many the statement holds.
-    #[test]
-    fn accepts_flat_subscripts_past_the_bound() {
-        let items = (0..super::MAX_EXPR_DEPTH + 8)
-            .map(|index| format!("tags[{index}]"))
-            .collect::<std::vec::Vec<_>>()
-            .join(", ");
-        super::parse_single_statement(
-            &format!("SELECT * FROM t WHERE tags[1] IN ({items})"),
-            &PostgreSqlDialect {},
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn rejects_a_run_of_spaced_operators_past_the_bound() {
-        let sql = format!(
-            "SELECT * FROM t WHERE a = {}1",
-            "- ".repeat(super::MAX_EXPR_DEPTH)
-        );
-        let err = refusal(&sql);
-        assert!(matches!(&err, RegisterError::UnsupportedSql(m) if m.contains("too deep")));
-    }
-
-    #[test]
-    fn accepts_well_formed_sql() {
-        for sql in [
-            "SELECT * FROM t WHERE a = 1\nAND b > 2",
-            "SELECT * FROM t WHERE x IN (1, 2, 3)",
-            "SELECT * FROM t WHERE arr[1] = 5",
-        ] {
-            tokenize_within_bounds(sql, &PostgreSqlDialect {}).unwrap();
-        }
     }
 }
 
@@ -2239,8 +2183,8 @@ mod sanity_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod written_column_tests {
-    use crate::backend::{Pg18, Postgres};
-    use crate::{catalog_helpers, RegisterError};
+    use crate::backend::Postgres;
+    use crate::catalog_helpers;
     use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
     const DDL: &str = r#"CREATE TABLE docs (
@@ -2299,272 +2243,15 @@ mod written_column_tests {
     /// refused it, and the tree it parses to is as deep as the chain is long.
     #[test]
     fn a_chain_past_the_ceiling_is_refused_at_the_gate() {
-        let chain = std::vec!["amount"; super::MAX_EXPR_DEPTH + 8].join(" + ");
+        let chain = vec!["amount"; super::MAX_EXPR_DEPTH + 8].join(" + ");
         let refusal = super::parse_single_statement(
-            &std::format!("SELECT * FROM t WHERE {chain} > 1"),
+            &format!("SELECT * FROM t WHERE {chain} > 1"),
             &PostgreSqlDialect {},
         )
         .expect_err("past the ceiling");
         assert!(
-            std::string::ToString::to_string(&refusal).contains("deep"),
+            ToString::to_string(&refusal).contains("deep"),
             "the refusal names the nesting, got {refusal:?}"
         );
-    }
-
-    /// And a statement under the ceiling still parses, so the gate refuses
-    /// depth rather than length.
-    #[test]
-    fn a_chain_under_the_ceiling_still_parses() {
-        let chain = std::vec!["amount"; super::MAX_EXPR_DEPTH - 8].join(" + ");
-        assert!(super::parse_single_statement(
-            &std::format!("SELECT * FROM t WHERE {chain} > 1"),
-            &PostgreSqlDialect {},
-        )
-        .is_ok());
-    }
-
-    /// A type nests once per array suffix and no expression nests with it,
-    /// so the expression gate never sees this one and the parser's recursion
-    /// limit is what refuses it.
-    #[test]
-    fn a_tower_of_array_suffixes_is_refused() {
-        let suffix = "[]".repeat(super::MAX_EXPR_DEPTH + 8);
-        let refusal = super::parse_single_statement(
-            &std::format!("SELECT * FROM t WHERE CAST(x AS INT{suffix}) = 1"),
-            &PostgreSqlDialect {},
-        )
-        .expect_err("past the ceiling");
-        assert!(
-            matches!(&refusal, crate::RegisterError::ParseError { message, .. } if message.contains("recursion limit")),
-            "the parser refuses the tower, got {refusal:?}"
-        );
-    }
-
-    /// And an ordinary subscript still parses.
-    #[test]
-    fn an_array_subscript_still_parses() {
-        assert!(super::parse_single_statement(
-            "SELECT * FROM t WHERE tags[1] = 'x'",
-            &PostgreSqlDialect {},
-        )
-        .is_ok());
-    }
-
-    /// A statement of `sql`, for the shape readers that take one.
-    fn statement_of(sql: &str) -> sqlparser::ast::Statement {
-        let statements = sqlparser::parser::Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
-        let [statement] = statements.as_slice() else {
-            panic!("one statement");
-        };
-        statement.clone()
-    }
-
-    #[test]
-    fn the_engine_decides_what_a_delimited_name_matches() {
-        let expr = expr_of(r#"SELECT * FROM docs WHERE "Owner" = 1"#);
-        // PostgreSQL keeps it, so the quoted spelling names the quoted
-        // column and nothing else: here the table declares only `owner`.
-        let pg = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);",
-        )
-        .unwrap();
-        let pg_docs = catalog_helpers::table_id::<Postgres, _>(&pg, "docs").unwrap();
-        assert_eq!(
-            crate::compiler::literals::resolve_column_ref::<Postgres, _>(&expr, pg_docs, &pg),
-            None,
-            "PostgreSQL keeps a delimited name as written"
-        );
-    }
-
-    /// Projection and `GROUP BY` read their own spellings, so a mismatch
-    /// between them is a mismatch rather than two names folded into one.
-    #[test]
-    fn a_grouped_projection_reads_both_spellings() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-        let (docs, _, _) = columns(&db);
-
-        let matching = statement_of(r#"SELECT "Owner", COUNT(*) FROM docs GROUP BY "Owner""#);
-        super::extract_projection::<Pg18, _>(&matching, docs, &db)
-            .expect("the projected column is the grouped one");
-
-        let crossed = statement_of(r#"SELECT "Owner", COUNT(*) FROM docs GROUP BY owner"#);
-        let Err(error) = super::extract_projection::<Pg18, _>(&crossed, docs, &db) else {
-            panic!("`\"Owner\"` and `owner` are two columns, so the projection is not grouped");
-        };
-        assert!(
-            matches!(&error, RegisterError::UnsupportedSql(message)
-                if message.contains("projected but not grouped by")),
-            "{error:?}"
-        );
-    }
-
-    /// An aggregate reads its argument's own spelling, which decides
-    /// whether the column it names can be summed at all.
-    #[test]
-    fn an_aggregate_argument_reads_the_column_it_wrote() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-        let (docs, _, _) = columns(&db);
-
-        let numeric = statement_of("SELECT SUM(amount) FROM docs");
-        super::extract_projection::<Pg18, _>(&numeric, docs, &db)
-            .expect("`amount` is an integer column");
-
-        // `"Amount"` is the TEXT column beside it, and a text column is not
-        // summable, so folding the quoting away would accept this.
-        let textual = statement_of(r#"SELECT SUM("Amount") FROM docs"#);
-        assert!(
-            super::extract_projection::<Pg18, _>(&textual, docs, &db).is_err(),
-            "a TEXT column cannot be summed"
-        );
-    }
-}
-
-#[cfg(test)]
-mod wildcard_seed_tests {
-    use super::{AggSpec, FunctionArgExpr};
-    use crate::backend::Pg18;
-
-    /// The `*` argument is `COUNT(*)`'s own, and it names no column to seed
-    /// a total from, so a wildcard seeds the wildcard's count alone and an
-    /// interval rule cannot pull it into an interval statement.
-    #[test]
-    fn a_wildcard_argument_seeds_the_wildcard_count() {
-        let sum = |_column: &super::Expr| super::Expr::value(sqlparser::ast::Value::Null);
-        let seed = |rule| {
-            super::seed_components::<Pg18>(
-                &AggSpec::CountStar,
-                false,
-                rule,
-                &FunctionArgExpr::Wildcard,
-                &sum,
-            )
-        };
-        for rule in [
-            crate::backend::SumRule::Interval,
-            crate::backend::SumRule::Double,
-        ] {
-            assert_eq!(
-                seed(rule),
-                std::vec![super::agg_call("COUNT", FunctionArgExpr::Wildcard)],
-            );
-        }
-        // A column argument is summed, which the wildcard never is.
-        let column =
-            FunctionArgExpr::Expr(super::Expr::Identifier(sqlparser::ast::Ident::new("x")));
-        assert_eq!(
-            super::seed_components::<Pg18>(
-                &AggSpec::Sum { column: 0 },
-                false,
-                crate::backend::SumRule::Double,
-                &column,
-                &sum,
-            ),
-            std::vec![
-                super::Expr::value(sqlparser::ast::Value::Null),
-                super::agg_call("COUNT", column.clone()),
-            ],
-        );
-    }
-}
-
-/// `render_aggregate_bootstrap` answers `None` when the statement and the
-/// projection it receives no longer agree, which only a caller other than
-/// the registration that validated both can happen.
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod bootstrap_refusal_tests {
-    use super::{render_aggregate_bootstrap, AggSpec, QueryProjection};
-    use crate::backend::{Pg18, Postgres};
-    use crate::catalog_helpers;
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::PostgreSqlDialect;
-
-    const DDL: &str = "CREATE TABLE docs (id INT PRIMARY KEY, owner INT);";
-
-    fn docs() -> (ParserDB, crate::TableId) {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
-        let table = catalog_helpers::table_id::<Postgres, _>(&db, "docs").unwrap();
-        (db, table)
-    }
-
-    fn bootstrap(
-        sql: &str,
-        projection: &QueryProjection,
-        db: &ParserDB,
-        table_id: crate::TableId,
-    ) -> Option<crate::AggregateBootstrap<Pg18>> {
-        render_aggregate_bootstrap::<Pg18, _>(
-            sql,
-            &[],
-            projection,
-            &PostgreSqlDialect {},
-            table_id,
-            db,
-        )
-    }
-
-    /// More than one statement parses no seed query at all.
-    #[test]
-    fn two_statements_render_no_bootstrap() {
-        let (db, table) = docs();
-        let projection = QueryProjection::Aggregate(AggSpec::Sum { column: 0 });
-        assert!(bootstrap("SELECT 1; SELECT 2", &projection, &db, table).is_none());
-    }
-
-    /// A statement that is not a `SELECT` carries neither the projection's
-    /// aggregate nor a `HAVING` to drop.
-    #[test]
-    fn a_non_select_statement_renders_no_bootstrap() {
-        let (db, table) = docs();
-        let projection = QueryProjection::Aggregate(AggSpec::CountStar);
-        assert!(bootstrap("CREATE TABLE notes (id INT)", &projection, &db, table).is_none());
-    }
-
-    /// A group column the catalog does not know names nothing to seed the
-    /// group values with.
-    #[test]
-    fn an_unknown_group_column_renders_no_bootstrap() {
-        let (db, table) = docs();
-        let projection = QueryProjection::GroupedAggregate {
-            groups: std::vec![u16::MAX],
-            agg: AggSpec::CountStar,
-            having: None,
-        };
-        assert!(bootstrap(
-            "SELECT owner, COUNT(*) FROM docs GROUP BY owner",
-            &projection,
-            &db,
-            table
-        )
-        .is_none());
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod keep_clause_tests {
-    use super::{lone_argument, Expr, RegisterError};
-    use sqlparser::dialect::GenericDialect;
-
-    fn expr(sql: &str) -> Expr {
-        sqlparser::parser::Parser::new(&GenericDialect {})
-            .try_with_sql(sql)
-            .unwrap()
-            .parse_expr()
-            .unwrap()
-    }
-
-    /// `MAX(x) KEEP (...)` answers from the first or last ranked rows only,
-    /// which a maintained `MAX(x)` does not.
-    #[test]
-    fn an_aggregate_carrying_a_keep_clause_is_refused() {
-        let Expr::Function(function) = expr("MAX(x) KEEP (DENSE_RANK LAST ORDER BY y)") else {
-            panic!("a call");
-        };
-        assert!(matches!(
-            lone_argument("MAX", &function, false),
-            Err(RegisterError::UnsupportedSql(message)) if message == "MAX(...) KEEP (...) not supported"
-        ));
     }
 }

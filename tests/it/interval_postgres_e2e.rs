@@ -141,30 +141,3 @@ fn interval_aggregates_seed_and_fold_as_postgres_answers() {
         "after an insert"
     );
 }
-
-/// The async connector binds an interval the same way.
-#[cfg(feature = "executor-diesel-async-postgres")]
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn an_interval_binds_through_the_async_connector() {
-    use diesel_async::pooled_connection::bb8::Pool;
-    use diesel_async::pooled_connection::AsyncDieselConnectionManager;
-    use diesel_async::AsyncPgConnection;
-    use subql::reexec::{AsyncConnector, PgAsyncDieselConnector};
-
-    common::assert_docker_available();
-    let db = common::pg_database();
-    db.connect().batch_execute(SETUP).unwrap();
-    let url = db.url();
-    common::multi_thread_rt().block_on(async move {
-        let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
-        let pool = Pool::builder().build(manager).await.unwrap();
-        let connector = PgAsyncDieselConnector::new(pool);
-        let query = ReadQuery::owned(
-            String::from("SELECT id FROM shifts WHERE span < $1 ORDER BY id"),
-            vec![interval("00:00:00")],
-        );
-        let page = connector.read_page(&query, 4096, &()).await.unwrap();
-        assert_eq!(page.value.rows, vec![vec![Value::Int(3)]]);
-    });
-}

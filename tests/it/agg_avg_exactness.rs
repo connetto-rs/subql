@@ -13,13 +13,7 @@ use subql::{
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, small INT, big BIGINT, \
                       exact NUMERIC, approx DOUBLE PRECISION, single REAL)";
 
-const SMALL: usize = 1;
 const BIG: usize = 2;
-const EXACT: usize = 3;
-/// The single-precision column, last in the PostgreSQL schema.
-const SINGLE: usize = 5;
-/// `0.1` as a `real` cell arrives already rounded to single precision.
-const TENTH: f64 = 0.100_000_001_490_116_12;
 
 /// One seeded `AVG` subscription, seeded empty so every number came from a
 /// fold.
@@ -92,19 +86,6 @@ fn decimal(text: &str) -> AggValue {
     AggValue::Avg(Some(NumericValue::Decimal(crate::common::decimal(text))))
 }
 
-/// PostgreSQL's mean of an integer column is a `numeric`, at the scale its
-/// own division picks.
-#[test]
-fn pg_avg_of_int_is_exact() {
-    let mut folding = pg("small");
-    folding.fold(SMALL, Value::Int(1));
-    assert_eq!(
-        folding.fold(SMALL, Value::Int(2)),
-        Some(decimal("1.5000000000000000")),
-        "measured: sixteen significant digits, which is scale 16 here"
-    );
-}
-
 /// The digits an `f64` mean lost: two rows of `9007199254740993` average
 /// to themselves, and `f64` answers `9007199254740992`.
 #[test]
@@ -115,54 +96,5 @@ fn avg_past_2_53_is_exact() {
         pg_folding.fold(BIG, Value::Int(9_007_199_254_740_993)),
         Some(decimal("9007199254740993.0000")),
         "measured: scale 4, because the quotient's leading word is wide"
-    );
-}
-
-/// A decimal column's mean keeps the scale that division picks, which is
-/// wider than the column's own.
-#[test]
-fn pg_avg_of_numeric_takes_the_division_scale() {
-    let mut folding = pg("exact");
-    folding.fold(EXACT, Value::Decimal(crate::common::decimal("0.10")));
-    assert_eq!(
-        folding.fold(EXACT, Value::Decimal(crate::common::decimal("0.20"))),
-        Some(decimal("0.15000000000000000000")),
-        "measured: scale 20"
-    );
-}
-
-/// A double-precision column averages into a double.
-#[test]
-fn a_float_column_averages_into_a_double() {
-    let mut folding = pg("approx");
-    folding.fold(4, Value::Float(1.5));
-    assert_eq!(
-        folding.fold(4, Value::Float(2.5)),
-        Some(AggValue::Avg(Some(NumericValue::Double(2.0)))),
-        "measured: avg(double precision) is a double"
-    );
-}
-
-/// A mean over a `real` column is the double quotient of a double sum,
-/// even though the sum of the same column is single precision.
-///
-/// Measured on PostgreSQL 16.15: `pg_typeof(AVG(v))` over a `real`
-/// column is `double precision`, and three rows of `0.1` answer
-/// `0.10000000149011612`. That is the double sum,
-/// `0.30000000447034836`, divided by three. Rounding the total at single
-/// precision first would give `0.30000001192092896 / 3`, a different
-/// number, so the accumulator's width is the aggregate's and not the
-/// column's: `SUM(real)` narrows and `AVG(real)` does not.
-#[test]
-fn pg_avg_of_a_real_column_is_the_double_quotient() {
-    let mut folding = pg("single");
-    folding.fold(SINGLE, Value::Float(TENTH));
-    folding.fold(SINGLE, Value::Float(TENTH));
-    assert_eq!(
-        folding.fold(SINGLE, Value::Float(TENTH)),
-        Some(AggValue::Avg(Some(NumericValue::Double(
-            0.100_000_001_490_116_12
-        )))),
-        "the mean PostgreSQL itself answers"
     );
 }

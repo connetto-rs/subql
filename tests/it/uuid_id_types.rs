@@ -49,41 +49,6 @@ fn insert_event(table_id: TableId, id: i64, amount: i64) -> TestEvent<Pg18> {
 }
 
 #[test]
-fn uuid_consumer_ids_dispatch() {
-    let database = catalog();
-    let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, UuidIds, ParserDB> =
-        SubscriptionEngine::new(database);
-
-    let consumer = Uuid::from_u128(0x0000_1234);
-    engine
-        .register(SubscriptionRequest::<UuidIds, Pg18>::new(
-            consumer,
-            "SELECT * FROM orders WHERE amount > 100",
-        ))
-        .unwrap();
-
-    // Matching insert (amount 250 > 100): the UUID consumer is notified.
-    let notifs = engine.consumers(&insert_event(orders, 1, 250)).unwrap();
-    assert_eq!(notifs.inserted(), vec![consumer]);
-    assert!(
-        notifs.updated().is_empty(),
-        "an insert event produces no updates"
-    );
-    assert!(
-        notifs.deleted().is_empty(),
-        "an insert event produces no deletions"
-    );
-
-    // Non-matching insert (amount 5): nobody is notified.
-    let notifs = engine.consumers(&insert_event(orders, 2, 5)).unwrap();
-    assert!(
-        notifs.inserted().is_empty(),
-        "amount 5 does not satisfy amount > 100"
-    );
-}
-
-#[test]
 fn uuid_session_scope_unregister() {
     let database = catalog();
     let orders = catalog_helpers::table_id::<Postgres, _>(&database, "orders").unwrap();

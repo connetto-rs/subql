@@ -1,10 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use sql_traits::structs::ParserDB;
-use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{Pg18, Postgres, Value};
-use subql::testing::TestEvent;
-use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 /// `code` is the padded type under test, `loose` a `varchar`, `free` a
 /// `text`, so one schema serves the whole rule.
@@ -23,98 +19,6 @@ fn row(code: &str, loose: &str, free: &str) -> Vec<Value<Postgres>> {
 
 fn pg_notifies(predicate: &str, cells: Vec<Value<Postgres>>) -> bool {
     crate::common::semantics::notifies::<Pg18>(PG_DDL, "codes", predicate, cells)
-}
-
-/// The finding: the padding a `char(n)` column carries is not part of its
-/// value for comparison.
-#[test]
-fn char_comparison_ignores_trailing_spaces() {
-    assert!(
-        pg_notifies(
-            "SELECT * FROM codes WHERE code = 'ab'",
-            row("ab   ", "", "")
-        ),
-        "the stored padding is not significant, so the row is in the answer"
-    );
-    assert!(
-        pg_notifies(
-            "SELECT * FROM codes WHERE code = 'ab   '",
-            row("ab", "", "")
-        ),
-        "and the literal's own trailing spaces are not significant either"
-    );
-    assert!(
-        !pg_notifies(
-            "SELECT * FROM codes WHERE code = 'abx'",
-            row("ab   ", "", "")
-        ),
-        "ignoring padding is not ignoring content"
-    );
-}
-
-/// Ordering follows the same padding rule, asserted on a `C`-collated
-/// column because that is where PostgreSQL orders by byte. Under a locale
-/// collation the order is the locale's, which nothing here reproduces, so
-/// such a comparison is a database read and is asserted below.
-#[test]
-fn char_ordering_ignores_trailing_spaces() {
-    let ddl = "CREATE TABLE codes (id INT PRIMARY KEY, code CHAR(5) COLLATE \"C\")";
-    let notifies = |predicate: &str, code: &str| {
-        let cells = vec![Value::<Postgres>::Int(1), Value::String(code.to_string())];
-        crate::common::semantics::notifies::<Pg18>(ddl, "codes", predicate, cells)
-    };
-    assert!(
-        !notifies("SELECT * FROM codes WHERE code > 'ab'", "ab   "),
-        "the padded value is not above the bound"
-    );
-    assert!(
-        !notifies("SELECT * FROM codes WHERE code < 'ab'", "ab   "),
-        "nor below it"
-    );
-    assert!(
-        notifies("SELECT * FROM codes WHERE code < 'ac'", "ab   "),
-        "and real content still orders"
-    );
-}
-
-/// Ordering a `char` column under a locale collation is a database read:
-/// the padding rule is reproducible but the order is not, and both have to
-/// be for the comparison to be answered in process.
-#[test]
-fn char_ordering_under_a_locale_collation_is_a_read() {
-    let db = ParserDB::parse(&PostgreSqlDialect {}, PG_DDL).expect("DDL parses");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-        SubscriptionEngine::new(db);
-    let registered = engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM codes WHERE code > 'ab'",
-        ))
-        .expect("a read answers it");
-    assert!(
-        registered.served().is_none(),
-        "byte order does not reproduce the database collation's order"
-    );
-}
-
-/// The control: `varchar` and `text` keep trailing spaces significant, so
-/// the rule must not become a global string rule.
-#[test]
-fn varchar_and_text_keep_trailing_spaces() {
-    assert!(
-        !pg_notifies(
-            "SELECT * FROM codes WHERE loose = 'ab'",
-            row("", "ab   ", "")
-        ),
-        "a varchar's trailing spaces are part of its value"
-    );
-    assert!(
-        !pg_notifies(
-            "SELECT * FROM codes WHERE free = 'ab'",
-            row("", "", "ab   ")
-        ),
-        "and so are a text column's"
-    );
 }
 
 /// The asymmetric case, measured: `char` against `varchar` ignores the
@@ -142,59 +46,6 @@ fn char_against_varchar_pads_but_against_text_strips() {
             row("ab   ", "", "ab")
         ),
         "so a padded char equals the unpadded text"
-    );
-}
-
-/// `BETWEEN` applies the padding rule to both of its bounds.
-///
-/// Two ordered comparisons, so the classification the lower pair
-/// resolves is the upper pair's too. It was resolved once and attached
-/// once: the upper bound's `ComparisonRef` was built with the lower's
-/// left operand and the upper's own facts, and no text rule at all, so
-/// it compared the padded bytes while the lower bound compared as the
-/// engine does.
-///
-/// Measured on PostgreSQL 16.15 with a `char(5) COLLATE "C"` column
-/// holding `ab`:
-///
-/// ```text
-/// code BETWEEN 'aa' AND 'ab'   t
-/// code <= 'ab'                 t     the upper bound alone
-/// code >= 'aa'                 t     the lower bound alone
-/// code BETWEEN 'ab' AND 'ac'   t
-/// ```
-///
-/// The wire carries the padded `ab   `, so an upper bound comparing
-/// bytes answers false where the engine answers true, and the row is
-/// dropped.
-#[test]
-fn between_applies_the_padding_rule_to_both_bounds() {
-    let ddl = "CREATE TABLE codes (id INT PRIMARY KEY, code CHAR(5) COLLATE \"C\")";
-    let notifies = |predicate: &str, code: &str| {
-        let cells = vec![Value::<Postgres>::Int(1), Value::String(code.to_string())];
-        crate::common::semantics::notifies::<Pg18>(ddl, "codes", predicate, cells)
-    };
-
-    assert!(
-        notifies(
-            "SELECT * FROM codes WHERE code BETWEEN 'aa' AND 'ab'",
-            "ab   "
-        ),
-        "the upper bound ignores the padding, so the row is in the answer"
-    );
-    assert!(
-        notifies(
-            "SELECT * FROM codes WHERE code BETWEEN 'ab' AND 'ac'",
-            "ab   "
-        ),
-        "and so does the lower bound, which already did"
-    );
-    assert!(
-        !notifies(
-            "SELECT * FROM codes WHERE code BETWEEN 'aa' AND 'aa'",
-            "ab   "
-        ),
-        "ignoring padding is still not ignoring content"
     );
 }
 

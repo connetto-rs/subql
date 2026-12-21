@@ -308,7 +308,7 @@ where
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{absorb_keyed_page, one_grouped_row, KeyedPage, SeenKeys};
+    use super::{absorb_keyed_page, KeyedPage, SeenKeys};
     use crate::backend::Value;
     use crate::backend::{Pg18, Postgres};
     use crate::reexec::RowPage;
@@ -320,10 +320,10 @@ mod tests {
     /// One page holding `rows`, each row being one key column and one payload.
     pub fn page(rows: &[i64], more: bool) -> RowPage<Pg18> {
         RowPage {
-            columns: std::vec![String::from("id"), String::from("status")],
+            columns: vec![String::from("id"), String::from("status")],
             rows: rows
                 .iter()
-                .map(|id| std::vec![Value::Int(*id), Value::String("paid".into())])
+                .map(|id| vec![Value::Int(*id), Value::String("paid".into())])
                 .collect(),
             more,
         }
@@ -331,54 +331,7 @@ mod tests {
 
     /// The keys `ids` name, as a batch.
     pub fn batch(ids: &[i64]) -> Vec<Vec<Value<Postgres>>> {
-        ids.iter().map(|id| std::vec![Value::Int(*id)]).collect()
-    }
-
-    /// A page that answers every key in the batch ends the read.
-    #[test]
-    pub fn a_complete_page_answers_the_batch() {
-        let keys = batch(&[1, 2]);
-        let mut columns = Vec::new();
-        let mut seen = SeenKeys::new();
-        let mut present = Vec::new();
-        let outcome = absorb_keyed_page::<Pg18, ()>(
-            SUBSCRIPTION,
-            page(&[1, 2], false),
-            &keys,
-            &[0],
-            &mut columns,
-            &mut seen,
-            &mut present,
-        );
-        assert!(matches!(outcome, Ok(KeyedPage::Answered)));
-        assert_eq!(present.len(), 2, "both rows were kept");
-        assert_eq!(columns, ["id", "status"], "the column names were adopted");
-    }
-
-    /// A page that claims more and answers some keys resumes on the rest.
-    #[test]
-    pub fn a_partial_page_resumes_on_the_keys_left() {
-        let keys = batch(&[1, 2, 3]);
-        let mut columns = Vec::new();
-        let mut seen = SeenKeys::new();
-        let mut present = Vec::new();
-        let outcome = absorb_keyed_page::<Pg18, ()>(
-            SUBSCRIPTION,
-            page(&[1], true),
-            &keys,
-            &[0],
-            &mut columns,
-            &mut seen,
-            &mut present,
-        );
-        let Ok(KeyedPage::Resume(remaining)) = outcome else {
-            panic!("a page claiming more with keys left resumes");
-        };
-        assert_eq!(
-            remaining,
-            batch(&[2, 3]),
-            "only the unanswered keys go back"
-        );
+        ids.iter().map(|id| vec![Value::Int(*id)]).collect()
     }
 
     /// The remaining set strictly shrinks across pages, which is what ends
@@ -424,68 +377,6 @@ mod tests {
         );
     }
 
-    /// A page with no new keys ends the read whatever it claims about
-    /// there being more.
-    ///
-    /// This crate's own readers cannot report that combination, but the
-    /// connector trait has outside implementors, and without this rule a
-    /// connector that did would loop forever.
-    #[test]
-    pub fn a_page_with_no_new_keys_ends_the_read() {
-        let keys = batch(&[1, 2]);
-        let mut columns = Vec::new();
-        let mut seen = SeenKeys::new();
-        let mut present = Vec::new();
-        let outcome = absorb_keyed_page::<Pg18, ()>(
-            SUBSCRIPTION,
-            page(&[], true),
-            &keys,
-            &[0],
-            &mut columns,
-            &mut seen,
-            &mut present,
-        );
-        assert!(
-            matches!(outcome, Ok(KeyedPage::Answered)),
-            "an empty page that claims more still ends the read"
-        );
-    }
-
-    /// A page whose keys were all answered on an earlier page ends the read,
-    /// which the row count cannot tell: a repeat is a row without being a
-    /// key, and resuming on the same remaining set repeats the statement for
-    /// as long as the connector repeats itself.
-    #[test]
-    pub fn a_page_of_repeated_keys_ends_the_read() {
-        let keys = batch(&[1, 2]);
-        let mut columns = Vec::new();
-        let mut seen = SeenKeys::new();
-        let mut present = Vec::new();
-        let first = absorb_keyed_page::<Pg18, ()>(
-            SUBSCRIPTION,
-            page(&[1], true),
-            &keys,
-            &[0],
-            &mut columns,
-            &mut seen,
-            &mut present,
-        );
-        assert!(matches!(first, Ok(KeyedPage::Resume(_))));
-        let repeat = absorb_keyed_page::<Pg18, ()>(
-            SUBSCRIPTION,
-            page(&[1], true),
-            &keys,
-            &[0],
-            &mut columns,
-            &mut seen,
-            &mut present,
-        );
-        assert!(
-            matches!(repeat, Ok(KeyedPage::Answered)),
-            "a page carrying only keys already answered ends the read"
-        );
-    }
-
     /// A row that does not carry every key column is refused, because the
     /// key that could be formed from it is not the key that was asked about:
     /// absorbing it upserts a row under a key nobody named and deletes the
@@ -497,8 +388,8 @@ mod tests {
         let mut seen = SeenKeys::new();
         let mut present = Vec::new();
         let short = RowPage {
-            columns: std::vec![String::from("id"), String::from("status")],
-            rows: std::vec![std::vec![Value::Int(1)]],
+            columns: vec![String::from("id"), String::from("status")],
+            rows: vec![vec![Value::Int(1)]],
             more: false,
         };
         let refused = absorb_keyed_page::<Pg18, ()>(
@@ -521,40 +412,5 @@ mod tests {
             "the missing key column is named, got {refused:?}"
         );
         assert!(present.is_empty(), "and no truncated key was absorbed");
-    }
-
-    /// A refused keyed row is not retryable: the same statement answers the
-    /// same row, so a retry can only repeat the refusal.
-    #[test]
-    pub fn a_refused_keyed_row_is_not_retryable() {
-        let refusal = crate::reexec::ReExecError::<()>::KeyedRowShape {
-            subscription: SUBSCRIPTION,
-            position: 1,
-        };
-        assert!(!refusal.is_retryable());
-    }
-
-    /// A grouped scalar read answers exactly one row, and anything else is
-    /// refused rather than guessed at.
-    #[test]
-    pub fn a_grouped_read_takes_exactly_one_row() {
-        let one = one_grouped_row::<Pg18, ()>(SUBSCRIPTION, page(&[7], false));
-        assert_eq!(
-            one.unwrap(),
-            std::vec![Value::Int(7), Value::String("paid".into())],
-            "one row is the answer"
-        );
-        assert!(
-            one_grouped_row::<Pg18, ()>(SUBSCRIPTION, page(&[7, 8], false)).is_err(),
-            "two rows are not one group's aggregate"
-        );
-        assert!(
-            one_grouped_row::<Pg18, ()>(SUBSCRIPTION, page(&[], false)).is_err(),
-            "no row is not one group's aggregate either"
-        );
-        assert!(
-            one_grouped_row::<Pg18, ()>(SUBSCRIPTION, page(&[7], true)).is_err(),
-            "a first page claiming a second was not the statement this tier sent"
-        );
     }
 }

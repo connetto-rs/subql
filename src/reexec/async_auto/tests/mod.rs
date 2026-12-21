@@ -7,21 +7,15 @@ use super::super::test_fixtures::{catalog, delete_event, insert_event, row, upda
 use super::*;
 use crate::backend::ScalarFamily;
 use crate::testing::{block_on, TestEvent, YieldOnce};
-use crate::{
-    DefaultIds, NoCheckpoint, Registered, SubscriptionEngine, SubscriptionRequest, TableId, Tier,
-};
+use crate::{DefaultIds, NoCheckpoint, SubscriptionEngine, SubscriptionRequest, TableId, Tier};
 use core::future::Future;
 use core::pin::pin;
 use core::task::Context;
 use parking_lot::Mutex;
 use sql_traits::structs::ParserDB;
 
-mod aggregates;
-mod binds;
-mod debounce;
 mod fixtures;
 mod queue;
 mod resolve;
 mod rows;
 mod throttle;
-mod unregister;

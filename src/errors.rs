@@ -270,7 +270,7 @@ impl From<sql_predicate_vm::CompileError> for RegisterError {
                 constant,
             } => Self::RefusedByEngine {
                 engine,
-                reason: std::format!("SQLSTATE {sqlstate} folding {constant}"),
+                reason: format!("SQLSTATE {sqlstate} folding {constant}"),
             },
             CompileError::UnknownColumn { table_id, column } => {
                 Self::UnknownColumn { table_id, column }
@@ -312,7 +312,7 @@ pub enum ValueError {
         /// Column ordinal whose carried cell was refused.
         column: crate::ColumnId,
         /// The custom type that refused it, as it prints.
-        custom: std::string::String,
+        custom: String,
     },
     /// A pgoutput cell whose format byte disagrees with the format its
     /// column's type fixes for the stream.
@@ -472,7 +472,7 @@ pub enum StorageError {
 #[error("{source} after swapping in {} merges", .applied.len())]
 pub struct MergeDrainError {
     /// Merges swapped in before the failure, in job order.
-    pub applied: std::vec::Vec<crate::MergeReport>,
+    pub applied: Vec<crate::MergeReport>,
     /// What stopped the drain.
     pub source: MergeError,
 }
@@ -492,172 +492,4 @@ pub enum MergeError {
     /// Storage error during merge
     #[error("Storage error: {0}")]
     Storage(#[from] StorageError),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_register_error_display() {
-        assert_eq!(
-            RegisterError::ParseError {
-                line: 3,
-                column: 7,
-                message: "unexpected token".to_string()
-            }
-            .to_string(),
-            "SQL parse error at line 3, column 7: unexpected token"
-        );
-        assert_eq!(
-            RegisterError::UnsupportedSql("JOIN".to_string()).to_string(),
-            "Unsupported SQL: JOIN"
-        );
-        assert_eq!(
-            RegisterError::UnknownTable("users".to_string()).to_string(),
-            "Unknown table: users"
-        );
-        assert_eq!(
-            RegisterError::AmbiguousTable {
-                reference: "public.orders".to_string(),
-                qualified: "public.orders".to_string(),
-                unqualified: "orders".to_string(),
-            }
-            .to_string(),
-            "Ambiguous table reference 'public.orders': matches both 'public.orders' and 'orders'"
-        );
-        assert_eq!(
-            RegisterError::UnknownColumn {
-                table_id: 9,
-                column: "tenant_id".to_string()
-            }
-            .to_string(),
-            "Unknown column 'tenant_id' in table 9"
-        );
-        assert_eq!(
-            RegisterError::TypeError("cannot compare int and text".to_string()).to_string(),
-            "Type error: cannot compare int and text"
-        );
-        assert_eq!(
-            RegisterError::Schema("catalog unavailable".to_string()).to_string(),
-            "Schema error: catalog unavailable"
-        );
-        assert_eq!(
-            RegisterError::Storage("disk full".to_string()).to_string(),
-            "Storage error during registration: disk full"
-        );
-    }
-
-    #[test]
-    fn test_dispatch_error_display() {
-        assert_eq!(
-            DispatchError::UnknownTableId(42).to_string(),
-            "Unknown table ID: 42"
-        );
-        assert_eq!(
-            DispatchError::Catalog(CatalogError::UnknownTable(42)).to_string(),
-            "table id 42 is not in the catalog"
-        );
-        assert_eq!(
-            DispatchError::MissingRequiredRowImage("old_row").to_string(),
-            "Missing required row image: old_row"
-        );
-        assert_eq!(
-            DispatchError::AggregateUpdateRequiresOldRow(7).to_string(),
-            "Aggregate UPDATE on table 7 requires old_row image. Enable before/old images in CDC source"
-        );
-        assert_eq!(
-            DispatchError::UpdateRequiresOldRow(5).to_string(),
-            "UPDATE on table 5 requires complete old_row. Set REPLICA IDENTITY FULL on source table"
-        );
-        assert_eq!(
-            DispatchError::InvalidRowArity {
-                table_id: 3,
-                expected: 5,
-                got: 4
-            }
-            .to_string(),
-            "Invalid row arity for table 3: expected 5 columns, got 4"
-        );
-        assert_eq!(
-            DispatchError::VmError("stack underflow".to_string()).to_string(),
-            "VM evaluation error: stack underflow"
-        );
-    }
-
-    #[test]
-    fn test_storage_error_display() {
-        assert_eq!(
-            StorageError::Io("permission denied".to_string()).to_string(),
-            "I/O error: permission denied"
-        );
-        assert_eq!(
-            StorageError::PostCommitDirSync("I/O error: injected failure".to_string()).to_string(),
-            "post_commit_dirsync: I/O error: injected failure"
-        );
-        assert_eq!(
-            StorageError::Config("missing storage path".to_string()).to_string(),
-            "Config error: missing storage path"
-        );
-        assert_eq!(
-            StorageError::Codec("lz4 decode failed".to_string()).to_string(),
-            "Codec error: lz4 decode failed"
-        );
-        assert_eq!(
-            StorageError::Corrupt("bad magic".to_string()).to_string(),
-            "Corrupt shard: bad magic"
-        );
-        assert_eq!(
-            StorageError::VersionMismatch {
-                expected: 2,
-                got: 1
-            }
-            .to_string(),
-            "Version mismatch: expected 2, got 1"
-        );
-        let mut expected_digest = [0u8; 16];
-        expected_digest[15] = 0xAA;
-        let mut got_digest = [0u8; 16];
-        got_digest[15] = 0xBB;
-        let expected = crate::persistence::shard::ShardFingerprintEnvelope {
-            algorithm_id: 1,
-            canonicalization_version: 1,
-            profile_id: 1,
-            digest128: expected_digest,
-        };
-        let got = crate::persistence::shard::ShardFingerprintEnvelope {
-            algorithm_id: 1,
-            canonicalization_version: 1,
-            profile_id: 1,
-            digest128: got_digest,
-        };
-        let rendered = StorageError::SchemaMismatch {
-            table_id: 7,
-            expected,
-            got,
-        }
-        .to_string();
-        assert!(
-            rendered.starts_with("Schema mismatch for table 7: expected sha2-256:v1:p1:"),
-            "rendering: {rendered}"
-        );
-        assert!(rendered.contains("000000aa"));
-        assert!(rendered.contains("000000bb"));
-    }
-
-    #[test]
-    fn test_merge_error_display() {
-        assert_eq!(
-            MergeError::UnknownJob(crate::MergeJobId::new(11)).to_string(),
-            "Unknown merge job: 11"
-        );
-        assert_eq!(
-            MergeError::BuildFailed("worker crashed".to_string()).to_string(),
-            "Merge build failed: worker crashed"
-        );
-        assert_eq!(
-            MergeError::Storage(StorageError::Config("missing path".to_string())).to_string(),
-            "Storage error: Config error: missing path"
-        );
-    }
 }

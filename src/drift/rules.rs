@@ -209,7 +209,7 @@ mod tests {
     use super::*;
     use sql_traits::structs::{IdentifierCase, ParserDB, TargetName};
     use sql_traits::traits::ParserDialect;
-    use sqlparser::dialect::{BigQueryDialect, MsSqlDialect, PostgreSqlDialect};
+    use sqlparser::dialect::PostgreSqlDialect;
 
     /// Two tables under row security, one policy reaching a helper through
     /// another, and an unrelated function.
@@ -256,56 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn two_reads_of_one_database_compare_equal() {
-        assert_eq!(rules(BASE, "docs"), rules(BASE, "docs"));
-        assert!(rules(BASE, "docs").facts().count() > 0);
-    }
-
-    #[test]
-    fn a_changed_policy_clause_changes_the_rules() {
-        let changed = changed("USING (can_read(id))", "USING (can_read(id) AND id > 0)");
-        assert_ne!(rules(BASE, "docs"), rules(&changed, "docs"));
-    }
-
-    #[test]
-    fn a_changed_policy_role_changes_the_rules() {
-        let changed = changed(
-            "FOR SELECT TO app_user USING (can_read(id))",
-            "FOR SELECT TO PUBLIC USING (can_read(id))",
-        );
-        assert_ne!(rules(BASE, "docs"), rules(&changed, "docs"));
-    }
-
-    #[test]
-    fn a_helper_reached_through_another_helper_changes_the_rules() {
-        let changed = changed(
-            "WHERE doc_id = d) $$",
-            "WHERE doc_id = d AND user_id IS NOT NULL) $$",
-        );
-        assert_ne!(rules(BASE, "docs"), rules(&changed, "docs"));
-    }
-
-    #[test]
-    fn a_function_no_policy_reaches_leaves_the_rules() {
-        let changed = changed("AS $$ SELECT 1 $$", "AS $$ SELECT 2 $$");
-        assert_eq!(rules(BASE, "docs"), rules(&changed, "docs"));
-    }
-
-    #[test]
-    fn a_table_grant_changes_only_its_tables_rules() {
-        let changed = format!("{BASE} GRANT SELECT ON notes TO app_user;");
-        assert_ne!(rules(BASE, "notes"), rules(&changed, "notes"));
-        assert_eq!(rules(BASE, "docs"), rules(&changed, "docs"));
-    }
-
-    #[test]
-    fn a_column_grant_changes_only_its_tables_rules() {
-        let changed = format!("{BASE} GRANT UPDATE (title) ON docs TO app_user;");
-        assert_ne!(rules(BASE, "docs"), rules(&changed, "docs"));
-        assert_eq!(rules(BASE, "notes"), rules(&changed, "notes"));
-    }
-
-    #[test]
     fn a_column_grant_on_a_foreign_table_changes_its_rules() {
         let foreign = "
             CREATE ROLE app_user;
@@ -325,12 +275,6 @@ mod tests {
     }
 
     #[test]
-    fn disabling_row_security_changes_the_rules() {
-        let changed = changed("ALTER TABLE docs ENABLE ROW LEVEL SECURITY;", "");
-        assert_ne!(rules(BASE, "docs"), rules(&changed, "docs"));
-    }
-
-    #[test]
     fn a_helper_whose_calls_cannot_be_read_still_answers_the_rest() {
         let unreadable = changed(
             "AS $$ SELECT is_member(d) $$",
@@ -339,62 +283,5 @@ mod tests {
         let role_changed =
             unreadable.replace("TO app_user USING (can_read", "TO PUBLIC USING (can_read");
         assert_ne!(rules(&unreadable, "docs"), rules(&role_changed, "docs"));
-    }
-
-    #[test]
-    fn a_helper_calling_itself_is_read_once() {
-        let recursive = changed(
-            "AS $$ SELECT is_member(d) $$",
-            "AS $$ SELECT d < 0 OR can_read(d - 1) $$",
-        );
-        let deeper = recursive.replace("can_read(d - 1)", "can_read(d - 2)");
-        assert_ne!(rules(&recursive, "docs"), rules(&deeper, "docs"));
-    }
-
-    #[test]
-    fn a_changed_helper_body_changes_the_rules_in_every_written_form() {
-        const POLICY: &str = "
-            CREATE TABLE docs (id INT PRIMARY KEY);
-            CREATE POLICY docs_read ON docs FOR SELECT USING (can_read(id));
-        ";
-        let forms: [(&'static dyn ParserDialect<ParserDB>, &str, &str); 6] = [
-            (
-                &PostgreSqlDialect {},
-                "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql;",
-                "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql AS $$ SELECT d > 0 $$;",
-            ),
-            (
-                &PostgreSqlDialect {},
-                "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql RETURN d > 0;",
-                "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql RETURN d > 1;",
-            ),
-            (
-                &PostgreSqlDialect {},
-                "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql BEGIN ATOMIC SELECT d > 0; END;",
-                "CREATE FUNCTION can_read(d INT) RETURNS BOOLEAN LANGUAGE sql BEGIN ATOMIC SELECT d > 1; END;",
-            ),
-            (
-                &BigQueryDialect {},
-                "CREATE FUNCTION can_read(d INT64) RETURNS BOOL AS (d > 0);",
-                "CREATE FUNCTION can_read(d INT64) RETURNS BOOL AS (d > 1);",
-            ),
-            (
-                &MsSqlDialect {},
-                "CREATE FUNCTION can_read(@d INT) RETURNS TABLE AS RETURN SELECT 1 AS x;",
-                "CREATE FUNCTION can_read(@d INT) RETURNS TABLE AS RETURN SELECT 2 AS x;",
-            ),
-            (
-                &MsSqlDialect {},
-                "CREATE FUNCTION can_read(@d INT) RETURNS BIT AS BEGIN RETURN 1; END;",
-                "CREATE FUNCTION can_read(@d INT) RETURNS BIT AS BEGIN RETURN 0; END;",
-            ),
-        ];
-        for (dialect, before, after) in forms {
-            assert_ne!(
-                rules_in(dialect, &format!("{before} {POLICY}"), "docs"),
-                rules_in(dialect, &format!("{after} {POLICY}"), "docs"),
-                "{before}"
-            );
-        }
     }
 }

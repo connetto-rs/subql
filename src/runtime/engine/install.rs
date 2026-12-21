@@ -35,7 +35,7 @@ where
         let mut decoded = Vec::with_capacity(rows.len());
         'rows: for row in rows {
             if row.len() != kinds.len() {
-                return Err(std::format!(
+                return Err(format!(
                     "it carries {got} cells where the subject and {columns} compared values \
                      were expected",
                     got = row.len(),

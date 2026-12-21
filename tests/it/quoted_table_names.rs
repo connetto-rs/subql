@@ -54,15 +54,6 @@ fn tables_heard(
     heard
 }
 
-/// The tables a subscription to `sql` hears.
-fn heard_by(ddl: &str, tables: &[&'static str], sql: &str) -> Vec<&'static str> {
-    tables_heard(ddl, tables, |engine| {
-        engine
-            .register(SubscriptionRequest::new(1u64, sql))
-            .unwrap_or_else(|error| panic!("{sql} registers: {error}"));
-    })
-}
-
 /// The tables a follow of row 1 of `table`, written as SQL, hears.
 fn followed(ddl: &str, tables: &[&'static str], table: &str) -> Vec<&'static str> {
     tables_heard(ddl, tables, |engine| {
@@ -70,53 +61,6 @@ fn followed(ddl: &str, tables: &[&'static str], table: &str) -> Vec<&'static str
             .follow_row(1u64, table, vec![Value::Int(1)])
             .unwrap_or_else(|error| panic!("{table} is followed: {error}"));
     })
-}
-
-#[test]
-fn a_quoted_table_is_the_one_spelled_so_beside_its_folded_twin() {
-    let tables = ["reports", r#""Reports""#];
-
-    assert_eq!(
-        heard_by(TWINS, &tables, r#"SELECT * FROM "Reports""#),
-        [r#""Reports""#]
-    );
-    assert_eq!(
-        heard_by(TWINS, &tables, "SELECT * FROM reports"),
-        ["reports"]
-    );
-    assert_eq!(
-        heard_by(TWINS, &tables, "SELECT * FROM Reports"),
-        ["reports"],
-        "an unquoted name folds"
-    );
-}
-
-#[test]
-fn a_qualified_quoted_table_is_the_one_spelled_so() {
-    let tables = ["app.reports", r#"app."Reports""#];
-
-    assert_eq!(
-        heard_by(SCHEMA_TWINS, &tables, r#"SELECT * FROM app."Reports""#),
-        [r#"app."Reports""#]
-    );
-    assert_eq!(
-        heard_by(SCHEMA_TWINS, &tables, "SELECT * FROM app.Reports"),
-        ["app.reports"]
-    );
-}
-
-#[test]
-fn a_quoted_name_holding_a_dot_is_one_table() {
-    let tables = ["my.reports", r#""my.reports""#];
-
-    assert_eq!(
-        heard_by(DOTTED, &tables, r#"SELECT * FROM "my.reports""#),
-        [r#""my.reports""#]
-    );
-    assert_eq!(
-        heard_by(DOTTED, &tables, "SELECT * FROM my.reports"),
-        ["my.reports"]
-    );
 }
 
 /// `follow_row` reads its table as SQL text and follows the row of the

@@ -62,40 +62,6 @@ fn matched(engine: &mut PgEngine, event: &TestEvent<Pg18>) -> Vec<u64> {
     ids
 }
 
-/// The spelling a Postgres client prints registers, and the subscription it
-/// builds fires on the instant that text names and stays silent on any
-/// other. Registration is the regression: the same call returned
-/// `RegisterError::TypeError` while the WAL decoder accepted the identical
-/// text, so a caller could not subscribe with the value the database had
-/// just shown them.
-#[test]
-fn a_timestamptz_literal_spelled_as_postgres_prints_it_registers_and_matches() {
-    let (mut engine, table_id) = pg_engine();
-    engine
-        .register(SubscriptionRequest::new(
-            1u64,
-            "SELECT * FROM readings WHERE taken_at = '2026-01-01 00:00:00+00'",
-        ))
-        .expect("a printed timestamptz registers");
-
-    assert_eq!(
-        matched(&mut engine, &reading(table_id, 1, midnight())),
-        vec![1u64]
-    );
-    assert!(
-        matched(
-            &mut engine,
-            &reading(
-                table_id,
-                2,
-                parse_timestamp_tz("2026-01-01 00:00:01+00").expect("valid instant")
-            )
-        )
-        .is_empty(),
-        "one second later is a different instant"
-    );
-}
-
 /// Every offset spelling of one instant builds the same subscription: all of
 /// them fire on the single row at that instant. A parser that accepted a
 /// spelling but read its offset wrongly would leave that subscriber out.

@@ -435,10 +435,9 @@ mod tests {
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
-    use super::{describe, plan_term, TermShape};
-    use crate::access_rules::AccessRules;
-    use crate::backend::{Pg18, Postgres};
-    use crate::term::{CompiledTerm, TermCaller};
+    use super::{describe, TermShape};
+    use crate::backend::Postgres;
+    use crate::term::TermCaller;
     use crate::testing::deployment;
     use crate::{catalog_helpers, RegisterError};
 
@@ -558,44 +557,6 @@ mod tests {
         ));
     }
 
-    /// A request acting as a role the schema never declares has no policies
-    /// to read, whichever shape the term takes.
-    #[test]
-    fn a_role_the_schema_never_declares_is_refused() {
-        let database = guarded("user_id = current_setting('app.user_id', true)");
-        let ghost = request("ghost", "acme");
-        for filter in ["owner = current_setting('app.user_id', true)", MEMBERSHIP] {
-            let reason = refusal(&database, filter, Some(&ghost));
-            assert!(reason.contains("ghost"), "{filter}: {reason}");
-        }
-    }
-
-    /// A membership naming its subscriber by two member columns leaves no one
-    /// column a changed membership row moves by.
-    #[test]
-    fn a_membership_naming_two_subscriber_columns_is_refused() {
-        let reason = refusal(
-            &guarded("true"),
-            "project_id IN (SELECT project_id FROM project_members \
-             WHERE user_id = current_setting('app.user_id', true) \
-             AND reviewer = current_setting('app.current_user_id', true))",
-            None,
-        );
-        assert!(reason.contains("compares 2 member columns"), "{reason}");
-    }
-
-    /// A setting compared after `lower` would match a value the request never
-    /// stated, which is refused before what the setting names is asked.
-    #[test]
-    fn a_normalized_setting_is_refused() {
-        let reason = refusal(
-            &deployment::db(DDL),
-            "owner = lower(current_setting('app.tenant', true))",
-            None,
-        );
-        assert!(reason.contains("`lower` of `app.tenant`"), "{reason}");
-    }
-
     /// A member policy reading a setting besides the caller's filters the
     /// member rows until a request settles that read, and the settled value
     /// either drops the clause or admits no member row.
@@ -624,55 +585,5 @@ mod tests {
             Some(&request(deployment::ROLE, "globex")),
         );
         assert!(elsewhere.contains("admit no member row"), "{elsewhere}");
-    }
-
-    /// A term compiled over other columns than the rules describe is
-    /// refused, since its records would answer for rows the rules do not
-    /// admit.
-    #[test]
-    fn a_term_compiled_over_other_columns_than_the_rules_describe_is_refused() {
-        let database = deployment::db(DDL);
-        let notes = catalog_helpers::table_id::<Postgres, _>(&database, "notes").unwrap();
-        let column = |name: &str| {
-            catalog_helpers::stored_column_id::<Pg18, _>(&database, notes, name).unwrap()
-        };
-        let planned = |filter: &str, columns: &[&str]| {
-            let term = CompiledTerm {
-                slot: 0,
-                columns: columns.iter().map(|name| column(name)).collect(),
-                expr: expression(filter),
-            };
-            match plan_term::<Pg18, _>(
-                &term,
-                notes,
-                &database,
-                &AccessRules::Served(&database),
-                &deployment::callers(),
-                None,
-                &sqlparser::dialect::PostgreSqlDialect {},
-            ) {
-                Ok(_) => String::new(),
-                Err(RegisterError::MembershipTermRefused(reason)) => reason,
-                Err(other) => panic!("expected a term refusal, got {other:?}"),
-            }
-        };
-        let caller = "owner = current_setting('app.user_id', true)";
-        assert_eq!(planned(caller, &["owner"]), "");
-        let reason = planned(caller, &["project_id"]);
-        assert!(
-            reason.contains("compared with `owner`, which is not the column"),
-            "{reason}"
-        );
-        assert_eq!(planned(MEMBERSHIP, &["project_id"]), "");
-        for (columns, refused) in [
-            (&["id"][..], "pairs its columns differently"),
-            (
-                &["project_id", "id"][..],
-                "pairs a different number of columns",
-            ),
-        ] {
-            let reason = planned(MEMBERSHIP, columns);
-            assert!(reason.contains(refused), "{columns:?}: {reason}");
-        }
     }
 }

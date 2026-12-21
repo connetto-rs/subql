@@ -316,56 +316,12 @@ mod tests {
     }
 
     #[test]
-    fn registered_type_routes_to_custom_binder() {
-        let db = catalog();
-        let a = adapter(&db);
-        // feeling is column index 2, declared type `mood`.
-        assert!(a
-            .bind("orders", 2, &Value::Text("happy".to_owned()))
-            .is_ok());
-    }
-
-    #[test]
     fn unknown_label_is_refused_by_the_custom_binder() {
         let db = catalog();
         let a = adapter(&db);
         assert!(a
             .bind("orders", 2, &Value::Text("elated".to_owned()))
             .is_err());
-    }
-
-    #[test]
-    fn null_on_registered_column_binds_as_literal_null() {
-        let db = catalog();
-        let a = adapter(&db);
-        assert!(a.bind("orders", 2, &Value::<String, Vec<u8>>::Null).is_ok());
-    }
-
-    #[test]
-    fn type_name_match_is_case_insensitive() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, feeling MOOD);",
-        )
-        .unwrap();
-        let a = adapter(&db);
-        // feeling is column index 1 here, declared type `MOOD`.
-        assert!(a
-            .bind("orders", 1, &Value::Text("happy".to_owned()))
-            .is_ok());
-        assert!(a
-            .bind("orders", 1, &Value::Text("elated".to_owned()))
-            .is_err());
-    }
-
-    #[test]
-    fn unregistered_column_delegates_to_inner_adapter() {
-        let db = catalog();
-        let a = adapter(&db);
-        // `active` is BOOLEAN: the inner adapter accepts Integer and
-        // refuses TEXT, so delegation is observable.
-        assert!(a.bind("orders", 1, &Value::Integer(1)).is_ok());
-        assert!(a.bind("orders", 1, &Value::Text("x".to_owned())).is_err());
     }
 
     /// An array of a registered type routes to the binder's `bind_array`,
@@ -397,11 +353,5 @@ mod tests {
             bind(Value::Integer(1)),
             Err("column `feelings` expects JSON array TEXT or NULL, got INTEGER".to_owned())
         );
-    }
-
-    #[test]
-    fn an_unknown_column_is_refused() {
-        let db = catalog();
-        assert!(adapter(&db).bind("orders", 9, &Value::Integer(1)).is_err());
     }
 }

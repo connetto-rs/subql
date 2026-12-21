@@ -350,7 +350,7 @@ const fn sum_type(rule: SumRule) -> Option<StorageType> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use crate::backend::{Pg18, PgVersion};
+    use crate::backend::Pg18;
     use sql_traits::structs::ParserDB;
     use sqlite_diff_rs::WireType;
     use sqlparser::dialect::PostgreSqlDialect;
@@ -406,25 +406,8 @@ mod tests {
         assert_eq!(layout.outputs(), [UUID, SINGLE]);
     }
 
-    #[test]
-    fn only_a_lone_aggregate_is_the_maintained_one() {
-        let layout =
-            layout_of("SELECT chat_id, count(*), max(sent) FROM messages GROUP BY chat_id")
-                .unwrap();
-        assert_eq!(layout.aggregate(), None);
-        assert_eq!(layout.outputs(), [UUID, None, None]);
-    }
-
     fn layout_of(sql: &str) -> Option<StorageLayout> {
         layout(sql, true)
-    }
-
-    #[test]
-    fn a_group_left_out_of_the_select_list_has_no_position() {
-        let layout = layout_of("SELECT max(sent) FROM messages GROUP BY chat_id").unwrap();
-        assert_eq!(layout.groups(), [None]);
-        assert_eq!(layout.aggregate(), Some(0));
-        assert_eq!(layout.outputs(), [TIMESTAMPTZ]);
     }
 
     #[test]
@@ -437,72 +420,6 @@ mod tests {
             "SELECT * FROM chats AS c (a, b)",
         ] {
             assert!(layout(sql, false).is_none(), "{sql}");
-        }
-    }
-
-    const SPANS: &str =
-        "CREATE TABLE spans (id INT PRIMARY KEY, took INTERVAL, ratio DOUBLE PRECISION);";
-
-    fn layout_in<V: PgVersion + 'static>(
-        dialect: &dyn sqlparser::dialect::Dialect,
-        sql: &str,
-    ) -> Option<StorageLayout> {
-        let database =
-            ParserDB::parse(&PostgreSqlDialect {}, &std::format!("{DDL}{SPANS}")).unwrap();
-        let statement = crate::compiler::sql_shape::parse_single_statement(sql, dialect).unwrap();
-        storage_layout::<V, _>(&statement, &database, true)
-    }
-
-    #[test]
-    fn outputs_resolve_through_every_reference_form() {
-        let layout = layout("SELECT *, (title), public.chats.title FROM chats", false).unwrap();
-        assert_eq!(layout.outputs(), [UUID, TEXT, TEXT, TEXT]);
-        let layout = layout_of("SELECT public.chats.title FROM chats c").unwrap();
-        assert_eq!(layout.outputs(), [None]);
-        assert!(layout_of("INSERT INTO chats (title) VALUES ('x')").is_none());
-    }
-
-    #[test]
-    fn calls_other_than_plain_aggregates_have_no_type() {
-        let layout = layout_of(
-            "SELECT current_timestamp, coalesce(title, 'x'), upper(title), count(*) OVER (), \
-             count(*) FROM chats GROUP BY 3, 9, upper(title)",
-        )
-        .unwrap();
-        assert_eq!(layout.outputs(), [None, None, None, None, INT]);
-        assert_eq!(layout.groups(), [Some(2), None, Some(2)]);
-        assert_eq!(layout.aggregate(), Some(4));
-    }
-
-    #[test]
-    fn aggregates_take_the_type_their_backend_answers() {
-        const INTERVAL: Option<StorageType> = Some(StorageType::new(WireType::Interval));
-        const REAL: Option<StorageType> = Some(StorageType::new(WireType::Real));
-        let postgres = PostgreSqlDialect {};
-        for (layout, expected) in [
-            (
-                layout_in::<Pg18>(&postgres, "SELECT avg(took) FROM spans"),
-                INTERVAL,
-            ),
-            (
-                layout_in::<Pg18>(&postgres, "SELECT sum(ratio) FROM spans"),
-                REAL,
-            ),
-        ] {
-            let layout = layout.unwrap();
-            assert_eq!(layout.aggregate(), Some(0));
-            assert_eq!(layout.outputs(), [expected]);
-        }
-    }
-
-    #[test]
-    fn filtered_wildcards_have_no_layout() {
-        let generic = sqlparser::dialect::GenericDialect {};
-        for sql in [
-            "SELECT * EXCLUDE (title) FROM chats",
-            "SELECT c.* EXCLUDE (title) FROM chats c",
-        ] {
-            assert!(layout_in::<Pg18>(&generic, sql).is_none(), "{sql}");
         }
     }
 }

@@ -154,11 +154,3 @@ pub const REPLICA_IDENTITY_AUDIT_SQL: &str = "SELECT n.nspname, c.relname, c.rel
      AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
      AND c.relreplident <> 'f' \
      ORDER BY n.nspname, c.relname";
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn it_compiles() {
-        assert_eq!(2 + 2, 4);
-    }
-}

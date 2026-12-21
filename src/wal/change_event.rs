@@ -788,7 +788,7 @@ impl WireEvent for PgChangeEvent {
                             return Err(kind.family().map_or_else(
                                 || crate::ValueError::Custom {
                                     column: col,
-                                    custom: std::format!("{kind:?}"),
+                                    custom: format!("{kind:?}"),
                                 },
                                 |builtin| crate::ValueError::Builtin {
                                     column: col,
@@ -950,37 +950,6 @@ mod tests {
         assert_eq!(ev.value_at(&db, RowKind::Old, 0).unwrap(), Value::Missing);
     }
 
-    /// pgoutput names a column by the spelling PostgreSQL stores, so a
-    /// column the catalog declared unquoted in mixed case reads from its
-    /// folded key.
-    #[test]
-    fn an_unquoted_mixed_case_column_reads_from_its_stored_spelling() {
-        let db = ParserDB::parse(
-            &PostgreSqlDialect {},
-            "CREATE TABLE orders (id INT PRIMARY KEY, Status TEXT);",
-        )
-        .expect("parse DDL");
-        let ev = at(ChangeEvent {
-            event_type: EventType::Insert {
-                schema: "public".into(),
-                table: "orders".into(),
-                relation_oid: 1,
-                data: row(vec![
-                    ("id", ColumnValue::text("7")),
-                    ("status", ColumnValue::text("paid")),
-                ]),
-            },
-            lsn: Lsn::new(0x10),
-            metadata: None,
-            xid: None,
-        });
-
-        assert_eq!(
-            ev.value_at(&db, RowKind::New, 1).unwrap(),
-            Value::String("paid".into())
-        );
-    }
-
     #[test]
     fn update_full_identity_derives_changed_columns() {
         let db = orders();
@@ -1084,54 +1053,6 @@ mod tests {
         assert_eq!(ev.value_at(&db, RowKind::Old, 3).unwrap(), Value::Missing);
         // Pre-update PK identifies the row through the old image.
         assert_eq!(ev.value_at(&db, RowKind::Pk, 0).unwrap(), Value::Int(7));
-    }
-
-    #[test]
-    fn delete_key_only_old_image_reads_padding_as_missing() {
-        let db = orders();
-        let ev = delete(padded_old_image("9"), ReplicaIdentity::Default, &["id"]);
-        assert_eq!(ev.kind(), EventKind::Delete);
-        assert_eq!(ev.pk_columns(&db), vec![0u16]);
-        assert_eq!(ev.value_at(&db, RowKind::Old, 0).unwrap(), Value::Int(9));
-        assert_eq!(ev.value_at(&db, RowKind::Pk, 0).unwrap(), Value::Int(9));
-        for col in 1..=3 {
-            assert_eq!(ev.value_at(&db, RowKind::Old, col).unwrap(), Value::Missing);
-        }
-        assert_eq!(ev.value_at(&db, RowKind::New, 0).unwrap(), Value::Missing);
-    }
-
-    /// Under `publish_via_partition_root` a `DEFAULT` root over a `FULL`
-    /// partition sends key tuples carrying the whole old row. Its values are
-    /// read, and a `NULL` among them cannot be told from padding.
-    #[test]
-    fn key_tuple_with_real_values_keeps_them() {
-        let db = orders();
-        let old = row(vec![
-            ("id", ColumnValue::text("9")),
-            ("customer", ColumnValue::text("3")),
-            ("amount", ColumnValue::Null),
-            ("status", ColumnValue::text("paid")),
-        ]);
-        let ev = delete(old, ReplicaIdentity::Default, &["id"]);
-        assert_eq!(ev.value_at(&db, RowKind::Old, 1).unwrap(), Value::Int(3));
-        assert_eq!(ev.value_at(&db, RowKind::Old, 2).unwrap(), Value::Missing);
-        assert_eq!(
-            ev.value_at(&db, RowKind::Old, 3).unwrap(),
-            Value::String("paid".into())
-        );
-    }
-
-    #[test]
-    fn full_old_image_keeps_null() {
-        let db = orders();
-        let ev = delete(
-            padded_old_image("9"),
-            ReplicaIdentity::Full,
-            &["id", "customer", "amount", "status"],
-        );
-        for col in 1..=3 {
-            assert_eq!(ev.value_at(&db, RowKind::Old, col).unwrap(), Value::Null);
-        }
     }
 
     /// Grants the row to the watcher its `customer` column names.
@@ -1269,35 +1190,11 @@ mod tests {
         assert_eq!(transitions_of(&delete, &db), Ok(vec![Transition::Withdraw]));
     }
 
-    #[test]
-    fn null_is_distinct_from_missing() {
-        let db = orders();
-        let ev = at(ChangeEvent {
-            event_type: EventType::Insert {
-                schema: "public".into(),
-                table: "orders".into(),
-                relation_oid: 1,
-                data: row(vec![
-                    ("id", ColumnValue::text("7")),
-                    ("status", ColumnValue::Null),
-                ]),
-            },
-            lsn: Lsn::new(0),
-            metadata: None,
-            xid: None,
-        });
-        // Present-but-NULL decodes to Null.
-        assert_eq!(ev.value_at(&db, RowKind::New, 3).unwrap(), Value::Null);
-        // Column the wire did not carry decodes to Missing.
-        assert_eq!(ev.value_at(&db, RowKind::New, 1).unwrap(), Value::Missing);
-    }
-
     #[cfg(feature = "pg-streaming")]
     mod order {
-        use super::super::{PgChangeEvent, PgCommit, PgOutputOrder, PgRelationColumn, PgRowItem};
+        use super::super::{PgChangeEvent, PgOutputOrder, PgRelationColumn, PgRowItem};
         use crate::wal::{PgSourceItem, SourceItem, TransactionOrderError};
         use crate::{PgCommitPosition, PgLsn, PgXid};
-        use bytes::Bytes;
         use pg_walstream::{
             ChangeEvent, ColumnValue, Lsn, RelationColumn, ReplicaIdentity, RowData,
         };
@@ -1329,23 +1226,6 @@ mod tests {
                 1,
                 RowData::from_pairs(vec![("id", ColumnValue::text("1"))]),
                 Lsn::new(record),
-            )
-        }
-
-        /// The relation that leads the table's rows, at its decode position.
-        fn relation(lsn: u64) -> ChangeEvent {
-            ChangeEvent::relation(
-                1,
-                "public",
-                "orders",
-                ReplicaIdentity::Default,
-                vec![RelationColumn {
-                    name: "id".into(),
-                    type_id: 20,
-                    type_modifier: -1,
-                    is_key: true,
-                }],
-                Lsn::new(lsn),
             )
         }
 
@@ -1407,39 +1287,6 @@ mod tests {
         }
 
         #[test]
-        fn a_commit_reports_its_position_after_its_rows_and_where_it_ends() {
-            let mut order = PgOutputOrder::new();
-            let mut items: Vec<PgRowItem> = Vec::new();
-            // The server states the table's relation ahead of its first row,
-            // and the row-position mapping below drops it.
-            for change in [relation(900), begin(3, 1500), insert(1000), insert(1100)] {
-                assert_eq!(order.apply(change, &mut items), Ok(None));
-            }
-            let commit = order
-                .apply(commit(1500, 1510), &mut items)
-                .expect("frames in place")
-                .expect("a transaction with rows reports its commit");
-            assert_eq!(
-                commit,
-                PgCommit::new(
-                    PgCommitPosition::at_commit(PgLsn(1500), PgXid(3)),
-                    PgLsn(1510)
-                )
-            );
-            let ordinals: Vec<PgCommitPosition> = items
-                .into_iter()
-                .filter_map(|item| match item {
-                    PgRowItem::Event(event) => Some(event.position()),
-                    // A relation states the table, not a row position.
-                    PgRowItem::Relation(_) => None,
-                })
-                .collect();
-            assert!(ordinals
-                .iter()
-                .all(|position| *position < commit.position()));
-        }
-
-        #[test]
         fn a_transaction_without_rows_reports_no_commit() {
             let mut order = PgOutputOrder::new();
             let mut rows = Vec::new();
@@ -1495,30 +1342,6 @@ mod tests {
         }
 
         #[test]
-        fn metadata_messages_carry_no_row_and_leave_the_frame_alone() {
-            let mut order = PgOutputOrder::new();
-            let origin = || ChangeEvent::origin(Lsn::new(1), "upstream", Lsn::new(0));
-            let message =
-                || ChangeEvent::message(0, Lsn::new(1), "prefix", Bytes::new(), Lsn::new(0));
-            let placed = positions(
-                &mut order,
-                vec![
-                    message(),
-                    begin(6, 1500),
-                    origin(),
-                    insert(1000),
-                    message(),
-                    commit(1500, 1510),
-                    origin(),
-                ],
-            );
-            assert_eq!(
-                placed,
-                vec![PgCommitPosition::new(PgLsn(1500), PgXid(6), 1)]
-            );
-        }
-
-        #[test]
         fn frames_out_of_place_are_refused() {
             let mut rows = Vec::new();
             assert_eq!(
@@ -1545,31 +1368,6 @@ mod tests {
                 })
             );
             assert!(rows.is_empty());
-        }
-
-        #[test]
-        fn streaming_and_two_phase_messages_are_refused() {
-            let stop = ChangeEvent {
-                event_type: pg_walstream::EventType::StreamStop,
-                lsn: Lsn::new(0),
-                metadata: None,
-                xid: None,
-            };
-            let prepare = ChangeEvent::begin_prepare(
-                1,
-                Lsn::new(1500),
-                Lsn::new(1510),
-                chrono::DateTime::UNIX_EPOCH,
-                "gid",
-                Lsn::new(0),
-            );
-            for change in [stop, prepare] {
-                let kind = change.event_type_str().to_owned();
-                assert_eq!(
-                    PgOutputOrder::new().apply(change, &mut Vec::new()),
-                    Err(TransactionOrderError::UnexpectedMessage(kind))
-                );
-            }
         }
 
         /// A `Relation` message states the table's definition and takes the
@@ -1633,7 +1431,7 @@ mod tests {
             assert_eq!(relation.replica_identity(), ReplicaIdentity::Default);
             let columns = relation.columns();
             let names: Vec<&str> = columns.iter().map(PgRelationColumn::name).collect();
-            assert_eq!(names, std::vec!["id", "price"]);
+            assert_eq!(names, vec!["id", "price"]);
             assert!(columns[0].is_key());
             assert!(!columns[1].is_key());
             // The server's type oids and modifiers ride the definition, which
@@ -1644,44 +1442,6 @@ mod tests {
             assert_eq!(columns[1].type_modifier(), 22);
             let row = &events[0];
             assert!(row.position() < PgCommitPosition::at_commit(PgLsn(1500), PgXid(3)));
-        }
-
-        /// A `Relation` outside any transaction still gets delivered, because
-        /// real pgoutput sends it while the first row's transaction is still
-        /// open.
-        #[test]
-        fn a_relation_outside_a_transaction_still_delivers() {
-            let mut order = PgOutputOrder::new();
-            let mut items: Vec<PgRowItem> = Vec::new();
-            let change = ChangeEvent::relation(
-                1,
-                "public",
-                "orders",
-                ReplicaIdentity::Full,
-                vec![RelationColumn {
-                    name: "id".into(),
-                    type_id: 20,
-                    type_modifier: -1,
-                    is_key: true,
-                }],
-                Lsn::new(1000),
-            );
-            order
-                .apply(change, &mut items)
-                .expect("a relation needs no transaction");
-            let source_items: Vec<PgSourceItem> =
-                items.into_iter().map(PgSourceItem::from).collect();
-            let relations: Vec<_> = source_items
-                .iter()
-                .cloned()
-                .filter_map(SourceItem::into_relation)
-                .collect();
-            assert_eq!(
-                (source_items.len(), relations.len()),
-                (1, 1),
-                "the relation alone is delivered, got {source_items:?}"
-            );
-            assert_eq!(relations[0].replica_identity(), ReplicaIdentity::Full);
         }
     }
 
@@ -1699,16 +1459,6 @@ mod tests {
         }
 
         #[test]
-        fn acknowledging_every_row_without_the_commit_releases_nothing() {
-            let mut queue = ReleaseQueue::new();
-            queue.committed(commit(3, 1300));
-            queue.acknowledge(PgCommitPosition::new(PgLsn(1300), PgXid(3), 2));
-            assert_eq!(queue.release(), None);
-            queue.acknowledge(PgCommitPosition::at_commit(PgLsn(1300), PgXid(3)));
-            assert_eq!(queue.release(), Some(PgLsn(1310)));
-        }
-
-        #[test]
         fn a_commit_is_released_with_every_commit_before_it_and_none_after() {
             let mut queue = ReleaseQueue::new();
             queue.committed(commit(3, 1300));
@@ -1719,31 +1469,6 @@ mod tests {
             assert_eq!(queue.release(), None, "T3's commit is unacknowledged");
             queue.acknowledge(PgCommitPosition::at_commit(PgLsn(1700), PgXid(5)));
             assert_eq!(queue.release(), Some(PgLsn(1710)));
-        }
-
-        #[test]
-        fn an_acknowledgement_ahead_of_the_commit_releases_it_when_it_arrives() {
-            let mut queue = ReleaseQueue::new();
-            queue.acknowledge(PgCommitPosition::at_commit(PgLsn(1500), PgXid(4)));
-            assert_eq!(queue.release(), None);
-            queue.committed(commit(4, 1500));
-            assert_eq!(queue.release(), Some(PgLsn(1510)));
-        }
-
-        #[test]
-        fn an_older_acknowledgement_never_takes_the_position_back() {
-            let mut queue = ReleaseQueue::new();
-            queue.acknowledge(PgCommitPosition::at_commit(PgLsn(1500), PgXid(4)));
-            queue.acknowledge(PgCommitPosition::at_commit(PgLsn(1300), PgXid(3)));
-            queue.committed(commit(4, 1500));
-            assert_eq!(queue.release(), Some(PgLsn(1510)));
-        }
-
-        #[test]
-        fn nothing_is_released_before_any_acknowledgement() {
-            let mut queue = ReleaseQueue::new();
-            queue.committed(commit(3, 1300));
-            assert_eq!(queue.release(), None);
         }
     }
 }

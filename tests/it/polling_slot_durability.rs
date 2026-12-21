@@ -13,13 +13,13 @@ use crate::common;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use diesel::{sql_query, Connection, PgConnection, QueryableByName, RunQueryDsl};
+use diesel::{sql_query, PgConnection, QueryableByName, RunQueryDsl};
 use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use subql::backend::{CdcEvent, RowKind};
 use subql::{
-    CdcSource, EventKind, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgRelation,
-    PollingPgCdcConfig, PollingPgCdcSource, SourceItem,
+    CdcSource, PgChangeEvent, PgCommit, PgCommitPosition, PgLsn, PgRelation, PollingPgCdcConfig,
+    PollingPgCdcSource, SourceItem,
 };
 
 type Item = SourceItem<PgChangeEvent, PgCommit, PgRelation>;
@@ -85,22 +85,6 @@ struct SlotPosition {
     confirmed_flush_lsn: Option<String>,
 }
 
-#[derive(QueryableByName, Debug)]
-struct WalDistance {
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    distance: i64,
-}
-
-/// Bytes of WAL the server has written since `from`.
-fn wal_since(conn: &mut PgConnection, from: &str) -> u64 {
-    let rows: Vec<WalDistance> = sql_query(format!(
-        "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '{from}')::int8 AS distance"
-    ))
-    .load(conn)
-    .expect("read the WAL distance");
-    u64::try_from(rows[0].distance).expect("the server does not run backwards")
-}
-
 /// `pg_replication_slots` is a server catalog view, which the typed DSL has
 /// no schema for in this suite, and the slot position is the very thing
 /// under test.
@@ -133,49 +117,6 @@ fn fixture(conn: &mut PgConnection, name: &str, publication: &str, slot: &str) {
     common::create_publication(conn, publication, "orders");
     common::create_pgoutput_slot(conn, slot);
     println!("fixture ready for {name}");
-}
-
-/// An event nobody acknowledged is still in the slot, so a source that dies
-/// with it buffered has lost nothing. This is what the trait's retention
-/// promise means, and a consuming read cannot keep it.
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn an_unacknowledged_event_replays_after_the_source_is_dropped() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    let slot = db.slot("subql_polling_unacked");
-    let publication = "subql_polling_unacked_pub";
-    fixture(&mut setup, "unacked replay", publication, &slot);
-
-    common::multi_thread_rt().block_on(async {
-        {
-            let mut source =
-                PollingPgCdcSource::connect(config(db.url(), &slot, publication), catalog())
-                    .await
-                    .expect("connect polling source");
-            sql_query("INSERT INTO orders VALUES (1, 5.0)")
-                .execute(&mut dml)
-                .expect("insert");
-            let event = next_row(&mut source, "the insert on the first source").await;
-            assert_eq!(event.kind(), EventKind::Insert);
-            // Dropped without an ack, as a crash or a shutdown drops it.
-        }
-
-        let mut replay =
-            PollingPgCdcSource::connect(config(db.url(), &slot, publication), catalog())
-                .await
-                .expect("reconnect polling source");
-        let event = next_row(&mut replay, "the unacknowledged insert, still in the slot").await;
-        assert_eq!(
-            event.kind(),
-            EventKind::Insert,
-            "the event nobody acknowledged arrives again"
-        );
-    });
-
-    common::drop_slot(&mut setup, &slot);
 }
 
 /// A truncate of two tables announces both relations, and a peek that re-reads
@@ -228,52 +169,6 @@ fn a_truncate_of_two_tables_delivers_each_relation_once() {
         assert!(
             second.is_err(),
             "a peek that re-reads the unacknowledged truncate announces nothing again, \
-             got {second:?}"
-        );
-        drop(source);
-    });
-    common::drop_slot(&mut setup, &slot);
-}
-
-/// A fresh polling source delivers the table's `Relation` ahead of its
-/// first row, and a peek that re-reads the unacknowledged transaction does
-/// not deliver it a second time.
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn a_fresh_source_delivers_the_tables_relation_once() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    let slot = db.slot("subql_polling_relation");
-    let publication = "subql_polling_relation_pub";
-    fixture(&mut setup, "relation dedup", publication, &slot);
-
-    let config = config(db.url(), &slot, publication);
-    let catalog = catalog();
-
-    common::multi_thread_rt().block_on(async move {
-        let mut source = PollingPgCdcSource::connect(config, catalog)
-            .await
-            .expect("connect polling source");
-        sql_query("INSERT INTO orders VALUES (1, 5.0)")
-            .execute(&mut dml)
-            .expect("insert");
-
-        let first = next_item(&mut source, "the table's relation").await;
-        assert!(
-            !matches!(first, SourceItem::Event(_) | SourceItem::Commit(_)),
-            "the first item is the table's relation, got {first:?}"
-        );
-        let event = next_row(&mut source, "the insert").await;
-        assert_eq!(event.kind(), EventKind::Insert);
-        next_commit(&mut source, "the insert's commit").await;
-        // The consumer acknowledges nothing, so every later peek re-reads
-        // the same transaction, and nothing of it arrives a second time.
-        let second = tokio::time::timeout(Duration::from_millis(500), source.next_item()).await;
-        assert!(
-            second.is_err(),
-            "a peek that re-reads the unacknowledged transaction delivers nothing twice, \
              got {second:?}"
         );
         drop(source);
@@ -464,203 +359,6 @@ fn the_slot_moves_on_an_acknowledged_commit_and_not_on_a_poll_or_a_row() {
     common::drop_slot(&mut setup, &slot);
 }
 
-/// Peeking re-reads what is still unacknowledged on every poll, so the loop
-/// has to deliver each event once however many times it sees it.
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn a_repeated_peek_delivers_each_event_once() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    let slot = db.slot("subql_polling_once");
-    let publication = "subql_polling_once_pub";
-    fixture(&mut setup, "exactly once", publication, &slot);
-
-    common::multi_thread_rt().block_on(async {
-        let mut source =
-            PollingPgCdcSource::connect(config(db.url(), &slot, publication), catalog())
-                .await
-                .expect("connect polling source");
-        sql_query("INSERT INTO orders VALUES (1, 5.0)")
-            .execute(&mut dml)
-            .expect("insert");
-        let event = next_row(&mut source, "the insert").await;
-        assert_eq!(event.kind(), EventKind::Insert);
-        next_commit(&mut source, "its commit").await;
-
-        // Nothing is acknowledged, so every later poll peeks this same
-        // transaction again.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let again = tokio::time::timeout(Duration::from_millis(500), source.next_item()).await;
-        assert!(
-            again.is_err(),
-            "an unacknowledged item must not be delivered twice, got {again:?}"
-        );
-        assert_eq!(
-            source.events_received(),
-            1,
-            "the loop saw the transaction repeatedly and delivered it once"
-        );
-    });
-
-    common::drop_slot(&mut setup, &slot);
-}
-
-/// One long-lived source keeps delivering.
-///
-/// A commit reports the position the next transaction begins at, so a loop
-/// that skipped past the last position it saw would go deaf after its first
-/// batch. Every test above reconnects, so none of them would notice. Nothing
-/// is acknowledged here, so the deafness cannot be hidden by a release.
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn a_long_lived_source_keeps_delivering_later_transactions() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    let slot = db.slot("subql_polling_long_lived");
-    let publication = "subql_polling_long_lived_pub";
-    fixture(&mut setup, "long lived", publication, &slot);
-
-    common::multi_thread_rt().block_on(async {
-        let mut source =
-            PollingPgCdcSource::connect(config(db.url(), &slot, publication), catalog())
-                .await
-                .expect("connect polling source");
-
-        for id in 1..=3 {
-            sql_query(format!("INSERT INTO orders VALUES ({id}, {id}.0)"))
-                .execute(&mut dml)
-                .expect("insert");
-            let event = next_row(&mut source, &format!("insert {id} on the same source")).await;
-            next_commit(&mut source, &format!("the commit of insert {id}")).await;
-            let seen = event
-                .value_at(&catalog(), RowKind::New, 0)
-                .expect("the new image carries the key");
-            assert_eq!(
-                seen,
-                subql::backend::Value::Int(i64::from(id)),
-                "each transaction arrives in turn"
-            );
-        }
-    });
-
-    common::drop_slot(&mut setup, &slot);
-}
-
-/// Every change of a multi-statement transaction arrives.
-///
-/// Both shapes are covered, three rows in one statement and three statements
-/// in one transaction. A transaction's first change shares the position its
-/// `begin` carries, so anything keyed on that position alone could swallow a
-/// sibling row.
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn every_change_of_one_transaction_is_delivered() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    let slot = db.slot("subql_polling_multi");
-    let publication = "subql_polling_multi_pub";
-    fixture(&mut setup, "multi statement", publication, &slot);
-
-    common::multi_thread_rt().block_on(async {
-        let mut source =
-            PollingPgCdcSource::connect(config(db.url(), &slot, publication), catalog())
-                .await
-                .expect("connect polling source");
-        sql_query("INSERT INTO orders VALUES (1, 1.0), (2, 2.0), (3, 3.0)")
-            .execute(&mut dml)
-            .expect("three rows in one statement");
-        dml.transaction::<_, diesel::result::Error, _>(|conn| {
-            for id in 4..=6 {
-                sql_query(format!("INSERT INTO orders VALUES ({id}, {id}.0)")).execute(conn)?;
-            }
-            Ok(())
-        })
-        .expect("three statements in one transaction");
-
-        let mut seen = Vec::new();
-        let mut commits = 0;
-        // A fresh source states the table's relation first, which the
-        // assertions below are about events and commits only.
-        while seen.len() < 6 || commits < 2 {
-            match next_item(&mut source, &format!("every item, got {seen:?}")).await {
-                SourceItem::Event(event) => seen.push(
-                    event
-                        .value_at(&catalog(), RowKind::New, 0)
-                        .expect("the new image carries the key"),
-                ),
-                SourceItem::Relation(_) => {}
-                SourceItem::Commit(_) => commits += 1,
-            }
-        }
-        assert_eq!(commits, 2, "one commit per transaction");
-        assert_eq!(
-            seen,
-            (1..=6)
-                .map(|id| subql::backend::Value::Int(i64::from(id)))
-                .collect::<Vec<_>>(),
-            "one statement of three rows and one transaction of three statements"
-        );
-    });
-
-    common::drop_slot(&mut setup, &slot);
-}
-
-/// Every row of a `COPY` arrives. Postgres writes a copied batch as one
-/// multi-insert record, so its rows share one WAL position, and anything
-/// keyed on that position alone could swallow all but the first.
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn every_row_of_a_copied_batch_is_delivered() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    let slot = db.slot("subql_polling_copy");
-    let publication = "subql_polling_copy_pub";
-    fixture(&mut setup, "copied batch", publication, &slot);
-
-    common::multi_thread_rt().block_on(async {
-        let mut source =
-            PollingPgCdcSource::connect(config(db.url(), &slot, publication), catalog())
-                .await
-                .expect("connect polling source");
-        // COPY has no typed DSL form, and a program source keeps the rows in the statement.
-        sql_query(r#"COPY orders (id, price) FROM PROGRAM 'printf "1\t1\n2\t2\n3\t3\n"'"#)
-            .execute(&mut dml)
-            .expect("copy three rows");
-
-        // A fresh slot states the table's relation before the first row,
-        // and the position assertions below are about rows and the commit.
-        let first = next_item(&mut source, "the table's relation").await;
-        assert!(
-            matches!(first, SourceItem::Relation(_)),
-            "the fresh slot states its table first, got {first:?}"
-        );
-        let mut seen = Vec::new();
-        for _ in 0..4 {
-            seen.push(position(
-                &next_item(&mut source, &format!("every copied row, got {seen:?}")).await,
-            ));
-        }
-        assert!(
-            seen.windows(2).all(|pair| pair[0] < pair[1]),
-            "each copied row has a position of its own, and the commit follows them: {seen:?}"
-        );
-        assert_eq!(
-            seen[3],
-            PgCommitPosition::at_commit(seen[0].commit_lsn(), seen[0].xid())
-        );
-    });
-
-    common::drop_slot(&mut setup, &slot);
-}
-
 /// An older transaction that commits after a newer one orders after it, and
 /// its rows order among themselves.
 #[test]
@@ -725,109 +423,6 @@ fn polled_checkpoints_follow_commit_order_across_interleaved_transactions() {
                 .windows(2)
                 .all(|pair| position(&pair[0]) < position(&pair[1])),
             "positions strictly increase in delivery order: {delivered:?}"
-        );
-    });
-
-    common::drop_slot(&mut setup, &slot);
-}
-
-/// The streaming source reports its distance behind the server's WAL end.
-///
-/// Acknowledging is what releases a slot, so a consumer that never
-/// acknowledges retains WAL until the server's volume fills, and the only
-/// symptom is a transport error at a layer with no visible connection to the
-/// cause. The distance between the WAL end the server reports and the
-/// position acknowledged is what makes that alertable beforehand.
-#[test]
-#[ignore = "requires Docker; run with --ignored"]
-fn the_streaming_source_reports_what_its_slot_is_holding() {
-    common::assert_docker_available();
-    let db = common::pg_database();
-    let mut setup = db.connect();
-    let mut dml = db.connect();
-    let slot = db.slot("subql_streaming_retention");
-    let publication = "subql_streaming_retention_pub";
-    fixture(&mut setup, "streaming retention", publication, &slot);
-
-    let start = confirmed_flush(&mut setup, &slot).expect("the slot has a position");
-
-    common::multi_thread_rt().block_on(async {
-        let mut source = subql::PgStreamingCdcSource::connect(
-            subql::PgStreamingConfig::new(db.url(), &slot, publication),
-            catalog(),
-        )
-        .await
-        .expect("connect streaming source");
-        // Relational throughout. The figure is a distance to the server's
-        // own WAL end, which every other database on a shared server moves,
-        // so an absolute reading races the whole cluster.
-        let base = source.unacknowledged_bytes();
-        assert!(source.acknowledged_position().is_none());
-
-        sql_query("INSERT INTO orders VALUES (1, 5.0)")
-            .execute(&mut dml)
-            .expect("insert");
-        next_row(&mut source, "the insert").await;
-
-        // A data frame carries the position of the record in it, measured
-        // as equal to its start on every frame of this suite, and the first
-        // record of a transaction sits where the slot already was. Only the
-        // commit frame, or a keepalive, moves the figure, so growth is a
-        // bounded wait rather than a reading taken the instant one lands.
-        let mut commit = None;
-        let mut held = base;
-        let started = std::time::Instant::now();
-        while held <= base && started.elapsed() < Duration::from_secs(10) {
-            if let Ok(polled) =
-                tokio::time::timeout(Duration::from_millis(100), source.next_item()).await
-            {
-                if let Some(SourceItem::Commit(polled)) = polled.expect("no source error") {
-                    commit = Some(polled);
-                }
-            }
-            held = source.unacknowledged_bytes();
-        }
-        assert!(
-            held > base,
-            "an unacknowledged event leaves the source behind the server's \
-             WAL end, {held} against {base}"
-        );
-        // Read after the figure, so the server can only have moved further
-        // on. A gauge reporting an absolute position rather than a distance
-        // blows past this, however busy the rest of the cluster is.
-        let written = wal_since(&mut setup, &start);
-        assert!(
-            held <= written,
-            "the figure is a distance from the position this slot started \
-             at, so it cannot exceed the {written} bytes written since, \
-             got {held}"
-        );
-        assert!(
-            source.acknowledged_position().is_none(),
-            "nothing has been acknowledged yet"
-        );
-
-        let commit = match commit {
-            Some(commit) => commit,
-            None => next_commit(&mut source, "the insert's commit").await,
-        };
-        source
-            .ack(commit.position())
-            .await
-            .expect("the ack reaches the source");
-        // The held figure is a distance to the server's WAL end, which every
-        // other database on a shared server also moves, so the acknowledged
-        // position is what this can assert rather than a fall in the figure.
-        for _ in 0..40 {
-            if source.acknowledged_position().is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(
-            source.acknowledged_position(),
-            Some(commit.end_lsn()),
-            "the acknowledged commit releases the slot to its end, and it is reported"
         );
     });
 

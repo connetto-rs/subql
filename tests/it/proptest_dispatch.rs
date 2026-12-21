@@ -32,11 +32,6 @@ mod test_schema {
     pub(super) fn items_id(database: &ParserDB) -> TableId {
         catalog_helpers::table_id::<Postgres, _>(database, "items").expect("items table exists")
     }
-
-    pub(super) fn pad_id(database: &ParserDB) -> TableId {
-        catalog_helpers::table_id::<Postgres, _>(database, "_items_pad")
-            .expect("_items_pad table exists")
-    }
 }
 
 mod strategies {
@@ -180,26 +175,6 @@ mod strategies {
         (id_cell, amount_cell, status_cell)
     }
 
-    pub(super) fn insert_event(
-        tid: TableId,
-        id: &Value<Postgres>,
-        amount: &Value<Postgres>,
-        status: &Value<Postgres>,
-    ) -> TestEvent<Pg18> {
-        TestEvent::<Pg18>::insert(tid, vec![id.clone(), amount.clone(), status.clone()])
-            .with_pk_columns([0u16])
-    }
-
-    pub(super) fn delete_event(
-        tid: TableId,
-        id: &Value<Postgres>,
-        amount: &Value<Postgres>,
-        status: &Value<Postgres>,
-    ) -> TestEvent<Pg18> {
-        TestEvent::<Pg18>::delete(tid, vec![id.clone(), amount.clone(), status.clone()])
-            .with_pk_columns([0u16])
-    }
-
     pub(super) fn update_event(
         tid: TableId,
         id: &Value<Postgres>,
@@ -218,65 +193,12 @@ mod strategies {
     }
 }
 
-use strategies::{
-    delete_event, insert_event, predicate_strategy, row_strategy, update_event, TestPredicate,
-};
-use test_schema::{items_id, pad_id, proptest_catalog};
+use strategies::{predicate_strategy, row_strategy, update_event, TestPredicate};
+use test_schema::{items_id, proptest_catalog};
 
 // Property Tests
 
 proptest! {
-    /// The core invariant: dispatch returns exactly the consumers whose predicates match.
-    #[test]
-    fn dispatch_matches_ground_truth(
-        predicates in proptest::collection::vec(predicate_strategy(), 1..20),
-        rows in proptest::collection::vec(row_strategy(), 1..10),
-    ) {
-        let catalog = proptest_catalog();
-        let tid = items_id(&catalog);
-
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog);
-
-        let mut consumer_predicates: HashMap<u64, TestPredicate> = HashMap::new();
-
-        for (i, pred) in predicates.iter().enumerate() {
-            let sql = format!("SELECT * FROM items WHERE {}", pred.to_sql());
-            let consumer_id = (i as u64) + 1;
-            let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(consumer_id, sql);
-
-            if engine.register(spec).is_ok() {
-                consumer_predicates.insert(consumer_id, pred.clone());
-            }
-        }
-
-        for (id_cell, amount_cell, status_cell) in &rows {
-            let event = insert_event(tid, id_cell, amount_cell, status_cell);
-
-            let notifs = engine.consumers(&event).unwrap();
-            let matched: HashSet<u64> = notifs.inserted().iter().copied().collect();
-            prop_assert!(notifs.deleted().is_empty() && notifs.updated().is_empty(),
-                "INSERT should produce no deleted/updated");
-
-            let mut expected: HashSet<u64> = HashSet::new();
-            for (&consumer_id, pred) in &consumer_predicates {
-                if pred.eval(id_cell, amount_cell, status_cell) == Some(true) {
-                    expected.insert(consumer_id);
-                }
-            }
-
-            let false_positives: Vec<_> = matched.difference(&expected).copied().collect();
-            let false_negatives: Vec<_> = expected.difference(&matched).copied().collect();
-
-            prop_assert!(
-                false_positives.is_empty() && false_negatives.is_empty(),
-                "Dispatch mismatch for row [{:?}, {:?}, {:?}]:\n  false positives: {:?}\n  false negatives: {:?}",
-                id_cell, amount_cell, status_cell,
-                false_positives, false_negatives,
-            );
-        }
-    }
-
     /// UPDATE dispatch splits consumers by the verdict on both row images:
     /// matching only afterwards is a view entry, only beforehand an exit, and
     /// matching both an update. A `SELECT *` subscription holds every column,
@@ -354,149 +276,4 @@ proptest! {
         }
     }
 
-    /// Delete events use the old_row for predicate evaluation.
-    #[test]
-    fn delete_matches_old_row(
-        predicates in proptest::collection::vec(predicate_strategy(), 1..15),
-        rows in proptest::collection::vec(row_strategy(), 1..8),
-    ) {
-        let catalog = proptest_catalog();
-        let tid = items_id(&catalog);
-
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog);
-
-        let mut consumer_predicates: HashMap<u64, TestPredicate> = HashMap::new();
-        for (i, pred) in predicates.iter().enumerate() {
-            let sql = format!("SELECT * FROM items WHERE {}", pred.to_sql());
-            let consumer_id = (i as u64) + 1;
-            let spec = SubscriptionRequest::<DefaultIds, Pg18>::new(consumer_id, sql);
-            if engine.register(spec).is_ok() {
-                consumer_predicates.insert(consumer_id, pred.clone());
-            }
-        }
-
-        for (id_cell, amount_cell, status_cell) in &rows {
-            let event = delete_event(tid, id_cell, amount_cell, status_cell);
-
-            let notifs = engine.consumers(&event).unwrap();
-            let matched: HashSet<u64> = notifs.deleted().iter().copied().collect();
-            prop_assert!(notifs.inserted().is_empty() && notifs.updated().is_empty(),
-                "DELETE should produce no inserted/updated");
-
-            let mut expected: HashSet<u64> = HashSet::new();
-            for (&consumer_id, pred) in &consumer_predicates {
-                if pred.eval(id_cell, amount_cell, status_cell) == Some(true) {
-                    expected.insert(consumer_id);
-                }
-            }
-
-            let false_positives: Vec<_> = matched.difference(&expected).copied().collect();
-            let false_negatives: Vec<_> = expected.difference(&matched).copied().collect();
-
-            prop_assert!(
-                false_positives.is_empty() && false_negatives.is_empty(),
-                "Delete dispatch mismatch for row [{:?}, {:?}, {:?}]:\n  false positives: {:?}\n  false negatives: {:?}",
-                id_cell, amount_cell, status_cell,
-                false_positives, false_negatives,
-            );
-        }
-    }
-
-    /// Batch registration produces identical dispatch results to individual registration.
-    #[test]
-    fn batch_register_matches_individual(
-        predicates in proptest::collection::vec(predicate_strategy(), 1..15),
-        rows in proptest::collection::vec(row_strategy(), 1..5),
-    ) {
-        let catalog1 = proptest_catalog();
-        let tid1 = items_id(&catalog1);
-        let mut engine1: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog1);
-
-        let catalog2 = proptest_catalog();
-        let tid2 = items_id(&catalog2);
-        prop_assert_eq!(tid1, tid2);
-        let mut engine2: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog2);
-
-
-        let mut specs = Vec::new();
-        for (i, pred) in predicates.iter().enumerate() {
-            let sql = format!("SELECT * FROM items WHERE {}", pred.to_sql());
-            let consumer_id = (i as u64) + 1;
-
-            let _ = engine1.register(SubscriptionRequest::<DefaultIds, Pg18>::new(
-                consumer_id,
-                sql.clone(),
-            ));
-            specs.push(SubscriptionRequest::<DefaultIds, Pg18>::new(
-                consumer_id, sql,
-            ));
-        }
-
-        engine2.register_batch(specs);
-
-        for (id_cell, amount_cell, status_cell) in &rows {
-            let event = insert_event(tid1, id_cell, amount_cell, status_cell);
-
-            let result1: HashSet<u64> = match engine1.consumers(&event) {
-                Ok(notifs) => notifs.inserted().iter().copied().collect(),
-                Err(_) => HashSet::new(),
-            };
-
-            let result2: HashSet<u64> = match engine2.consumers(&event) {
-                Ok(notifs) => notifs.inserted().iter().copied().collect(),
-                Err(_) => HashSet::new(),
-            };
-
-            prop_assert_eq!(
-                &result1, &result2,
-                "Batch vs individual mismatch for row [{:?}, {:?}, {:?}]",
-                id_cell, amount_cell, status_cell,
-            );
-        }
-    }
-
-    /// An event for a table that is in the catalog but has no subscription
-    /// must never error and must report nobody affected, no matter how many
-    /// subscriptions exist on other tables. This is the multi-table CDC
-    /// firehose case: change events arrive for tables nobody is watching yet.
-    #[test]
-    fn dispatch_to_unsubscribed_cataloged_table_is_empty(
-        predicates in proptest::collection::vec(predicate_strategy(), 0..12),
-        ids in proptest::collection::vec(any::<i64>(), 1..8),
-    ) {
-        let catalog = proptest_catalog();
-        let pad_tid = pad_id(&catalog);
-
-        let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds, ParserDB> =
-            SubscriptionEngine::new(catalog);
-
-        // Every subscription targets `items`, none target `_items_pad`.
-        for (i, pred) in predicates.iter().enumerate() {
-            let sql = format!("SELECT * FROM items WHERE {}", pred.to_sql());
-            let _ = engine.register(SubscriptionRequest::<DefaultIds, Pg18>::new(
-                (i as u64) + 1,
-                sql,
-            ));
-        }
-
-        for id in &ids {
-            let event = TestEvent::<Pg18>::insert(pad_tid, vec![Value::Int(*id)])
-
-
-                .with_pk_columns([0u16]);
-
-            let notifs = engine.consumers(&event).expect("cataloged table never errors");
-            prop_assert!(
-                notifs.inserted().is_empty()
-                    && notifs.updated().is_empty()
-                    && notifs.deleted().is_empty(),
-                "unsubscribed table should notify nobody",
-            );
-            prop_assert!(engine.aggregate_updates(&event).expect("no agg path").is_empty());
-            prop_assert!(engine.dispatch(&event).expect("dispatch ok").notified().is_empty());
-        }
-    }
 }

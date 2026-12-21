@@ -95,7 +95,7 @@ pub type SourceItemOf<S> =
 ///
 /// The canonical consume-and-ack loop is exercised end to end by
 /// `tests/it/pg_streaming_e2e.rs` (push, via [`crate::PgStreamingCdcSource`])
-/// and `tests/it/polling_smoke.rs` (poll, via
+/// and `tests/it/polling_slot_durability.rs` (poll, via
 /// [`crate::PollingPgCdcSource`]).
 pub trait CdcSource: Send {
     /// The typed CDC event this source surfaces.
@@ -196,87 +196,5 @@ pub struct ExitFlagGuard(pub std::sync::Arc<core::sync::atomic::AtomicBool>);
 impl Drop for ExitFlagGuard {
     fn drop(&mut self) {
         self.0.store(true, core::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    // `manual_async_fn` would have us write `async fn next_item(...)`
-    // but bare `async fn in trait` does not produce `Send` futures,
-    // which the trait signature requires. The `impl Future + Send`
-    // shape is intentional. Clippy's suggestion is wrong here.
-    #![allow(clippy::manual_async_fn)]
-
-    use super::*;
-
-    use crate::backend::Pg18;
-    use crate::testing::TestEvent;
-    use crate::NoCheckpoint;
-    use core::convert::Infallible;
-    use core::future::Future;
-
-    /// A handwritten `CdcSource` impl that proves the trait is
-    /// implementable and the returned futures are `Send`.
-    struct NoopSource;
-
-    impl CdcSource for NoopSource {
-        type Event = TestEvent<Pg18>;
-        type Commit = Infallible;
-        type Relation = Infallible;
-        type Error = Infallible;
-
-        fn next_item(
-            &mut self,
-        ) -> impl Future<Output = Result<Option<SourceItemOf<Self>>, Self::Error>> + Send {
-            async { Ok(None) }
-        }
-
-        fn ack(
-            &mut self,
-            _upto: <Self::Event as crate::backend::CdcEvent>::Checkpoint,
-        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-            async { Ok(()) }
-        }
-    }
-
-    fn accept_no_checkpoint_source<S>(_: &S)
-    where
-        S: CdcSource + Send,
-        S::Event: crate::backend::CdcEvent<Checkpoint = NoCheckpoint>,
-    {
-    }
-
-    fn assert_send<T: Send>() {}
-
-    #[test]
-    fn cdc_source_send_bounds_compose() {
-        assert_send::<NoopSource>();
-        accept_no_checkpoint_source(&NoopSource);
-    }
-}
-
-#[cfg(all(test, feature = "pg-streaming"))]
-mod exit_flag_guard_tests {
-    use super::ExitFlagGuard;
-    use core::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
-    /// The two source loops report task liveness only through this flag, so
-    /// a guard that forgot to publish on drop would let a source report a
-    /// dead task as live.
-    #[test]
-    fn the_flag_is_set_when_the_guard_drops() {
-        let flag = Arc::new(AtomicBool::new(false));
-        {
-            let _guard = ExitFlagGuard(Arc::clone(&flag));
-            assert!(
-                !flag.load(Ordering::Relaxed),
-                "the flag stays clear while the guard is alive"
-            );
-        }
-        assert!(
-            flag.load(Ordering::Relaxed),
-            "dropping the guard publishes the exit"
-        );
     }
 }

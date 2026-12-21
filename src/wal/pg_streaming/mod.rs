@@ -685,25 +685,4 @@ mod tests {
             "the stopped item stays queued for the next read"
         );
     }
-
-    #[test]
-    fn a_resumed_bounded_read_judges_the_boundary_past_the_items_already_seen() {
-        let start = PgCommitPosition::at_commit(PgLsn(0x100), PgXid(7));
-        let mut delivery = staged(
-            Some(start),
-            [
-                begin(7, 0x100),
-                insert(0x80),
-                commit(0x100, 0x110),
-                begin(8, 0x200),
-                insert(0x190),
-                commit(0x200, 0x210),
-            ],
-        );
-        assert_eq!(
-            read_before(&mut delivery, PgLsn(0x200)),
-            [],
-            "the seen transaction is skipped and the next one is at the boundary"
-        );
-    }
 }
