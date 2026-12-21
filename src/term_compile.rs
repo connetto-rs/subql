@@ -480,7 +480,7 @@ mod tests {
 
     use super::TermShape;
     use crate::access_rules::AccessRules;
-    use crate::backend::Postgres;
+    use crate::backend::{Pg18, Postgres};
     use crate::term::TermCaller;
     use crate::testing::deployment;
     use crate::{catalog_helpers, RegisterError};
@@ -649,5 +649,59 @@ mod tests {
             described(&database, MEMBERSHIP, Some(&request("undeclared", "acme"))),
             Err(RegisterError::MembershipTermRefused(_))
         ));
+    }
+
+    /// A term the compiler lifted over other columns than the rules describe is
+    /// refused, since its records would answer for rows the rules do not admit.
+    #[test]
+    fn a_term_compiled_over_other_columns_than_the_rules_describe_is_refused() {
+        let database = crate::testdb::deployment_database(DDL);
+        let notes = catalog_helpers::table_id::<Postgres>(&database, "notes").unwrap();
+        let planned = |filter: &str, columns: &[&str]| {
+            let term = crate::term::CompiledTerm {
+                slot: 0,
+                columns: columns
+                    .iter()
+                    .map(|name| {
+                        catalog_helpers::stored_column_id::<Pg18>(&database, notes, name).unwrap()
+                    })
+                    .collect(),
+                expr: expression(filter),
+            };
+            super::plan_term::<Pg18>(
+                &term,
+                notes,
+                &database,
+                &AccessRules::Served(&database),
+                &deployment::callers(),
+                None,
+                &PostgreSqlDialect {},
+            )
+            .map_or_else(|error| error.to_string(), |_| String::new())
+        };
+        let caller = "owner = current_setting('app.user_id', true)";
+        assert_eq!(planned(caller, &["owner"]), "");
+        let reason = planned(caller, &["project_id"]);
+        assert!(
+            reason.starts_with(
+                "Membership term refused: the caller is compared with `owner`, which is not what \
+                 this filter compares"
+            ),
+            "{reason}"
+        );
+        assert_eq!(planned(MEMBERSHIP, &["project_id"]), "");
+        for (columns, refused) in [
+            (&["id"][..], "pairs its columns differently"),
+            (
+                &["project_id", "id"][..],
+                "pairs a different number of columns",
+            ),
+        ] {
+            let reason = planned(MEMBERSHIP, columns);
+            assert!(
+                reason.starts_with("Membership term refused: ") && reason.contains(refused),
+                "{columns:?}: {reason}"
+            );
+        }
     }
 }

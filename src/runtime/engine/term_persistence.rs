@@ -649,7 +649,14 @@ mod tests {
         fixture
             .replace(fixture.orders, &payload)
             .expect("the audience restores");
-        for corruption in 0..11 {
+        let unkeyable = |subjects: Vec<Vec<Value<Postgres>>>, granted_by: Vec<Value<Postgres>>| {
+            codec::serialize(&(
+                subjects,
+                vec![(granted_by, vec![Value::<Postgres>::Int(5)])],
+            ))
+            .expect("the malformed seed encodes")
+        };
+        for corruption in 0..15 {
             let mut corrupt = payload.clone();
             match corruption {
                 0 => corrupt.term_seeds[0].seed = b"not a term seed".to_vec(),
@@ -681,7 +688,25 @@ mod tests {
                     .1
                     .member_subjects
                     .clear(),
-                _ => corrupt.predicates[0].term_movements[0].1.member_subjects = vec![u16::MAX],
+                10 => corrupt.predicates[0].term_movements[0].1.member_subjects = vec![u16::MAX],
+                11 => {
+                    corrupt.term_seeds[0].seed =
+                        unkeyable(vec![vec![Value::Null]], vec![Value::Int(42)]);
+                }
+                12 => {
+                    corrupt.term_seeds[0].seed =
+                        unkeyable(vec![vec![Value::Int(42)]], vec![Value::Null]);
+                }
+                13 => {
+                    corrupt.term_seeds[0].seed = seed_bytes(
+                        vec![TermKey::String("alice".into())],
+                        vec![(TermKey::String("alice".into()), vec![TermKey::Int(5)])],
+                    );
+                }
+                _ => {
+                    corrupt.predicates[0] = fixture.predicate(TERM_HASH, u16::MAX, false);
+                    corrupt.term_seeds[0].seed = seed_bytes(vec![TermKey::Int(42)], vec![]);
+                }
             }
             assert!(
                 matches!(

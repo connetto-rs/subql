@@ -302,11 +302,12 @@ impl TermDescription {
                 .zip(plan.columns.iter().copied())
                 .collect();
             stated.sort_unstable_by_key(|(position, _)| *position);
+            let mut columns = Vec::with_capacity(stated.len());
+            for (_, column) in stated {
+                columns.push(subject_column::<V>(database, table, column)?);
+            }
             return Ok(Self::Caller(CallerTermDescription {
-                columns: stated
-                    .into_iter()
-                    .map(|(_, column)| subject_column::<V>(database, table, column))
-                    .collect::<Result<_, _>>()?,
+                columns,
                 caller: plan.caller,
             }));
         };
@@ -315,11 +316,14 @@ impl TermDescription {
         // whose shapes the compiler already checked. A shape a later compiler
         // lifts a term from is refused rather than served with no seed read,
         // since an unseeded term admits nobody in silence.
-        let member_subjects = movement
-            .member_subjects
-            .iter()
-            .map(|column| subject_column::<V>(database, movement.member_table, *column))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut member_subjects = Vec::with_capacity(movement.member_subjects.len());
+        for column in &movement.member_subjects {
+            member_subjects.push(subject_column::<V>(
+                database,
+                movement.member_table,
+                *column,
+            )?);
+        }
         let subject_names: Vec<&str> = member_subjects
             .iter()
             .map(|subject| subject.column.as_str())

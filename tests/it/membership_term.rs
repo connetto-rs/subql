@@ -630,6 +630,66 @@ mod changed_membership {
         );
     }
 
+    /// Subscriptions registered together follow membership rows as those
+    /// registered one by one do.
+    #[test]
+    fn a_membership_row_moves_subscriptions_registered_in_a_batch() {
+        let (mut engine, docs) = engine();
+        let members = members_table(&engine);
+        let registered: Vec<_> = engine
+            .register_batch(vec![subscribe(1, "alice", &[7]), subscribe(2, "bob", &[9])])
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+
+        let notifs = engine
+            .consumers(&TestEvent::insert(members, membership(11, "alice")))
+            .unwrap();
+        let narrowings = notifs.narrowings();
+        assert_eq!(narrowings.len(), 1, "only alice joined a project");
+        assert_eq!(narrowings[0].subscription, registered[0].subscription_id);
+        assert_eq!(narrowings[0].values, vec![Value::Int(11)]);
+        assert!(narrowings[0].entered);
+        assert_eq!(
+            engine
+                .consumers(&TestEvent::insert(docs, doc(1, 11, "spec")))
+                .unwrap()
+                .inserted(),
+            &[1]
+        );
+    }
+
+    /// A subject stated twice is held once, so a membership row it grants
+    /// withdraws its value once.
+    #[test]
+    fn a_subject_stated_twice_is_held_once() {
+        let (mut engine, docs) = engine();
+        let members = members_table(&engine);
+        let alice = Value::String("alice".into());
+        engine
+            .register(
+                SubscriptionRequest::new(1, SET_TERM)
+                    .subjects([alice.clone(), alice.clone()])
+                    .term_values(vec!["project_id"], vec![(vec![alice], vec![Value::Int(7)])]),
+            )
+            .unwrap();
+
+        let notifs = engine
+            .consumers(&TestEvent::delete(members, membership(7, "alice")))
+            .unwrap();
+        let narrowings = notifs.narrowings();
+        assert_eq!(narrowings.len(), 1, "{narrowings:?}");
+        assert!(!narrowings[0].entered);
+        assert!(
+            engine
+                .consumers(&TestEvent::insert(docs, doc(1, 7, "spec")))
+                .unwrap()
+                .inserted()
+                .is_empty(),
+            "the only grant of project 7 is gone"
+        );
+    }
+
     /// A membership moving from one project to another is one departure and one
     /// arrival, reported as both.
     #[test]
@@ -816,6 +876,19 @@ mod changed_membership {
                     .inserted()
                     .is_empty(),
                 "the partial row never opened project 11 to any subscriber"
+            );
+        }
+
+        {
+            let (mut engine, _) = engine();
+            let members = members_table(&engine);
+            engine.register(subscribe(1, "alice", &[7])).unwrap();
+
+            let nameless =
+                TestEvent::insert(members, vec![Value::Null, Value::String("alice".into())]);
+            assert!(
+                engine.consumers(&nameless).unwrap().narrowings().is_empty(),
+                "a membership row naming no project opens none to its subscriber"
             );
         }
 

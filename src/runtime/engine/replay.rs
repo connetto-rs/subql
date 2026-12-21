@@ -30,7 +30,7 @@ use crate::reexec::{
 };
 use crate::runtime::agg::{agg_delta_for_row, AggCellRead, DeltaSpec};
 use crate::runtime::aggregate::{AggAccumulator, AggDelta, FoldRule, FoldSnapshot, GroupHaving};
-use crate::term::{TermCaller, TermKey, TermLookup, TermPlan, TermSubject};
+use crate::term::{TermCaller, TermKey, TermLookup, TermPlan, TermSeed, TermSubject};
 use crate::types::{AggValue, EventKind, GroupIdentity};
 use crate::{catalog_helpers, ColumnId, IdTypes, RegisterError, SubscriptionRequest, TableId};
 
@@ -961,6 +961,9 @@ struct ResolvedPlan<V: PgVersion + 'static> {
     deps: Vec<TableId>,
     pks: Vec<Vec<ColumnId>>,
     term_plans: Vec<TermPlan>,
+    /// Per term plan, the caller's values its compile settled, projected to
+    /// the compared columns for a caller comparison.
+    term_subjects: Vec<HashSet<TermSubject>>,
 }
 
 impl<E, I> SubscriptionEngine<E, I>
@@ -1004,7 +1007,7 @@ where
         let plan = self.resolve(spec)?;
         let plan_signature = plan_signature_bytes(&plan, spec, budget)?;
         let (bags, arity) = validate_inputs(&self.database, &plan.deps, &plan.pks, tables, budget)?;
-        self.seeded_detector(spec, plan, plan_signature, bags, arity)
+        self.seeded_detector(plan, plan_signature, bags, arity)
     }
 
     /// `detector` rebuilt for `spec` under the plan the engine compiles now, from the rows it
@@ -1037,14 +1040,13 @@ where
                         )
                     })
             })?;
-        self.seeded_detector(spec, plan, plan_signature, bags, arity)
+        self.seeded_detector(plan, plan_signature, bags, arity)
             .map(Some)
     }
 
     /// A detector over `bags` with its folds seeded and its answer computed from their rows.
     fn seeded_detector(
         &self,
-        spec: &SubscriptionRequest<I, E::Version>,
         plan: ResolvedPlan<E::Version>,
         plan_signature: Vec<u8>,
         bags: Vec<InputBag<E::Version>>,
@@ -1052,7 +1054,7 @@ where
     ) -> Result<ReplayDetector<E::Version>, ReplayError> {
         let fingerprints = fingerprints_of(&self.database, &plan.deps)?;
         let mut detector =
-            Self::unfolded_detector(spec, plan, fingerprints, plan_signature, bags, arity)?;
+            Self::unfolded_detector(plan, fingerprints, plan_signature, bags, arity)?;
         detector.seed_folds(&self.database)?;
         detector.recompute_answer()?;
         Ok(detector)
@@ -1121,7 +1123,7 @@ where
             )?);
         }
         let mut detector =
-            Self::unfolded_detector(spec, plan, fingerprints, plan_signature, bags, arity)?;
+            Self::unfolded_detector(plan, fingerprints, plan_signature, bags, arity)?;
         detector.restore_state(&self.database, wire)?;
         Ok(detector)
     }
@@ -1129,15 +1131,13 @@ where
     /// A detector over `bags` holding no fold, group or extreme yet, which
     /// the caller then seeds from the rows or restores from saved state.
     fn unfolded_detector(
-        spec: &SubscriptionRequest<I, E::Version>,
         plan: ResolvedPlan<E::Version>,
         fingerprints: Vec<WireFp>,
         plan_signature: Vec<u8>,
         bags: Vec<InputBag<E::Version>>,
         arity: Vec<usize>,
     ) -> Result<ReplayDetector<E::Version>, ReplayError> {
-        let term_subjects = term_subjects(spec, &plan.term_plans)?;
-        let grants = grant_sets(&term_subjects, &plan.term_plans, &bags, &plan.deps)?;
+        let grants = grant_sets(&plan.term_subjects, &plan.term_plans, &bags, &plan.deps)?;
         Ok(ReplayDetector {
             plan: Arc::new(ReplayPlan {
                 backend: core::any::type_name::<Postgres<E::Version>>().to_string(),
@@ -1149,7 +1149,7 @@ where
                 pks: plan.pks,
                 arity,
                 term_plans: plan.term_plans,
-                term_subjects,
+                term_subjects: plan.term_subjects,
                 tier: plan.tier,
                 extreme_comparison: plan.extreme_comparison,
             }),
@@ -1268,6 +1268,7 @@ where
         }
         let deps = dependency_tables(table, &compiled.term_plans);
         let pks = primary_keys(&self.database, &deps)?;
+        let term_subjects = subjects_by_plan(&compiled.term_plans, compiled.term_seeds);
         Ok(ResolvedPlan {
             tier,
             extreme_comparison: None,
@@ -1276,6 +1277,7 @@ where
             deps,
             pks,
             term_plans: compiled.term_plans,
+            term_subjects,
         })
     }
 
@@ -1291,7 +1293,8 @@ where
         match plan {
             QueryPlan::Partial(plan) if plan.where_program.term_columns.is_empty() => {
                 let table = plan.table_id;
-                let (program, term_plans) = self.owner_filter(spec, table, plan.where_program)?;
+                let (program, term_plans, term_subjects) =
+                    self.owner_filter(spec, table, plan.where_program)?;
                 let deps = dependency_tables(table, &term_plans);
                 Ok(ResolvedPlan {
                     extreme_comparison: Some(extreme_comparison::<E::Version>(
@@ -1309,11 +1312,13 @@ where
                     pks: primary_keys(&self.database, &deps)?,
                     deps,
                     term_plans,
+                    term_subjects,
                 })
             }
             QueryPlan::GroupedPartial(plan) if plan.where_program.term_columns.is_empty() => {
                 let table = plan.table_id;
-                let (program, term_plans) = self.owner_filter(spec, table, plan.where_program)?;
+                let (program, term_plans, term_subjects) =
+                    self.owner_filter(spec, table, plan.where_program)?;
                 let deps = dependency_tables(table, &term_plans);
                 Ok(ResolvedPlan {
                     extreme_comparison: Some(extreme_comparison::<E::Version>(
@@ -1334,6 +1339,7 @@ where
                     pks: primary_keys(&self.database, &deps)?,
                     deps,
                     term_plans,
+                    term_subjects,
                 })
             }
             QueryPlan::Partial(_) | QueryPlan::GroupedPartial(_) => Err(ReplayError::Unsupported(
@@ -1358,13 +1364,13 @@ where
         spec: &SubscriptionRequest<I, E::Version>,
         table: TableId,
         program: Arc<BytecodeProgram<Postgres<E::Version>>>,
-    ) -> Result<(Arc<BytecodeProgram<Postgres<E::Version>>>, Vec<TermPlan>), ReplayError> {
+    ) -> Result<OwnerFilter<E::Version>, ReplayError> {
         if !self
             .access_rules()
             .table_has_rls(table)
             .map_err(|error| ReplayError::InvalidState(error.to_string()))?
         {
-            return Ok((program, Vec::new()));
+            return Ok((program, Vec::new(), Vec::new()));
         }
         #[cfg(feature = "membership-term")]
         {
@@ -1386,9 +1392,11 @@ where
                 ) {
                     if let Some(plans) = self.folded_term_plans(spec, &terms, table, request) {
                         // The fold tiers' compile settles the same seeds, so both admit the same callers.
-                        self.settle_term_seeds(&terms, &plans, table, spec)
+                        let seeds = self
+                            .settle_term_seeds(&terms, &plans, table, spec)
                             .map_err(|error| ReplayError::InvalidState(error.to_string()))?;
-                        return Ok((Arc::new(folded.where_program), plans));
+                        let subjects = subjects_by_plan(&plans, seeds);
+                        return Ok((Arc::new(folded.where_program), plans, subjects));
                     }
                 }
             }
@@ -1700,34 +1708,22 @@ fn check_rows<V: PgVersion + 'static>(
     Ok(widths)
 }
 
-fn term_subjects<I: IdTypes, V: PgVersion + 'static>(
-    spec: &SubscriptionRequest<I, V>,
-    plans: &[TermPlan],
-) -> Result<Vec<HashSet<TermSubject>>, ReplayError> {
-    let key = |value: &Value<Postgres<V>>| match TermLookup::of(value.clone()) {
-        TermLookup::Key(key) => Ok(key),
-        _ => Err(ReplayError::InvalidState(
-            "a stated subject is not a term key".into(),
-        )),
-    };
+/// The program a read rule folds into an extreme, its term plans, and the
+/// caller's values each plan settled.
+type OwnerFilter<V> = (
+    Arc<BytecodeProgram<Postgres<V>>>,
+    Vec<TermPlan>,
+    Vec<HashSet<TermSubject>>,
+);
+
+/// Per plan, the caller's values `seeds` settled for its slot.
+fn subjects_by_plan(plans: &[TermPlan], mut seeds: Vec<TermSeed>) -> Vec<HashSet<TermSubject>> {
     plans
         .iter()
-        .map(|plan| match plan.caller {
-            TermCaller::Identity => spec
-                .subscriber
-                .iter()
-                .map(|value| Ok(vec![key(value)?]))
-                .collect(),
-            TermCaller::Subjects => spec
-                .subjects
-                .iter()
-                .map(|value| Ok(vec![key(value)?]))
-                .collect(),
-            TermCaller::Rows => spec
-                .subject_rows
-                .iter()
-                .map(|row| row.iter().map(key).collect())
-                .collect(),
+        .map(|plan| {
+            core::mem::take(&mut seeds[usize::from(plan.slot)].subjects)
+                .into_iter()
+                .collect()
         })
         .collect()
 }
@@ -1742,15 +1738,7 @@ fn grant_sets<V: PgVersion + 'static>(
         .iter()
         .zip(subjects)
         .map(|(plan, subjects)| match &plan.moved_by {
-            None => Ok(subjects
-                .iter()
-                .map(|subject| {
-                    plan.stated
-                        .iter()
-                        .map(|position| subject[*position].clone())
-                        .collect()
-                })
-                .collect()),
+            None => Ok(subjects.iter().cloned().collect()),
             Some(movement) => {
                 let Some(member) = deps.iter().position(|dep| *dep == movement.member_table) else {
                     return Err(ReplayError::InvalidState(
