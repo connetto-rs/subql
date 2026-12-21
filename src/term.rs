@@ -27,8 +27,12 @@ use crate::{catalog_helpers, ColumnId, RegisterError, TableId};
 /// One-wide for the ordinary single-column term.
 pub type TermRow = Vec<TermKey>;
 
+/// The values naming one subject: one for the caller's identity or a member
+/// of its set, and one per field for a row of a set of rows.
+pub type TermSubject = Vec<TermKey>;
+
 /// A value row beside the subject granting it.
-pub type TermGrant = (TermKey, TermRow);
+pub type TermGrant = (TermSubject, TermRow);
 
 /// The value rows a restatement admitted and withdrew, in that order.
 pub type TermRestated = (Vec<TermRow>, Vec<TermRow>);
@@ -49,6 +53,11 @@ pub struct TermPlan {
     pub columns: Vec<ColumnId>,
     /// Which of the caller's values a record's subject is matched against.
     pub caller: TermCaller,
+    /// For a comparison with the caller, the position in each stated subject
+    /// of the value compared with each of [`columns`](Self::columns), in
+    /// order. Empty for a membership subquery, whose member rows name each
+    /// subject in the order the caller states it.
+    pub stated: Vec<usize>,
     /// The rows that move which subscribers the term admits.
     ///
     /// `None` for a caller comparison: its set is the caller's values
@@ -74,6 +83,14 @@ pub enum TermCaller {
     ///
     /// [`SubscriptionRequest::subjects`]: crate::SubscriptionRequest::subjects
     Subjects,
+    /// Any of the rows [`SubscriptionRequest::subject_rows`] states, compared
+    /// with every field of a set of rows the request carries, such as
+    /// `(namespace_id, id) IN (SELECT link.namespace_id, link.id FROM
+    /// jsonb_to_recordset(current_setting('app.link_ids', true)::jsonb) AS
+    /// link(namespace_id uuid, id uuid))`.
+    ///
+    /// [`SubscriptionRequest::subject_rows`]: crate::SubscriptionRequest::subject_rows
+    Rows,
 }
 
 /// The table and columns whose changed rows move a membership term's set.
@@ -90,8 +107,9 @@ pub struct TermMovement {
     /// columns are compared against, pairwise with
     /// [`TermPlan::columns`] in the same order.
     pub member_keys: Vec<ColumnId>,
-    /// The column of `member_table` naming the subscriber a row admits.
-    pub member_subject: ColumnId,
+    /// The columns of `member_table` naming the subscriber a row admits, in
+    /// the order the caller states each subject's values.
+    pub member_subjects: Vec<ColumnId>,
     /// How the set moves when the member table's read policy reads other
     /// tables or the clock, absent when a member row alone says whom it admits.
     pub restated: Option<TermRestatement>,
@@ -113,11 +131,11 @@ pub struct TermRestatement {
 
 /// What one subscription seeds one term with.
 pub struct TermSeed {
-    /// The caller's values a record's subject is matched against.
-    pub subjects: Vec<TermKey>,
+    /// The caller's subjects a record's subject is matched against.
+    pub subjects: Vec<TermSubject>,
     /// The value rows the subscription matches today, each under the subject
-    /// granting it. A caller comparison seeds itself, one row per value.
-    pub rows: Vec<(TermKey, TermRow)>,
+    /// granting it. A caller comparison seeds itself, one row per subject.
+    pub rows: Vec<TermGrant>,
 }
 
 /// What a caller has to state, and at which kinds, to register one membership
@@ -168,34 +186,24 @@ pub struct MembershipTermDescription {
     /// [`SubscriptionEngine::clock_term_rereads`](crate::SubscriptionEngine::clock_term_rereads)
     /// queues.
     pub reads_clock: bool,
-    /// The column of `member_table` naming the subscriber a row admits, as
-    /// the database stores its name.
-    pub member_subject: String,
+    /// The columns of `member_table` naming the subscriber a row admits, in
+    /// the order the caller states each subject's values and
+    /// [`seed_sql`](Self::seed_sql) projects them first.
+    pub member_subjects: Vec<TermSubjectColumn>,
     /// Which of the caller's values a membership row's subject is matched
-    /// against, and so which of [`SubscriptionRequest::subscriber`] and
-    /// [`SubscriptionRequest::subjects`] the request has to state, and which
-    /// grants every stated row.
+    /// against, and so which of [`SubscriptionRequest::subscriber`],
+    /// [`SubscriptionRequest::subjects`] and
+    /// [`SubscriptionRequest::subject_rows`] the request has to state, and
+    /// which grants every stated row.
     ///
     /// [`SubscriptionRequest::subscriber`]: crate::SubscriptionRequest::subscriber
     /// [`SubscriptionRequest::subjects`]: crate::SubscriptionRequest::subjects
+    /// [`SubscriptionRequest::subject_rows`]: crate::SubscriptionRequest::subject_rows
     pub caller: TermCaller,
-    /// The kind every one of the caller's values has to be built at, and the
-    /// kind [`seed_sql`](Self::seed_sql)'s first column decodes as.
-    ///
-    /// [`TermKey`] keys a string and a UUID under different variants, so a
-    /// subject supplied at another kind could match no membership row, and is
-    /// refused at registration rather than admitting nobody in silence.
-    pub subject_kind: ScalarFamily,
-    /// The custom type [`subject_kind`](Self::subject_kind) carries, when the
-    /// compared column is one, as it prints.
-    ///
-    /// The kind above names the shape the caller reads and supplies, since
-    /// that is what the database hands them and the conversion into the
-    /// custom type is subql's to run. This names what it means.
-    pub subject_custom: Option<String>,
-    /// The seed read: the subject granting each row, then the membership
-    /// columns, the values this caller's subjects currently match, one
-    /// projected column per pair and in pair order.
+    /// The seed read: the subject granting each row, one projected column per
+    /// member subject column, then the membership columns, the values this
+    /// caller's subjects currently match, one projected column per pair and
+    /// in pair order.
     ///
     /// Run it as the caller, because it names the caller the way the snapshot
     /// does, then state what came back under the pairs' compared columns.
@@ -233,25 +241,40 @@ pub struct TermColumnPair {
     pub custom: Option<String>,
 }
 
-/// The kind the caller's values a caller comparison admits have to be built at.
+/// The kinds the caller's values a caller comparison admits have to be built at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallerTermDescription {
-    /// The compared column of the subscribed table, as the database stores
-    /// its name.
-    pub column: String,
+    /// The compared columns of the subscribed table, in the order the caller
+    /// states each subject's values.
+    pub columns: Vec<TermSubjectColumn>,
     /// Which of the caller's values the comparison admits, and so which of
-    /// [`SubscriptionRequest::subscriber`] and [`SubscriptionRequest::subjects`]
-    /// the request has to state.
+    /// [`SubscriptionRequest::subscriber`], [`SubscriptionRequest::subjects`]
+    /// and [`SubscriptionRequest::subject_rows`] the request has to state.
     ///
     /// [`SubscriptionRequest::subscriber`]: crate::SubscriptionRequest::subscriber
     /// [`SubscriptionRequest::subjects`]: crate::SubscriptionRequest::subjects
+    /// [`SubscriptionRequest::subject_rows`]: crate::SubscriptionRequest::subject_rows
     pub caller: TermCaller,
-    /// The kind to build the caller's values at. One built at another kind is
-    /// refused at registration, since the lookup matches by kind before
-    /// value and a mismatched value would serve the subscription dead.
+}
+
+/// One column naming a subject, and the kind the caller builds its value at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermSubjectColumn {
+    /// The column, as the database stores its name.
+    pub column: String,
+    /// The kind to build the caller's value at, and the kind a seed read
+    /// decodes the column as.
+    ///
+    /// [`TermKey`] keys a string and a UUID under different variants, so a
+    /// value supplied at another kind could match no row, and is refused at
+    /// registration rather than admitting nobody in silence.
     pub kind: ScalarFamily,
-    /// The custom type [`kind`](Self::kind) carries, when the compared
-    /// column is one, as it prints.
+    /// The custom type [`kind`](Self::kind) carries, when the column is one,
+    /// as it prints.
+    ///
+    /// The kind above names the shape the caller reads and supplies, since
+    /// that is what the database hands them and the conversion into the
+    /// custom type is subql's to run. This names what it means.
     pub custom: Option<String>,
 }
 
@@ -270,14 +293,22 @@ impl TermDescription {
         database: &crate::PgDieselDatabase,
         dialect: &dyn sqlparser::dialect::Dialect,
     ) -> Result<Self, RegisterError> {
-        // A caller comparison seeds itself, so the kind its values are built at is all it needs.
+        // A caller comparison seeds itself, so the kinds its values are built at are all it needs.
         let Some(movement) = &plan.moved_by else {
-            let compared = kind::<V>(database, table, plan.columns[0])?;
+            let mut stated: Vec<(usize, ColumnId)> = plan
+                .stated
+                .iter()
+                .copied()
+                .zip(plan.columns.iter().copied())
+                .collect();
+            stated.sort_unstable_by_key(|(position, _)| *position);
+            let mut columns = Vec::with_capacity(stated.len());
+            for (_, column) in stated {
+                columns.push(subject_column::<V>(database, table, column)?);
+            }
             return Ok(Self::Caller(CallerTermDescription {
-                column: name::<V>(database, table, plan.columns[0])?,
+                columns,
                 caller: plan.caller,
-                kind: carrier_of::<V>(compared),
-                custom: custom_name::<V>(compared),
             }));
         };
 
@@ -285,10 +316,20 @@ impl TermDescription {
         // whose shapes the compiler already checked. A shape a later compiler
         // lifts a term from is refused rather than served with no seed read,
         // since an unseeded term admits nobody in silence.
-        let member_subject = name::<V>(database, movement.member_table, movement.member_subject)?;
-        let seed_sql = seed_sql::<V>(term, table, database, &member_subject, dialect)?;
+        let mut member_subjects = Vec::with_capacity(movement.member_subjects.len());
+        for column in &movement.member_subjects {
+            member_subjects.push(subject_column::<V>(
+                database,
+                movement.member_table,
+                *column,
+            )?);
+        }
+        let subject_names: Vec<&str> = member_subjects
+            .iter()
+            .map(|subject| subject.column.as_str())
+            .collect();
+        let seed_sql = seed_sql::<V>(term, table, database, &subject_names, dialect)?;
 
-        let subject = kind::<V>(database, movement.member_table, movement.member_subject)?;
         let mut pairs = Vec::with_capacity(plan.columns.len());
         for (compared, member_key) in plan.columns.iter().zip(&movement.member_keys) {
             let compared_kind = kind::<V>(database, table, *compared)?;
@@ -319,16 +360,28 @@ impl TermDescription {
                 .into_owned(),
             dependencies,
             reads_clock,
-            member_subject,
+            member_subjects,
             caller: plan.caller,
-            subject_kind: carrier_of::<V>(subject),
-            subject_custom: custom_name::<V>(subject),
             seed_sql,
         }))
     }
 }
 
-/// The seed read of `term` on `table`, projecting `member_subject` first.
+/// The name and kinds of `column` of `table` as a column naming a subject.
+fn subject_column<V: PgVersion + 'static>(
+    database: &crate::PgDieselDatabase,
+    table: TableId,
+    column: ColumnId,
+) -> Result<TermSubjectColumn, RegisterError> {
+    let named = kind::<V>(database, table, column)?;
+    Ok(TermSubjectColumn {
+        column: name::<V>(database, table, column)?,
+        kind: carrier_of::<V>(named),
+        custom: custom_name::<V>(named),
+    })
+}
+
+/// The seed read of `term` on `table`, projecting `member_subjects` first.
 ///
 /// # Errors
 ///
@@ -338,14 +391,14 @@ pub(crate) fn seed_sql<V: PgVersion + 'static>(
     term: &CompiledTerm,
     table: TableId,
     database: &crate::PgDieselDatabase,
-    member_subject: &str,
+    member_subjects: &[&str],
     dialect: &dyn sqlparser::dialect::Dialect,
 ) -> Result<String, RegisterError> {
     match &term.expr {
         Expr::In {
             target: InTarget::Subquery(subquery),
             ..
-        } => crate::compiler::sql_shape::subquery_seed_select(subquery, member_subject, dialect)
+        } => crate::compiler::sql_shape::subquery_seed_select(subquery, member_subjects, dialect)
             .ok_or_else(|| {
                 RegisterError::MembershipTermRefused(
                     "this membership term's subquery lost its recognized shape, so SubQL cannot \

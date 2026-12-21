@@ -98,7 +98,7 @@ fn a_term_that_short_circuits_the_overflow_keeps_its_subscriber_answered() {
                     .copied()
                     .map(|project| {
                         (
-                            Value::String(format!("user{consumer}")),
+                            vec![Value::String(format!("user{consumer}"))],
                             vec![Value::Int(project)],
                         )
                     })

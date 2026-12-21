@@ -333,7 +333,7 @@ impl<I: IdTypes, V: PgVersion + 'static> PartitionTxn<'_, I, V> {
         pred_id: PredicateId,
         slot: u16,
         values: crate::term::TermRow,
-        subject: &TermKey,
+        subject: &[TermKey],
         ordinals: &RoaringBitmap,
         widen: bool,
     ) -> RoaringBitmap {
@@ -379,9 +379,9 @@ impl<I: IdTypes, V: PgVersion + 'static> PartitionTxn<'_, I, V> {
         pred_id: PredicateId,
         slot: u16,
         ordinal: ConsumerOrdinal,
-        rows: &[(TermKey, crate::term::TermRow)],
+        rows: &[crate::term::TermGrant],
         settled: bool,
-    ) -> Result<crate::term::TermRestated, TermKey> {
+    ) -> Result<crate::term::TermRestated, crate::term::TermSubject> {
         let Some(members) = self.store_mut().term_members_mut(pred_id, slot) else {
             return Ok((Vec::new(), Vec::new()));
         };

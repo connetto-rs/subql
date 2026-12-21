@@ -94,6 +94,16 @@ pub struct SubscriptionRequest<I: IdTypes, V: PgVersion + 'static = Pg18> {
     ///
     /// An empty set admits no rows.
     pub(crate) subjects: Vec<Value<Postgres<V>>>,
+    /// The rows a term naming the caller's set of rows admits, each row's
+    /// values in the order the deployment declares the setting's fields.
+    ///
+    /// A caller holding several links or keys, each named by more than one
+    /// value, carries them as a set of rows, such as a JSON array of objects
+    /// a filter unpacks with `jsonb_to_recordset`. A changed membership row
+    /// naming any of them moves what the filter admits.
+    ///
+    /// An empty set admits no rows.
+    pub(crate) subject_rows: Vec<Vec<Value<Postgres<V>>>>,
     /// The role and session settings this subscriber reads as, which settle
     /// the subscribed table's read rule and the read rules of a membership
     /// table a term reads through.
@@ -132,6 +142,7 @@ impl<I: IdTypes, V: PgVersion + 'static> Clone for SubscriptionRequest<I, V> {
             binds: self.binds.clone(),
             subscriber: self.subscriber.clone(),
             subjects: self.subjects.clone(),
+            subject_rows: self.subject_rows.clone(),
             request: self.request.clone(),
             term_values: self.term_values.clone(),
             tracked_columns: self.tracked_columns.clone(),
@@ -144,8 +155,8 @@ impl<I: IdTypes, V: PgVersion + 'static> Clone for SubscriptionRequest<I, V> {
 /// order.
 pub type StatedTermValues<V> = Vec<(Vec<String>, Vec<StatedTermRow<V>>)>;
 
-/// A subject and its stated membership values.
-pub type StatedTermRow<V> = (Value<Postgres<V>>, Vec<Value<Postgres<V>>>);
+/// A subject, one value per column naming it, and its stated membership values.
+pub type StatedTermRow<V> = (Vec<Value<Postgres<V>>>, Vec<Value<Postgres<V>>>);
 
 impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     /// Create a new subscription request with default scope (`Durable`)
@@ -159,6 +170,7 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
             binds: Vec::new(),
             subscriber: None,
             subjects: Vec::new(),
+            subject_rows: Vec::new(),
             request: None,
             term_values: Vec::new(),
             tracked_columns: Vec::new(),
@@ -230,6 +242,28 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
         self
     }
 
+    /// State the rows this subscription's row-set terms admit (default:
+    /// none), each row's values in the order the deployment declares the
+    /// setting's fields.
+    ///
+    /// A filter comparing columns with every field of a set of rows the
+    /// request carries, such as `(namespace_id, link_id) IN (SELECT
+    /// link.namespace_id, link.id FROM
+    /// jsonb_to_recordset(current_setting('app.link_ids', true)::jsonb) AS
+    /// link(namespace_id uuid, id uuid))`, reads these, and admits no row with
+    /// none.
+    ///
+    /// Build every value at the kind
+    /// [`describe_terms`](crate::SubscriptionEngine::describe_terms) names for
+    /// its position, as for [`subjects`](Self::subjects).
+    ///
+    /// Adds to what is already stated rather than replacing it.
+    #[must_use]
+    pub fn subject_rows(mut self, rows: impl IntoIterator<Item = Vec<Value<Postgres<V>>>>) -> Self {
+        self.subject_rows.extend(rows);
+        self
+    }
+
     /// State the role and session settings this subscriber reads as (default:
     /// none).
     ///
@@ -253,9 +287,10 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     /// `columns`, the columns one of the filter's membership subqueries
     /// compares (default: none for every term).
     ///
-    /// Each row is the subject that grants it and the values it grants, one
-    /// value per name for the ordinary single-column term and several for a
-    /// term whose `EXISTS` pairs span a composite key. That is the shape
+    /// Each row is the subject that grants it, one value per member subject
+    /// column, and the values it grants, one value per name for the ordinary
+    /// single-column term and several for a term whose `EXISTS` pairs span a
+    /// composite key. That is the shape
     /// [`MembershipTermDescription::seed_sql`](crate::term::MembershipTermDescription::seed_sql)
     /// projects, subject first, because a row two of the caller's subjects
     /// grant has to survive either one of them losing its membership. The
@@ -1137,8 +1172,9 @@ pub struct FenceInstall<C: Checkpoint = NoCheckpoint> {
 pub struct TermSeedInstall<V: PgVersion + 'static, C: Checkpoint = NoCheckpoint> {
     /// The term the read restates, as the read named it.
     pub slot: u16,
-    /// The rows the read returned, each the granting subject followed by one
-    /// value per compared column in the filter's order.
+    /// The rows the read returned, each the granting subject, one value per
+    /// member subject column, followed by one value per compared column in
+    /// the filter's order.
     pub rows: Vec<Vec<Value<Postgres<V>>>>,
     /// What the read saw, so a membership change it missed asks for it again.
     pub fence: Option<C::Fence>,

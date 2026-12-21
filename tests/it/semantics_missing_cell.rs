@@ -148,7 +148,7 @@ fn an_absent_membership_term_column_is_reported() {
                 .subscriber(Value::String("alice".into()))
                 .term_values(
                     vec!["project_id"],
-                    vec![(Value::String("alice".into()), vec![Value::Int(7)])],
+                    vec![(vec![Value::String("alice".into())], vec![Value::Int(7)])],
                 ),
         )
         .expect("the term registers")

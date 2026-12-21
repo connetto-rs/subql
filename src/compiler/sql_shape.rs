@@ -1986,7 +1986,7 @@ pub(crate) fn exists_seed_select<V: PgVersion + 'static>(
 }
 
 /// The seed read of a bounded membership `IN (SELECT ...)`: the subquery
-/// itself, projecting the membership column naming the subject ahead of the
+/// itself, projecting the membership columns naming the subject ahead of the
 /// value it grants.
 ///
 /// The subquery's own text is what the snapshot runs, so it is kept verbatim
@@ -1995,18 +1995,20 @@ pub(crate) fn exists_seed_select<V: PgVersion + 'static>(
 /// `None` when the body is not the single `SELECT` the bound already enforced.
 pub(crate) fn subquery_seed_select(
     query: &Query,
-    subject: &str,
+    subjects: &[&str],
     dialect: &dyn sqlparser::dialect::Dialect,
 ) -> Option<String> {
     let mut query = query.clone();
     let SetExpr::Select(select) = query.body.as_mut() else {
         return None;
     };
-    select.projection.insert(
-        0,
-        SelectItem::UnnamedExpr(Expr::Identifier(crate::compiler::quoted_ident(
-            dialect, subject,
-        ))),
+    select.projection.splice(
+        0..0,
+        subjects.iter().map(|subject| {
+            SelectItem::UnnamedExpr(Expr::Identifier(crate::compiler::quoted_ident(
+                dialect, subject,
+            )))
+        }),
     );
     Some(query.to_string())
 }

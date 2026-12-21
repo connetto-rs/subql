@@ -144,7 +144,7 @@ proptest! {
                     caller
                         .stated
                         .iter()
-                        .map(|&(held, project)| (subject(held), vec![Value::Int(project)]))
+                        .map(|&(held, project)| (vec![subject(held)], vec![Value::Int(project)]))
                         .collect(),
                 );
             engine.register(request).unwrap();

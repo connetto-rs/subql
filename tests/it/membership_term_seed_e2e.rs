@@ -182,7 +182,12 @@ fn delivers(database: &common::PgDatabase, granted: &[(String, i64)], project: i
             .collect(),
         granted
             .iter()
-            .map(|(subject, value)| (Value::String(subject.clone()), vec![Value::Int(*value)]))
+            .map(|(subject, value)| {
+                (
+                    vec![Value::String(subject.clone())],
+                    vec![Value::Int(*value)],
+                )
+            })
             .collect(),
     );
     engine.register(request).unwrap();

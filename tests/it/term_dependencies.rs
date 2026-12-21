@@ -83,7 +83,7 @@ fn reader(consumer: u64, user: &str, teams: &[i64]) -> SubscriptionRequest<Defau
             vec!["team_id"],
             teams
                 .iter()
-                .map(|team| (Value::String(user.into()), vec![Value::Int(*team)]))
+                .map(|team| (vec![Value::String(user.into())], vec![Value::Int(*team)]))
                 .collect(),
         )
 }

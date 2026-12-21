@@ -26,8 +26,12 @@ use crate::{catalog_helpers, RegisterError, TableId};
 /// spelling.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TermShape {
-    /// The filtered row's `column` compared with the caller directly.
-    Caller { column: String, caller: TermCaller },
+    /// The filtered row's `columns` compared with the caller directly, in the
+    /// order the caller states each subject's values.
+    Caller {
+        columns: Vec<String>,
+        caller: TermCaller,
+    },
     /// A membership subquery over `member_table`.
     Membership {
         /// The member table, by the id of the database describing it.
@@ -35,8 +39,9 @@ pub enum TermShape {
         /// Each compared column of the filtered table beside the member
         /// column it equals, in written order.
         pairs: Vec<(String, String)>,
-        /// The member column compared with the caller.
-        subject: String,
+        /// The member columns compared with the caller, in the order the
+        /// caller states each subject's values.
+        subjects: Vec<String>,
         caller: TermCaller,
         /// The other tables the member policies read, empty when the member
         /// row and the session decide alone.
@@ -52,8 +57,8 @@ pub enum TermShape {
 /// # Errors
 ///
 /// [`RegisterError::MembershipTermRefused`] when `rlsish` refuses the
-/// membership subquery, the filter compares no single column with the
-/// caller or a set of subjects the deployment declares, the member policies
+/// membership subquery, the filter compares no column with the caller, a set
+/// of subjects or a set of rows the deployment declares, the member policies
 /// read a table the catalog does not number, or, when they read no other
 /// table, the member rows are filtered by more than that comparison once
 /// `request` settles what reads only the session.
@@ -82,8 +87,8 @@ pub fn describe(
                         .to_string(),
                 )
             })?;
-        let (column, caller) = subject(&comparison)?;
-        return Ok(TermShape::Caller { column, caller });
+        let (columns, caller) = subject(&comparison)?;
+        return Ok(TermShape::Caller { columns, caller });
     }
     let term = rlsish::term(database, table, expr, role).map_err(refused)?;
     let comparisons = term.comparisons(database, deployment).map_err(refused)?;
@@ -105,7 +110,7 @@ pub fn describe(
             )));
         }
     };
-    let (subject, caller) = subject(comparison)?;
+    let (subjects, caller) = subject(comparison)?;
     let member = term.member().table(database).ok_or_else(|| {
         refused(rlsish::Error::UnresolvedRelation(
             term.member().name().to_string(),
@@ -150,7 +155,7 @@ pub fn describe(
     Ok(TermShape::Membership {
         member_table,
         pairs: term.pairs().to_vec(),
-        subject,
+        subjects,
         caller,
         dependencies,
         reads_clock,
@@ -231,7 +236,9 @@ fn member_rows_unfiltered(
                     .is_some_and(|comparison| {
                         matches!(
                             comparison.operands(),
-                            ComparisonOperands::Caller { .. } | ComparisonOperands::Set { .. }
+                            ComparisonOperands::Caller { .. }
+                                | ComparisonOperands::Set { .. }
+                                | ComparisonOperands::RowSet { .. }
                         )
                     });
                 if !compared {
@@ -252,10 +259,11 @@ fn member_rows_unfiltered(
     Ok(())
 }
 
-/// The column `comparison` compares and which of the caller's values it reads.
+/// The columns `comparison` compares, in the order the caller states each
+/// subject's values, and which of the caller's values it reads.
 fn subject(
     comparison: &SettingComparison<'_, PgDieselDatabase>,
-) -> Result<(String, TermCaller), RegisterError> {
+) -> Result<(Vec<String>, TermCaller), RegisterError> {
     let setting = comparison.setting().name();
     if let Some(normalization) = comparison.normalization() {
         return Err(RegisterError::MembershipTermRefused(format!(
@@ -265,16 +273,23 @@ fn subject(
     }
     match comparison.operands() {
         ComparisonOperands::Caller { column, .. } => Ok((
-            column.stored_column_name().into_owned(),
+            vec![column.stored_column_name().into_owned()],
             TermCaller::Identity,
         )),
         ComparisonOperands::Set { column, .. } => Ok((
-            column.stored_column_name().into_owned(),
+            vec![column.stored_column_name().into_owned()],
             TermCaller::Subjects,
+        )),
+        ComparisonOperands::RowSet { columns } => Ok((
+            columns
+                .iter()
+                .map(|(column, _)| column.stored_column_name().into_owned())
+                .collect(),
+            TermCaller::Rows,
         )),
         _ => Err(RegisterError::MembershipTermRefused(format!(
             "the filter compares with `{setting}`, which the deployment declares as neither the \
-             caller nor a set of subjects"
+             caller, a set of subjects nor a set of rows"
         ))),
     }
 }
@@ -296,37 +311,62 @@ pub fn plan_term<V: PgVersion + 'static>(
     dialect: &dyn sqlparser::dialect::Dialect,
 ) -> Result<TermPlan, RegisterError> {
     match rules.describe_term(deployment, table, &term.expr, request)? {
-        TermShape::Caller { column, caller } => {
-            if catalog_helpers::stored_column_id::<V>(database, table, &column)
-                != Some(term.columns[0])
-            {
-                return Err(RegisterError::MembershipTermRefused(format!(
-                    "the caller is compared with `{column}`, which is not the column this \
-                     filter compares"
-                )));
-            }
+        TermShape::Caller { columns, caller } => {
+            let subjects = columns
+                .iter()
+                .map(|column| catalog_helpers::stored_column_id::<V>(database, table, column))
+                .collect::<Option<Vec<_>>>();
+            let stated =
+                subjects
+                    .filter(|subjects| subjects.len() == term.columns.len())
+                    .and_then(|subjects| {
+                        // A column written twice is compared with two fields, so each takes its own.
+                        let mut taken = vec![false; subjects.len()];
+                        term.columns
+                            .iter()
+                            .map(|compared| {
+                                let position = subjects.iter().enumerate().position(
+                                    |(position, subject)| !taken[position] && subject == compared,
+                                )?;
+                                taken[position] = true;
+                                Some(position)
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .ok_or_else(|| {
+                        let named: Vec<String> =
+                            columns.iter().map(|column| format!("`{column}`")).collect();
+                        RegisterError::MembershipTermRefused(format!(
+                        "the caller is compared with {}, which is not what this filter compares",
+                        named.join(", ")
+                    ))
+                    })?;
             Ok(TermPlan {
                 slot: term.slot,
                 columns: term.columns.clone(),
                 caller,
+                stated,
                 moved_by: None,
             })
         }
         TermShape::Membership {
             member_table,
             pairs,
-            subject,
+            subjects,
             caller,
             dependencies,
             reads_clock,
         } => {
             let mut movement =
-                movement::<V>(term, table, database, member_table, &pairs, &subject)?;
+                movement::<V>(term, table, database, member_table, &pairs, &subjects)?;
             if !dependencies.is_empty() || reads_clock {
+                let subjects: Vec<&str> = subjects.iter().map(String::as_str).collect();
                 movement.restated = Some(TermRestatement {
                     dependencies,
                     reads_clock,
-                    seed_sql: crate::term::seed_sql::<V>(term, table, database, &subject, dialect)?,
+                    seed_sql: crate::term::seed_sql::<V>(
+                        term, table, database, &subjects, dialect,
+                    )?,
                 });
             }
             // Each value the term compares has to be the value the membership
@@ -355,6 +395,7 @@ pub fn plan_term<V: PgVersion + 'static>(
                 slot: term.slot,
                 columns: term.columns.clone(),
                 caller,
+                stated: Vec::new(),
                 moved_by: Some(movement),
             })
         }
@@ -362,14 +403,14 @@ pub fn plan_term<V: PgVersion + 'static>(
 }
 
 /// The member table's columns `pairs` key the term on, aligned with the
-/// term's compared columns, and the column naming the subscriber.
+/// term's compared columns, and the columns naming the subscriber.
 fn movement<V: PgVersion + 'static>(
     term: &CompiledTerm,
     table: TableId,
     database: &PgDieselDatabase,
     member_table: TableId,
     pairs: &[(String, String)],
-    subject: &str,
+    subjects: &[String],
 ) -> Result<TermMovement, RegisterError> {
     let refuse = |what: &str| {
         RegisterError::MembershipTermRefused(format!(
@@ -393,7 +434,10 @@ fn movement<V: PgVersion + 'static>(
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| refuse("pairs its columns differently than the filter compares them"))?;
-    let member_subject = catalog_helpers::stored_column_id::<V>(database, member_table, subject)
+    let member_subjects = subjects
+        .iter()
+        .map(|subject| catalog_helpers::stored_column_id::<V>(database, member_table, subject))
+        .collect::<Option<Vec<_>>>()
         .ok_or_else(|| refuse("names the subscriber by a column the catalog does not hold"))?;
     if let Expr::Exists { subquery, .. } = &term.expr {
         let parts = crate::compiler::sql_shape::membership_exists_parts::<Postgres<V>>(
@@ -419,7 +463,7 @@ fn movement<V: PgVersion + 'static>(
     Ok(TermMovement {
         member_table,
         member_keys,
-        member_subject,
+        member_subjects,
         restated: None,
     })
 }
@@ -436,7 +480,7 @@ mod tests {
 
     use super::TermShape;
     use crate::access_rules::AccessRules;
-    use crate::backend::Postgres;
+    use crate::backend::{Pg18, Postgres};
     use crate::term::TermCaller;
     use crate::testing::deployment;
     use crate::{catalog_helpers, RegisterError};
@@ -523,7 +567,7 @@ mod tests {
             TermShape::Membership {
                 member_table: members,
                 pairs: vec![("project_id".into(), "project_id".into())],
-                subject: "user_id".into(),
+                subjects: vec!["user_id".into()],
                 caller: TermCaller::Identity,
                 dependencies: Vec::new(),
                 reads_clock: false,
@@ -541,7 +585,7 @@ mod tests {
             )
             .unwrap(),
             TermShape::Caller {
-                column: "owner".into(),
+                columns: vec!["owner".into()],
                 caller: TermCaller::Identity,
             }
         );
@@ -605,5 +649,59 @@ mod tests {
             described(&database, MEMBERSHIP, Some(&request("undeclared", "acme"))),
             Err(RegisterError::MembershipTermRefused(_))
         ));
+    }
+
+    /// A term the compiler lifted over other columns than the rules describe is
+    /// refused, since its records would answer for rows the rules do not admit.
+    #[test]
+    fn a_term_compiled_over_other_columns_than_the_rules_describe_is_refused() {
+        let database = crate::testdb::deployment_database(DDL);
+        let notes = catalog_helpers::table_id::<Postgres>(&database, "notes").unwrap();
+        let planned = |filter: &str, columns: &[&str]| {
+            let term = crate::term::CompiledTerm {
+                slot: 0,
+                columns: columns
+                    .iter()
+                    .map(|name| {
+                        catalog_helpers::stored_column_id::<Pg18>(&database, notes, name).unwrap()
+                    })
+                    .collect(),
+                expr: expression(filter),
+            };
+            super::plan_term::<Pg18>(
+                &term,
+                notes,
+                &database,
+                &AccessRules::Served(&database),
+                &deployment::callers(),
+                None,
+                &PostgreSqlDialect {},
+            )
+            .map_or_else(|error| error.to_string(), |_| String::new())
+        };
+        let caller = "owner = current_setting('app.user_id', true)";
+        assert_eq!(planned(caller, &["owner"]), "");
+        let reason = planned(caller, &["project_id"]);
+        assert!(
+            reason.starts_with(
+                "Membership term refused: the caller is compared with `owner`, which is not what \
+                 this filter compares"
+            ),
+            "{reason}"
+        );
+        assert_eq!(planned(MEMBERSHIP, &["project_id"]), "");
+        for (columns, refused) in [
+            (&["id"][..], "pairs its columns differently"),
+            (
+                &["project_id", "id"][..],
+                "pairs a different number of columns",
+            ),
+        ] {
+            let reason = planned(MEMBERSHIP, columns);
+            assert!(
+                reason.starts_with("Membership term refused: ") && reason.contains(refused),
+                "{columns:?}: {reason}"
+            );
+        }
     }
 }

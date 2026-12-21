@@ -688,7 +688,7 @@ fn an_unfolded_read_policy_refuses_replay_admission() {
         let request = SubscriptionRequest::new(1,
             "SELECT id FROM members WHERE project_id IN (SELECT project_id FROM members WHERE user_id = current_setting('app.user_id', true))")
             .subscriber(Value::String("alice".into()))
-            .term_values(vec!["project_id"], vec![(Value::String("alice".into()), vec![Value::Int(1)])]);
+            .term_values(vec!["project_id"], vec![(vec![Value::String("alice".into())], vec![Value::Int(1)])]);
         let error = engine
             .replay_detector(
                 &request,

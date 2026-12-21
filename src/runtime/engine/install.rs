@@ -9,7 +9,8 @@ where
     I: IdTypes,
 {
     /// A term seed reread's rows as subject and value keys, at the kinds the
-    /// member subject and the compared columns hold, skipping a row with a null.
+    /// member subject columns and the compared columns hold, skipping a row with
+    /// a null.
     ///
     /// # Errors
     ///
@@ -28,15 +29,21 @@ where
             )
             .map(|kind| kind.value_kind())
         };
-        let mut kinds = Vec::with_capacity(1 + watch.columns.len());
-        kinds.push(kind_of(watch.member_table, watch.member_subject));
+        let width = watch.member_subjects.len();
+        let mut kinds = Vec::with_capacity(width + watch.columns.len());
+        kinds.extend(
+            watch
+                .member_subjects
+                .iter()
+                .map(|column| kind_of(watch.member_table, *column)),
+        );
         kinds.extend(watch.columns.iter().map(|column| kind_of(table, *column)));
         let mut decoded = Vec::with_capacity(rows.len());
         'rows: for row in rows {
             if row.len() != kinds.len() {
                 return Err(format!(
-                    "it carries {got} cells where the subject and {columns} compared values \
-                     were expected",
+                    "it carries {got} cells where {width} subject values and {columns} compared \
+                     values were expected",
                     got = row.len(),
                     columns = watch.columns.len(),
                 ));
@@ -63,8 +70,8 @@ where
                     }
                 }
             }
-            let subject = keys.remove(0);
-            decoded.push((subject, keys));
+            let values = keys.split_off(width);
+            decoded.push((keys, values));
         }
         Ok(decoded)
     }

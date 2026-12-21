@@ -92,7 +92,7 @@ fn request(case: &Case) -> SubscriptionRequest<DefaultIds, Pg18> {
         for number in 1..=case.terms.len() {
             request = request.term_values(
                 vec![format!("project{number}")],
-                vec![(Value::String("alice".into()), vec![Value::Int(1)])],
+                vec![(vec![Value::String("alice".into())], vec![Value::Int(1)])],
             );
         }
     }

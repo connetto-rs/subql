@@ -316,14 +316,15 @@ impl<I: IdTypes, V: PgVersion + 'static> SubscriptionRequest<I, V> {
     /// The typed spelling of [`SubscriptionRequest::term_values`], and the
     /// preferred one wherever a static `table!` schema exists: the names come
     /// from the schema and cannot be misspelled. Each row is the subject
-    /// granting it and the values it grants, which follow the tuple's order,
+    /// granting it, one value per member subject column, and the values it
+    /// grants, which follow the tuple's order,
     /// and that may differ from the filter's own since the engine matches by
     /// name.
     #[must_use]
     pub fn term_values_for<T: TermColumns>(
         self,
         _columns: T,
-        rows: Vec<(Value<Postgres<V>>, Vec<Value<Postgres<V>>>)>,
+        rows: Vec<crate::StatedTermRow<V>>,
     ) -> Self {
         self.term_values(T::names(), rows)
     }
@@ -360,7 +361,7 @@ mod term_columns_tests {
         );
 
         let rows = vec![(
-            Value::<Postgres>::String("alice".into()),
+            vec![Value::<Postgres>::String("alice".into())],
             vec![Value::<Postgres>::Int(1), Value::<Postgres>::Int(5)],
         )];
         let typed: SubscriptionRequest<DefaultIds, Pg18> =
