@@ -9,7 +9,7 @@ use std::future::Future;
 use subql::backend::{Pg18, Postgres, ScalarFamily, Value};
 use subql::reexec::{
     AsyncConnector, AsyncMode, AutoResolvingEngine, Connector, CursorError, CursorId,
-    ReExecutionRead, RowPage, Snapshot, SyncMode,
+    ReExecutionRead, ResolverMode, RowPage, Snapshot, SyncMode,
 };
 use subql::testing::TestEvent;
 use subql::{
@@ -846,7 +846,7 @@ fn assert_sync_count_authorization() {
 
 async fn assert_async_scalar_authorization() {
     let (mut engine, table) = async_aggregate_engine();
-    let (alice, bob) = register_async_aggregate_pair(&mut engine, "SELECT MIN(id) FROM notes");
+    let (alice, bob) = register_aggregate_pair(&mut engine, "SELECT MIN(id) FROM notes");
     snapshot_async_pair(&mut engine, alice.subscription_id, bob.subscription_id).await;
 
     let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
@@ -871,7 +871,7 @@ async fn assert_async_scalar_authorization() {
 
 async fn assert_async_grouped_authorization() {
     let (mut engine, table) = async_aggregate_engine();
-    let (alice, bob) = register_async_aggregate_pair(
+    let (alice, bob) = register_aggregate_pair(
         &mut engine,
         "SELECT status, MIN(id) FROM notes GROUP BY status",
     );
@@ -921,7 +921,7 @@ async fn assert_async_grouped_authorization() {
 
 async fn assert_async_count_authorization() {
     let (mut engine, table) = async_aggregate_engine();
-    let (alice, bob) = register_async_aggregate_pair(&mut engine, "SELECT COUNT(*) FROM notes");
+    let (alice, bob) = register_aggregate_pair(&mut engine, "SELECT COUNT(*) FROM notes");
     snapshot_async_pair(&mut engine, alice.subscription_id, bob.subscription_id).await;
 
     let event = TestEvent::<Pg18>::insert(table, vec![Value::Int(3), Value::String("paid".into())])
@@ -1028,10 +1028,13 @@ impl Connector for AggregateRecording {
 type SyncAggregateEngine =
     AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, SyncMode<AggregateRecording>>;
 
-fn register_aggregate_pair(
-    engine: &mut SyncAggregateEngine,
+fn register_aggregate_pair<M>(
+    engine: &mut AutoResolvingEngine<TestEvent<Pg18>, DefaultIds, M>,
     sql: &str,
-) -> (subql::Registered, subql::Registered) {
+) -> (subql::Registered, subql::Registered)
+where
+    M: ResolverMode<Pg18, AuthContext = String>,
+{
     let alice = engine
         .register(
             SubscriptionRequest::new(1u64, sql).database_reads_per_consumer(),
@@ -1073,26 +1076,6 @@ fn assert_recorded_pair(mut calls: Vec<(RecordedOperation, String)>, operation: 
             (operation, String::from("bob"))
         ]
     );
-}
-
-fn register_async_aggregate_pair(
-    engine: &mut AsyncAggregateEngine,
-    sql: &str,
-) -> (subql::Registered, subql::Registered) {
-    let alice = engine
-        .register(
-            SubscriptionRequest::new(1u64, sql).database_reads_per_consumer(),
-            String::from("alice"),
-        )
-        .expect("alice registers");
-    let bob = engine
-        .register(
-            SubscriptionRequest::new(2u64, sql).database_reads_per_consumer(),
-            String::from("bob"),
-        )
-        .expect("bob registers");
-    assert_ne!(alice.subscription_id, bob.subscription_id);
-    (alice, bob)
 }
 
 async fn snapshot_async_pair(

@@ -241,8 +241,8 @@ proptest! {
                 &TestEvent::insert(tid, row.clone()).with_pk_columns([0u16]),
             ).unwrap();
             prop_assert_eq!(
-                inserted.inserted().iter().copied().collect::<HashSet<_>>(),
-                expected.clone(),
+                &inserted.inserted().iter().copied().collect::<HashSet<_>>(),
+                &expected,
             );
             prop_assert!(inserted.deleted().is_empty());
             prop_assert!(inserted.updated().is_empty());

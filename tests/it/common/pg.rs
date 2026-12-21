@@ -37,6 +37,22 @@ pub fn catalog(ddl: &str) -> PgDieselDatabase {
     catalog_in(ddl, &["public"])
 }
 
+/// Why `predicate` over `t` of `ddl` is not served in process, `None` when it is.
+pub fn not_served<V>(ddl: &str, predicate: &str) -> Option<subql::NotServed<V>>
+where
+    V: subql::backend::PgVersion + 'static,
+{
+    let mut engine: subql::SubscriptionEngine<subql::testing::TestEvent<V>, subql::DefaultIds> =
+        subql::SubscriptionEngine::new(catalog(ddl));
+    engine
+        .register(subql::SubscriptionRequest::new(
+            7u64,
+            format!("SELECT * FROM t WHERE {predicate}"),
+        ))
+        .unwrap_or_else(|error| panic!("{predicate} registers on some tier, got {error:?}"))
+        .not_served_because
+}
+
 /// `schemas` of a fresh database `ddl` was applied to.
 pub fn catalog_in(ddl: &str, schemas: &[&str]) -> PgDieselDatabase {
     let database = pg_database();

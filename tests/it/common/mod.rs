@@ -90,7 +90,7 @@ pub use pg::read_catalog;
     feature = "pg-streaming"
 ))]
 pub use pg::PgDatabase;
-pub use pg::{catalog, catalog_in, pg_database};
+pub use pg::{catalog, catalog_in, not_served, pg_database};
 #[cfg(any(feature = "pg-streaming", feature = "pgoutput-emit"))]
 pub use pg::{create_pgoutput_slot, create_publication};
 

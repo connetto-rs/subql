@@ -1,29 +1,13 @@
 #![allow(clippy::unwrap_used)]
 
-use subql::backend::{Pg18, PgVersion, Postgres, Value};
+use crate::common::not_served;
+use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
-use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
+use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 const PG_DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT, big BIGINT, \
                       price DOUBLE PRECISION, label TEXT COLLATE \"C\", strict TEXT COLLATE \"POSIX\", \
                       loose TEXT, flag BOOLEAN, at DATE, until DATE)";
-
-/// Why `predicate` is not served in process, `None` when it is.
-fn not_served<V>(ddl: &str, predicate: &str) -> Option<NotServed<V>>
-where
-    V: PgVersion + 'static,
-{
-    let database = crate::common::catalog(ddl);
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> =
-        SubscriptionEngine::new(database);
-    engine
-        .register(SubscriptionRequest::new(
-            7u64,
-            format!("SELECT * FROM t WHERE {predicate}"),
-        ))
-        .unwrap_or_else(|error| panic!("{predicate} registers on some tier, got {error:?}"))
-        .not_served_because
-}
 
 fn routed_everywhere(predicate: &str) {
     assert!(

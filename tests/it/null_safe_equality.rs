@@ -1,26 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
+use crate::common::not_served;
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
-use subql::{catalog_helpers, DefaultIds, NotServed, SubscriptionEngine, SubscriptionRequest};
+use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT, m INT)";
-
-fn not_served<V>(ddl: &str, predicate: &str) -> Option<NotServed<V>>
-where
-    V: PgVersion + 'static,
-{
-    let database = crate::common::catalog(ddl);
-    let mut engine: SubscriptionEngine<TestEvent<V>, DefaultIds> =
-        SubscriptionEngine::new(database);
-    engine
-        .register(SubscriptionRequest::new(
-            7u64,
-            format!("SELECT * FROM t WHERE {predicate}"),
-        ))
-        .unwrap_or_else(|error| panic!("{predicate} registers on some tier, got {error:?}"))
-        .not_served_because
-}
 
 /// A cell the event did not carry is not `NULL`, so a null-safe comparison
 /// reading it has no answer, in either polarity, and names the column.
