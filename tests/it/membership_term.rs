@@ -659,6 +659,66 @@ mod changed_membership {
         );
     }
 
+    /// A member row that does not decode ends every subscription holding the
+    /// term, since it may have moved any of them, and they receive nothing more.
+    #[test]
+    fn a_member_row_that_does_not_decode_stops_the_subscriptions_holding_the_term() {
+        use crate::common::altered_cell::AlteredCell;
+        use subql::backend::{Pg18, RowKind, ScalarFamily};
+        use subql::testing::deployment;
+        use subql::{DefaultIds, DispatchError, SubscriptionEngine, ValueError};
+
+        let database = crate::common::deployment_catalog(super::DDL);
+        let docs = catalog_helpers::table_id::<Postgres>(&database, "docs").unwrap();
+        let members = catalog_helpers::table_id::<Postgres>(&database, "project_members").unwrap();
+        let mut engine: SubscriptionEngine<AlteredCell<TestEvent<Pg18>>, DefaultIds> =
+            SubscriptionEngine::new(database)
+                .with_deployment(deployment::with_settings([deployment::set("app.subjects")]));
+        let alice = engine.register(subscribe(1, "alice", &[7])).unwrap();
+        let bob = engine.register(subscribe(2, "bob", &[9])).unwrap();
+        engine
+            .register(SubscriptionRequest::new(3, "SELECT * FROM docs"))
+            .unwrap();
+        let clean = |event| AlteredCell::new(event, RowKind::New, 0, ScalarFamily::Int, false);
+
+        let notifs = engine
+            .consumers(&AlteredCell::new(
+                TestEvent::insert(members, membership(11, "alice")),
+                RowKind::New,
+                0,
+                ScalarFamily::Int,
+                true,
+            ))
+            .unwrap();
+        let stopped: Vec<_> = notifs
+            .stopped()
+            .iter()
+            .map(|stop| (stop.subscription_id, stop.consumer_id))
+            .collect();
+        assert_eq!(
+            stopped,
+            [(alice.subscription_id, 1), (bob.subscription_id, 2)]
+        );
+        assert!(notifs.stopped().iter().all(|stop| matches!(
+            stop.error,
+            DispatchError::Value(ValueError::Builtin { column: 0, .. })
+        )));
+        assert!(
+            notifs.narrowings().is_empty(),
+            "a member row that does not decode moves no set"
+        );
+        for project in [7, 9] {
+            assert_eq!(
+                engine
+                    .consumers(&clean(TestEvent::insert(docs, doc(1, project, "spec"))))
+                    .unwrap()
+                    .inserted(),
+                &[3],
+                "only the subscription not holding the term receives the row"
+            );
+        }
+    }
+
     /// A subject stated twice is held once, so a membership row it grants
     /// withdraws its value once.
     #[test]

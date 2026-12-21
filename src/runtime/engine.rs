@@ -468,6 +468,9 @@ enum TermAction {
     /// Reread the seed of the subscribers claiming `subject`, or of every
     /// subscriber holding the term for [`None`].
     Restate { subject: Option<TermSubject> },
+    /// End every subscription holding the term, since a member row that does
+    /// not decode may have moved any of them.
+    Stop { error: crate::ValueError },
 }
 
 /// One subscription's term seeding, held until its predicate id is final.
@@ -4422,8 +4425,13 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
         // arrived, which is one consistent world rather than the old row judged
         // against a set that did not exist yet. The narrowing beside it is what
         // says the set has since moved.
-        let narrowings = self.move_watched_terms(event, table_id);
-        Ok(notifs.with_narrowings(narrowings))
+        let (narrowings, stopped) = self.move_watched_terms(event, table_id);
+        for stop in &stopped {
+            self.unregister_subscription(stop.subscription_id);
+        }
+        let mut notifs = notifs.with_narrowings(narrowings);
+        notifs.stopped.extend(stopped);
+        Ok(notifs)
     }
 
     /// The view-relative notifications for subscriptions reading the event's table.
@@ -4474,7 +4482,8 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
     }
 
     /// Move who each term admits, for a change on a table carrying memberships,
-    /// and report every subscription whose answer that changed.
+    /// and report every subscription whose answer that changed, and every one
+    /// ended because a member row did not decode.
     ///
     /// Reads the two columns the membership subquery names on the member row.
     /// One carries the value the term compares, the other names the
@@ -4483,9 +4492,12 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
         &mut self,
         event: &crate::backend::ResolvedEvent<'_, E>,
         table_id: TableId,
-    ) -> Vec<crate::TermNarrowing<E::Version>> {
+    ) -> (
+        Vec<crate::TermNarrowing<E::Version>>,
+        Vec<crate::StoppedSubscription<I>>,
+    ) {
         let Some(watches) = self.term_watch.get(&table_id) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         // Cloned so the mutation below can take the partition mutably. One small
         // copy per event on a table some subscription reads memberships from,
@@ -4516,6 +4528,7 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
             }
         }
         let mut out = Vec::new();
+        let mut stopped = Vec::new();
         let checkpoint = event.checkpoint();
         let mut restatements = Vec::new();
         for (table, list) in grouped {
@@ -4538,12 +4551,35 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
                             checkpoint.as_ref(),
                             &mut restatements,
                         ),
+                        TermAction::Stop { error } => {
+                            Self::stop_term(txn.store(), &watch, &error, &mut stopped);
+                        }
                     }
                 }
             });
         }
         self.queue_restatements(restatements);
-        out
+        stopped.sort_unstable_by_key(|stop: &crate::StoppedSubscription<I>| stop.subscription_id);
+        stopped.dedup_by_key(|stop| stop.subscription_id);
+        (out, stopped)
+    }
+
+    /// Report every subscription bound to `watch`'s predicate as stopped by `error`.
+    fn stop_term(
+        store: &super::predicate::PredicateStore<I, E::Version>,
+        watch: &TermWatch,
+        error: &crate::ValueError,
+        out: &mut Vec<crate::StoppedSubscription<I>>,
+    ) {
+        for (subscription_id, binding) in &store.bindings {
+            if binding.predicate_id == watch.predicate {
+                out.push(crate::StoppedSubscription {
+                    subscription_id: *subscription_id,
+                    consumer_id: binding.consumer_id,
+                    error: DispatchError::Value(error.clone()),
+                });
+            }
+        }
     }
 
     /// How one change to a member row moves `watch`'s term.
@@ -4573,43 +4609,45 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
             subject,
             entered: false,
         };
-        match event.kind() {
-            EventKind::Insert => {
-                if let Some((values, subject)) = self.read_term_pair(event, &watch, RowKind::New) {
-                    actions.push((watch.clone(), gained(values, subject)));
-                }
-            }
-            EventKind::Delete => {
-                if let Some((values, subject)) = self.read_term_pair(event, &watch, RowKind::Old) {
-                    actions.push((watch, lost(values, subject)));
-                }
-            }
-            EventKind::Update => {
-                let before = self.read_term_pair(event, &watch, RowKind::Old);
-                let after = self.read_term_pair(event, &watch, RowKind::New);
-                if before == after {
-                    // Another column of the row may be one the member policies read.
-                    if let (true, Some((_, subject))) = (restated, after) {
-                        actions.push((
-                            watch,
-                            TermAction::Restate {
-                                subject: Some(subject),
-                            },
-                        ));
-                    }
-                    return;
-                }
-                // The gained half first, so a row moving between two subjects one
-                // caller holds never reports a withdrawal it takes back.
-                if let Some((values, subject)) = after {
-                    actions.push((watch.clone(), gained(values, subject)));
-                }
-                if let Some((values, subject)) = before {
-                    actions.push((watch, lost(values, subject)));
-                }
-            }
+        let image = |row| self.read_term_pair(event, &watch, row);
+        // An insert has no row before it and a delete none after.
+        let images = match event.kind() {
+            EventKind::Insert => image(RowKind::New).map(|after| (None, after)),
+            EventKind::Delete => image(RowKind::Old).map(|before| (before, None)),
+            EventKind::Update => image(RowKind::Old)
+                .and_then(|before| image(RowKind::New).map(|after| (before, after))),
             // Doing nothing would leave sets admitting rows through memberships that are gone.
-            EventKind::Truncate => actions.push((watch, TermAction::Clear)),
+            EventKind::Truncate => {
+                actions.push((watch, TermAction::Clear));
+                return;
+            }
+        };
+        let (before, after) = match images {
+            Ok(images) => images,
+            Err(error) => {
+                actions.push((watch, TermAction::Stop { error }));
+                return;
+            }
+        };
+        if before == after {
+            // Another column of the row may be one the member policies read.
+            if let (true, Some((_, subject))) = (restated, after) {
+                actions.push((
+                    watch,
+                    TermAction::Restate {
+                        subject: Some(subject),
+                    },
+                ));
+            }
+            return;
+        }
+        // The gained half first, so a row moving between two subjects one
+        // caller holds never reports a withdrawal it takes back.
+        if let Some((values, subject)) = after {
+            actions.push((watch.clone(), gained(values, subject)));
+        }
+        if let Some((values, subject)) = before {
+            actions.push((watch, lost(values, subject)));
         }
     }
 
@@ -4716,27 +4754,26 @@ impl<E: CdcEvent, I: IdTypes> SubscriptionEngine<E, I> {
 
     /// The value row and the subscriber one membership row names, or [`None`]
     /// when any half is absent, null, or of a kind that cannot be looked up.
+    ///
+    /// # Errors
+    ///
+    /// The [`ValueError`](crate::ValueError) of a cell that does not decode.
     #[allow(clippy::type_complexity)]
     fn read_term_pair(
         &self,
         event: &crate::backend::ResolvedEvent<'_, E>,
         watch: &TermWatch,
         row: RowKind,
-    ) -> Option<(crate::term::TermRow, TermSubject)> {
-        let key = |column: &crate::ColumnId| {
-            let value = event.value_at(&self.database, row, *column).ok()?;
-            match TermLookup::of(value) {
-                TermLookup::Key(key) => Some(key),
-                TermLookup::Nobody | TermLookup::Unknown => None,
+    ) -> Result<Option<(crate::term::TermRow, TermSubject)>, crate::ValueError> {
+        let mut values = Vec::with_capacity(watch.member_keys.len() + watch.member_subjects.len());
+        for column in watch.member_keys.iter().chain(&watch.member_subjects) {
+            match TermLookup::of(event.value_at(&self.database, row, *column)?) {
+                TermLookup::Key(key) => values.push(key),
+                TermLookup::Nobody | TermLookup::Unknown => return Ok(None),
             }
-        };
-        let values = watch.member_keys.iter().map(key).collect::<Option<_>>()?;
-        let subject = watch
-            .member_subjects
-            .iter()
-            .map(key)
-            .collect::<Option<_>>()?;
-        Some((values, subject))
+        }
+        let subject = values.split_off(watch.member_keys.len());
+        Ok(Some((values, subject)))
     }
 
     /// Add or remove the subscribers claiming `subscriber` from what `values`
