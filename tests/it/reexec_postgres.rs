@@ -10,14 +10,14 @@ use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 #[test]
 fn dropped_table_stops_only_its_subscription_in_one_resolve() {
+    #[cfg(feature = "executor-diesel-async-postgres")]
+    super::reexec_postgres_async::dropped_table_stops_only_its_subscription_in_one_resolve();
     let database = common::pg_database();
     common::postgres_read_failures::dropped_table(
         PgDieselConnector::new(database.connect()),
         database.connect(),
         common::postgres_read_failures::assert_undefined_table,
     );
-    #[cfg(feature = "executor-diesel-async-postgres")]
-    super::reexec_postgres_async::dropped_table_stops_only_its_subscription_in_one_resolve();
 }
 
 /// A re-read names the catalog's columns, so a column the server adds under
@@ -99,6 +99,8 @@ fn a_reread_names_the_catalogs_columns_not_a_wildcard() {
 /// parked read holds it for the length of the park.
 #[test]
 fn every_read_reports_the_fence_of_its_own_snapshot() {
+    #[cfg(feature = "executor-diesel-async-postgres")]
+    super::reexec_postgres_async::every_read_reports_the_fence_of_its_own_snapshot();
     let db = common::pg_database();
     let mut conn = db.connect();
     common::pg::setup_orders(&mut conn, &[(1, 5.0)]);
@@ -175,8 +177,6 @@ fn every_read_reports_the_fence_of_its_own_snapshot() {
         fence.insert_lsn() >= after_commit,
         "a fence read now sits past every commit so far"
     );
-    #[cfg(feature = "executor-diesel-async-postgres")]
-    super::reexec_postgres_async::every_read_reports_the_fence_of_its_own_snapshot();
 }
 
 /// A borrowed-list session setup, mirroring what a caller builds per read.
@@ -194,6 +194,8 @@ impl SessionSetup for MarkerSetup {
 /// ran in that read's own transaction.
 #[test]
 fn session_setup_runs_inside_each_read_transaction_sync_pg() {
+    #[cfg(feature = "executor-diesel-async-postgres")]
+    super::reexec_postgres_async::session_setup_runs_inside_each_read_transaction_async_pg();
     let db = common::pg_database();
 
     let read_marker = "SELECT current_setting('app.marker', true) AS v";
@@ -236,8 +238,6 @@ fn session_setup_runs_inside_each_read_transaction_sync_pg() {
         )
         .expect("scalar read");
     assert_eq!(value, Value::Null, "an empty setup leaves the marker unset");
-    #[cfg(feature = "executor-diesel-async-postgres")]
-    super::reexec_postgres_async::session_setup_runs_inside_each_read_transaction_async_pg();
 }
 
 /// Every connector read runs under the mode `PG_READ_SNAPSHOT` names, which
@@ -245,6 +245,8 @@ fn session_setup_runs_inside_each_read_transaction_sync_pg() {
 /// writes.
 #[test]
 fn each_read_runs_read_only_at_repeatable_read() {
+    #[cfg(feature = "executor-diesel-async-postgres")]
+    super::reexec_postgres_async::each_async_read_runs_read_only_at_repeatable_read();
     let db = common::pg_database();
     let mut conn = db.connect();
     common::pg::setup_orders(&mut conn, &[(1, 5.0)]);
@@ -287,8 +289,6 @@ fn each_read_runs_read_only_at_repeatable_read() {
         refused.to_string().contains("read-only transaction"),
         "refused for being read-only rather than for any other reason, got {refused}"
     );
-    #[cfg(feature = "executor-diesel-async-postgres")]
-    super::reexec_postgres_async::each_async_read_runs_read_only_at_repeatable_read();
 }
 
 /// The sync connector's cursor streams one snapshot. Every row comes once
@@ -300,6 +300,8 @@ fn each_read_runs_read_only_at_repeatable_read() {
 fn a_sync_cursor_pages_one_snapshot_of_a_keyless_result() {
     use subql::reexec::{CursorError, ReadQuery};
 
+    #[cfg(feature = "executor-diesel-async-postgres")]
+    super::reexec_postgres_async::a_captured_query_snapshots_its_rows_on_either_tier_async();
     let db = common::pg_database();
     let mut conn_setup = db.connect();
     let seed: Vec<(i64, f64)> = (1..=40_u32)
@@ -367,8 +369,6 @@ fn a_sync_cursor_pages_one_snapshot_of_a_keyless_result() {
         Value::Int(41),
         "the closed cursor's snapshot is gone"
     );
-    #[cfg(feature = "executor-diesel-async-postgres")]
-    super::reexec_postgres_async::a_captured_query_snapshots_its_rows_on_either_tier_async();
 }
 
 /// A scalar re-read answers each family in that family, as the row path
@@ -376,6 +376,8 @@ fn a_sync_cursor_pages_one_snapshot_of_a_keyless_result() {
 #[test]
 fn every_scalar_family_reads_as_its_row_cell() {
     use diesel::connection::SimpleConnection as _;
+    #[cfg(feature = "executor-diesel-async-postgres")]
+    super::reexec_postgres_async::every_scalar_family_reads_as_its_row_cell_async();
     let db = common::pg_database();
     db.connect()
         .batch_execute(common::pg::FAMILY_CELLS)
@@ -394,6 +396,4 @@ fn every_scalar_family_reads_as_its_row_cell() {
                 .map(|page| page.value.rows)
         },
     );
-    #[cfg(feature = "executor-diesel-async-postgres")]
-    super::reexec_postgres_async::every_scalar_family_reads_as_its_row_cell_async();
 }

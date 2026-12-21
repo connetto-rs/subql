@@ -107,6 +107,7 @@ fn registered(engine: &mut Engine, consumer: u64, case: &Case) -> ColumnsRead {
 fn postgres_serves_exactly_the_reads_within_the_grants() {
     use diesel::connection::SimpleConnection;
 
+    let catalog = crate::common::deployment_catalog(TABLES);
     let db = crate::common::pg::pg_database();
     // Roles are cluster-wide, so the reader is named after this database.
     let role = format!("{}_reader", db.name());
@@ -120,8 +121,6 @@ fn postgres_serves_exactly_the_reads_within_the_grants() {
         deployment::ROLES
     ))
     .expect("create the tables, the policy and the reader");
-
-    let catalog = crate::common::deployment_catalog(TABLES);
     let (docs, members) = (table(&catalog, "docs"), table(&catalog, "members"));
     let mut engine = engine(catalog);
     let within = |read: Option<&[ColumnId]>, granted: &[ColumnId]| {

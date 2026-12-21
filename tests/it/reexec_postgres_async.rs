@@ -1020,6 +1020,7 @@ pub fn a_captured_query_snapshots_its_rows_on_either_tier_async() {
 pub fn every_scalar_family_reads_as_its_row_cell_async() {
     use diesel::connection::SimpleConnection as _;
 
+    execute_scalar_row_decodes_integer_aggregate_seed_async();
     let db = common::pg_database();
     db.connect()
         .batch_execute(common::pg::FAMILY_CELLS)
@@ -1037,7 +1038,6 @@ pub fn every_scalar_family_reads_as_its_row_cell_async() {
                 .map(|page| page.value.rows)
         },
     );
-    execute_scalar_row_decodes_integer_aggregate_seed_async();
 }
 
 #[cfg(feature = "executor-diesel-postgres")]

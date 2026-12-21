@@ -1,5 +1,6 @@
 //! One database per test on a PostgreSQL 18 cluster leased for that test.
 
+use std::cell::Cell;
 use std::sync::LazyLock;
 #[cfg(feature = "pg-streaming")]
 use std::time::{Duration, Instant};
@@ -14,6 +15,10 @@ static POOL: LazyLock<Pool> = LazyLock::new(|| {
     Pool::from_env(env!("CARGO_TARGET_TMPDIR")).expect("the test pool configures")
 });
 
+thread_local! {
+    static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
 /// One database on a cluster this test holds alone, reset with its roles,
 /// slots and publications when the handle drops.
 pub struct PgDatabase {
@@ -21,8 +26,23 @@ pub struct PgDatabase {
     name: String,
 }
 
+impl Drop for PgDatabase {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|held| held.set(held.get().saturating_sub(1)));
+    }
+}
+
 /// Lease a cluster and create a fresh database on it.
+///
+/// # Panics
+///
+/// When this thread already holds a cluster, since tests each waiting for
+/// a second cluster while holding one can take the whole pool.
 pub fn pg_database() -> PgDatabase {
+    HELD.with(|held| {
+        assert_eq!(held.get(), 0, "a test holds one leased cluster at a time");
+        held.set(1);
+    });
     let lease = POOL.lease().expect("a cluster comes free");
     let name = lease
         .create_database()
@@ -148,6 +168,7 @@ impl PgDatabase {
     /// its replication slots.
     #[cfg(feature = "pg-streaming")]
     pub fn promoted_clone(&self) -> Self {
+        HELD.with(|held| held.set(held.get() + 1));
         Self {
             lease: self.lease.promoted_clone().expect("the cluster is cloned"),
             name: self.name.clone(),
