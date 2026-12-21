@@ -1,18 +1,17 @@
-use super::{AggAccumulator, FoldRule, SumOutOfRange, Total};
+use super::{AggAccumulator, SumOutOfRange, Total};
 use crate::backend::{
     declared_type_of, Backend, FloatWidth, IntWidth, NoCustom, PgVersion, Postgres, ScalarKind,
-    SumRule, TextWidth,
+    TextWidth,
 };
 use crate::compiler::sql_shape::HavingFunction;
 use crate::{AggHaving, AggValue, HavingOp, HavingSubject, NumericValue};
 use bigdecimal::BigDecimal;
-use core::convert::Infallible;
 use sql_values::postgres::{
     cast_literal, number_constant, number_literal_type, BuiltinType, CastValue, Literal, PgFloat8,
     PgNumeric, PgValue, PgValueRef,
 };
 use sqlparser_expr_eval::{
-    Callee, ComparisonOperator, Context, PreparedComparison, Resolved, TextRules, Truth, Type,
+    ComparisonOperator, PreparedComparison, TextRules, Truth, Type, Unresolved,
 };
 
 /// A grouped predicate with its constant typed and cast once, as PostgreSQL
@@ -28,72 +27,55 @@ pub struct GroupHaving {
     #[serde(skip)]
     float_constant: Option<PgFloat8>,
     #[serde(skip)]
-    bigint: Option<PreparedComparison>,
+    bigint: PreparedComparison,
     #[serde(skip)]
-    numeric: Option<PreparedComparison>,
+    numeric: PreparedComparison,
     #[serde(skip)]
-    float: Option<PreparedComparison>,
+    float: PreparedComparison,
 }
 
 impl GroupHaving {
     pub(crate) fn new<V: PgVersion + 'static>(having: &AggHaving) -> Option<Self> {
         let text = having.threshold.as_str();
         let unsigned = text.strip_prefix('-').unwrap_or(text);
-        let constant_type = number_literal_type(unsigned, unsigned.len() != text.len())?;
-        let constant = PgValue::from(number_constant(text).ok()?);
+        let constant_type = number_literal_type(unsigned, unsigned.len() != text.len());
+        let operator = having.op.comparison();
+        let prepare = |left| {
+            constant_type.and_then(|right| {
+                PreparedComparison::new(
+                    &Type::Builtin(left),
+                    TextRules::ABSENT,
+                    operator,
+                    &Type::Builtin(right),
+                    TextRules::ABSENT,
+                    &Unresolved,
+                )
+            })
+        };
+        let (Some(threshold), Ok(constant), Some(bigint), Some(numeric), Some(float)) = (
+            ThresholdSignature::new::<V>(text),
+            number_constant(text),
+            prepare(BuiltinType::Bigint),
+            prepare(BuiltinType::Numeric(None)),
+            prepare(BuiltinType::DoublePrecision),
+        ) else {
+            return None;
+        };
         let float_constant = match cast_literal(Literal::Number(text), BuiltinType::DoublePrecision)
         {
             Ok(CastValue::Float8(value)) => Some(value),
             _ => None,
         };
-        let operator = having.op.comparison();
-        let prepare = |left| {
-            PreparedComparison::new(
-                &Type::Builtin(left),
-                TextRules::ABSENT,
-                operator,
-                &Type::Builtin(constant_type),
-                TextRules::ABSENT,
-                &Builtins,
-            )
-            .filter(PreparedComparison::always_decides)
-        };
         Some(Self {
             subject: having.subject,
             op: having.op,
-            threshold: ThresholdSignature::new::<V>(text)?,
-            constant,
+            threshold,
+            constant: PgValue::from(constant),
             float_constant,
-            bigint: prepare(BuiltinType::Bigint),
-            numeric: prepare(BuiltinType::Numeric(None)),
-            float: prepare(BuiltinType::DoublePrecision),
+            bigint,
+            numeric,
+            float,
         })
-    }
-
-    pub(crate) const fn comparisons_served(&self, rule: FoldRule) -> bool {
-        let comparison = match self.subject {
-            HavingSubject::RowCount | HavingSubject::Aggregate(HavingFunction::CountColumn) => {
-                &self.bigint
-            }
-            HavingSubject::Aggregate(HavingFunction::Sum) => match rule.total {
-                SumRule::Integer => &self.bigint,
-                SumRule::Decimal { .. } => &self.numeric,
-                SumRule::Single | SumRule::Double => &self.float,
-                SumRule::Interval => return false,
-            },
-            HavingSubject::Aggregate(HavingFunction::Avg) => match rule.total {
-                SumRule::Interval => return false,
-                SumRule::Single | SumRule::Double => &self.float,
-                SumRule::Integer | SumRule::Decimal { .. } => &self.numeric,
-            },
-            HavingSubject::Aggregate(
-                HavingFunction::VarPop
-                | HavingFunction::VarSamp
-                | HavingFunction::StddevPop
-                | HavingFunction::StddevSamp,
-            ) => &self.float,
-        };
-        comparison.is_some()
     }
 
     pub(crate) fn passes(
@@ -114,30 +96,27 @@ impl GroupHaving {
                     Total::Integer { value } => self.integer(*value),
                     Total::Decimal { value, .. } => self.decimal(value),
                     Total::Single(parts) | Total::Double(parts) => self.float(parts.value()),
-                    // A numeric threshold never compares with an interval,
-                    // and registration reads any such condition instead.
+                    // Registration reads a condition over an interval column
+                    // from the database instead.
                     Total::Interval(_) => Ok(false),
                 }
             }
             HavingSubject::Aggregate(function) => match accumulator.value_as(function) {
-                AggValue::CountStar(count) | AggValue::CountColumn(count) => self.integer(count),
-                AggValue::Sum(value) | AggValue::Avg(value) => match value {
-                    Some(NumericValue::Integer(value)) => self.integer(value),
-                    Some(NumericValue::Decimal(value)) => self.decimal(&value),
-                    Some(NumericValue::Double(value)) => self.float(value),
-                    Some(NumericValue::Interval(_)) | None => Ok(false),
-                },
-                AggValue::VarPop(value)
-                | AggValue::VarSamp(value)
-                | AggValue::StddevPop(value)
-                | AggValue::StddevSamp(value) => value.map_or(Ok(false), |value| self.float(value)),
+                AggValue::Avg(Some(NumericValue::Decimal(value))) => self.decimal(&value),
+                AggValue::Avg(Some(NumericValue::Double(value)))
+                | AggValue::VarPop(Some(value))
+                | AggValue::VarSamp(Some(value))
+                | AggValue::StddevPop(Some(value))
+                | AggValue::StddevSamp(Some(value)) => self.float(value),
+                // A group whose aggregate is `NULL`, which no comparison admits.
+                _ => Ok(false),
             },
         }
     }
 
     fn integer(&self, left: i64) -> Result<bool, SumOutOfRange> {
         decide(
-            self.bigint.as_ref(),
+            &self.bigint,
             &PgValueRef::Integer(left),
             &PgValueRef::from(&self.constant),
         )
@@ -146,32 +125,32 @@ impl GroupHaving {
     fn decimal(&self, left: &BigDecimal) -> Result<bool, SumOutOfRange> {
         let left = PgNumeric::try_from(left).map_err(|_| SumOutOfRange)?;
         decide(
-            self.numeric.as_ref(),
+            &self.numeric,
             &PgValueRef::Numeric(&left),
             &PgValueRef::from(&self.constant),
         )
     }
 
+    /// `left` against the constant cast once, or against the constant
+    /// itself when that cast raises, so that the comparison raises too.
     fn float(&self, left: f64) -> Result<bool, SumOutOfRange> {
-        let constant = self.float_constant.ok_or(SumOutOfRange)?;
+        let constant = self
+            .float_constant
+            .map_or_else(|| PgValueRef::from(&self.constant), PgValueRef::Float8);
         decide(
-            self.float.as_ref(),
+            &self.float,
             &PgValueRef::Float8(PgFloat8::from(left)),
-            &PgValueRef::Float8(constant),
+            &constant,
         )
     }
 }
 
-/// Whether `left` against `right` holds under `comparison`, never for a
-/// comparison PostgreSQL does not have.
+/// Whether `left` against `right` holds under `comparison`.
 fn decide(
-    comparison: Option<&PreparedComparison>,
+    comparison: &PreparedComparison,
     left: &PgValueRef<'_>,
     right: &PgValueRef<'_>,
 ) -> Result<bool, SumOutOfRange> {
-    let Some(comparison) = comparison else {
-        return Ok(false);
-    };
     match comparison.apply(Some(left), Some(right)) {
         Truth::True => Ok(true),
         Truth::False | Truth::Null => Ok(false),
@@ -202,6 +181,11 @@ struct ThresholdSignature {
 
 impl ThresholdSignature {
     fn new<V: PgVersion + 'static>(text: &str) -> Option<Self> {
+        let (Some(exact), Some(float)) =
+            (sql_values::parse_decimal(text), sql_values::parse_f64(text))
+        else {
+            return None;
+        };
         Some(Self {
             kind: ScalarKind::Builtin(declared_type_of(
                 Postgres::<V>::numeric_literal_family(text),
@@ -209,8 +193,8 @@ impl ThresholdSignature {
                 FloatWidth::Double,
                 TextWidth::Varying,
             )),
-            exact: sql_values::parse_decimal(text)?,
-            float: sql_values::parse_f64(text)?,
+            exact,
+            float,
         })
     }
 }
@@ -218,31 +202,6 @@ impl ThresholdSignature {
 impl serde::Serialize for ThresholdSignature {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serde::Serialize::serialize(&(&self.kind, Some(&self.exact), self.float), serializer)
-    }
-}
-
-/// A context resolving no reference and no call, which is all a comparison
-/// between built-in types reads.
-struct Builtins;
-
-impl Context for Builtins {
-    type Reference = ();
-    type Type = Infallible;
-    type Operator = Infallible;
-    type Function = Infallible;
-    type Cast = Infallible;
-    type OperatorFamily = Infallible;
-    type Error = Infallible;
-
-    fn reference(
-        &mut self,
-        _expression: &sqlparser::ast::Expr,
-    ) -> Result<Option<Resolved<()>>, Infallible> {
-        Ok(None)
-    }
-
-    fn callees(&mut self, _call: &sqlparser::ast::Function) -> Result<Vec<Callee>, Infallible> {
-        Ok(Vec::new())
     }
 }
 
@@ -259,11 +218,20 @@ mod tests {
         comparison: &str,
         literal: &str,
     ) -> crate::SubscriptionId {
+        register_grouped(
+            engine,
+            &format!("SELECT category, SUM(amount) FROM totals GROUP BY category HAVING SUM(amount) {comparison} {literal}"),
+        )
+    }
+
+    /// Register the grouped aggregate `sql` on `totals` and seed it with no
+    /// groups.
+    fn register_grouped(
+        engine: &mut SubscriptionEngine<TestEvent<Pg18>, DefaultIds>,
+        sql: &str,
+    ) -> crate::SubscriptionId {
         let registered = engine
-            .register(SubscriptionRequest::new(
-                7,
-                format!("SELECT category, SUM(amount) FROM totals GROUP BY category HAVING SUM(amount) {comparison} {literal}"),
-            ))
+            .register(SubscriptionRequest::new(7, sql))
             .expect("the grouped aggregate registers");
         crate::Install::install(
             engine,
@@ -401,6 +369,131 @@ mod tests {
             output.transitions[0].reason,
             crate::MaintenanceStopReason::SumOutOfRange { table_id: table }
         );
+    }
+
+    /// An engine over `totals` with an `amount` column of type `column`, and
+    /// the table's id.
+    fn engines(
+        column: &str,
+    ) -> (
+        SubscriptionEngine<TestEvent<Pg18>, DefaultIds>,
+        crate::TableId,
+    ) {
+        let database = crate::testdb::database(&format!(
+            "CREATE TABLE totals (id INTEGER PRIMARY KEY, category INTEGER, amount {column});"
+        ));
+        let table = crate::catalog_helpers::table_id::<Postgres>(&database, "totals")
+            .expect("the table exists");
+        (SubscriptionEngine::new(database), table)
+    }
+
+    #[test]
+    fn every_aggregate_compares_at_its_result_type() {
+        for (column, aggregate, condition, amount, visible) in [
+            ("BIGINT", "COUNT(amount)", "> 0", Value::Null, false),
+            ("BIGINT", "COUNT(amount)", "> 0", Value::Int(3), true),
+            ("BIGINT", "AVG(amount)", "> 2.5", Value::Int(3), true),
+            ("BIGINT", "AVG(amount)", "> 3.5", Value::Int(3), false),
+            ("BIGINT", "AVG(amount)", "< 1", Value::Null, false),
+            (
+                "DOUBLE PRECISION",
+                "AVG(amount)",
+                "> 0.5",
+                Value::Float(1.0),
+                true,
+            ),
+            (
+                "DOUBLE PRECISION",
+                "VAR_POP(amount)",
+                ">= 0",
+                Value::Float(1.0),
+                true,
+            ),
+            (
+                "DOUBLE PRECISION",
+                "STDDEV_SAMP(amount)",
+                ">= 0",
+                Value::Float(1.0),
+                false,
+            ),
+        ] {
+            let (mut engine, table) = engines(column);
+            register_grouped(
+                &mut engine,
+                &format!("SELECT category, {aggregate} FROM totals GROUP BY category HAVING {aggregate} {condition}"),
+            );
+            let output = engine
+                .aggregate_updates(&TestEvent::insert(
+                    table,
+                    vec![Value::Int(1), Value::Int(1), amount],
+                ))
+                .expect("the comparison folds");
+            assert_eq!(output.transitions, []);
+            assert_eq!(
+                output.updates.len(),
+                usize::from(visible),
+                "{aggregate} {condition} over {column}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_numeric_sum_past_numeric_range_stops_maintenance() {
+        let (mut engine, table) = engines("NUMERIC");
+        let subscription = register_unseeded(&mut engine, ">", "0");
+        let largest = || {
+            Value::Decimal(
+                sql_values::postgres::PgNumeric::parse("9e131071").expect("the numeric parses"),
+            )
+        };
+        let output = engine
+            .aggregate_updates(&TestEvent::insert(
+                table,
+                vec![Value::Int(1), Value::Int(1), largest()],
+            ))
+            .expect("one cell folds");
+        assert_eq!(output.updates.len(), 1);
+        let output = engine
+            .aggregate_updates(&TestEvent::insert(
+                table,
+                vec![Value::Int(2), Value::Int(1), largest()],
+            ))
+            .expect("the comparison stops maintenance");
+        assert!(output.updates.is_empty());
+        assert_eq!(output.transitions.len(), 1);
+        assert_eq!(output.transitions[0].subscription_id, subscription);
+        assert_eq!(
+            output.transitions[0].reason,
+            crate::MaintenanceStopReason::SumOutOfRange { table_id: table }
+        );
+    }
+
+    #[test]
+    fn a_threshold_past_numeric_range_is_read_from_the_database() {
+        let (mut engine, _) = engines("BIGINT");
+        let registered = engine
+            .register(SubscriptionRequest::new(
+                7,
+                "SELECT category, SUM(amount) FROM totals GROUP BY category HAVING SUM(amount) > 1e200000",
+            ))
+            .expect("the subscription registers");
+        assert!(
+            matches!(
+                &registered.not_served_because,
+                Some(crate::NotServed::UnsupportedSql(message)) if message.contains("1e200000")
+            ),
+            "{registered:?}"
+        );
+    }
+
+    #[test]
+    fn a_threshold_that_is_not_a_number_builds_no_comparison() {
+        let having = crate::AggHaving {
+            subject: crate::HavingSubject::RowCount,
+            op: crate::HavingOp::Gt,
+            threshold: "abc".to_owned(),
+        };
+        assert!(super::GroupHaving::new::<Pg18>(&having).is_none());
     }
 
     #[test]
