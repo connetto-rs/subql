@@ -1187,7 +1187,7 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#57cd9f3c96c3b95a5c2189ec14e57b95e7a1b0c6"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#32f6b4b22fcbcbef4dc979a9636c6bddccc0521d"
 dependencies = [
  "bigdecimal",
  "jiff 0.2.46",

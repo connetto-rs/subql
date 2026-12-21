@@ -12,7 +12,7 @@ use pg_walstream::{parse_lsn, Lsn, PgOutputDecoder, PgReplicationConnection};
 use crate::wal::{PgOutputOrder, PgRowItem, PgSourceItem, ReleaseQueue, SourceItem};
 use crate::{PgCommitPosition, PgLsn};
 
-use super::helpers::{hex_decode, render_lsn, sql_string_literal};
+use super::helpers::{render_lsn, sql_string_literal};
 use super::PollingPgCdcError;
 
 /// Highest position the consumer has acknowledged since the last look, if
@@ -144,10 +144,12 @@ pub(super) fn polling_loop(
             let Some(hex_text) = result.get_value(row_idx, 1) else {
                 continue;
             };
-            let bytes = match hex_decode(hex_text.as_bytes()) {
+            let bytes = match sql_values::decode_hex(hex_text.as_bytes()) {
                 Ok(b) => b,
-                Err(e) => {
-                    let _ = event_tx.blocking_send(Err(PollingPgCdcError::Protocol(e)));
+                Err(error) => {
+                    let _ = event_tx.blocking_send(Err(PollingPgCdcError::Protocol(format!(
+                        "encode(data, 'hex') output: {error}"
+                    ))));
                     return;
                 }
             };
