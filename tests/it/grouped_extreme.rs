@@ -1062,6 +1062,30 @@ mod having_on_grouped_extreme {
             assert!(output.triggers().is_empty());
         }
     }
+
+    #[test]
+    fn a_text_or_signed_threshold_is_served_and_a_null_one_is_not() {
+        let (mut engine, _) = postgres_engine(DDL);
+        register_having(
+            &mut engine,
+            "SELECT status, MIN(region) FROM orders GROUP BY status HAVING MIN(region) > 'm'",
+        );
+        register_having(
+            &mut engine,
+            "SELECT region, MIN(amount) FROM orders GROUP BY region HAVING MIN(amount) > (-5)",
+        );
+        let registered = engine
+            .register(SubscriptionRequest::new(
+                7u64,
+                "SELECT region, MIN(amount) FROM orders GROUP BY region HAVING MIN(amount) < NULL",
+            ))
+            .expect("the capture tier serves it");
+        assert!(
+            !matches!(registered.tier, Tier::GroupedScalar { .. }),
+            "{:?}",
+            registered.tier
+        );
+    }
 }
 
 type AlteredEvent = AlteredCell<Event>;

@@ -2329,7 +2329,7 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#6fdf4bda14299c24d69c4a7abfa86b7244e4e3da"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#7f566cbb8c671e0db582d0d5087812d17df9fcd8"
 dependencies = [
  "bigdecimal",
  "jiff 0.2.46",
@@ -2390,7 +2390,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#b65ed71446e4fa7f4d009254b31bcef3b6128368"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#fdb1aa3b3cba022c0d9516b4c9b3e443ecb9d8a5"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",

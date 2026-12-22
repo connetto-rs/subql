@@ -1249,7 +1249,7 @@ where
                     &self.database,
                     table,
                 );
-                let check = compile_having::<E::Version>(having.as_ref(), rule)?;
+                let check = compile_having::<E::Version>(having.as_ref())?;
                 Tier::GroupedFold {
                     groups: groups.clone(),
                     spec: agg.clone(),
@@ -1409,9 +1409,8 @@ where
 
 fn compile_having<V: PgVersion + 'static>(
     having: Option<&crate::AggHaving>,
-    rule: FoldRule,
 ) -> Result<Option<GroupHaving>, ReplayError> {
-    let check = having
+    having
         .map(|having| {
             GroupHaving::new::<V>(having).ok_or_else(|| {
                 ReplayError::InvalidState(
@@ -1419,16 +1418,7 @@ fn compile_having<V: PgVersion + 'static>(
                 )
             })
         })
-        .transpose()?;
-    if check
-        .as_ref()
-        .is_some_and(|check| !check.comparisons_served::<V>(rule))
-    {
-        return Err(ReplayError::Unsupported(
-            "the backend does not serve the `HAVING` numeric comparison".into(),
-        ));
-    }
-    Ok(check)
+        .transpose()
 }
 
 fn dependency_tables(table: TableId, term_plans: &[TermPlan]) -> Vec<TableId> {
@@ -2529,7 +2519,7 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
                 let mut rows = Vec::new();
                 for (key, group) in &self.groups {
                     let passes = match having {
-                        Some(check) => check.passes::<V>(group.rows, &group.acc).map_err(|_| {
+                        Some(check) => check.passes(group.rows, &group.acc).map_err(|_| {
                             ReplayError::Evaluation(
                                 "the `HAVING` comparison exceeds native numeric range".into(),
                             )
