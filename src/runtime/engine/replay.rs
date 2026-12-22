@@ -822,8 +822,7 @@ struct ReplayPlan<V: PgVersion + 'static> {
     deps: Vec<TableId>,
     pks: Vec<Vec<ColumnId>>,
     arity: Vec<usize>,
-    term_plans: Vec<TermPlan>,
-    term_subjects: Vec<HashSet<TermSubject>>,
+    terms: Vec<ReplayTerm>,
     tier: Tier<V>,
     extreme_comparison: Option<ExtremeComparison<V>>,
 }
@@ -961,9 +960,25 @@ struct ResolvedPlan<V: PgVersion + 'static> {
     deps: Vec<TableId>,
     pks: Vec<Vec<ColumnId>>,
     term_plans: Vec<TermPlan>,
-    /// Per term plan, the caller's values its compile settled, projected to
-    /// the compared columns for a caller comparison.
-    term_subjects: Vec<HashSet<TermSubject>>,
+    terms: Vec<ReplayTerm>,
+}
+
+/// One term of a replayed plan and whom it grants.
+struct ReplayTerm {
+    /// The caller's values the term's compile settled, projected to the
+    /// compared columns for a caller comparison.
+    subjects: HashSet<TermSubject>,
+    /// The input whose rows grant the subjects, absent for a caller
+    /// comparison, which grants the subjects themselves.
+    members: Option<ReplayMembers>,
+}
+
+/// The member rows of a replayed membership term.
+struct ReplayMembers {
+    /// The position of the member table among the plan's inputs.
+    bag: usize,
+    member_keys: Vec<ColumnId>,
+    member_subjects: Vec<ColumnId>,
 }
 
 impl<E, I> SubscriptionEngine<E, I>
@@ -1053,8 +1068,7 @@ where
         arity: Vec<usize>,
     ) -> Result<ReplayDetector<E::Version>, ReplayError> {
         let fingerprints = fingerprints_of(&self.database, &plan.deps)?;
-        let mut detector =
-            Self::unfolded_detector(plan, fingerprints, plan_signature, bags, arity)?;
+        let mut detector = Self::unfolded_detector(plan, fingerprints, plan_signature, bags, arity);
         detector.seed_folds(&self.database)?;
         detector.recompute_answer()?;
         Ok(detector)
@@ -1122,8 +1136,7 @@ where
                 operator.len(),
             )?);
         }
-        let mut detector =
-            Self::unfolded_detector(plan, fingerprints, plan_signature, bags, arity)?;
+        let mut detector = Self::unfolded_detector(plan, fingerprints, plan_signature, bags, arity);
         detector.restore_state(&self.database, wire)?;
         Ok(detector)
     }
@@ -1136,9 +1149,9 @@ where
         plan_signature: Vec<u8>,
         bags: Vec<InputBag<E::Version>>,
         arity: Vec<usize>,
-    ) -> Result<ReplayDetector<E::Version>, ReplayError> {
-        let grants = grant_sets(&plan.term_subjects, &plan.term_plans, &bags, &plan.deps)?;
-        Ok(ReplayDetector {
+    ) -> ReplayDetector<E::Version> {
+        let grants = grant_sets(&plan.terms, &bags);
+        ReplayDetector {
             plan: Arc::new(ReplayPlan {
                 backend: core::any::type_name::<Postgres<E::Version>>().to_string(),
                 fingerprints,
@@ -1148,8 +1161,7 @@ where
                 deps: plan.deps,
                 pks: plan.pks,
                 arity,
-                term_plans: plan.term_plans,
-                term_subjects: plan.term_subjects,
+                terms: plan.terms,
                 tier: plan.tier,
                 extreme_comparison: plan.extreme_comparison,
             }),
@@ -1162,7 +1174,7 @@ where
             answer: Arc::new(ReplayAnswer::Scalar(ReplayValue::Folded(
                 AggValue::CountStar(0),
             ))),
-        })
+        }
     }
 
     fn resolve(
@@ -1266,9 +1278,9 @@ where
             }
             _ => {}
         }
-        let deps = dependency_tables(table, &compiled.term_plans);
+        let subjects = subjects_by_plan(&compiled.term_plans, compiled.term_seeds);
+        let (deps, terms) = replay_terms(table, &compiled.term_plans, subjects);
         let pks = primary_keys(&self.database, &deps)?;
-        let term_subjects = subjects_by_plan(&compiled.term_plans, compiled.term_seeds);
         Ok(ResolvedPlan {
             tier,
             extreme_comparison: None,
@@ -1277,7 +1289,7 @@ where
             deps,
             pks,
             term_plans: compiled.term_plans,
-            term_subjects,
+            terms,
         })
     }
 
@@ -1293,9 +1305,9 @@ where
         match plan {
             QueryPlan::Partial(plan) if plan.where_program.term_columns.is_empty() => {
                 let table = plan.table_id;
-                let (program, term_plans, term_subjects) =
+                let (program, term_plans, subjects) =
                     self.owner_filter(spec, table, plan.where_program)?;
-                let deps = dependency_tables(table, &term_plans);
+                let (deps, terms) = replay_terms(table, &term_plans, subjects);
                 Ok(ResolvedPlan {
                     extreme_comparison: Some(extreme_comparison::<E::Version>(
                         &self.database,
@@ -1312,14 +1324,14 @@ where
                     pks: primary_keys(&self.database, &deps)?,
                     deps,
                     term_plans,
-                    term_subjects,
+                    terms,
                 })
             }
             QueryPlan::GroupedPartial(plan) if plan.where_program.term_columns.is_empty() => {
                 let table = plan.table_id;
-                let (program, term_plans, term_subjects) =
+                let (program, term_plans, subjects) =
                     self.owner_filter(spec, table, plan.where_program)?;
-                let deps = dependency_tables(table, &term_plans);
+                let (deps, terms) = replay_terms(table, &term_plans, subjects);
                 Ok(ResolvedPlan {
                     extreme_comparison: Some(extreme_comparison::<E::Version>(
                         &self.database,
@@ -1339,7 +1351,7 @@ where
                     pks: primary_keys(&self.database, &deps)?,
                     deps,
                     term_plans,
-                    term_subjects,
+                    terms,
                 })
             }
             QueryPlan::Partial(_) | QueryPlan::GroupedPartial(_) => Err(ReplayError::Unsupported(
@@ -1421,16 +1433,36 @@ fn compile_having<V: PgVersion + 'static>(
         .transpose()
 }
 
-fn dependency_tables(table: TableId, term_plans: &[TermPlan]) -> Vec<TableId> {
+/// The tables a replay of `term_plans` on `table` reads, `table` first, and
+/// each term with the input its member rows arrive in.
+fn replay_terms(
+    table: TableId,
+    term_plans: &[TermPlan],
+    subjects: Vec<HashSet<TermSubject>>,
+) -> (Vec<TableId>, Vec<ReplayTerm>) {
     let mut deps = vec![table];
-    for plan in term_plans {
-        if let Some(movement) = &plan.moved_by {
-            if !deps.contains(&movement.member_table) {
-                deps.push(movement.member_table);
-            }
-        }
-    }
-    deps
+    let terms = term_plans
+        .iter()
+        .zip(subjects)
+        .map(|(plan, subjects)| ReplayTerm {
+            subjects,
+            members: plan.moved_by.as_ref().map(|movement| {
+                let bag = deps
+                    .iter()
+                    .position(|dep| *dep == movement.member_table)
+                    .unwrap_or_else(|| {
+                        deps.push(movement.member_table);
+                        deps.len() - 1
+                    });
+                ReplayMembers {
+                    bag,
+                    member_keys: movement.member_keys.clone(),
+                    member_subjects: movement.member_subjects.clone(),
+                }
+            }),
+        })
+        .collect();
+    (deps, terms)
 }
 
 fn primary_keys(
@@ -1719,58 +1751,50 @@ fn subjects_by_plan(plans: &[TermPlan], mut seeds: Vec<TermSeed>) -> Vec<HashSet
 }
 
 fn grant_sets<V: PgVersion + 'static>(
-    subjects: &[HashSet<TermSubject>],
-    term_plans: &[TermPlan],
+    terms: &[ReplayTerm],
     bags: &[InputBag<V>],
-    deps: &[TableId],
-) -> Result<Vec<HashSet<Vec<TermKey>>>, ReplayError> {
-    term_plans
+) -> Vec<HashSet<Vec<TermKey>>> {
+    terms
         .iter()
-        .zip(subjects)
-        .map(|(plan, subjects)| match &plan.moved_by {
-            None => Ok(subjects.iter().cloned().collect()),
-            Some(movement) => {
-                let Some(member) = deps.iter().position(|dep| *dep == movement.member_table) else {
-                    return Err(ReplayError::InvalidState(
-                        "a membership table is not a dependency".into(),
-                    ));
+        .map(|term| {
+            let Some(movement) = &term.members else {
+                return term.subjects.iter().cloned().collect();
+            };
+            let mut grants = HashSet::new();
+            for row in &bags[movement.bag].rows {
+                let Some(subject) = movement
+                    .member_subjects
+                    .iter()
+                    .map(
+                        |column| match TermLookup::of(row[usize::from(*column)].clone()) {
+                            TermLookup::Key(key) => Some(key),
+                            TermLookup::Nobody | TermLookup::Unknown => None,
+                        },
+                    )
+                    .collect::<Option<TermSubject>>()
+                else {
+                    continue;
                 };
-                let mut grants = HashSet::new();
-                for row in &bags[member].rows {
-                    let Some(subject) = movement
-                        .member_subjects
-                        .iter()
-                        .map(
-                            |column| match TermLookup::of(row[usize::from(*column)].clone()) {
-                                TermLookup::Key(key) => Some(key),
-                                TermLookup::Nobody | TermLookup::Unknown => None,
-                            },
-                        )
-                        .collect::<Option<TermSubject>>()
-                    else {
-                        continue;
-                    };
-                    if !subjects.contains(&subject) {
-                        continue;
-                    }
-                    let mut key = Vec::with_capacity(movement.member_keys.len());
-                    let mut complete = true;
-                    for column in &movement.member_keys {
-                        if let TermLookup::Key(value) =
-                            TermLookup::of(row[usize::from(*column)].clone())
-                        {
-                            key.push(value);
-                        } else {
-                            complete = false;
-                            break;
-                        }
-                    }
-                    if complete {
-                        grants.insert(key);
+                if !term.subjects.contains(&subject) {
+                    continue;
+                }
+                let mut key = Vec::with_capacity(movement.member_keys.len());
+                let mut complete = true;
+                for column in &movement.member_keys {
+                    if let TermLookup::Key(value) =
+                        TermLookup::of(row[usize::from(*column)].clone())
+                    {
+                        key.push(value);
+                    } else {
+                        complete = false;
+                        break;
                     }
                 }
-                Ok(grants)
+                if complete {
+                    grants.insert(key);
+                }
             }
+            grants
         })
         .collect()
 }
@@ -2184,23 +2208,13 @@ impl<V: PgVersion + 'static> ReplayDetector<V> {
                 self.extreme = None;
                 self.extreme_groups = RedBlackTreeMap::new_sync();
             } else {
-                self.grants = Arc::new(grant_sets(
-                    &self.plan.term_subjects,
-                    &self.plan.term_plans,
-                    &self.bags,
-                    &self.plan.deps,
-                )?);
+                self.grants = Arc::new(grant_sets(&self.plan.terms, &self.bags));
             }
             Ok(())
         } else {
             let (old, new) = self.hydrate(event, db, dep, budget)?;
             if dep != 0 {
-                self.grants = Arc::new(grant_sets(
-                    &self.plan.term_subjects,
-                    &self.plan.term_plans,
-                    &self.bags,
-                    &self.plan.deps,
-                )?);
+                self.grants = Arc::new(grant_sets(&self.plan.terms, &self.bags));
                 return Ok(());
             }
             if matches!(

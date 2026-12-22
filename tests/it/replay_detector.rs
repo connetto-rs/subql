@@ -553,6 +553,7 @@ fn an_unfolded_read_policy_refuses_replay_admission() {
             "SELECT id FROM rls_items",
             "SELECT COUNT(*) FROM rls_items",
             "SELECT MAX(price) FROM rls_items",
+            "SELECT owner, MAX(price) FROM rls_items GROUP BY owner",
         ] {
             let error = engine
                 .replay_detector(
@@ -719,6 +720,52 @@ const TEAM_NOTES_DDL: &str = "CREATE TABLE team_members (team_id INT, member_id 
     ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;
     CREATE POLICY team_notes_p ON team_notes FOR ALL USING (
         team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)));";
+
+#[cfg(feature = "membership-term")]
+#[test]
+fn a_member_row_without_a_team_grants_nothing_and_a_truncate_drops_every_grant() {
+    let db = crate::common::deployment_catalog(
+        "CREATE TABLE team_members (id INT PRIMARY KEY, team_id INT, member_id TEXT);
+         CREATE TABLE team_notes (id INT PRIMARY KEY, team_id INT);
+         ALTER TABLE team_notes ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY team_notes_p ON team_notes FOR ALL USING (
+             team_id IN (SELECT team_id FROM team_members WHERE member_id = current_setting('app.user_id', true)));",
+    );
+    let notes = table_of(&db, "team_notes");
+    let members = table_of(&db, "team_members");
+    let engine = engine_of(db.clone()).with_deployment(subql::testing::deployment::callers());
+    let alice =
+        |id: i64, team: Value<Postgres>| vec![Value::Int(id), team, Value::String("alice".into())];
+    let mut detector = engine
+        .replay_detector(
+            &alice_reading("SELECT COUNT(*) FROM team_notes"),
+            vec![
+                ReplayTable {
+                    table_id: notes,
+                    rows: vec![
+                        vec![Value::Int(1), Value::Int(1)],
+                        vec![Value::Int(2), Value::Null],
+                    ],
+                },
+                ReplayTable {
+                    table_id: members,
+                    rows: vec![alice(1, Value::Int(1)), alice(2, Value::Null)],
+                },
+            ],
+        )
+        .expect("the count replays under alice's rule");
+    assert_eq!(count_star_of(detector.answer()), 1);
+    assert!(
+        !detector
+            .apply_transaction(&[insert(members, alice(3, Value::Null))], &db)
+            .expect("the member row applies"),
+        "a member row naming no team admits no note"
+    );
+    assert!(detector
+        .apply_transaction(&[Event::truncate(members)], &db)
+        .expect("the truncate applies"));
+    assert_eq!(count_star_of(detector.answer()), 0);
+}
 
 #[cfg(feature = "membership-term")]
 #[test]
