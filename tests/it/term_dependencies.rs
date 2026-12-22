@@ -220,6 +220,25 @@ fn a_new_member_row_waits_for_the_reread_and_a_deleted_one_narrows_at_once() {
 }
 
 #[test]
+fn a_member_row_changing_only_another_column_is_read_again() {
+    let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
+    let subscription = engine.register(alice(&[7])).unwrap().subscription_id;
+
+    let output = engine
+        .dispatch(&TestEvent::update(
+            tables.members,
+            membership_as(7, "reader"),
+            membership_as(7, "owner"),
+        ))
+        .unwrap();
+    assert_eq!(output.notifications().narrowings(), []);
+    let [(rereading, 0, _)] = seed_rereads(output.triggers())[..] else {
+        panic!("alice's seed is read again, got {:?}", output.triggers())
+    };
+    assert_eq!(rereading, subscription);
+}
+
+#[test]
 fn each_subscriber_awaiting_a_dependency_change_settles_on_its_own_reread() {
     let (mut engine, tables) = (served::<NoCheckpoint>(DEPENDENT_DDL), tables());
     let alice = engine.register(alice(&[7])).unwrap().subscription_id;
