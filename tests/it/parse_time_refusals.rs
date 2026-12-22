@@ -9,10 +9,22 @@ const REFUSED_WHILE_PARSING: [(&str, &str); 20] = [
     ("n > 0 OR ('1' + '2') = 3", "42725"),
     ("n > 0 OR 1 = TRUE", "42883"),
     ("n > 0 OR d + n > d", "42883"),
-    ("s = 'a' OR (tz > '2024-01-01' AND (NULL + NULL) IS NULL)", "42725"),
-    ("(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR ((NULL + NULL) IS NULL)", "42725"),
-    ("(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR (1 = TRUE)", "42883"),
-    ("(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR (n = 'abc')", "22P02"),
+    (
+        "s = 'a' OR (tz > '2024-01-01' AND (NULL + NULL) IS NULL)",
+        "42725",
+    ),
+    (
+        "(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR ((NULL + NULL) IS NULL)",
+        "42725",
+    ),
+    (
+        "(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR (1 = TRUE)",
+        "42883",
+    ),
+    (
+        "(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR (n = 'abc')",
+        "22P02",
+    ),
     ("n > 0 OR length(n) = 1", "42883"),
     ("n > 0 OR upper(n) = 'A'", "42883"),
     ("n > 0 OR nonexistent_function(n) = 1", "42883"),

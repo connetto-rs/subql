@@ -224,7 +224,10 @@ fn an_expression_tested_by_in_or_between_is_served_or_routed() {
     ] {
         let _ = refusal(&format!("SELECT * FROM t WHERE {predicate}"));
     }
-    for predicate in ["amount BETWEEN (amount = 1) AND 3", "(status = 'a') LIKE 't%'"] {
+    for predicate in [
+        "amount BETWEEN (amount = 1) AND 3",
+        "(status = 'a') LIKE 't%'",
+    ] {
         let reason = crate::common::refused_by_postgres::<Pg18>(
             DDL,
             &format!("SELECT * FROM t WHERE {predicate}"),
