@@ -19,7 +19,9 @@ use sqlparser::parser::Parser;
 
 use crate::access_rules::AccessRules;
 use crate::backend::{PgVersion, Postgres};
-use crate::term::{CompiledTerm, TermCaller, TermMovement, TermPlan, TermRestatement};
+use crate::term::{
+    CompiledTerm, TermCaller, TermMovement, TermPlan, TermRestatement, TermSubjectColumn,
+};
 use crate::{catalog_helpers, RegisterError, TableId};
 
 /// What the access rules say about one term, columns named by their stored
@@ -314,38 +316,42 @@ pub fn plan_term<V: PgVersion + 'static>(
         TermShape::Caller { columns, caller } => {
             let subjects = columns
                 .iter()
-                .map(|column| catalog_helpers::stored_column_id::<V>(database, table, column))
+                .map(|column| TermSubjectColumn::named::<V>(database, table, column))
                 .collect::<Option<Vec<_>>>();
-            let stated =
-                subjects
-                    .filter(|subjects| subjects.len() == term.columns.len())
-                    .and_then(|subjects| {
-                        // A column written twice is compared with two fields, so each takes its own.
-                        let mut taken = vec![false; subjects.len()];
-                        term.columns
-                            .iter()
-                            .map(|compared| {
-                                let position = subjects.iter().enumerate().position(
-                                    |(position, subject)| !taken[position] && subject == compared,
-                                )?;
-                                taken[position] = true;
-                                Some(position)
-                            })
-                            .collect::<Option<Vec<_>>>()
-                    })
-                    .ok_or_else(|| {
-                        let named: Vec<String> =
-                            columns.iter().map(|column| format!("`{column}`")).collect();
-                        RegisterError::MembershipTermRefused(format!(
+            let (stated, caller_columns) = subjects
+                .filter(|subjects| subjects.len() == term.columns.len())
+                .and_then(|subjects| {
+                    // A column written twice is compared with two fields, so each takes its own.
+                    let mut taken = vec![false; subjects.len()];
+                    term.columns
+                        .iter()
+                        .map(|compared| {
+                            let position = subjects.iter().enumerate().position(
+                                |(position, (subject, _))| !taken[position] && subject == compared,
+                            )?;
+                            taken[position] = true;
+                            Some(position)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .map(|stated| {
+                            let named = subjects.into_iter().map(|(_, column)| column);
+                            (stated, named.collect())
+                        })
+                })
+                .ok_or_else(|| {
+                    let named: Vec<String> =
+                        columns.iter().map(|column| format!("`{column}`")).collect();
+                    RegisterError::MembershipTermRefused(format!(
                         "the caller is compared with {}, which is not what this filter compares",
                         named.join(", ")
                     ))
-                    })?;
+                })?;
             Ok(TermPlan {
                 slot: term.slot,
                 columns: term.columns.clone(),
                 caller,
                 stated,
+                caller_columns,
                 moved_by: None,
             })
         }
@@ -396,6 +402,7 @@ pub fn plan_term<V: PgVersion + 'static>(
                 columns: term.columns.clone(),
                 caller,
                 stated: Vec::new(),
+                caller_columns: Vec::new(),
                 moved_by: Some(movement),
             })
         }
@@ -649,6 +656,58 @@ mod tests {
             described(&database, MEMBERSHIP, Some(&request("undeclared", "acme"))),
             Err(RegisterError::MembershipTermRefused(_))
         ));
+    }
+
+    /// A term whose expression is not the bare `IN (SELECT ...)` or `EXISTS`
+    /// the seed read is built from is refused rather than seeded with nothing.
+    #[test]
+    fn a_term_whose_seed_read_cannot_be_named_is_refused() {
+        let nested = format!("({MEMBERSHIP})");
+        for (database, restated) in [
+            (crate::testdb::deployment_database(DDL), false),
+            (
+                guarded("user_id = current_setting('app.user_id', true) AND now() IS NOT NULL"),
+                true,
+            ),
+        ] {
+            let notes = catalog_helpers::table_id::<Postgres>(&database, "notes").unwrap();
+            let term = crate::term::CompiledTerm {
+                slot: 0,
+                columns: vec![catalog_helpers::stored_column_id::<Pg18>(
+                    &database,
+                    notes,
+                    "project_id",
+                )
+                .unwrap()],
+                expr: expression(&nested),
+            };
+            let planned = super::plan_term::<Pg18>(
+                &term,
+                notes,
+                &database,
+                &AccessRules::Served(&database),
+                &deployment::callers(),
+                None,
+                &PostgreSqlDialect {},
+            );
+            let described = planned.and_then(|plan| {
+                assert_eq!(plan.moved_by.as_ref().unwrap().restated.is_some(), restated);
+                crate::term::TermDescription::resolve::<Pg18>(
+                    &plan,
+                    &term,
+                    notes,
+                    &database,
+                    &PostgreSqlDialect {},
+                )
+            });
+            let reason = described
+                .expect_err("the seed read cannot be named")
+                .to_string();
+            assert!(
+                reason.contains("cannot say which read seeds it"),
+                "restated {restated}: {reason}"
+            );
+        }
     }
 
     /// A term the compiler lifted over other columns than the rules describe is
