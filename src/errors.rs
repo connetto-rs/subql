@@ -261,17 +261,10 @@ impl From<sql_predicate_vm::CompileError> for RegisterError {
             CompileError::NotServedInProcess(cause) => {
                 Self::NotServedInProcess(Refusal::InProcess(cause))
             }
-            CompileError::RefusedByEngine { engine, reason } => {
+            CompileError::RefusedByEngine { engine, reason }
+            | CompileError::ConstantRaises { engine, reason, .. } => {
                 Self::RefusedByEngine { engine, reason }
             }
-            CompileError::ConstantRaises {
-                engine,
-                sqlstate,
-                constant,
-            } => Self::RefusedByEngine {
-                engine,
-                reason: format!("SQLSTATE {sqlstate} folding {constant}"),
-            },
             CompileError::UnknownColumn { table_id, column } => {
                 Self::UnknownColumn { table_id, column }
             }

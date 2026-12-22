@@ -4,7 +4,7 @@ use super::{
     canonicalize, prefilter::build_prefilter_plan, sql_shape, BytecodeProgram, PredicateHash,
     PrefilterPlan,
 };
-use crate::backend::{pg_text, PgVersion, Postgres};
+use crate::backend::{PgVersion, Postgres};
 use crate::backend::{ScalarText, ScalarTruth, Value};
 use crate::compiler::sql_shape::{AggSpec, QueryProjection};
 use crate::compiler::ColumnsRead;
@@ -363,12 +363,9 @@ pub(crate) fn value_to_sql_value<V: PgVersion + 'static>(
         Value::Int(i) => Ok(SqlValue::Number(format!("{i:?}"), false)),
         Value::Float(f) => Ok(SqlValue::Number(format!("{f:?}"), false)),
         Value::String(string) => Ok(SqlValue::SingleQuotedString(string.clone())),
-        Value::Bytes(_) => pg_text::cell_text(v)
-            .and_then(pg_text::CellText::into_text)
-            .map(SqlValue::SingleQuotedString)
-            .ok_or_else(|| {
-                RegisterError::BindResolution("a bytes bind has no bytea text".to_string())
-            }),
+        Value::Bytes(bytes) => Ok(SqlValue::SingleQuotedString(
+            sql_values::postgres::PgBytea::from(bytes.clone()).to_string(),
+        )),
         Value::Interval(interval) => Ok(SqlValue::SingleQuotedString(interval.to_string())),
         Value::Uuid(uuid) => Ok(SqlValue::SingleQuotedString(
             uuid.scalar_text().into_owned(),

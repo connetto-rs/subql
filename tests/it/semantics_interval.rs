@@ -116,18 +116,17 @@ fn an_unreadable_interval_literal_is_refused() {
     }
 }
 
-/// Grouping by an interval, and comparing an integer with one, are read from
-/// the database.
+/// Grouping by an interval is read from the database, and PostgreSQL refuses
+/// to compare an integer with one.
 #[test]
 fn interval_grouping_is_reread() {
-    for statement in [
-        "SELECT span, COUNT(*) FROM shifts GROUP BY span",
-        "SELECT * FROM shifts WHERE id = interval '1 hour'",
-    ] {
-        let registered = register::<Pg18>(DDL, statement);
-        assert!(
-            registered.not_served_because.is_some(),
-            "{statement} is served in process"
-        );
-    }
+    let statement = "SELECT span, COUNT(*) FROM shifts GROUP BY span";
+    let registered = register::<Pg18>(DDL, statement);
+    assert!(
+        registered.not_served_because.is_some(),
+        "{statement} is served in process"
+    );
+    let statement = "SELECT * FROM shifts WHERE id = interval '1 hour'";
+    let reason = crate::common::refused_by_postgres::<Pg18>(DDL, statement);
+    assert!(reason.contains("42883"), "{statement}: {reason}");
 }

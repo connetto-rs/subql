@@ -376,23 +376,16 @@ fn a_result_postgres_raises_on_is_refused() {
 
 /// What stays a read: a `timestamptz` moved by months, days or an interval
 /// column, which the session's time zone decides, and the operators
-/// PostgreSQL cannot resolve or has not.
+/// PostgreSQL resolves and subql does not evaluate.
 #[test]
 fn what_postgres_or_the_time_zone_decides_is_read() {
     for predicate in [
         "zoned + span > '2024-01-01 00:00:00+00'",
         "zoned + interval '1 day' > '2024-01-01 00:00:00+00'",
-        "zoned + (+ interval '90 minutes') > '2024-01-01 00:00:00+00'",
         "zoned - interval '1 mon' > '2024-01-01 00:00:00+00'",
-        "day + '1 day' > '2024-01-01'",
         "clock - '01:00' > '00:00'",
         "span * '2' > '1 day'",
-        "span % 2 > '1 day'",
-        "span - start > '1 day'",
-        "2 / span > '1 day'",
         "start - zoned > '1 day'",
-        "start + day > '2024-01-01 00:00:00'",
-        "factor > (1 + 'a') / 2",
     ] {
         let registered = register::<Pg18>(DDL, &format!("SELECT * FROM shifts WHERE {predicate}"));
 
@@ -400,5 +393,29 @@ fn what_postgres_or_the_time_zone_decides_is_read() {
             registered.not_served_because.is_some(),
             "{predicate} is served in process"
         );
+    }
+}
+
+/// The operators PostgreSQL cannot resolve, or resolves to more than one,
+/// refuse the subscription with its SQLSTATE.
+#[test]
+fn what_postgres_cannot_resolve_is_refused() {
+    for (predicate, sqlstate) in [
+        (
+            "zoned + (+ interval '90 minutes') > '2024-01-01 00:00:00+00'",
+            "42883",
+        ),
+        ("day + '1 day' > '2024-01-01'", "42725"),
+        ("span % 2 > '1 day'", "42883"),
+        ("span - start > '1 day'", "42883"),
+        ("2 / span > '1 day'", "42883"),
+        ("start + day > '2024-01-01 00:00:00'", "42883"),
+        ("factor > (1 + 'a') / 2", "22P02"),
+    ] {
+        let reason = crate::common::refused_by_postgres::<Pg18>(
+            DDL,
+            &format!("SELECT * FROM shifts WHERE {predicate}"),
+        );
+        assert!(reason.contains(sqlstate), "{predicate}: {reason}");
     }
 }

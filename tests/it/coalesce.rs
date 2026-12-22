@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use crate::common::not_served;
+use crate::common::{not_served, refused_by_postgres};
 use subql::backend::{Pg18, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
@@ -20,8 +20,7 @@ fn routed_everywhere(predicate: &str) {
 #[test]
 fn a_coalesce_the_engines_type_differently_is_routed() {
     for predicate in [
-        // Two families, or a literal of another family.
-        "COALESCE(n, label) = 'a'",
+        // A literal of another family.
         "COALESCE(n, 2.5) > 1",
         "COALESCE(n, '1') = 1",
         // Two widths, two collations, and a family no literal spells alike.
@@ -36,10 +35,14 @@ fn a_coalesce_the_engines_type_differently_is_routed() {
         "COALESCE(n, 0) = '1'",
         "COALESCE(n, 0) IN ('1')",
         "COALESCE(n, 0) IS NOT DISTINCT FROM '1'",
-        "COALESCE(n, label) LIKE 'a%'",
         "COALESCE(label, strict) LIKE 'a%'",
     ] {
         routed_everywhere(predicate);
+    }
+    for predicate in ["COALESCE(n, label) = 'a'", "COALESCE(n, label) LIKE 'a%'"] {
+        let reason =
+            refused_by_postgres::<Pg18>(PG_DDL, &format!("SELECT * FROM t WHERE {predicate}"));
+        assert!(reason.contains("42804"), "{predicate}: {reason}");
     }
 }
 

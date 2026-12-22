@@ -165,5 +165,9 @@ fn postgres_json_equality_is_refused() {
             "SELECT * FROM cells WHERE doc = '{\"k\":1}'",
         ))
         .expect_err("PostgreSQL json has no equality operator");
-    assert!(error.to_string().contains("PostgreSQL json"));
+    assert_eq!(
+        error.to_string(),
+        "PostgreSQL will not execute this statement: \
+         operator does not exist: json = unknown (SQLSTATE 42883)"
+    );
 }
