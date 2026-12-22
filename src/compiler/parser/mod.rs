@@ -1,10 +1,10 @@
 //! Compiles subscription `SELECT` statements for a PostgreSQL version.
 
 use super::{
-    canonicalize, literals::hex_upper, prefilter::build_prefilter_plan, sql_shape, BytecodeProgram,
-    PredicateHash, PrefilterPlan,
+    canonicalize, prefilter::build_prefilter_plan, sql_shape, BytecodeProgram, PredicateHash,
+    PrefilterPlan,
 };
-use crate::backend::{PgVersion, Postgres};
+use crate::backend::{pg_text, PgVersion, Postgres};
 use crate::backend::{ScalarText, ScalarTruth, Value};
 use crate::compiler::sql_shape::{AggSpec, QueryProjection};
 use crate::compiler::ColumnsRead;
@@ -341,8 +341,8 @@ fn resolve_table_id<V: PgVersion + 'static>(
 /// had written the literal inline.
 ///
 /// Handles the scalars commonly bound through placeholders (Int, Float,
-/// String, Bool, Null) plus Bytes, whose canonical `X'...'` hex spelling round
-/// trips through [`super::literals::SqlLiteralParse::parse_literal`], Interval, whose printed
+/// String, Bool, Null) plus Bytes, as the quoted `'\x...'` text PostgreSQL's
+/// `bytea` input function reads back, Interval, whose printed
 /// text reads back field for field, Uuid, as its quoted text, and Decimal, as
 /// a numeral that reads back digit for digit. Every other scalar returns
 /// [`RegisterError::BindResolution`] until a downstream test exercises it and
@@ -363,10 +363,12 @@ pub(crate) fn value_to_sql_value<V: PgVersion + 'static>(
         Value::Int(i) => Ok(SqlValue::Number(format!("{i:?}"), false)),
         Value::Float(f) => Ok(SqlValue::Number(format!("{f:?}"), false)),
         Value::String(string) => Ok(SqlValue::SingleQuotedString(string.clone())),
-        // Uppercase hex matches sqlparser's `X'...'` rendering. The decode
-        // leg, `SqlLiteralParse::parse_literal`, accepts either case, so
-        // `parse_literal(value_to_sql_value(Bytes(v))) == Bytes(v)`.
-        Value::Bytes(b) => Ok(SqlValue::HexStringLiteral(hex_upper(b.as_ref()))),
+        Value::Bytes(_) => pg_text::cell_text(v)
+            .and_then(pg_text::CellText::into_text)
+            .map(SqlValue::SingleQuotedString)
+            .ok_or_else(|| {
+                RegisterError::BindResolution("a bytes bind has no bytea text".to_string())
+            }),
         Value::Interval(interval) => Ok(SqlValue::SingleQuotedString(interval.to_string())),
         Value::Uuid(uuid) => Ok(SqlValue::SingleQuotedString(
             uuid.scalar_text().into_owned(),
