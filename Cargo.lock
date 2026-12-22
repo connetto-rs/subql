@@ -831,7 +831,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1542,7 +1542,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2ecf36856bcdcd2efde7dfc350752b33a575bbf1"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#0dd8ba2a6a3da00338a455f2024c80f5af811d5d"
 dependencies = [
  "diesel",
  "libc",
@@ -1558,7 +1558,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2ecf36856bcdcd2efde7dfc350752b33a575bbf1"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#0dd8ba2a6a3da00338a455f2024c80f5af811d5d"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1575,7 +1575,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg14"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2ecf36856bcdcd2efde7dfc350752b33a575bbf1"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#0dd8ba2a6a3da00338a455f2024c80f5af811d5d"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1586,7 +1586,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg15"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2ecf36856bcdcd2efde7dfc350752b33a575bbf1"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#0dd8ba2a6a3da00338a455f2024c80f5af811d5d"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1597,7 +1597,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg16"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2ecf36856bcdcd2efde7dfc350752b33a575bbf1"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#0dd8ba2a6a3da00338a455f2024c80f5af811d5d"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1608,7 +1608,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg17"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2ecf36856bcdcd2efde7dfc350752b33a575bbf1"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#0dd8ba2a6a3da00338a455f2024c80f5af811d5d"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1619,7 +1619,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#2ecf36856bcdcd2efde7dfc350752b33a575bbf1"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#0dd8ba2a6a3da00338a455f2024c80f5af811d5d"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -2073,15 +2073,15 @@ checksum = "f9d441c3b2ebf55cebf796bfdc265d67fa09db17b7bb6bd4be75c509e1e8fec3"
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2282,7 +2282,7 @@ dependencies = [
 [[package]]
 name = "sql-predicate-vm"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-predicate-vm?branch=main#4e3de3ba188b9932d4cad06bf3b8e5500fee2920"
+source = "git+https://github.com/connetto-rs/sql-predicate-vm?branch=main#6314fece521e4f4e9b16cab28658fd6faba75ee1"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -2303,7 +2303,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#2b4a2fca89ad5dbf2d2b44c8b7fcf233835e7392"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#f490462316b73abfa2b900fcf31c66ca09b445eb"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -2365,7 +2365,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#8c24322fb356b3392f01e979630bcfafc0611adb"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
 dependencies = [
  "log",
  "recursive",
@@ -2390,7 +2390,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#fdb1aa3b3cba022c0d9516b4c9b3e443ecb9d8a5"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#c0d5b9130381408ef5798b601bd52e23ece71d75"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -2436,7 +2436,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#8c24322fb356b3392f01e979630bcfafc0611adb"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2577,7 +2577,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3027,7 +3027,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3117,6 +3117,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

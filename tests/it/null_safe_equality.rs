@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use crate::common::not_served;
+use crate::common::{not_served, refused_by_postgres};
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::testing::TestEvent;
 use subql::{catalog_helpers, DefaultIds, SubscriptionEngine, SubscriptionRequest};
@@ -60,10 +60,9 @@ fn a_missing_cell_leaves_null_safe_equality_unanswered() {
             );
         }
         for predicate in ["n <=> m", "NOT (n <=> 3)", "n <=> NULL"] {
-            assert!(
-                not_served::<Pg18>(DDL, predicate).is_some(),
-                "PostgreSQL rejects {predicate}"
-            );
+            let reason =
+                refused_by_postgres::<Pg18>(DDL, &format!("SELECT * FROM t WHERE {predicate}"));
+            assert!(reason.contains("42883"), "{predicate}: {reason}");
         }
     }
 

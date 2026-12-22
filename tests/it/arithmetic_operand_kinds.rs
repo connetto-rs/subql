@@ -10,8 +10,7 @@ use subql::backend::{Pg18, PgVersion, Postgres, Value};
 use subql::compiler::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 use subql::testing::TestEvent;
 use subql::{
-    catalog_helpers, ConsumerNotifications, DefaultIds, NotServed, SubscriptionEngine,
-    SubscriptionRequest,
+    catalog_helpers, ConsumerNotifications, DefaultIds, SubscriptionEngine, SubscriptionRequest,
 };
 
 /// Register `predicate` over `t` and insert `row`.
@@ -98,28 +97,16 @@ fn a_cell_of_the_wrong_kind_is_refused_under_every_operator() {
     }
 }
 
-/// An arithmetic that names two literal kinds in its nested operands has no
-/// kind to read them at, so the engine records the subscription as one no
-/// tier serves in process, whatever side of the outer arithmetic the
-/// mismatched pair sits on.
+/// PostgreSQL reads the untyped `'x'` beside the integer `1` as an integer
+/// while parsing, so the subscription is refused with its `22P02`, whatever
+/// side of the outer arithmetic the mismatched pair sits on.
 #[test]
 fn an_arithmetic_naming_two_literal_kinds_is_refused() {
-    let db = crate::common::catalog("CREATE TABLE t (id INT PRIMARY KEY, n BIGINT)");
-    let mut engine: SubscriptionEngine<TestEvent<Pg18>, DefaultIds> = SubscriptionEngine::new(db);
-
     for predicate in ["id = (1 + 'x') + 2", "id = 2 + (1 + 'x')"] {
-        let registered = engine
-            .register(SubscriptionRequest::new(
-                1,
-                format!("SELECT * FROM t WHERE {predicate}"),
-            ))
-            .expect("a database tier can still serve it, so the refusal is recorded");
-        assert!(
-            matches!(
-                registered.not_served_because,
-                Some(NotServed::UnsupportedSql(_))
-            ),
-            "{predicate}: {registered:?}"
+        let reason = crate::common::refused_by_postgres::<Pg18>(
+            "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT)",
+            &format!("SELECT * FROM t WHERE {predicate}"),
         );
+        assert!(reason.contains("22P02"), "{predicate}: {reason}");
     }
 }

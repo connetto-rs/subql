@@ -275,6 +275,8 @@ mod semantics_arith_overflow;
 
 mod untyped_null_arithmetic;
 
+mod parse_time_refusals;
+
 mod typed_constant_raises;
 
 mod semantics_div_zero;

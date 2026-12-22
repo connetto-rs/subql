@@ -73,6 +73,20 @@ where
         .not_served_because
 }
 
+/// PostgreSQL's reason for refusing the subscription `statement` over `ddl`,
+/// failing loudly when registration accepts it or refuses it otherwise.
+pub fn refused_by_postgres<V>(ddl: &str, statement: &str) -> String
+where
+    V: subql::backend::PgVersion + 'static,
+{
+    let mut engine: subql::SubscriptionEngine<subql::testing::TestEvent<V>, subql::DefaultIds> =
+        subql::SubscriptionEngine::new(catalog(ddl));
+    match engine.register(subql::SubscriptionRequest::new(7u64, statement)) {
+        Err(subql::RegisterError::RefusedByEngine { reason, .. }) => reason,
+        other => panic!("PostgreSQL refuses {statement}, got {other:?}"),
+    }
+}
+
 /// `schemas` of a fresh database `ddl` was applied to.
 pub fn catalog_in(ddl: &str, schemas: &[&str]) -> PgDieselDatabase {
     let database = pg_database();

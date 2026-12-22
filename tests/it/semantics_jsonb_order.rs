@@ -61,23 +61,28 @@ fn jsonb_ordering_is_classified_not_served() {
 }
 
 /// `json` is not `jsonb`. PostgreSQL gives the type no comparison operator
-/// at all, in either direction, so such a statement is invalid rather than
-/// merely unservable: it is refused outright, and planning a read for it
-/// would hand the database a query the database itself rejects.
+/// at all, in either direction, so such a statement is refused with
+/// PostgreSQL's own error, and no read is planned for it.
 #[test]
 fn json_comparison_is_refused_not_read() {
     let db = crate::common::catalog("CREATE TABLE payloads (id INT PRIMARY KEY, payload JSON)");
-    for predicate in [
-        "SELECT * FROM payloads WHERE payload > '{}'",
-        "SELECT * FROM payloads WHERE payload = '{}'",
-    ] {
+    for operator in [">", "="] {
         let mut engine: Engine = SubscriptionEngine::new(db.clone());
         let error = engine
-            .register(SubscriptionRequest::new(1u64, predicate))
+            .register(SubscriptionRequest::new(
+                1u64,
+                format!("SELECT * FROM payloads WHERE payload {operator} '{{}}'"),
+            ))
             .expect_err("json has no comparison operator");
         assert!(
-            matches!(&error, RegisterError::TypeError(prose) if prose.contains("json")),
-            "expected a type refusal naming json, got {error:?}"
+            matches!(
+                &error,
+                RegisterError::RefusedByEngine { engine: "PostgreSQL", reason }
+                    if *reason == format!(
+                        "operator does not exist: json {operator} unknown (SQLSTATE 42883)"
+                    )
+            ),
+            "expected PostgreSQL's refusal of json {operator}, got {error:?}"
         );
     }
 }
