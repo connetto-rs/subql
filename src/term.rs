@@ -395,6 +395,7 @@ impl TermSubjectColumn {
 
     /// The column of `table` stored under `name`, beside its id, or [`None`]
     /// when the catalog lacks it or SubQL cannot read its type.
+    #[cfg(feature = "membership-term")]
     pub(crate) fn named<V: PgVersion + 'static>(
         database: &crate::PgDieselDatabase,
         table: TableId,
