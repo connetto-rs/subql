@@ -1234,6 +1234,42 @@ mod live_plan_tests {
     }
 
     #[test]
+    fn a_bytea_key_reads_back_from_postgres() {
+        let database = crate::testdb::live_database(
+            "CREATE TABLE t (id BYTEA PRIMARY KEY, label TEXT);
+             INSERT INTO t VALUES ('\\xdeadbeef', 'a'), ('\\x00', 'b')",
+        );
+        let catalog = database.read();
+        let table = crate::catalog_helpers::table_id::<Postgres>(&catalog, "t").expect("table");
+        let mut engine = Engine::new(
+            SubscriptionEngine::new(catalog),
+            SyncMode(PgDieselConnector::new(database.connect())),
+        );
+        let registered = engine
+            .register(
+                SubscriptionRequest::new(1_u64, "SELECT * FROM t WHERE lower(label) = 'a'"),
+                (),
+            )
+            .expect("register");
+        assert!(matches!(registered.tier, Tier::KeyedRows { .. }));
+        for (key, expected) in [(vec![0xde, 0xad, 0xbe, 0xef], true), (vec![0x00], false)] {
+            let reads = engine
+                .apply(&changed(
+                    table,
+                    vec![Value::Bytes(key.clone()), Value::String("a".into())],
+                    &[0],
+                ))
+                .expect("apply")
+                .resolve_collect()
+                .reads
+                .expect("resolve");
+            assert_eq!(reads.row_deltas.len(), 1);
+            assert_eq!(reads.row_deltas[0].key, vec![Value::Bytes(key)]);
+            assert_eq!(reads.row_deltas[0].row.is_some(), expected);
+        }
+    }
+
+    #[test]
     fn a_composite_key_reads_as_a_tuple() {
         let database = crate::testdb::live_database(
             "CREATE TABLE t (country TEXT, code INT, PRIMARY KEY (country, code));

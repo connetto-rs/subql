@@ -1,4 +1,4 @@
-//! PostgreSQL `Value::Bytes` binds match inline hex literals.
+//! PostgreSQL `Value::Bytes` binds match inline `bytea` literals.
 #![allow(clippy::unwrap_used)]
 
 use subql::backend::{Pg18, PgVersion, Postgres, Value};
@@ -28,40 +28,40 @@ fn matched(engine: &mut PgEngine, event: &TestEvent<Pg18>) -> Vec<u64> {
 
 /// Byte binds and literals select the same rows.
 #[test]
-fn inline_hex_literal_and_bind_match_identically() {
+fn inline_bytea_literal_and_bind_match_identically() {
     for (literal, bound, binds, expected) in [
         (
-            "payload = X'DEADBEEF'",
+            "payload = '\\xDEADBEEF'",
             "payload = $1",
             vec![Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef])],
             [false, false, false, true],
         ),
         (
-            "payload = X''",
+            "payload = '\\x'",
             "payload = $1",
             vec![Value::Bytes(vec![])],
             [true, false, false, false],
         ),
         (
-            "payload > X'00'",
+            "payload > '\\x00'",
             "payload > $1",
             vec![Value::Bytes(vec![0])],
             [false, false, true, true],
         ),
         (
-            "payload IN (X'', X'01')",
+            "payload IN ('\\x', '\\x01')",
             "payload IN ($1, $2)",
             vec![Value::Bytes(vec![]), Value::Bytes(vec![1])],
             [true, false, true, false],
         ),
         (
-            "payload <> X'00'",
+            "payload <> '\\x00'",
             "payload <> $1",
             vec![Value::Bytes(vec![0])],
             [true, false, true, true],
         ),
         (
-            "id > 0 AND payload = X'01'",
+            "id > 0 AND payload = '\\x01'",
             "id > $1 AND payload = $2",
             vec![Value::Int(0), Value::Bytes(vec![1])],
             [false, false, true, false],
