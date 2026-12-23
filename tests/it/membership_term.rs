@@ -1442,14 +1442,18 @@ mod describe_terms {
             let (mut engine, _) = engine();
             let sql = "SELECT * FROM docs WHERE title IN \
          (SELECT project_id FROM project_members WHERE user_id = current_setting('app.user_id', true))";
-            let reason = refusal(
-                &mut engine,
+            match engine.register(
                 SubscriptionRequest::new(1u64, sql).subscriber(Value::String("alice".into())),
-            );
-            assert!(
-                !reason.is_empty(),
-                "a filter comparing text against an integer key must not be served"
-            );
+            ) {
+                Err(RegisterError::RefusedByEngine { engine, reason }) => {
+                    assert_eq!(engine, "PostgreSQL");
+                    assert_eq!(
+                        reason,
+                        "operator does not exist: text = integer (SQLSTATE 42883)"
+                    );
+                }
+                other => panic!("expected PostgreSQL's refusal, got {other:?}"),
+            }
         }
 
         {
