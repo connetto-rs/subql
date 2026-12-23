@@ -5,7 +5,7 @@ use subql::{DefaultIds, SubscriptionEngine, SubscriptionRequest};
 
 const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT, s TEXT, b BOOLEAN, ts TIMESTAMP, tz TIMESTAMPTZ, d DATE, q NUMERIC, x DOUBLE PRECISION, u UUID, j JSONB)";
 
-const REFUSED_WHILE_PARSING: [(&str, &str); 20] = [
+const REFUSED_WHILE_PARSING: [(&str, &str); 23] = [
     ("n > 0 OR ('1' + '2') = 3", "42725"),
     ("n > 0 OR 1 = TRUE", "42883"),
     ("n > 0 OR d + n > d", "42883"),
@@ -38,6 +38,9 @@ const REFUSED_WHILE_PARSING: [(&str, &str); 20] = [
     ("COALESCE(n, TRUE) = 1", "42804"),
     ("b OR n", "42804"),
     ("n > 0 OR n", "42804"),
+    ("n BETWEEN 1 AND (- NULL)", "42725"),
+    ("n NOT BETWEEN 1 AND (- NULL)", "42725"),
+    ("n BETWEEN 1 AND (NULL + NULL)", "42725"),
 ];
 
 /// PostgreSQL refuses each filter while it parses the query, so no read of it
