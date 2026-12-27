@@ -13,9 +13,9 @@ use sqlite_diff_rs::{Adapter, Binder, DefaultBinder, Value};
 use super::{PgAdapter, PgArray};
 use crate::patchset::columns::{bind_error, shape_of};
 
-/// A caller-supplied native bind for one Postgres user-defined type,
-/// such as an `ENUM` or a `DOMAIN`, that [`PgAdapter`] cannot bind on its
-/// own (a text bind to a custom type fails without a SQL cast).
+/// A caller-supplied native bind for one Postgres user-defined type, such
+/// as a `DOMAIN`, that [`PgAdapter`] cannot bind on its own, or an `ENUM`
+/// whose arrays or labels the caller handles itself.
 ///
 /// Register an implementation on a [`CustomTypePgAdapter`] under the
 /// type's declared name. When a column of that type is applied, the
@@ -94,12 +94,12 @@ where
 }
 
 /// [`PgAdapter`] wrapped with dispatch for Postgres user-defined types
-/// (`ENUM`s, `DOMAIN`s, and other custom types) that need a
+/// (`DOMAIN`s, arrays of `ENUM`s, and other custom types) that need a
 /// caller-supplied native bind.
 ///
 /// [`PgAdapter`] natively binds the built-in scalar families (bool, uuid,
-/// numeric, temporal, json), but it cannot bind a custom type, since a
-/// native bind needs a diesel `SqlType` and [`ToSql`] the caller owns.
+/// numeric, temporal, json) and `ENUM` labels, but no other custom type,
+/// since that needs a diesel `SqlType` and [`ToSql`] the caller owns.
 /// This wrapper resolves each column's declared type name from the
 /// catalog and, when a [`PgCustomBinder`] is registered under that name
 /// (matched case-insensitively, mirroring Postgres unquoted-identifier

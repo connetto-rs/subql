@@ -51,27 +51,34 @@
 //!   [`CustomTypePgAdapter`].
 //! * A pgvector `vector(n)` column gets a native `vector` bind when the wire
 //!   carries sqlite-vec's float32 `Value::Blob` of `n` elements.
+//! * An `ENUM` column, or a `DOMAIN` over one, takes a `Value::Text` holding
+//!   the label, bound with its type left to PostgreSQL, which reads it as the
+//!   column's own type and refuses a label the type lacks. Any other wire
+//!   shape on such a column is rejected.
 //!
 //! Every other column falls through to [`sqlite_diff_rs::DefaultBinder`]
 //! which handles the trivial SQLite-to-diesel type mappings (`Integer ->
 //! BigInt`, `Real -> Double`, `Text -> Text`, `Blob -> Binary`, `Null ->
 //! literal NULL`).
 //!
-//! A Postgres `ENUM`, `DOMAIN`, or other user-defined type has no
+//! Any other `DOMAIN` or user-defined type, and an array of an `ENUM`, has no
 //! built-in arm here, since a native bind needs a diesel `SqlType` and a
-//! [`ToSql`](diesel::serialize::ToSql) the caller owns. Wrap [`PgAdapter`] in a
-//! [`CustomTypePgAdapter`] and register a [`PgCustomBinder`] per such
-//! type to bind those columns, and arrays of them, natively, still with no
-//! SQL cast.
+//! [`ToSql`] the caller owns. Wrap [`PgAdapter`] in a [`CustomTypePgAdapter`]
+//! and register a [`PgCustomBinder`] per such type to bind those columns, and
+//! arrays of them, natively, still with no SQL cast.
 
 use std::borrow::Cow;
+// diesel's `Output` is written through `std::io::Write`, which its PostgreSQL backend links.
+use std::io::Write;
 
 use crate::backend::chrono_bridge::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use diesel::pg::data_types::PgInterval as DieselInterval;
 use diesel::pg::Pg;
-use diesel::result::Error as DieselError;
+use diesel::query_builder::AstPass;
+use diesel::result::{Error as DieselError, QueryResult};
+use diesel::serialize::{self, IsNull, Output, ToSql};
 use diesel::sql_types::{
     Bool, Date, Interval, Json, Jsonb, Numeric, Time, Timestamp, Timestamptz, Uuid as UuidSqlType,
 };
@@ -136,6 +143,16 @@ impl<'db> PgAdapter<'db> {
             &column.data_type(self.catalog).name(self.catalog),
         )
         .and_then(|kind| kind.family())
+    }
+
+    /// Whether the target column is of an enum type or of a domain over one.
+    fn is_enumerated(&self, column: &pg_diesel::model_metadata::PgColumn) -> bool {
+        let data_type = column.data_type(self.catalog);
+        data_type
+            .base_type(self.catalog)
+            .unwrap_or(data_type)
+            .enumeration(self.catalog)
+            .is_some()
     }
 
     /// The declared SQL type name of the target column, verbatim from the
@@ -341,8 +358,52 @@ where
                     ))
                 })
             }
+            _ if self.is_enumerated(col) => enum_bind(col_name, value),
             _ => Ok(Box::new(DefaultBinder::from(value))),
         }
+    }
+}
+
+/// A parameter sent without a type, which PostgreSQL gives the type of the
+/// column it is assigned to or compared with.
+#[derive(diesel::sql_types::SqlType)]
+#[diesel(postgres_type(oid = 0, array_oid = 0))]
+struct Unspecified;
+
+/// An enum label, whose bytes are the binary format of every enum type.
+#[derive(Debug)]
+struct EnumLabel<'a>(&'a str);
+
+impl ToSql<Unspecified, Pg> for EnumLabel<'_> {
+    fn to_sql<'b>(&'b self, out: &mut Output<'b, '_, Pg>) -> serialize::Result {
+        out.write_all(self.0.as_bytes())?;
+        Ok(IsNull::No)
+    }
+}
+
+impl Binder<Pg> for EnumLabel<'_> {
+    fn walk<'b>(&'b self, out: &mut AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        out.push_bind_param::<Unspecified, Self>(self)
+    }
+}
+
+/// Bind the label of an enum column, or of a domain over an enum.
+fn enum_bind<'a, S, B>(
+    col_name: &str,
+    value: &'a Value<S, B>,
+) -> Result<Box<dyn Binder<Pg> + Send + 'a>, DieselError>
+where
+    S: AsRef<str> + Sync,
+    B: AsRef<[u8]> + Sync,
+{
+    match value {
+        Value::Text(label) => Ok(Box::new(EnumLabel(label.as_ref()))),
+        Value::Null => Ok(Box::new(DefaultBinder::from(value))),
+        other => Err(bind_error(
+            col_name,
+            "enum label TEXT or NULL",
+            shape_of(other),
+        )),
     }
 }
 
