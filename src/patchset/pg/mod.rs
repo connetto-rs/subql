@@ -68,8 +68,6 @@
 //! arrays of them, natively, still with no SQL cast.
 
 use std::borrow::Cow;
-// diesel's `Output` is written through `std::io::Write`, which its PostgreSQL backend links.
-use std::io::Write;
 
 use crate::backend::chrono_bridge::{parse_date, parse_time, parse_timestamp, parse_timestamp_tz};
 use bigdecimal::BigDecimal;
@@ -78,7 +76,7 @@ use diesel::pg::data_types::PgInterval as DieselInterval;
 use diesel::pg::Pg;
 use diesel::query_builder::AstPass;
 use diesel::result::{Error as DieselError, QueryResult};
-use diesel::serialize::{self, IsNull, Output, ToSql};
+use diesel::serialize::{self, Output, ToSql};
 use diesel::sql_types::{
     Bool, Date, Interval, Json, Jsonb, Numeric, Time, Timestamp, Timestamptz, Uuid as UuidSqlType,
 };
@@ -376,8 +374,7 @@ struct EnumLabel<'a>(&'a str);
 
 impl ToSql<Unspecified, Pg> for EnumLabel<'_> {
     fn to_sql<'b>(&'b self, out: &mut Output<'b, '_, Pg>) -> serialize::Result {
-        out.write_all(self.0.as_bytes())?;
-        Ok(IsNull::No)
+        ToSql::<diesel::sql_types::Text, Pg>::to_sql(self.0, out)
     }
 }
 
