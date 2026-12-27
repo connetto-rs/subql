@@ -555,6 +555,10 @@ mod tests {
     /// element type, and a `vector(n)` column only a float32 BLOB of `n`
     /// elements, each refusal naming the column.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one contract checked across its cases"
+    )]
     fn array_and_vector_columns_take_only_their_replica_forms() {
         diesel::table! {
             use diesel::sql_types::*;
@@ -567,7 +571,8 @@ mod tests {
         }
         let database = crate::testdb::live_database(
             "CREATE EXTENSION vector; \
-             CREATE TABLE t (id INT PRIMARY KEY, nums INT[], emb vector(2), half halfvec(2));",
+             CREATE TABLE t (id INT PRIMARY KEY, nums INT[], emb vector(2), half halfvec(2), \
+             halves halfvec[]);",
         );
         let mut connection = database.connect();
         let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> =
@@ -575,7 +580,13 @@ mod tests {
         let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
         let table = SimpleTable::new(
             "t",
-            &[("id", ""), ("nums", ""), ("emb", ""), ("half", "")],
+            &[
+                ("id", ""),
+                ("nums", ""),
+                ("emb", ""),
+                ("half", ""),
+                ("halves", ""),
+            ],
             &[0],
         );
         let text = |text: &str| Value::Text(text.to_string());
@@ -648,6 +659,13 @@ mod tests {
             Err("column `emb` expects a float32 BLOB or NULL, got TEXT".to_string())
         );
         assert!(bind(3, floats(2)).is_err(), "a halfvec has no replica form");
+        assert_eq!(
+            bind(4, text("[\"[1,2]\"]")),
+            Err(
+                "column `halves` expects a JSON array of its element type, got TEXT that is not"
+                    .to_string()
+            )
+        );
         assert_eq!(
             t::table.count().get_result::<i64>(&mut connection).unwrap(),
             2
