@@ -332,8 +332,8 @@ const fn exact_total(sum: i64) -> crate::NumericValue {
 fn oracle_agg_value(spec: &AggSpec, c: &AggComponents) -> AggValue {
     let n = c.numeric as f64;
     let deviations = c.deviations();
-    let var_pop = (c.numeric > 0).then(|| deviations / n);
-    let var_samp = (c.numeric >= 2).then(|| deviations / (n - 1.0));
+    let var_pop = (c.numeric > 0).then_some(deviations / n);
+    let var_samp = (c.numeric >= 2).then_some(deviations / (n - 1.0));
     match spec {
         AggSpec::CountStar => AggValue::CountStar(c.count_star),
         AggSpec::CountColumn { .. } => AggValue::CountColumn(c.count_col),

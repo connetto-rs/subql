@@ -146,7 +146,7 @@ impl PgStreamingError {
     /// functions, since every type has an output function.
     fn from_reader(error: ReplicationError) -> Self {
         crate::wal::BinaryUnavailable::mid_stream(&error)
-            .map_or_else(|| Self::Postgres(error), Self::BinaryUnavailable)
+            .map_or(Self::Postgres(error), Self::BinaryUnavailable)
     }
 }
 

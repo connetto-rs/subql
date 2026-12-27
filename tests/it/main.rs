@@ -103,6 +103,9 @@ mod connector_default;
 mod arithmetic_operand_kinds;
 
 #[cfg(feature = "testing")]
+mod aggregate_seeds;
+
+#[cfg(feature = "testing")]
 mod decoder_roundtrip;
 
 mod equality_filter_kinds;
