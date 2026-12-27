@@ -4,8 +4,9 @@
 
 use crate::common;
 
-use diesel::{sql_query, Connection, PgConnection, QueryableByName, RunQueryDsl};
+use diesel::{sql_query, Connection, PgConnection, QueryDsl, QueryableByName, RunQueryDsl};
 use diesel_async::{AsyncConnection, AsyncPgConnection};
+use serde_json::json;
 use sqlite_diff_rs::{DiffOps, Insert, PatchSet, PatchsetFormat, SimpleTable, Update, Value};
 use subql::drift::{Incompatibility, NoRefusals, RefusalView};
 use subql::patchset::{ApplyError, PgAdapter};
@@ -342,5 +343,132 @@ fn enum_columns_take_their_label() {
     assert_eq!(
         printed(&mut conn),
         ["(1,team,ownable,[1])", "(2,team,,[1])"]
+    );
+}
+
+const GRANTS_DDL: &str = "CREATE SCHEMA authz; \
+     CREATE TYPE authz.\"Resource Kind\" AS ENUM ('ownable', 'team'); \
+     CREATE DOMAIN parent_kind AS authz.\"Resource Kind\" CHECK (VALUE <> 'ownable'); \
+     CREATE TABLE grants (id INT PRIMARY KEY, kinds authz.\"Resource Kind\"[], \
+     parents parent_kind[]);";
+
+diesel::table! {
+    grants (id) {
+        id -> Integer,
+        kinds -> Nullable<Array<Nullable<Text>>>,
+        parents -> Nullable<Array<Nullable<Text>>>,
+    }
+}
+
+#[diesel::declare_sql_function]
+extern "SQL" {
+    fn array_to_json(
+        array: diesel::sql_types::Nullable<
+            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+        >,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Json>;
+}
+
+/// An array of an enum, or of a domain over one, lands from the replica's
+/// JSON array text without a registered binder, whatever the type's schema
+/// and spelling, and a label or element the type cannot hold is refused.
+#[test]
+fn enum_array_columns_take_their_labels() {
+    let db = common::pg_database();
+    db.apply(GRANTS_DDL);
+    let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> = SubscriptionEngine::new(db.read());
+    let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
+    let table = SimpleTable::new(
+        "grants",
+        &[("id", ""), ("kinds", ""), ("parents", "")],
+        &[0],
+    );
+    let grant = |id: i64, kinds: Value<String, Vec<u8>>, parents: Value<String, Vec<u8>>| {
+        PatchSet::<SimpleTable, String, Vec<u8>>::new()
+            .insert(
+                Insert::from(table.clone())
+                    .set(0, id)
+                    .unwrap()
+                    .set(1, kinds)
+                    .unwrap()
+                    .set(2, parents)
+                    .unwrap(),
+            )
+            .build()
+    };
+    let text = |array: &str| Value::Text(array.into());
+
+    common::multi_thread_rt().block_on(async {
+        let mut conn = AsyncPgConnection::establish(&db.url()).await.unwrap();
+        for upload in [
+            grant(1, text(r#"["ownable",null,"team"]"#), text(r#"["team"]"#)),
+            grant(2, text(r#"[["ownable"],["team"]]"#), Value::Null),
+            grant(3, text("[]"), text("[]")),
+        ] {
+            assert_eq!(
+                engine
+                    .apply_diffset_bytes_async(&upload, &NoRefusals, &mut conn, &adapter)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        for (kinds, parents, refusal) in [
+            (
+                text(r#"["planet"]"#),
+                Value::Null,
+                "invalid input value for enum authz.\"Resource Kind\": \"planet\"",
+            ),
+            (
+                Value::Null,
+                text(r#"["ownable"]"#),
+                "value for domain parent_kind violates check constraint",
+            ),
+            (
+                text("[1]"),
+                Value::Null,
+                "column `kinds` expects a JSON array of its element type, got TEXT that is not",
+            ),
+        ] {
+            let error = engine
+                .apply_diffset_bytes_async(
+                    &grant(4, kinds, parents),
+                    &NoRefusals,
+                    &mut conn,
+                    &adapter,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(refusal), "{error}");
+        }
+    });
+
+    let mut conn = db.connect();
+    let changes = sqlite_diff_rs::ChangeSet::<SimpleTable, String, Vec<u8>>::new().update(
+        Update::<_, sqlite_diff_rs::ChangesetFormat, String, Vec<u8>>::from(table)
+            .set(0, 1_i64, 1_i64)
+            .unwrap()
+            .set(1, text(r#"["ownable",null,"team"]"#), text(r#"["team"]"#))
+            .unwrap(),
+    );
+    assert_eq!(
+        engine
+            .apply_changeset(&changes, &NoRefusals, &mut conn, &adapter)
+            .unwrap(),
+        1
+    );
+    let stored = grants::table
+        .order(grants::id)
+        .select((array_to_json(grants::kinds), array_to_json(grants::parents)))
+        .load::<(Option<serde_json::Value>, Option<serde_json::Value>)>(&mut conn)
+        .unwrap();
+    assert_eq!(
+        stored,
+        [
+            (Some(json!(["team"])), Some(json!(["team"]))),
+            (Some(json!([["ownable"], ["team"]])), None),
+            (Some(json!([])), Some(json!([]))),
+        ]
     );
 }
