@@ -96,8 +96,8 @@ fn deviations_cell(c: &Components) -> Value<Postgres> {
 fn oracle(spec: &AggSpec, c: &Components) -> AggValue {
     let n = c.numeric as f64;
     let deviations = deviations_of(c);
-    let var_pop = (c.numeric > 0).then(|| deviations / n);
-    let var_samp = (c.numeric >= 2).then(|| deviations / (n - 1.0));
+    let var_pop = (c.numeric > 0).then_some(deviations / n);
+    let var_samp = (c.numeric >= 2).then_some(deviations / (n - 1.0));
     match spec {
         AggSpec::CountStar => AggValue::CountStar(c.count_star),
         AggSpec::CountColumn { .. } => AggValue::CountColumn(c.count_col),
