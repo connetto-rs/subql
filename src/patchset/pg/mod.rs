@@ -47,8 +47,9 @@
 //!   `Value::Text` holding the replica's JSON array text, of any number of
 //!   dimensions. It binds as the widest type of its element family, such as
 //!   `int8[]` for any integer element, which PostgreSQL's assignment cast
-//!   narrows to the column's own type. An array of an enum or domain needs
-//!   [`CustomTypePgAdapter`].
+//!   narrows to the column's own type. An array of an `ENUM`, or of a
+//!   `DOMAIN` over one, binds as `text[]` inside an SQL cast to the column's
+//!   type. An array of any other `DOMAIN` needs [`CustomTypePgAdapter`].
 //! * A pgvector `vector(n)` column gets a native `vector` bind when the wire
 //!   carries sqlite-vec's float32 `Value::Blob` of `n` elements.
 //! * An `ENUM` column, or a `DOMAIN` over one, takes a `Value::Text` holding
@@ -61,11 +62,11 @@
 //! BigInt`, `Real -> Double`, `Text -> Text`, `Blob -> Binary`, `Null ->
 //! literal NULL`).
 //!
-//! Any other `DOMAIN` or user-defined type, and an array of an `ENUM`, has no
-//! built-in arm here, since a native bind needs a diesel `SqlType` and a
-//! [`ToSql`] the caller owns. Wrap [`PgAdapter`] in a [`CustomTypePgAdapter`]
-//! and register a [`PgCustomBinder`] per such type to bind those columns, and
-//! arrays of them, natively, still with no SQL cast.
+//! Any other `DOMAIN` or user-defined type has no built-in arm here, since a
+//! native bind needs a diesel `SqlType` and a [`ToSql`] the caller owns. Wrap
+//! [`PgAdapter`] in a [`CustomTypePgAdapter`] and register a
+//! [`PgCustomBinder`] per such type to bind those columns, and arrays of them,
+//! natively with no SQL cast.
 
 use std::borrow::Cow;
 
@@ -143,9 +144,8 @@ impl<'db> PgAdapter<'db> {
         .and_then(|kind| kind.family())
     }
 
-    /// Whether the target column is of an enum type or of a domain over one.
-    fn is_enumerated(&self, column: &pg_diesel::model_metadata::PgColumn) -> bool {
-        let data_type = column.data_type(self.catalog);
+    /// Whether `data_type` is an enum type or a domain over one.
+    fn is_enumerated(&self, data_type: &pg_diesel::model_metadata::PgDataType) -> bool {
         data_type
             .base_type(self.catalog)
             .unwrap_or(data_type)
@@ -194,7 +194,14 @@ impl<'db> PgAdapter<'db> {
             return Some(match value {
                 Value::Null => Ok(Box::new(DefaultBinder::from(value))),
                 Value::Text(text) => PgArray::parse(text.as_ref())
-                    .and_then(|array| array::bind_builtin_array(family?, &array))
+                    .and_then(|array| {
+                        if self.is_enumerated(element) {
+                            let element_type = element.name(self.catalog).into_owned();
+                            array::bind_enum_array(element_type, &array)
+                        } else {
+                            array::bind_builtin_array(family?, &array)
+                        }
+                    })
                     .ok_or_else(|| {
                         bind_error(
                             col_name,
@@ -356,7 +363,7 @@ where
                     ))
                 })
             }
-            _ if self.is_enumerated(col) => enum_bind(col_name, value),
+            _ if self.is_enumerated(col.data_type(self.catalog)) => enum_bind(col_name, value),
             _ => Ok(Box::new(DefaultBinder::from(value))),
         }
     }
@@ -548,10 +555,6 @@ mod tests {
     /// element type, and a `vector(n)` column only a float32 BLOB of `n`
     /// elements, each refusal naming the column.
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one contract checked across its cases"
-    )]
     fn array_and_vector_columns_take_only_their_replica_forms() {
         diesel::table! {
             use diesel::sql_types::*;
@@ -563,9 +566,8 @@ mod tests {
             }
         }
         let database = crate::testdb::live_database(
-            "CREATE EXTENSION vector; CREATE TYPE mood AS ENUM ('happy'); \
-             CREATE TABLE t (id INT PRIMARY KEY, nums INT[], moods mood[], emb vector(2), \
-             half halfvec(2));",
+            "CREATE EXTENSION vector; \
+             CREATE TABLE t (id INT PRIMARY KEY, nums INT[], emb vector(2), half halfvec(2));",
         );
         let mut connection = database.connect();
         let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> =
@@ -573,13 +575,7 @@ mod tests {
         let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
         let table = SimpleTable::new(
             "t",
-            &[
-                ("id", ""),
-                ("nums", ""),
-                ("moods", ""),
-                ("emb", ""),
-                ("half", ""),
-            ],
+            &[("id", ""), ("nums", ""), ("emb", ""), ("half", "")],
             &[0],
         );
         let text = |text: &str| Value::Text(text.to_string());
@@ -591,7 +587,7 @@ mod tests {
                     .unwrap()
                     .set(1, text("[[1,2],[3,null]]"))
                     .unwrap()
-                    .set(3, floats(2))
+                    .set(2, floats(2))
                     .unwrap(),
             )
             .insert(
@@ -600,7 +596,7 @@ mod tests {
                     .unwrap()
                     .set(1, Value::Null)
                     .unwrap()
-                    .set(3, Value::Null)
+                    .set(2, Value::Null)
                     .unwrap(),
             );
         assert_eq!(
@@ -640,23 +636,18 @@ mod tests {
             bind(1, Value::Integer(1)),
             Err("column `nums` expects JSON array TEXT or NULL, got INTEGER".to_string())
         );
-        assert!(
-            bind(2, text("[\"happy\"]")).is_err(),
-            "an enum array needs a registered binder"
-        );
-
         assert_eq!(
-            bind(3, floats(3)),
+            bind(2, floats(3)),
             Err(
                 "column `emb` expects a float32 BLOB of its dimensions, got a BLOB that is not"
                     .to_string()
             )
         );
         assert_eq!(
-            bind(3, text("[1,2]")),
+            bind(2, text("[1,2]")),
             Err("column `emb` expects a float32 BLOB or NULL, got TEXT".to_string())
         );
-        assert!(bind(4, floats(2)).is_err(), "a halfvec has no replica form");
+        assert!(bind(3, floats(2)).is_err(), "a halfvec has no replica form");
         assert_eq!(
             t::table.count().get_result::<i64>(&mut connection).unwrap(),
             2

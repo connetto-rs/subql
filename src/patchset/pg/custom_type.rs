@@ -15,7 +15,7 @@ use crate::patchset::columns::{bind_error, shape_of};
 
 /// A caller-supplied native bind for one Postgres user-defined type, such
 /// as a `DOMAIN`, that [`PgAdapter`] cannot bind on its own, or an `ENUM`
-/// whose arrays or labels the caller handles itself.
+/// whose labels or arrays the caller handles itself.
 ///
 /// Register an implementation on a [`CustomTypePgAdapter`] under the
 /// type's declared name. When a column of that type is applied, the
@@ -94,11 +94,10 @@ where
 }
 
 /// [`PgAdapter`] wrapped with dispatch for Postgres user-defined types
-/// (`DOMAIN`s, arrays of `ENUM`s, and other custom types) that need a
-/// caller-supplied native bind.
+/// (`DOMAIN`s and other custom types) that need a caller-supplied native bind.
 ///
 /// [`PgAdapter`] natively binds the built-in scalar families (bool, uuid,
-/// numeric, temporal, json) and `ENUM` labels, but no other custom type,
+/// numeric, temporal, json), `ENUM`s and their arrays, but no other custom type,
 /// since that needs a diesel `SqlType` and [`ToSql`] the caller owns.
 /// This wrapper resolves each column's declared type name from the
 /// catalog and, when a [`PgCustomBinder`] is registered under that name

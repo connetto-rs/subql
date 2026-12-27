@@ -15,6 +15,8 @@ use std::io::Write;
 use bigdecimal::BigDecimal;
 use diesel::pg::data_types::PgNumeric;
 use diesel::pg::Pg;
+use diesel::query_builder::AstPass;
+use diesel::result::QueryResult;
 use diesel::serialize::{self, IsNull, Output, ToSql};
 use diesel::sql_types::{
     Array, BigInt, Bool, Date, Double, HasSqlType, Interval as IntervalSql, Json as JsonSql, Jsonb,
@@ -185,6 +187,39 @@ pub(super) fn bind_builtin_array(
         ScalarFamily::Interval => bind_array_as::<IntervalSql>(array, encode_interval),
         // A replica holds no array of BLOB-stored elements.
         ScalarFamily::Bytes | ScalarFamily::Uuid => None,
+    }
+}
+
+/// Bind an array of enum labels, or `None` when an element is not text.
+///
+/// `element_type` is the enum, or a domain over one, as `format_type` prints it.
+pub(super) fn bind_enum_array(
+    element_type: String,
+    array: &PgArray,
+) -> Option<Box<dyn Binder<Pg> + Send>> {
+    Some(Box::new(EnumArray {
+        element_type,
+        labels: EncodedArray::new(array, encode_text)?,
+    }))
+}
+
+/// A `text[]` bind cast to an array of `element_type`.
+///
+/// PostgreSQL's binary array format carries its element type's OID, which
+/// diesel resolves only for a type declared at compile time.
+struct EnumArray {
+    element_type: String,
+    labels: EncodedArray,
+}
+
+impl Binder<Pg> for EnumArray {
+    fn walk<'b>(&'b self, out: &mut AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        out.push_sql("CAST(");
+        let bound = out.push_bind_param::<Array<Text>, EncodedArray>(&self.labels);
+        out.push_sql(" AS ");
+        out.push_sql(&self.element_type);
+        out.push_sql("[])");
+        bound
     }
 }
 
