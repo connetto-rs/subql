@@ -224,3 +224,123 @@ fn diffset_bytes_async_applies_patchset_bytes() {
         );
     });
 }
+
+/// An enum column binds by its label, in a key and through a domain too,
+/// whichever schema holds the type, beside a type looked up by name, and
+/// PostgreSQL refuses a label the type lacks.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one contract checked across its cases"
+)]
+fn enum_columns_take_their_label() {
+    #[derive(QueryableByName, Debug, PartialEq)]
+    struct Printed {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        row: String,
+    }
+    fn printed(conn: &mut PgConnection) -> Vec<String> {
+        sql_query("SELECT resources::text AS row FROM resources ORDER BY id")
+            .load::<Printed>(conn)
+            .unwrap()
+            .into_iter()
+            .map(|printed| printed.row)
+            .collect()
+    }
+
+    let db = common::pg_database();
+    db.apply(
+        "CREATE EXTENSION vector; CREATE SCHEMA authz; \
+         CREATE TYPE authz.resource_kind AS ENUM ('ownable', 'team'); \
+         CREATE DOMAIN parent_kind AS authz.resource_kind; \
+         CREATE TABLE resources (id INT, kind authz.resource_kind, parent parent_kind, emb vector(1), \
+         PRIMARY KEY (id, kind));",
+    );
+    let url = db.url();
+    let engine: SubscriptionEngine<PgChangeEvent, DefaultIds> = SubscriptionEngine::new(db.read());
+    let adapter = PgAdapter::new(engine.database()).expect("the catalog indexes");
+    let table = SimpleTable::new(
+        "resources",
+        &[("id", ""), ("kind", ""), ("parent", ""), ("emb", "")],
+        &[0, 1],
+    );
+    let resource = |id: i64, kind: Value<String, Vec<u8>>, parent: Value<String, Vec<u8>>| {
+        PatchSet::<SimpleTable, String, Vec<u8>>::new()
+            .insert(
+                Insert::from(table.clone())
+                    .set(0, id)
+                    .unwrap()
+                    .set(1, kind)
+                    .unwrap()
+                    .set(2, parent)
+                    .unwrap()
+                    .set(3, 1.0_f32.to_le_bytes().to_vec())
+                    .unwrap(),
+            )
+            .build()
+    };
+    let text = |label: &str| Value::Text(label.into());
+
+    common::multi_thread_rt().block_on(async {
+        let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+        for upload in [
+            resource(1, text("ownable"), text("team")),
+            resource(2, text("team"), Value::Null),
+        ] {
+            assert_eq!(
+                engine
+                    .apply_diffset_bytes_async(&upload, &NoRefusals, &mut conn, &adapter)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        for (kind, refusal) in [
+            (
+                text("planet"),
+                "invalid input value for enum authz.resource_kind: \"planet\"",
+            ),
+            (
+                Value::Integer(1),
+                "column `kind` expects enum label TEXT or NULL, got INTEGER",
+            ),
+        ] {
+            let error = engine
+                .apply_diffset_bytes_async(
+                    &resource(3, kind, Value::Null),
+                    &NoRefusals,
+                    &mut conn,
+                    &adapter,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(refusal), "{error}");
+        }
+    });
+
+    let mut conn = db.connect();
+    assert_eq!(
+        printed(&mut conn),
+        ["(1,ownable,team,[1])", "(2,team,,[1])"]
+    );
+    let changes = sqlite_diff_rs::ChangeSet::<SimpleTable, String, Vec<u8>>::new().update(
+        Update::<_, sqlite_diff_rs::ChangesetFormat, String, Vec<u8>>::from(table)
+            .set(0, 1_i64, 1_i64)
+            .unwrap()
+            .set(1, text("ownable"), text("team"))
+            .unwrap()
+            .set(2, text("team"), text("ownable"))
+            .unwrap(),
+    );
+    assert_eq!(
+        engine
+            .apply_changeset(&changes, &NoRefusals, &mut conn, &adapter)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        printed(&mut conn),
+        ["(1,team,ownable,[1])", "(2,team,,[1])"]
+    );
+}
