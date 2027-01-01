@@ -93,7 +93,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       - run: cargo nextest archive --workspace --all-features --cargo-profile ci --locked --archive-file nextest.tar.zst
@@ -148,7 +148,7 @@ jobs:
             postgresql-18=18.7-1.pgdg26.04+5 \
             postgresql-18-pgvector=1.0.0-1.pgdg26.04+1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -245,7 +245,7 @@ jobs:
             postgresql-18=18.7-1.pgdg26.04+5 \
             postgresql-18-pgvector=1.0.0-1.pgdg26.04+1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-llvm-cov,nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -278,7 +278,7 @@ jobs:
           path: /tmp/crashes
           if-no-files-found: ignore
           retention-days: 7
-      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      - uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: codecov.json
           token: ${{ secrets.CODECOV_TOKEN }}
